@@ -71,6 +71,7 @@ describe('MarkdownHtml inline image lightbox', () => {
       '![first](https://images.example.com/first.png) ![second](https://images.example.com/second.jpg)'
     );
     const view = render(MarkdownHtml, { html });
+    view.container.classList.add('prose');
     const gallery = view.container.querySelector('[data-testid="message-image-gallery"]');
     expect(gallery).not.toBeNull();
 
@@ -88,7 +89,13 @@ describe('MarkdownHtml inline image lightbox', () => {
       },
       { timeout: 30000 }
     );
-    await expect.element(view.getByRole('dialog', { name: 'first.png' })).toBeVisible();
+    const dialog = view.getByRole('dialog', { name: 'first.png' });
+    await expect.element(dialog).toBeVisible();
+    const dialogEl = dialog.element();
+    expect(dialogEl.closest('.prose')).toBeNull();
+    const lightboxImg = dialogEl.querySelector<HTMLImageElement>('img')!;
+    expect(getComputedStyle(lightboxImg).maxWidth).toBe('none');
+    expect(getComputedStyle(lightboxImg).maxHeight).toBe('none');
     await expect.element(view.getByText('1 / 2')).toBeVisible();
 
     const nextButton = view.getByRole('button', { name: 'Next image' });

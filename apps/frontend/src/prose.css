@@ -260,7 +260,7 @@
      2. 左右滚动：单图超宽或多图并列时通过 overflow-x: auto; overscroll-behavior-x: contain
         支持横向平滑滚动，不撑破消息气泡。
      3. 去除链接默认下划线，复用 embed-frame 卡片边框与阴影。 */
-  & img {
+  & .markdown-html img {
     width: auto;
     height: auto;
     max-width: 480px;

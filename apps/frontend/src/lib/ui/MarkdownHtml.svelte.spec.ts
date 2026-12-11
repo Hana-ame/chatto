@@ -94,8 +94,12 @@ describe('MarkdownHtml inline image lightbox', () => {
     const dialogEl = dialog.element();
     expect(dialogEl.closest('.prose')).toBeNull();
     const lightboxImg = dialogEl.querySelector<HTMLImageElement>('img')!;
-    expect(getComputedStyle(lightboxImg).maxWidth).toBe('none');
-    expect(getComputedStyle(lightboxImg).maxHeight).toBe('none');
+    // 契约：灯箱图片不得吃到 prose.css 的内联图片规格（max-width: 480px / max-height: 200px）。
+    // 不能断言 'none'——Tailwind preflight 对所有 img 统一给 max-width: 100%，
+    // 所以这里只锁定「不是 prose 那组上限」。
+    const lightboxStyles = getComputedStyle(lightboxImg);
+    expect(lightboxStyles.maxWidth).not.toBe('480px');
+    expect(lightboxStyles.maxHeight).not.toBe('200px');
     await expect.element(view.getByText('1 / 2')).toBeVisible();
 
     const nextButton = view.getByRole('button', { name: 'Next image' });

@@ -33,6 +33,7 @@ export const test = base.extend<{
   serverAdminPage: ServerAdminPage;
   serverAdminRoomsPage: ServerAdminRoomsPage;
   serverRolesPage: ServerRolesPage;
+  stubStalledExternalIcon: void;
   serverURL: string; // Expose server URL to tests for creating new contexts
   server: ServerInfo; // Test-scoped: one server per test
   serverOptions: StartServerOptions; // Override to pass custom options (e.g. env vars) to the server
@@ -64,6 +65,19 @@ export const test = base.extend<{
   serverURL: async ({ server }, use) => {
     await use(server.baseURL);
   },
+
+  // TEMPORARY PROBE (not for merge): ServerGutter renders the external icons from
+  // links.json as <img>. The nyaa upstream currently accepts the proxied request
+  // and never answers, so an image stays in flight forever and
+  // waitForLoadState('networkidle') can never resolve. Abort just that request to
+  // check whether the E2E shards go green.
+  stubStalledExternalIcon: [
+    async ({ context }, use) => {
+      await context.route('**/proxy.moonchan.xyz/static/favicon.png*', (route) => route.abort());
+      await use();
+    },
+    { auto: true }
+  ],
 
   // Page object fixtures
   accountPage: async ({ page }, use) => {

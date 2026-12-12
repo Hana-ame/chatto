@@ -16,7 +16,7 @@ is connected to, plus the add-server button pinned to the bottom. See the
   import { serverRegistry } from '$lib/client';
   import { m } from '$lib/i18n/messages';
   import { ScrollFader } from '$lib/ui';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { SvelteURL } from 'svelte/reactivity';
   import ServerSidebarEntry from './ServerSidebarEntry.svelte';
 
@@ -87,7 +87,40 @@ is connected to, plus the add-server button pinned to the bottom. See the
     return proxy.toString();
   }
 
-  let externalLinks = $state<ExternalLink[]>([]);
+  // 【本地改动 2026-12-12】外链图标改为「先 fetch、带超时、再走 blob URL」。
+  // 原因：links.json 指向第三方站点，之前的裸 <img src> 一旦遇到「TCP 连上了但
+  // 上游永不回包」的主机（实测 nyaa.moonchan.xyz），这个请求会一直挂在 in-flight，
+  // 页面永远进不了 networkidle —— 所有 `waitForLoadState('networkidle')` 的 E2E
+  // 用例因此卡满 30s 超时。加超时后坏掉的图标直接不渲染，页面能正常 idle。
+  const LINKS_TIMEOUT_MS = 5000;
+  const ICON_TIMEOUT_MS = 3000;
+
+  async function loadIcon(icon: string): Promise<string | null> {
+    if (!isSafeHttpUrl(icon)) return null;
+    try {
+      const response = await fetch(proxyUrl(icon), {
+        referrerPolicy: 'no-referrer',
+        credentials: 'omit',
+        signal: AbortSignal.timeout(ICON_TIMEOUT_MS)
+      });
+      if (!response.ok) return null;
+      const blob = await response.blob();
+      return blob.type.startsWith('image/') ? URL.createObjectURL(blob) : null;
+    } catch {
+      // 超时/网络错误/CORS：丢掉这个图标，不影响其他链接
+      return null;
+    }
+  }
+
+  type LoadedExternalLink = ExternalLink & { src: string };
+
+  let externalLinks = $state<LoadedExternalLink[]>([]);
+  let disposed = false;
+
+  onDestroy(() => {
+    disposed = true;
+    for (const link of externalLinks) URL.revokeObjectURL(link.src);
+  });
 
   onMount(async () => {
     try {
@@ -95,13 +128,23 @@ is connected to, plus the add-server button pinned to the bottom. See the
       // referrerPolicy: 'no-referrer' 与 credentials: 'omit'，并过滤非 http(s) 链接。
       const r = await fetch(proxyUrl(LINKS_RAW_URL), {
         referrerPolicy: 'no-referrer',
-        credentials: 'omit'
+        credentials: 'omit',
+        signal: AbortSignal.timeout(LINKS_TIMEOUT_MS)
       });
       if (!r.ok) return;
       const data = (await r.json()) as ExternalLink[];
-      if (Array.isArray(data)) {
-        externalLinks = data.filter(({ url }) => typeof url === 'string' && isSafeHttpUrl(url));
+      if (!Array.isArray(data)) return;
+      const safe = data.filter(
+        ({ url, icon }) => isSafeHttpUrl(url) && typeof icon === 'string' && isSafeHttpUrl(icon)
+      );
+      const loaded = await Promise.all(
+        safe.map(async (link) => ({ ...link, src: await loadIcon(link.icon) }))
+      );
+      if (disposed) {
+        for (const link of loaded) if (link.src) URL.revokeObjectURL(link.src);
+        return;
       }
+      externalLinks = loaded.filter((link): link is LoadedExternalLink => link.src !== null);
     } catch {
       // 拉不到静默不显示——不影响 Server Gutter 主体
     }
@@ -134,7 +177,7 @@ is connected to, plus the add-server button pinned to the bottom. See the
             class="server-gutter-item cursor-pointer"
           >
             <img
-              src={proxyUrl(link.icon)}
+              src={link.src}
               alt={link.name}
               loading="lazy"
               referrerpolicy="no-referrer"

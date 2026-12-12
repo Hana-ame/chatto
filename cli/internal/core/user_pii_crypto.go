@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strings"
 
-	"hmans.de/chatto/internal/encryption"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func userPIILookupHash(value string) string {
@@ -33,10 +33,6 @@ func encryptUserPIIStringWithDEK(dek *userDEK, eventID, userID, eventType, purpo
 		Nonce:           encrypted.Nonce,
 		ContentKeyEpoch: dek.epoch,
 	}, nil
-}
-
-func encryptUserPIIStringWithContentKey(contentKey *messageContentKey, eventID, userID, eventType, purpose, plaintext string) (*evtv1.EncryptedUserString, error) {
-	return encryptUserPIIStringWithDEK(contentKey, eventID, userID, eventType, purpose, plaintext)
 }
 
 func (c *ChattoCore) encryptUserPIIString(ctx context.Context, eventID, userID, eventType, purpose, plaintext string) (*evtv1.EncryptedUserString, error) {

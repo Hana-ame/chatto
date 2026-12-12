@@ -1,15 +1,10 @@
 package core
 
 import (
-	"strings"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
-	"io"
 	"net/http"
 	"slices"
 	"sync"
@@ -21,8 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/core/neighborhood"
-	cachestatev1 "hmans.de/chatto/internal/pb/chatto/core/cache_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/core/neighborhood"
+	cachestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
 )
 
 const neighborhoodTestSelf = "https://self.example"
@@ -31,9 +27,7 @@ type fakeNeighborhoodFetcher struct {
 	mu          sync.Mutex
 	directories map[string][]string
 	profiles    map[string]neighborhood.Profile
-	image       []byte
 	listCalls   int
-	imageCalls  int
 }
 
 func (f *fakeNeighborhoodFetcher) ListNeighbors(_ context.Context, origin string) ([]string, error) {
@@ -51,26 +45,10 @@ func (f *fakeNeighborhoodFetcher) GetProfile(_ context.Context, origin string) (
 	return profile, nil
 }
 
-func (f *fakeNeighborhoodFetcher) FetchImage(context.Context, string, string) ([]byte, error) {
+func (f *fakeNeighborhoodFetcher) counts() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.imageCalls++
-	return f.image, nil
-}
-
-func (f *fakeNeighborhoodFetcher) counts() (int, int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.listCalls, f.imageCalls
-}
-
-func testPNG(t *testing.T) []byte {
-	t.Helper()
-	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
-	img.Set(1, 1, color.NRGBA{R: 255, A: 255})
-	var buf bytes.Buffer
-	require.NoError(t, png.Encode(&buf, img))
-	return buf.Bytes()
+	return f.listCalls
 }
 
 func newTestNeighborhoodDiscovery(t *testing.T) (*ChattoCore, *neighborhoodDiscovery, *fakeNeighborhoodFetcher, *time.Time) {
@@ -83,28 +61,28 @@ func newTestNeighborhoodDiscovery(t *testing.T) (*ChattoCore, *neighborhoodDisco
 		},
 		profiles: map[string]neighborhood.Profile{
 			"https://a.example": {Name: "A", Version: "0.5.0", Description: "First", LogoURL: "https://a.example/logo.png", BannerURL: "https://a.example/banner.png"},
-			"https://b.example": {Name: "B", Version: "0.5.0"},
+			"https://b.example": {Name: "B", Version: "0.5.0", LogoURL: "/logo.png"},
 		},
-		image: testPNG(t),
 	}
 	// Object store modification times use the wall clock.
 	now := time.Now().UTC()
 	neighbors := []string{"https://a.example"}
 	discovery := &neighborhoodDiscovery{
+		wake:        make(chan struct{}, 1),
 		kv:          core.storage.memoryCacheKV,
-		images:      core.storage.neighborhoodImages,
 		fetcher:     fetcher,
 		selfOrigins: []string{neighborhoodTestSelf},
 		neighbors:   func() []string { return neighbors },
-		assetsCfg:   core.AssetsConfig(),
 		limits:      neighborhood.DefaultLimits,
 		logger:      core.logger,
 		now:         func() time.Time { return now },
 	}
+	// Reads of the core wake this discovery.
+	core.neighborhoodDiscovery = discovery
 	return core, discovery, fetcher, &now
 }
 
-func TestNeighborhoodDiscoveryStoresDirectoryAndImages(t *testing.T) {
+func TestNeighborhoodDiscoveryStoresDirectoryAndImageURLs(t *testing.T) {
 	core, discovery, fetcher, now := newTestNeighborhoodDiscovery(t)
 	ctx := testContext(t)
 
@@ -126,50 +104,24 @@ func TestNeighborhoodDiscoveryStoresDirectoryAndImages(t *testing.T) {
 	require.True(t, first.GetDirectNeighbor())
 	require.Equal(t, []string{"https://b.example"}, first.GetRecommendedByOrigins())
 	require.Equal(t, "https://a.example/logo.png", first.GetLogo().GetSourceUrl())
-	require.NotNil(t, first.GetBanner())
+	require.Empty(t, first.GetLogo().GetObjectName())
+	require.Equal(t, "https://a.example/banner.png", first.GetBanner().GetSourceUrl())
 	second := directory.GetServers()[1]
 	require.Equal(t, "https://b.example", second.GetOrigin())
 	require.False(t, second.GetDirectNeighbor())
-	require.Nil(t, second.GetLogo())
-
-	reader, info, err := core.OpenNeighborhoodImage(ctx, first.GetLogo().GetObjectName())
-	require.NoError(t, err)
-	data, err := io.ReadAll(reader)
-	require.NoError(t, reader.Close())
-	require.NoError(t, err)
-	require.Equal(t, int(info.Size), len(data))
-	require.Equal(t, "RIFF", string(data[:4]))
-
-	_, _, err = core.OpenNeighborhoodImage(ctx, "../"+first.GetLogo().GetObjectName())
-	require.ErrorIs(t, err, ErrNeighborhoodImageNotFound)
-	// 【本地改动 2026-10-05】原来用 banner[:63]+"0" 构造一个「不存在」的名字，
-	// 期望被 ErrNeighborhoodImageNotFound 拒掉。但 banner 的内容哈希末位恰好
-	// 就是 '0'（实测 ce83…23c0），拼出来的名字等于 banner 自己，于是 Get 命中、
-	// 返回 nil 错误。改用末位 'f'——保证与 banner 不同且仍是合法 hex。
-	missing := first.GetBanner().GetObjectName()
-	tail := "0"
-	if strings.HasSuffix(missing, tail) {
-		tail = "1"
-	}
-	_, _, err = core.OpenNeighborhoodImage(ctx, missing[:63]+tail)
-	require.ErrorIs(t, err, ErrNeighborhoodImageNotFound)
+	// A relative image URL resolves against the origin of the server.
+	require.Equal(t, "https://b.example/logo.png", second.GetLogo().GetSourceUrl())
 
 	// A fresh directory is not refreshed again.
-	lists, images := fetcher.counts()
+	lists := fetcher.counts()
 	require.NoError(t, discovery.refreshIfDue(ctx))
-	lists2, images2 := fetcher.counts()
+	lists2 := fetcher.counts()
 	require.Equal(t, lists, lists2)
-	require.Equal(t, images, images2)
 
-	// An hourly refresh reuses images while their source URLs are unchanged.
+	// An hourly refresh reads the directories again.
 	*now = now.Add(neighborhoodRefreshAge)
 	require.NoError(t, discovery.refreshIfDue(ctx))
-	lists3, images3 := fetcher.counts()
-	require.Greater(t, lists3, lists2)
-	require.Equal(t, images2, images3)
-	refreshed, err := core.NeighborhoodDirectory(ctx)
-	require.NoError(t, err)
-	require.Equal(t, first.GetLogo().GetObjectName(), refreshed.GetServers()[0].GetLogo().GetObjectName())
+	require.Greater(t, fetcher.counts(), lists2)
 }
 
 func TestNeighborhoodDiscoveryPicksUpNeighborChanges(t *testing.T) {
@@ -187,7 +139,6 @@ func TestNeighborhoodDiscoveryPicksUpNeighborChanges(t *testing.T) {
 		return slices.Clone(neighbors)
 	}
 	fetcher.profiles["https://c.example"] = neighborhood.Profile{Name: "C", Version: "0.5.0"}
-	discovery.checkInterval = 10 * time.Millisecond
 	bootDone := make(chan struct{})
 	close(bootDone)
 	runCtx, cancel := context.WithCancel(ctx)
@@ -219,50 +170,117 @@ func TestNeighborhoodDiscoveryPicksUpNeighborChanges(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
-// failingPutKV rejects every write so that a discovery pass fails after its
-// remote crawl. It reports each rejected write on rejected.
-type failingPutKV struct {
-	jetstream.KeyValue
-	rejected chan struct{}
+// A failed pass keeps its claim, so the next request does not crawl at once.
+// The claim expiry then permits a new pass.
+func TestNeighborhoodRefreshKeepsTheClaimAfterAFailedPass(t *testing.T) {
+	core, discovery, fetcher, _ := newTestNeighborhoodDiscovery(t)
+	ctx := testContext(t)
+	kv := discovery.kv
+	discovery.kv = &failingDirectoryKV{KeyValue: kv}
+	require.ErrorContains(t, discovery.refreshIfDue(ctx), "storage unavailable")
+	lists := fetcher.counts()
+	discovery.kv = kv
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	require.Equal(t, lists, fetcher.counts(), "the claim must hold off a new pass")
+	require.NoError(t, kv.Delete(ctx, neighborhoodRefreshClaimKey))
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	directory, err := core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.Len(t, directory.GetServers(), 2)
+	_, err = kv.Get(ctx, neighborhoodRefreshClaimKey)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "a stored pass releases its claim")
 }
 
-func (kv failingPutKV) Put(context.Context, string, []byte) (uint64, error) {
-	select {
-	case kv.rejected <- struct{}{}:
-	default:
+// failingDirectoryKV simulates a storage outage after the remote crawl has
+// completed: each write of the directory fails.
+type failingDirectoryKV struct{ jetstream.KeyValue }
+
+func (f *failingDirectoryKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	if key == neighborhoodDirectoryKey {
+		return 0, errors.New("storage unavailable")
 	}
-	return 0, errors.New("write rejected")
+	return f.KeyValue.Create(ctx, key, value, opts...)
 }
 
-func TestNeighborhoodDiscoveryWaitsAfterAFailedPass(t *testing.T) {
+func TestNeighborhoodRefreshAfterCacheLoss(t *testing.T) {
+	core, discovery, _, _ := newTestNeighborhoodDiscovery(t)
+	ctx := testContext(t)
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	require.NoError(t, discovery.kv.Delete(ctx, neighborhoodDirectoryKey))
+	directory, err := core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.Nil(t, directory)
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	directory, err = core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.Len(t, directory.GetServers(), 2)
+}
+
+func TestNeighborhoodRefreshWithoutNeighbors(t *testing.T) {
+	core, discovery, fetcher, now := newTestNeighborhoodDiscovery(t)
+	ctx := testContext(t)
+	var sources []string
+	discovery.neighbors = func() []string { return sources }
+	checkEmpty := func() {
+		t.Helper()
+		before := fetcher.counts()
+		require.NoError(t, discovery.refreshIfDue(ctx))
+		directory, err := core.NeighborhoodDirectory(ctx)
+		require.NoError(t, err)
+		require.Equal(t, now.UnixNano(), directory.GetRefreshedAt().AsTime().UnixNano())
+		require.Empty(t, directory.GetServers())
+		require.Equal(t, before, fetcher.counts())
+	}
+	checkEmpty()
+	*now = now.Add(neighborhoodRefreshAge)
+	checkEmpty()
+	// Adding a Neighbor resumes discovery. Removing the last one clears the
+	// published directory at the normal debounce interval.
+	sources = []string{"https://a.example"}
+	*now = now.Add(neighborhoodSourceChangeDelay)
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	directory, err := core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, directory.GetServers())
+	sources = nil
+	*now = now.Add(neighborhoodSourceChangeDelay)
+	checkEmpty()
+}
+
+// One replica holds the claim; another replica with the same due directory
+// does not crawl.
+func TestNeighborhoodRefreshClaimAllowsOnePassAtATime(t *testing.T) {
 	_, discovery, fetcher, _ := newTestNeighborhoodDiscovery(t)
 	ctx := testContext(t)
-	rejected := make(chan struct{}, 1)
-	discovery.kv = failingPutKV{KeyValue: discovery.kv, rejected: rejected}
-	discovery.checkInterval = 5 * time.Millisecond
-	discovery.failureBackoff = time.Hour
-	bootDone := make(chan struct{})
-	close(bootDone)
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- discovery.Run(runCtx, bootDone) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
+	_, err := discovery.kv.Create(ctx, neighborhoodRefreshClaimKey, nil, jetstream.KeyTTL(neighborhoodPassTimeout))
+	require.NoError(t, err)
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	require.Zero(t, fetcher.counts())
+}
 
-	// The write is the last step of a pass, so the complete crawl is counted.
-	select {
-	case <-rejected:
-	case <-ctx.Done():
-		t.Fatal("the discovery pass did not reach its directory write")
-	}
-	lists, _ := fetcher.counts()
+// A read wakes discovery only when the directory is due, and never crawls
+// itself.
+func TestNeighborhoodReadRequestsRefreshOnlyWhenDue(t *testing.T) {
+	core, discovery, fetcher, now := newTestNeighborhoodDiscovery(t)
+	ctx := testContext(t)
+	_, err := core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.Len(t, discovery.wake, 1, "a missing directory is due")
+	require.Zero(t, fetcher.counts())
+	<-discovery.wake
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	_, err = core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.Empty(t, discovery.wake, "a fresh directory is not due")
+	*now = now.Add(neighborhoodRefreshAge)
+	_, err = core.NeighborhoodDirectory(ctx)
+	require.NoError(t, err)
+	require.Len(t, discovery.wake, 1, "an old directory is due")
+}
 
-	// Many check intervals pass, but the failed pass does not run again.
-	time.Sleep(100 * time.Millisecond)
-	listsLater, _ := fetcher.counts()
-	require.Equal(t, lists, listsLater)
+// A job that an earlier version accepted completes without work.
+func TestLeftoverNeighborhoodJobCompletes(t *testing.T) {
+	require.NoError(t, completeLeftoverNeighborhoodJob(testContext(t), jobqueue.Job{ID: "left", Type: jobTypeNeighborhoodRefresh}))
 }
 
 func TestNeighborhoodDiscoveryDue(t *testing.T) {
@@ -327,4 +345,67 @@ func TestMarshalNeighborhoodDirectoryDropsServersBeyondLimit(t *testing.T) {
 	for _, server := range directory.Servers {
 		require.Empty(t, server.GetRecommendedByOrigins())
 	}
+}
+
+// pausedClaimKV runs before() once, just before the first claim attempt. It
+// models a replica that read a due directory and then paused.
+type pausedClaimKV struct {
+	jetstream.KeyValue
+	before func()
+}
+
+func (k *pausedClaimKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	if key == neighborhoodRefreshClaimKey && k.before != nil {
+		before := k.before
+		k.before = nil
+		before()
+	}
+	return k.KeyValue.Create(ctx, key, value, opts...)
+}
+
+// A replica that read a due directory before another replica finished its
+// pass does not crawl again after it gets the claim.
+func TestNeighborhoodRefreshChecksAgainAfterTheClaim(t *testing.T) {
+	_, first, fetcher, _ := newTestNeighborhoodDiscovery(t)
+	ctx := testContext(t)
+	second := *first
+	afterFirst := 0
+	second.kv = &pausedClaimKV{KeyValue: first.kv, before: func() {
+		require.NoError(t, first.refreshIfDue(ctx))
+		afterFirst = fetcher.counts()
+	}}
+	require.NoError(t, second.refreshIfDue(ctx))
+	require.NotZero(t, afterFirst)
+	require.Equal(t, afterFirst, fetcher.counts(), "the second replica must not repeat the pass")
+	_, err := first.kv.Get(ctx, neighborhoodRefreshClaimKey)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
+// replacedClaimKV replaces the claim while the pass stores its directory. It
+// models a claim that expired during a long pause and that another replica
+// then took.
+type replacedClaimKV struct {
+	jetstream.KeyValue
+	t *testing.T
+}
+
+func (k *replacedClaimKV) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	if key == neighborhoodDirectoryKey {
+		require.NoError(k.t, k.KeyValue.Delete(ctx, neighborhoodRefreshClaimKey))
+		_, err := k.KeyValue.Create(ctx, neighborhoodRefreshClaimKey, []byte("other"), jetstream.KeyTTL(neighborhoodPassTimeout))
+		require.NoError(k.t, err)
+	}
+	return k.KeyValue.Create(ctx, key, value, opts...)
+}
+
+// A replica releases only its own claim.
+func TestNeighborhoodRefreshKeepsAClaimOfAnotherReplica(t *testing.T) {
+	_, discovery, _, _ := newTestNeighborhoodDiscovery(t)
+	ctx := testContext(t)
+	kv := discovery.kv
+	discovery.kv = &replacedClaimKV{KeyValue: kv, t: t}
+	require.NoError(t, discovery.refreshIfDue(ctx))
+	claim, err := kv.Get(ctx, neighborhoodRefreshClaimKey)
+	require.NoError(t, err, "the claim of the other replica must stay")
+	require.Equal(t, []byte("other"), claim.Value())
 }

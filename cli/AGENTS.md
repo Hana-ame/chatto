@@ -37,6 +37,9 @@ authorization, live events, backup and restore, and backend tests.
 ## Architecture Touchpoints
 
 - `cli/internal/core` is domain logic and service/projection code.
+- `backgroundComponents` in `core/background_components.go` lists the
+  background components that `ChattoCore.Run` starts. Add a new component
+  there. Do not start a goroutine in `Run` for it.
 - `cli/internal/connectapi` is the protobuf/ConnectRPC API.
 - `proto/chatto/core` holds lifecycle-specific internal protobuf packages. Its
   package names distinguish EVT, notification-log, runtime-state, key-material,
@@ -44,6 +47,19 @@ authorization, live events, backup and restore, and backend tests.
 - `proto/chatto/api/v1` holds public ConnectRPC API protobufs.
 - The relevant `docs/architecture/` inventories, FDRs, and ADRs should move
   with architectural changes.
+- Use the `chatto-jobs-implementation` skill before you add, change, or
+  remove a background job type.
+- Translate server texts with `internal/i18n` (ADR-129). Put the catalogs in
+  `apps/frontend/messages/<locale>/server/<section>.json`, never directly in
+  `cli/internal/i18n/messages/`, and run `mise sync-server-messages`. For
+  email, select the locale from the request's `Accept-Language` header with
+  `i18n.Default().Match` and store it with queued work. `ListFeatures` uses its
+  request's `locale` field and the fallback rules in FDR-031.
+- Store what queued work must do, not its result. A queued record holds IDs,
+  codes, tokens, and their lifetimes. The worker renders or derives all other
+  data, such as email text and HTML, when it runs. This keeps records with
+  secrets small and lets template and translation changes apply to waiting
+  work.
 
 ## Public APIs
 
@@ -55,6 +71,10 @@ authorization, live events, backup and restore, and backend tests.
   Connect codes through the `connectError` table; do not call `connectError`
   in handlers. Code or tests that call a handler directly and inspect the code
   must use `errorCode`, because direct calls skip the interceptor.
+- Core reports a missing resource with `core.ErrNotFound` or a more specific
+  core sentinel. Do not return a JetStream error such as
+  `jetstream.ErrKeyNotFound` for a missing resource. Check for
+  `jetstream.ErrKeyNotFound` only in the code that reads the key-value bucket.
 - Keep projected read hydration out of ConnectRPC handlers. Put per-response
   batching, bounded concurrency, include-map construction, and protobuf response
   assembly in small `*_assembler.go` helpers near the service that owns the
@@ -67,7 +87,8 @@ authorization, live events, backup and restore, and backend tests.
   points and may assume their caller already performed the appropriate gate.
 - REST endpoints are acceptable for OAuth callbacks, webhooks, health checks,
   and uploaded assets. Public server discovery belongs to
-  `ServerDiscoveryService.GetServer` in the ConnectRPC API.
+  `ServerDiscoveryService.GetServer` in the ConnectRPC API. The public
+  `GET /.well-known/chatto` JSON alias uses that same handler.
 - `ServerDiscoveryService.GetServer` is compatibility-sensitive. Preserve its
   public CORS behavior, required JSON/protobuf fields, and OAuth discovery
   fields unless there is a rollout plan.
@@ -86,12 +107,32 @@ authorization, live events, backup and restore, and backend tests.
   reach the local watcher before returning when read-your-writes matters.
   Watchers belong to the process lifecycle, never to a request, user, or
   WebSocket goroutine.
-- Bind every key-value bucket handle through `events.NewKeyValue`. Chatto's
-  buckets allow direct gets, so a plain `KeyValue.Get` can come from a lagging
-  replica with an older revision or no entry. The bound `Get` reads through
-  the stream leader. A hot path can read with `GetAnyReplica` to accept a
-  result quickly. It must decide a miss or a rejection again with `Get`,
+- Bind every key-value bucket handle through `jetstreamutil.NewKeyValue`, and
+  pass the bound handle in production wiring. A model can accept the
+  `jetstream.KeyValue` interface only so that tests can inject faults.
+  Chatto's buckets allow direct gets, so a plain `KeyValue.Get` can come from
+  a lagging replica with an older revision or no entry. The bound `Get` reads
+  through the stream leader. A hot path can read with `GetAnyReplica` to accept
+  a result quickly. It must decide a miss or a rejection again with `Get`,
   unless a wrong negative result is harmless. Give the reason in a comment.
+- Never refresh a shared stream, consumer, key-value, or Object Store handle.
+  nats.go writes the cached information of a handle without a lock in
+  `Stream.Info`, `Consumer.Info`, `KeyValue.Status`, and `ObjectStore.Status`
+  or `Seal`. Reads through the same handle, including `GetMsg`, key reads,
+  and `CachedInfo`, read that cache. To get fresh information, use
+  `currentStreamInfo` or `currentConsumerInfo` in `core/storage.go`. They open
+  a private handle for the same cost of one JetStream API request.
+  `TestNoRefreshOfSharedStorageHandles` finds such calls on `storage` fields.
+- Classify an OCC conflict with `jetstreamutil.IsSequenceConflict`, not with
+  `errors.Is(err, jetstream.ErrKeyExists)`. A replicated stream reports a
+  conflict with a write in progress as code 10164. nats.go reports that code as
+  `ErrKeyExists` only from `Create`. Errors from `Update`, a revision-checked
+  `Delete`, and raw publishes do not match it. A conflict does not prove that
+  the other write is stored, because a write in progress can still fail.
+  Thus, after `ErrKeyExists` from `Create`, read the key again before you use
+  the stored record. A raw create-once publish
+  (`WithExpectLastSequencePerSubject(0)`) can accept only `ErrKeyExists` as a
+  stored duplicate.
 - Give each KV watcher on `RUNTIME_STATE` exactly one key filter. JetStream
   scans every message block for a watcher with more than one filter. The
   bucket gets many writes and has thousands of sparse blocks. Thus, a
@@ -113,6 +154,10 @@ authorization, live events, backup and restore, and backend tests.
   remain valid after intervening writes. Sparse patches avoid overwriting
   untouched fields, but detecting a stale edit to the same field requires a
   client-supplied revision.
+- Publish a fact without an OCC guard only when its records and the
+  permission to write them do not depend on state that a concurrent write can
+  change. Use `AppendEventually` or `events.Unguarded()` for such facts. Every
+  decision that reads state keeps its guard (ADR-033).
 - Defaults required for a newly created aggregate must commit with its creation
   facts in the same atomic EVT batch. Do not reconstruct creation-time defaults
   later by scanning projections during startup.
@@ -139,10 +184,37 @@ authorization, live events, backup and restore, and backend tests.
   changes or failures rather than every successful renewal. Enforce a
   cluster-wide periodic rate with shared expiring state, not a per-replica
   timer; retain cooldowns only after successful work so failures can retry.
+- A periodic pass over a stream or a key-value bucket is not free: its cost
+  grows with the data and continues for as long as the server runs. Give each
+  pass a named interval constant, and write in its comment what one pass reads
+  and how many requests that is for a given number of records. Read records in
+  the listing where that is possible; do not get each record through the
+  stream leader in a loop. Use a long interval for a safety net behind a
+  durable job. After a pass that failed, use a shorter retry delay.
+- Do not add a read through the stream leader to a path that runs for each
+  request before you count the reads. Wait only for the subjects that the next
+  read depends on, read their positions concurrently, and keep the list of
+  subjects next to the read that it protects.
 - Subject/key shapes are part of the storage contract. When changing them,
   update constructors, parsers, tests, architecture docs, and e2e coverage.
 - For mixed records in one stream or KV bucket, encode discriminators in the key
   prefix so reads can filter by subject/prefix without deserializing everything.
+- Follow ADR-114 when you add or change storage. Resource names,
+  configurations, subjects, key shapes, value encodings, and durable consumer
+  names are persisted contracts. Never change them as a refactor. Checklist:
+  - Use an existing resource if possible. For a new stream, bucket, or Object
+    Store, add it to `internal/natsresources` with its backup policy, add a
+    configuration function in `core/storage.go`, and extend
+    `TestStorageConfigsArePinned`.
+  - Use names from `natsresources`, not string literals.
+  - Encode a new record type as protobuf in the package for its storage
+    contract. Do not add JSON record types or import public API protobufs.
+  - Give each key family one builder and a snake_case prefix. Derive watcher
+    filters from the same prefix. Hash secret key input with the HMAC helpers
+    in `core/runtime_token_keys.go`.
+  - Check for a missing key with `errors.Is(err, jetstream.ErrKeyNotFound)`.
+    Reads never return `jetstream.ErrKeyDeleted`.
+  - Add each new durable consumer to `durableWorkerDiagnosticSpecs`.
 - Projection snapshots are disposable acceleration data, never recovery data.
   Bind them to the durable EVT incarnation identity in stream metadata as well
   as the stream name and cutoff sequence; reject missing, corrupt,
@@ -159,8 +231,8 @@ authorization, live events, backup and restore, and backend tests.
   Check identity immediately before and after the capture barrier; never hold
   the projection apply barrier across NATS or other external I/O.
 - Keep the package dependency direction application/core code ->
-  `internal/evtstream` -> the `hmans.de/chatto/pkg/events` shared module.
-  Chatto's `evtv1.Event` codec,
+  `internal/evtstream` -> the `github.com/chattocorp/chatto/pkg/events` shared
+  module. Chatto's `evtv1.Event` codec,
   aggregate subjects, event tokens, typed publisher/projector constructors, and
   envelope-aware effect consumers belong in `internal/evtstream`.
   The framework lives in the independently versioned `../pkg/events` module.
@@ -174,22 +246,23 @@ authorization, live events, backup and restore, and backend tests.
   contracts with non-Chatto envelopes. Do not add generic framework surface
   merely to shorten Chatto wiring.
 - Keep embedded NATS process mechanics behind the independently versioned
-  `hmans.de/chatto/pkg/natsruntime` module from ADR-058. Chatto retains its
-  configuration, listener, authentication, monitoring, logging, storage, and
-  deployment policy in `internal/embedded_nats`; the shared module must not
-  import Chatto packages.
+  `github.com/chattocorp/chatto/pkg/natsruntime` module from ADR-058. Chatto
+  retains its configuration, listener, authentication, monitoring, logging,
+  storage, and deployment policy in `internal/embedded_nats`; the shared module
+  must not import Chatto packages.
 - Keep raw XChaCha20-Poly1305 and 256-bit key-wrapping primitives behind the
-  independently versioned `hmans.de/chatto/pkg/datacrypto` module from
-  ADR-060. Chatto retains its associated-data formats, legacy cipher path,
+  independently versioned `github.com/chattocorp/chatto/pkg/datacrypto` module
+  from ADR-060. Chatto retains its associated-data formats, legacy cipher path,
   key references and hierarchy, envelope serialization, storage, KMS, cache,
   rotation, and cryptographic-erasure policy in `internal/encryption`; the
   shared module must not import Chatto packages.
 - Keep TOML file loading and struct-tagged environment overrides behind the
-  independently versioned `hmans.de/chatto/pkg/appconfig` module from ADR-061.
-  Chatto retains its configuration schema, environment names, compatibility
-  aliases, defaults, normalization, validation, generated examples, and CLI
-  flag policy in `internal/config` and `cmd`; the shared module must not import
-  Chatto packages or tighten existing configuration compatibility implicitly.
+  independently versioned `github.com/chattocorp/chatto/pkg/appconfig` module
+  from ADR-061. Chatto retains its configuration schema, environment names,
+  compatibility aliases, defaults, normalization, validation, generated
+  examples, and CLI flag policy in `internal/config` and `cmd`; the shared
+  module must not import Chatto packages or tighten existing configuration
+  compatibility implicitly.
 - Snapshot restore codecs must be transactional on error and must account for
   compatibility state preloaded before projector startup. Privacy-review every
   persisted field: do not snapshot decrypted bodies, raw PII, credentials,
@@ -291,14 +364,13 @@ authorization, live events, backup and restore, and backend tests.
   everyone deny only at the same or a nearer scope.
 - Effective owner means durable `owner` role or verified email matching
   `owners.emails`. Owners are entitled to every permission, but the owner
-  override is effective only while the owner's session has active privileged
-  mode. Without it, owners resolve through the rules above like other users.
+  override is effective only while the owner's session has selected the owner role in Shield Mode. Without it, owners resolve through the rules above like other users.
   Entitlement paths (bot owner ceilings, delegation, privileged-mode
   availability) keep the override.
 - Every transport that authorizes a human must attach the verified runtime
   credential with `authctx.WithCredential` before it calls core. A context
   without a credential counts as internal work and gets entitlement semantics,
-  including the owner override and elevation-required permissions.
+  including the owner override and grants from protected roles.
 - Work that outlives its request, such as realtime fan-out, call connections,
   notifications, and alerts, must choose its privileged-mode state explicitly.
   Use the state of the receiving session, or the unprivileged view when no
@@ -306,10 +378,10 @@ authorization, live events, backup and restore, and backend tests.
 - DM membership is mandatory for all DM access. The DM scope then controls all
   `message.*` permissions. Owners do not bypass membership. Operators who are
   not participants cannot read or manage a DM.
-- A bot must never start or fetch a DM through `RoomService.StartDM`, even when
-  it has `message.post` or the DM already exists. A human must start the DM.
-  After that, the bot needs membership, an explicit bot grant, and sufficient
-  current authority from its owner.
+- Humans and bots can create a DM through `RoomService.StartDM` with
+  `message.post` at DM scope. Bots need an explicit grant within their owner's
+  current authority. Participants can fetch an existing DM without posting
+  permission. DM access still requires membership.
 - Permission strings are opaque, stable identifiers. Punctuation helps humans
   recognize current identifiers, but it does not define authorization.
 - Define permission inclusion explicitly in the Go permission catalog. Validate
@@ -367,8 +439,12 @@ authorization, live events, backup and restore, and backend tests.
 - URLs are per-user and intentionally not shared/CDN-cacheable. Treat leaked URLs
   as usable until expiry or membership loss.
 - Chatto streams protected asset bytes by default. It may redirect heavy passive
-  originals such as video, audio, and large files to short-lived presigned S3
-  URLs after the same authorization check.
+  originals such as video, audio, and large passive files to short-lived
+  presigned S3 URLs after the same authorization check.
+- Original attachment responses use a CSP sandbox for every type outside a
+  passive allowlist. Never classify them with a denylist of active types. Send
+  only canonical content types, so that browsers and Go cannot read one type
+  differently.
 - The legacy `/assets/attachments/{signedLocator}` route has been removed; do
   not add new callers for signed locator URLs.
 
@@ -381,12 +457,25 @@ authorization, live events, backup and restore, and backend tests.
 - `KV_ENCRYPTION_KEYS`/KEK material is intentionally separate from data backups.
   Use `chatto keys export`/`import` for built-in KMS key records.
 - When adding streams, KV buckets, or Object Stores, decide whether backup should
-  include or skip them and update `skipReason()` if needed.
+  include or skip them and record that policy in `internal/natsresources`.
 
 ## Backend Tests
 
 - Use `mise test-cli` for full backend checkpoints. It includes the
-  `test_endpoints` build tag.
+  `test_endpoints` build tag and shuffled test order. Tests in each package
+  run one at a time. Different packages can run concurrently.
+- Use `mise test-cli-stability` after changing concurrency or test fixtures.
+  This local command repeats the core, Connect API, HTTP, MCP, and test-helper
+  packages three times with the race detector, with one test at a time in
+  each package and four Go scheduler threads per package. Different packages
+  can run concurrently. Reproduce a reported shuffle seed with
+  `CHATTO_GO_TEST_SHUFFLE=<seed>`. `CHATTO_GO_STABILITY_COUNT` sets the repeat
+  count. Each package gets a total timeout of 15 minutes multiplied by this
+  count. Go applies that timeout to all repetitions in the package, which run
+  in one process to expose state leaks. A passing repeat run is supporting
+  evidence, not proof of a race fix.
+- Mise enables `-trimpath`. Locate test fixtures from the working directory
+  or embed them; `runtime.Caller` no longer gives absolute source paths.
 - Iterate with targeted tests:
 
 ```sh
@@ -394,16 +483,84 @@ mise x -- go test ./internal/core -run TestName -timeout 30s
 mise x -- go test -tags test_endpoints ./internal/http_server -run TestName -timeout 30s
 ```
 
+- For source debugging, map import paths with Delve's `substitute-path` or
+  pass `-trimpath=false` to the Go command for that debug build.
 - Always set a timeout for targeted Go tests.
 - Run `mise lint-cli` before you push backend changes. CI runs it. It runs
   `go vet` and a staticcheck U1000 check over every build tag set. Delete
   unused code; do not silence the check.
+- `mise lint-cli` also runs the Go `modernize` analyzer. When it reports
+  findings, run the `-fix` command that it prints from `cli/`. Use the
+  modernize version that `mise.toml` pins, for example:
+  `GOFLAGS='-trimpath -tags=bootstrap,test_endpoints,integration' mise x
+  'go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize@0.51.0'
+  -- modernize -fix ./...`. Do not add pointer helpers such as `stringPtr`;
+  use `new(value)`.
 - Do not keep production code that only tests call. The U1000 check counts
-  test usage, so it does not find this code.
+  test usage, so it does not find this code. `mise lint-cli` also runs
+  `tools/go-deadcode-check.sh`. It reports each function that the `chatto`
+  binary cannot reach in the default build and in the build with all tags. Delete the function, or move a
+  helper that only tests use into a `_test.go` file. If a test of a different
+  package uses the helper, change the test to use production code, or move
+  the helper into `internal/testutil`.
+- Format Go code with `gofmt`. `mise lint-cli` fails when `gofmt -l` reports a
+  file.
 - Use table-driven tests where practical.
+- Do not use `t.Parallel()`. Tests in each package run one at a time; let Go
+  build and test different packages with its default concurrency. Tests that
+  use `setupTestCore` or `newConnectAPITestEnv` get their own embedded NATS
+  server, but background workers still run concurrently with test code.
+  Restore package state in `t.Cleanup`, including changes made through
+  `log.SetDefault` or `linkpreview.AllowLocalhostForTesting`. A clean `-race`
+  run of the whole package does not prove that tests are safe; run affected
+  tests together with `-race -count=N`.
+- A test helper that deletes a JetStream stream and then creates one with the
+  same name on the same server must also remove the stream's directories.
+  nats-server moves a deleted stream's directory aside and removes it in the
+  background. When an earlier removal is still running, the move fails and
+  the server ignores the error. The new stream then recovers the old
+  messages. `testutil.ResetChattoJetStream` shows how to remove them.
+- Prevent timing races in tests that use background work:
+  - Use the smallest fixture that exercises the contract. Use
+    `newRuntimeStateTestKV` for bucket-backed components and
+    `newTestEventHarness` for individual projections. Use a complete core when
+    the test exercises application integration.
+  - Use `testutil.StartService` to own a service's readiness and shutdown. It
+    reports early exits and shutdown errors, and waits for the service before
+    earlier cleanup callbacks close its dependencies. Do not discard `Run`
+    errors or cancel a worker without waiting for it to stop.
+  - Install dependency replacements before workers start. Use `newTestCore`,
+    configure the dependencies, then call `startCoreServices`. A test that
+    needs faults during a run must install a synchronized fault provider
+    before startup; do not replace live fields.
+  - For a race fix, force the relevant ordering with channels, storage gates,
+    or `testing/synctest` where applicable. Check both the immediate operation
+    contract and the asynchronous completion contract. A fixed delay or a
+    larger timeout does not establish either contract.
+  - Wait for the condition that you assert, for example with `WaitCurrent` on
+    the owning projection or materializer. Do not use `time.Sleep` to wait for
+    background work.
+  - A wait helper must return only on the expected result. Fail on every other
+    error. A helper that accepts any error as success can hide a context
+    deadline.
+  - Start a `testContext(t)` deadline after slow fixture setup. Otherwise the
+    setup uses the deadline of the operation under test.
+  - Do not count all subscriptions on a connection. Durable workers open and
+    close an inbox subscription for each JetStream pull. An idle worker keeps
+    one pull open for up to 30 seconds. Count only the subjects that the test
+    is about.
+  - Give each simulated replica its own connection with `newReplicaConn` or
+    `startReplica`, as in production. Replicas that share one connection seldom
+    lag each other, and a stopped core's pull can stay open for a short time.
+  - Do not let a running worker and the test process the same facts. Use a
+    core without that worker when the test does the work itself.
+  - Do not poll an object store `List` while writers change the store. A
+    concurrent replacement can stop the listing for 5 seconds.
 - Treat fixture and setup errors as fatal before using returned values. Never
   discard an error from helpers such as `CreateRoom` or `CreateUser` and then
-  dereference the result; fail the test at the setup call instead.
+  dereference the result; fail the test at the setup call instead. In core
+  tests, use `mustCreateUser`, `mustCreateRoom`, and `mustCreateRoomGroup`
+  from `fixtures_test.go`.
 - `JoinRoom` is a self-service operation. The actor must be the account that
   joins. Use `AddMember` when an authorized account adds a different account
   during test setup.
@@ -454,8 +611,9 @@ server.
 
 - Start a server only after the servers that it contacts at boot are
   listening. Otherwise its first background pass can fail.
-- Sign in as the bootstrap user in Chrome DevTools MCP to verify client
-  behavior. Use the network request list to verify which origins the client
+- Sign in as the bootstrap user with an available browser tool suited to the
+  task, such as Playwright MCP or Chrome DevTools MCP, to verify client
+  behavior. Inspect network requests to verify which origins the client
   contacts.
 - Stop every server process before you hand control back to the user.
 
@@ -489,12 +647,32 @@ server.
   on the target base and on the branch with the same data. Alternate the runs
   and compare them with `benchstat`. Check read latency and allocations, not
   only retained heap. Use a temporary `git worktree` for the base checkout.
+- Run `mise bench-realtime-fanout` for the CPU cost of one message post in
+  realtime delivery. It reports hub fanout for a fixed room audience with
+  different numbers of other connections, and the mapping and encoding cost
+  for each viewer. Compare changes with `benchstat` on the same machine.
 - For realtime connection-memory work, negotiate production WebSocket
   compression and use an external load generator so client allocations do not
   enter the server profile.
 - Validate connection-scaled memory with server RSS/runtime `Sys` deltas and
   active-connection heap profiles. Treat in-process `HeapAlloc` benchmarks as
   regression signals, not production RSS models.
+- A development server with seed data does not show a cost that grows with
+  the data. To find or confirm such a cost, restore a backup into a scratch
+  data directory with `chatto restore`, and start one local server on it. Use
+  a configuration without `[bootstrap]` sections, with `CHATTO_PUSH_ENABLED=false`
+  and with email off, so the server does not contact push services or send
+  mail. A message that you post in a room with a bot can call the outbound
+  webhook of that bot. The restored data is real user data, with encryption
+  keys if the backup includes them; delete it after use.
+- To see what a server sends to NATS, subscribe to all subjects of the
+  embedded NATS server for a fixed time, for example
+  `nats sub '>' --server nats://<token>@localhost:<port> --subjects-only`, and
+  count the subjects by family. Compare an idle server with a server that has
+  one connected client. The NATS servers also exchange messages for
+  replication that this method does not show.
+- `tools/canary-metrics.sh` prints the health and NATS load signals of one
+  deployment from Prometheus. Run it before and after a deploy.
 - Startup CPU profile:
   `CHATTO_DIAGNOSTICS_STARTUP_CPU_PROFILE=.context/bench/startup.pprof`.
 - Runtime pprof: set `CHATTO_METRICS_ENABLED=true`,

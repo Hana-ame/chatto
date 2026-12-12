@@ -1,0 +1,40 @@
+package web
+
+// accountWorkspace lays out the account page and its tasks. The panels name
+// the page visually, so its h1 is only for assistive technology.
+templ accountWorkspace(title string) {
+	@pageLayout(title, true) {
+		<h1 class="sr-only">Your account</h1>
+		<div class="account-section">{ children... }</div>
+	}
+}
+
+templ accountTab(href, label, shortLabel string, active bool) {
+	<a
+		class="account-tab"
+		href={ templ.SafeURL(href) }
+		aria-label={ label }
+		if active {
+			aria-current="page"
+		}
+	>
+		<span class="hidden sm:inline">{ label }</span>
+		<span class="sm:hidden">{ shortLabel }</span>
+	</a>
+}
+
+// accountTask keeps the panel full width and its form fields at a readable width.
+templ accountTask(title string) {
+	@accountWorkspace(title) {
+		<section class="panel account-task">{ children... }
+</section>
+	}
+}
+
+// publicTask presents recovery and completion pages without account navigation.
+templ publicTask(title string) {
+	@pageLayout(title, true) {
+		<section class="panel account-task">{ children... }
+</section>
+	}
+}

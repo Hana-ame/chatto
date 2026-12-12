@@ -9,14 +9,15 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/assets"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/pkg/signedurl"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/assets"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/signedurl"
 )
 
 const (
@@ -113,10 +114,10 @@ func (c *MediaModel) UploadAttachment(
 	return attachment, nil
 }
 
-// uploadAttachmentBinary writes the upload's bytes to the configured backend
-// (NATS object store or S3) and returns the rendered Attachment proto. No
-// event is emitted — callers are responsible for emitting AssetCreatedEvent
-// with the right owner shape (user upload vs derivative).
+// uploadAttachmentBinary reads a user upload into memory, applies the upload
+// size limit, and stores it like storeSeekableAttachmentBinary. No event is
+// emitted — callers are responsible for emitting AssetCreatedEvent with the
+// right owner shape.
 func (c *MediaModel) uploadAttachmentBinary(
 	ctx context.Context,
 	roomID string,
@@ -124,41 +125,52 @@ func (c *MediaModel) uploadAttachmentBinary(
 	contentType string,
 	reader io.Reader,
 ) (*evtv1.Attachment, error) {
-	attachmentID := NewAssetID()
-
-	isImage := strings.HasPrefix(contentType, "image/")
-
-	var content []byte
-	var size int64
-	var width, height int32
-
-	if isImage {
-		result, err := assets.ProcessAttachmentImageWithConfig(reader, c.AssetsConfig())
-		if err != nil {
-			return nil, fmt.Errorf("failed to process image: %w", err)
-		}
-		content = result.Original
-		size = int64(len(result.Original))
-		width = int32(result.Width)
-		height = int32(result.Height)
-	} else {
-		assetsCfg := c.AssetsConfig()
-		maxSize := assetsCfg.MaxUploadSize
-		if strings.HasPrefix(contentType, "video/") && c.VideoMaxUploadSize > 0 {
-			maxSize = c.VideoMaxUploadSize
-		}
-		var err error
-		content, err = io.ReadAll(io.LimitReader(reader, maxSize+1))
-		if err != nil {
-			return nil, fmt.Errorf("failed to read attachment: %w", err)
-		}
-		if int64(len(content)) > maxSize {
-			return nil, fmt.Errorf("attachment exceeds maximum size of %d bytes", maxSize)
-		}
-		size = int64(len(content))
+	maxSize := c.AssetsConfig().MaxUploadSize
+	content, err := io.ReadAll(io.LimitReader(reader, maxSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read attachment: %w", err)
 	}
+	if int64(len(content)) > maxSize {
+		return nil, fmt.Errorf("attachment exceeds maximum size of %d bytes", maxSize)
+	}
+	attachment, _, err := c.storeSeekableAttachmentBinary(ctx, roomID, filename, contentType, bytes.NewReader(content), int64(len(content)), false)
+	return attachment, err
+}
 
-	return c.storeAttachmentBinary(ctx, attachmentID, roomID, filename, contentType, bytes.NewReader(content), size, width, height)
+// storeSeekableAttachmentBinary stores size bytes from reader under a new
+// asset ID and returns the rendered Attachment proto. For an image content
+// type, it reads only the image headers to get the dimensions, then streams
+// the original bytes. Thus, memory use does not increase with the file size
+// or the image dimensions. The returned ImageInfo is empty for other types.
+// gifVideo permits GIF animation sizes above the image-decoder limits. Only
+// callers that route animated GIFs to video processing can set it to true.
+func (c *MediaModel) storeSeekableAttachmentBinary(
+	ctx context.Context,
+	roomID, filename, contentType string,
+	reader io.ReadSeeker,
+	size int64,
+	gifVideo bool,
+) (*evtv1.Attachment, assets.ImageInfo, error) {
+	var image assets.ImageInfo
+	if strings.HasPrefix(contentType, "image/") {
+		var err error
+		if gifVideo && contentType == "image/gif" {
+			image, err = assets.InspectImageForVideo(reader)
+		} else {
+			image, err = assets.InspectImage(reader)
+		}
+		if err != nil {
+			return nil, assets.ImageInfo{}, fmt.Errorf("failed to process image: %w", err)
+		}
+	}
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return nil, assets.ImageInfo{}, fmt.Errorf("rewind attachment: %w", err)
+	}
+	attachment, err := c.storeAttachmentBinary(ctx, NewAssetID(), roomID, filename, contentType, reader, size, int32(image.Width), int32(image.Height))
+	if err != nil {
+		return nil, assets.ImageInfo{}, err
+	}
+	return attachment, image, nil
 }
 
 // storeAttachmentBinary writes a prepared binary without applying upload limits.
@@ -180,7 +192,7 @@ func (c *MediaModel) storeAttachmentBinary(
 			Asset: &evtv1.DeprecatedAsset_S3{
 				S3: &evtv1.S3Asset{
 					Key:    s3Key,
-					Bucket: proto.String(c.s3Client.Bucket()),
+					Bucket: new(c.s3Client.Bucket()),
 				},
 			},
 		}
@@ -189,7 +201,7 @@ func (c *MediaModel) storeAttachmentBinary(
 		if err != nil {
 			return nil, fmt.Errorf("failed to get attachments store: %w", err)
 		}
-		if _, err := store.Put(ctx, jetstream.ObjectMeta{
+		if _, err := putAttachmentObject(ctx, store.Put, jetstream.ObjectMeta{
 			Name: attachmentID,
 			Headers: map[string][]string{
 				"Content-Type": {contentType},
@@ -219,7 +231,8 @@ func (c *MediaModel) storeAttachmentBinary(
 }
 
 // UploadDerivativeAttachment is the worker-side variant of UploadAttachment.
-// It streams generated non-image bytes without a user upload limit and emits AssetCreatedEvent
+// It streams generated bytes without a user upload limit; for an image, it
+// reads only the headers to get the dimensions. It emits AssetCreatedEvent
 // with parent_asset_id + derivative_role already set, so the projection
 // knows this asset is a child of `parentAssetID` (thumbnails, transcoded
 // video variants, etc.). Always attributed to SystemActorID — derivatives
@@ -251,23 +264,13 @@ func (c *MediaModel) UploadDerivativeAttachmentWithDimensions(
 	width int32,
 	height int32,
 ) (*evtv1.Attachment, error) {
-	var attachment *evtv1.Attachment
-	var err error
-	if strings.HasPrefix(contentType, "image/") {
-		// Image derivatives still use image validation and metadata extraction.
-		attachment, err = c.uploadAttachmentBinary(ctx, roomID, filename, contentType, reader)
-	} else {
-		// Workers write generated media to seekable files. Stream the bytes to
-		// storage so their size does not increase the worker's memory use.
-		size, seekErr := reader.Seek(0, io.SeekEnd)
-		if seekErr != nil {
-			return nil, fmt.Errorf("measure derivative binary: %w", seekErr)
-		}
-		if _, seekErr = reader.Seek(0, io.SeekStart); seekErr != nil {
-			return nil, fmt.Errorf("rewind derivative binary: %w", seekErr)
-		}
-		attachment, err = c.storeAttachmentBinary(ctx, NewAssetID(), roomID, filename, contentType, reader, size, 0, 0)
+	// Workers write generated media to seekable files. Stream the bytes to
+	// storage so their size does not increase the worker's memory use.
+	size, err := reader.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("measure derivative binary: %w", err)
 	}
+	attachment, _, err := c.storeSeekableAttachmentBinary(ctx, roomID, filename, contentType, reader, size, false)
 	if err != nil {
 		return nil, err
 	}
@@ -591,35 +594,38 @@ func (c *MediaModel) DeleteAttachmentFromStorage(ctx context.Context, attachment
 		return fmt.Errorf("attachment is nil")
 	}
 
-	deleteErr := c.deleteAttachmentBinary(ctx, attachment)
-	_, cacheErr := c.DeleteCachedResizesForAttachment(ctx, attachment.Id)
+	cachePrefixes := attachmentCachePrefixes(attachment.Id)
+	if attachment.Storage == nil {
+		deleteErr := c.deleteAttachmentBinaryByID(ctx, attachment.Id)
+		_, cacheErr := c.deleteCachedResizesForPrefixes(ctx, cachePrefixes)
+		return errors.Join(deleteErr, cacheErr)
+	}
+	return c.deleteStoredAsset(ctx, attachment.Storage, cachePrefixes)
+}
+
+// deleteStoredAsset removes the exact backend object and cached sizes selected
+// by the caller. Both steps tolerate redelivery after partial cleanup.
+func (c *MediaModel) deleteStoredAsset(ctx context.Context, storage *evtv1.DeprecatedAsset, cachePrefixes []string) error {
+	deleteErr := c.deleteStoredObject(ctx, storage)
+	_, cacheErr := c.deleteCachedResizesForPrefixes(ctx, cachePrefixes)
 	return errors.Join(deleteErr, cacheErr)
 }
 
-func (c *MediaModel) deleteAttachmentBinary(ctx context.Context, attachment *evtv1.Attachment) error {
-	if attachment.Storage == nil {
-		return c.deleteAttachmentBinaryByID(ctx, attachment.Id)
-	}
-	switch storage := attachment.Storage.Asset.(type) {
-	case *evtv1.DeprecatedAsset_Nats:
-		store, err := c.GetAttachmentsStore(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to get attachments store: %w", err)
+func (c *MediaModel) deleteStoredObject(ctx context.Context, storage *evtv1.DeprecatedAsset) error {
+	switch {
+	case storage.GetNats() != nil:
+		if err := c.storage.serverAssets.Delete(ctx, storage.GetNats().GetKey()); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
+			return fmt.Errorf("delete NATS object: %w", err)
 		}
-		if err := store.Delete(ctx, storage.Nats.Key); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
-			return fmt.Errorf("failed to delete attachment from NATS: %w", err)
-		}
-		c.logger.Debug("Deleted NATS attachment", "attachment_id", attachment.Id, "key", storage.Nats.Key)
-	case *evtv1.DeprecatedAsset_S3:
+	case storage.GetS3() != nil:
 		if c.s3Client == nil {
 			return fmt.Errorf("S3 client not configured")
 		}
-		if err := c.s3Client.DeleteObjectFromBucket(ctx, storage.S3.GetBucket(), storage.S3.Key); err != nil {
-			return fmt.Errorf("failed to delete S3 attachment: %w", err)
+		if err := c.s3Client.DeleteObjectFromBucket(ctx, storage.GetS3().GetBucket(), storage.GetS3().GetKey()); err != nil {
+			return fmt.Errorf("delete S3 object: %w", err)
 		}
-		c.logger.Debug("Deleted S3 attachment", "attachment_id", attachment.Id, "s3_key", storage.S3.Key)
 	default:
-		return fmt.Errorf("attachment %s has unknown storage backend", attachment.Id)
+		return fmt.Errorf("unknown asset storage backend")
 	}
 	return nil
 }
@@ -1091,27 +1097,18 @@ func ServerAssetURLFilename(record *evtv1.AssetRecord, fallbackBase string) stri
 // Image Cache Operations
 // ============================================================================
 
-// ImageCacheEnabled returns whether the image resize cache is enabled.
-func (c *MediaModel) ImageCacheEnabled() bool {
-	return c.storage.imageCacheStore != nil
-}
-
 // ImageCacheKey generates a cache key for a resized image.
-// Format: {spaceId}.{attachmentId}.{paramsHash}
+// Format: {cachePrefix}.{attachmentId}.{paramsHash}
 // Uses NATS subject notation (dots as separators).
-func ImageCacheKey(spaceID, attachmentID string, width, height int, fit string) string {
+func ImageCacheKey(cachePrefix, attachmentID string, width, height int, fit string) string {
 	params := fmt.Sprintf("%dx%d_%s", width, height, fit)
 	hash := sha256.Sum256([]byte(params))
-	return fmt.Sprintf("%s.%s.%x", spaceID, attachmentID, hash[:8])
+	return fmt.Sprintf("%s.%s.%x", cachePrefix, attachmentID, hash[:8])
 }
 
 // GetCachedResize retrieves a cached resized image.
-// Returns nil, nil if the cache is disabled or the key is not found.
+// Returns nil, nil if the key is not found.
 func (c *MediaModel) GetCachedResize(ctx context.Context, key string) ([]byte, error) {
-	if c.storage.imageCacheStore == nil {
-		return nil, nil
-	}
-
 	result, err := c.storage.imageCacheStore.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, jetstream.ErrObjectNotFound) {
@@ -1128,13 +1125,21 @@ func (c *MediaModel) GetCachedResize(ctx context.Context, key string) ([]byte, e
 	return data, nil
 }
 
-// StoreCachedResize stores a resized image in the cache.
-// Does nothing if the cache is disabled.
-func (c *MediaModel) StoreCachedResize(ctx context.Context, key string, data []byte) error {
-	if c.storage.imageCacheStore == nil {
+// StoreCachedResizeIfAbsent stores a resized image unless the key already
+// exists. Reading an object while it is replaced can stall and fail, so a
+// cache whose keys never change content uses this to avoid replacements. Two
+// writers that check at the same moment can still both write.
+func (c *MediaModel) StoreCachedResizeIfAbsent(ctx context.Context, key string, data []byte) error {
+	if _, err := c.storage.imageCacheStore.GetInfo(ctx, key); err == nil {
 		return nil
+	} else if !errors.Is(err, jetstream.ErrObjectNotFound) {
+		return fmt.Errorf("failed to check cached resize: %w", err)
 	}
+	return c.StoreCachedResize(ctx, key, data)
+}
 
+// StoreCachedResize stores a resized image in the cache.
+func (c *MediaModel) StoreCachedResize(ctx context.Context, key string, data []byte) error {
 	_, err := c.storage.imageCacheStore.Put(ctx, jetstream.ObjectMeta{
 		Name: key,
 		Headers: map[string][]string{
@@ -1150,23 +1155,15 @@ func (c *MediaModel) StoreCachedResize(ctx context.Context, key string, data []b
 
 // DeleteCachedResizesForAttachment deletes all cached resizes for an
 // attachment. Returns the number of deleted cache entries and any error
-// encountered. Does nothing if the cache is disabled. Current and earlier
-// stable attachment cache namespaces are removed; older room-kind prefixes
-// remain unaddressable and age out through the configured TTL.
+// encountered. One cache scan removes current and earlier stable attachment
+// cache namespaces; older room-kind prefixes
+// remain unaddressable and expire after seven days.
 func (c *MediaModel) DeleteCachedResizesForAttachment(ctx context.Context, attachmentID string) (int, error) {
-	prefixes := []string{
-		AttachmentDerivativeCacheResource,
-		AttachmentSignResource,
-		attachmentLegacyStableCacheResource,
-	}
-	deleted := 0
-	var deleteErr error
-	for _, prefix := range prefixes {
-		count, err := c.DeleteCachedResizesForKey(ctx, prefix, attachmentID)
-		deleted += count
-		deleteErr = errors.Join(deleteErr, err)
-	}
-	return deleted, deleteErr
+	return c.deleteCachedResizesForPrefixes(ctx, attachmentCachePrefixes(attachmentID))
+}
+
+func attachmentCachePrefixes(id string) []string {
+	return resizeCachePrefixes(id, AttachmentDerivativeCacheResource, AttachmentSignResource, attachmentLegacyStableCacheResource)
 }
 
 // DeleteCachedResizesForServerAsset deletes all cached resizes for a server
@@ -1177,18 +1174,29 @@ func (c *MediaModel) DeleteCachedResizesForServerAsset(ctx context.Context, asse
 
 // DeleteCachedResizesForKey deletes all cached resizes for a given prefix and asset key.
 // Returns the number of deleted cache entries and any error encountered.
-// Does nothing if the cache is disabled.
 func (c *MediaModel) DeleteCachedResizesForKey(ctx context.Context, prefix, assetKey string) (int, error) {
-	if prefix == "" || assetKey == "" {
-		return 0, nil
-	}
-	if c.storage.imageCacheStore == nil {
-		return 0, nil
-	}
+	return c.deleteCachedResizesForPrefixes(ctx, resizeCachePrefixes(assetKey, prefix))
+}
 
-	// Cache keys follow the pattern: {prefix}.{assetKey}.{paramsHash}
-	// We need to find and delete all keys that start with {prefix}.{assetKey}.
-	keyPrefix := fmt.Sprintf("%s.%s.", prefix, assetKey)
+func resizeCachePrefixes(assetKey string, resources ...string) []string {
+	if assetKey == "" {
+		return nil
+	}
+	var prefixes []string
+	for _, resource := range resources {
+		if resource != "" {
+			prefixes = append(prefixes, resource+"."+assetKey+".")
+		}
+	}
+	return prefixes
+}
+
+// deleteCachedResizesForPrefixes lists the shared cache once for all namespaces.
+// A failed deletion does not prevent attempts for the remaining matching entries.
+func (c *MediaModel) deleteCachedResizesForPrefixes(ctx context.Context, keyPrefixes []string) (int, error) {
+	if len(keyPrefixes) == 0 {
+		return 0, nil
+	}
 
 	// List all objects in the cache
 	objects, err := c.storage.imageCacheStore.List(ctx)
@@ -1199,11 +1207,11 @@ func (c *MediaModel) DeleteCachedResizesForKey(ctx context.Context, prefix, asse
 		return 0, fmt.Errorf("failed to list cache objects: %w", err)
 	}
 
-	// Find and delete objects matching our prefix
+	// Delete each matching object once, even if prefixes overlap.
 	deleted := 0
 	var deleteErr error
 	for _, info := range objects {
-		if strings.HasPrefix(info.Name, keyPrefix) {
+		if slices.ContainsFunc(keyPrefixes, func(prefix string) bool { return strings.HasPrefix(info.Name, prefix) }) {
 			if err := c.storage.imageCacheStore.Delete(ctx, info.Name); err != nil && !errors.Is(err, jetstream.ErrObjectNotFound) {
 				deleteErr = errors.Join(deleteErr, fmt.Errorf("delete cached resize %s: %w", info.Name, err))
 			} else {

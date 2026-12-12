@@ -8,7 +8,6 @@ to the browser's `getDisplayMedia` picker through LiveKit.
 <script lang="ts">
   import { onMount } from 'svelte';
   import { m } from '$lib/i18n/messages';
-  import { useServerScope } from '$lib/state/server/scope.svelte';
   import type { VoiceCallState } from '$lib/state/server/voiceCall.svelte';
   import {
     cancelNativeScreenShareSourceList,
@@ -31,9 +30,13 @@ to the browser's `getDisplayMedia` picker through LiveKit.
     testId: string;
     iconClass?: string;
   } = $props();
-  const serverScope = useServerScope();
+  // Controls also live outside a server route, in the app header.
+  let mounted = false;
 
-  let nativeAvailable = $state(false);
+  const nativeAvailable = isNativeScreenShareAvailable();
+  // Mobile browsers other than iOS 27+ cannot capture a screen. Chrome for
+  // Android 89+ no longer exposes the method; see MDN browser compatibility.
+  const browserAvailable = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
   let dialogVisible = $state(false);
   let sources = $state.raw<NativeScreenShareSource[]>([]);
   let sourcesLoading = $state(false);
@@ -46,10 +49,11 @@ to the browser's `getDisplayMedia` picker through LiveKit.
   );
 
   onMount(() => {
-    nativeAvailable = isNativeScreenShareAvailable();
+    mounted = true;
     // The chooser dialog does not report a close when this control unmounts,
     // for example when the call ends. Cancel a running source listing here.
     return () => {
+      mounted = false;
       if (dialogVisible) clearChooserState();
     };
   });
@@ -96,7 +100,7 @@ to the browser's `getDisplayMedia` picker through LiveKit.
       }
       await voiceCallState.toggleScreenShare();
     } catch {
-      if (!serverScope.isCurrent()) return;
+      if (!mounted) return;
       toast.error(m('voice.screen_share_failed'));
     }
   }
@@ -113,24 +117,27 @@ to the browser's `getDisplayMedia` picker through LiveKit.
     try {
       await voiceCallState.startNativeScreenShare(source.id, sourceName);
     } catch {
-      if (!serverScope.isCurrent()) return;
+      if (!mounted) return;
       toast.error(m('voice.screen_share_failed'));
     }
   }
 </script>
 
-<VoiceCallControlButton
-  class={className}
-  label={voiceCallState.isScreenShareEnabled
-    ? m('voice.stop_share_screen')
-    : m('voice.share_screen')}
-  {testId}
-  icon="icon-[uil--desktop]"
-  {iconClass}
-  onclick={() => void handleControl()}
-  {pending}
-  disabled={!voiceCallState.canScreenShare && !voiceCallState.isScreenShareEnabled}
-/>
+<!-- Hide an action that cannot work here, but keep a running share stoppable. -->
+{#if nativeAvailable || browserAvailable || voiceCallState.isScreenShareEnabled}
+  <VoiceCallControlButton
+    class={className}
+    label={voiceCallState.isScreenShareEnabled
+      ? m('voice.stop_share_screen')
+      : m('voice.share_screen')}
+    {testId}
+    icon={voiceCallState.isScreenShareEnabled ? 'icon-[uil--desktop]' : 'icon-[uil--desktop-slash]'}
+    {iconClass}
+    onclick={() => void handleControl()}
+    {pending}
+    disabled={!voiceCallState.canScreenShare && !voiceCallState.isScreenShareEnabled}
+  />
+{/if}
 
 {#if nativeAvailable}
   <NativeScreenShareDialog

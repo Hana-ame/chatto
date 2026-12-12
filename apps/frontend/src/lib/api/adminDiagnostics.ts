@@ -2,7 +2,9 @@ import { createChattoClient, type ConnectAPIConfig } from '@chatto/client/api/co
 import { AdminDiagnosticsService } from '@chatto/api-types/admin/v1/diagnostics_connect';
 import {
   AdminAssetCleanupHealth,
-  AdminDurableWorkerHealth
+  AdminDurableWorkerHealth,
+  AdminLiveKitConnectionState,
+  type AdminLiveKitStatus as AdminLiveKitStatusMessage
 } from '@chatto/api-types/admin/v1/diagnostics_pb';
 
 export type AdminSystemInfo = {
@@ -17,6 +19,28 @@ export type AdminSystemInfo = {
   projectionsAvailable: boolean;
   assetCleanup: AdminAssetCleanupStatus;
   durableWorkers: AdminDurableWorkerStatus[];
+  livekit: AdminLiveKitStatus;
+};
+
+/**
+ * LiveKit voice and video call setup, as seen by the Chatto server that
+ * handled the request. Webhook times are local to that server and reset when
+ * it restarts.
+ */
+export type AdminLiveKitStatus = {
+  /** `unavailable` means the server did not report LiveKit diagnostics. */
+  connectionState:
+    'unavailable' | 'not_configured' | 'ok' | 'unreachable' | 'unauthorized' | 'error';
+  connectionError: string;
+  enabled: boolean;
+  configured: boolean;
+  url: string;
+  apiKey: string;
+  separateWebhookKey: boolean;
+  webhookUrl: string;
+  insecureUrl: boolean;
+  lastWebhookAt: Date | null;
+  lastRejectedWebhookAt: Date | null;
 };
 
 export type AdminDurableWorkerStatus = {
@@ -125,6 +149,16 @@ export type AdminProjectionState = {
   failed: boolean;
   failedSequence: string;
   failure: string;
+  /** Pending events have had no committed progress for the stall threshold. */
+  stalled: boolean;
+  /** Seconds without committed progress while events wait, or null when caught up. */
+  pendingSeconds: number | null;
+  /** Low-cardinality name of the running work, or empty when idle. */
+  currentOperation: string;
+  /** Seconds that the current operation has run, or null when idle. */
+  currentOperationSeconds: number | null;
+  /** Last committed progress in the replica that answered, or null before one. */
+  lastCommitAt: Date | null;
   entryCount: number;
   estimatedBytes: number;
   averageEntryBytes: number;
@@ -175,6 +209,41 @@ function durableWorkerHealth(
     default:
       return 'unavailable';
   }
+}
+
+function liveKitConnectionState(
+  state: AdminLiveKitConnectionState | undefined
+): AdminLiveKitStatus['connectionState'] {
+  switch (state) {
+    case AdminLiveKitConnectionState.NOT_CONFIGURED:
+      return 'not_configured';
+    case AdminLiveKitConnectionState.OK:
+      return 'ok';
+    case AdminLiveKitConnectionState.UNREACHABLE:
+      return 'unreachable';
+    case AdminLiveKitConnectionState.UNAUTHORIZED:
+      return 'unauthorized';
+    case AdminLiveKitConnectionState.ERROR:
+      return 'error';
+    default:
+      return 'unavailable';
+  }
+}
+
+function liveKitStatus(status: AdminLiveKitStatusMessage | undefined): AdminLiveKitStatus {
+  return {
+    connectionState: liveKitConnectionState(status?.connectionState),
+    connectionError: status?.connectionError ?? '',
+    enabled: status?.enabled ?? false,
+    configured: status?.configured ?? false,
+    url: status?.url ?? '',
+    apiKey: status?.apiKey ?? '',
+    separateWebhookKey: status?.separateWebhookKey ?? false,
+    webhookUrl: status?.webhookUrl ?? '',
+    insecureUrl: status?.insecureUrl ?? false,
+    lastWebhookAt: status?.lastWebhookAt?.toDate() ?? null,
+    lastRejectedWebhookAt: status?.lastRejectedWebhookAt?.toDate() ?? null
+  };
 }
 
 export async function getAdminSystemInfo(
@@ -290,6 +359,11 @@ export async function getAdminSystemInfo(
       failed: projection.failed,
       failedSequence: projection.failedSequence,
       failure: projection.failure,
+      stalled: projection.stalled,
+      pendingSeconds: projection.pendingSeconds ?? null,
+      currentOperation: projection.currentOperation,
+      currentOperationSeconds: projection.currentOperationSeconds ?? null,
+      lastCommitAt: projection.lastCommitTime?.toDate() ?? null,
       entryCount: Number(projection.entryCount),
       estimatedBytes: Number(projection.estimatedBytes),
       averageEntryBytes: Number(projection.averageEntryBytes),
@@ -299,6 +373,7 @@ export async function getAdminSystemInfo(
         bytes: Number(metric.bytes)
       }))
     })),
-    projectionsAvailable: response.projectionsAvailable ?? true
+    projectionsAvailable: response.projectionsAvailable ?? true,
+    livekit: liveKitStatus(response.livekit)
   };
 }

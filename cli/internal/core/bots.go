@@ -8,14 +8,17 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
@@ -39,7 +42,7 @@ const legacyBotAPIKeySecretBytes = 32
 // Bot is the management view of a bot account. Raw credentials are populated
 // only by the command that issues them and must never be logged or persisted.
 type Bot struct {
-	User             *evtv1.User
+	User             *readmodel.User
 	OwnerUserID      string
 	APIKey           string
 	APIKeyID         string
@@ -204,15 +207,98 @@ func (c *ChattoCore) botCredentialVerifier(purpose, token string) []byte {
 	return mac.Sum(nil)
 }
 
+// botLifecycleAuthSubjects returns the subjects of the events of a bot that
+// make it a projected bot or delete it in UserAuthProjection. Every read of a
+// bot credential returns nothing for an unknown, non-bot, or deleted user.
+func botLifecycleAuthSubjects(botID string) []string {
+	agg := evtstream.UserAggregate(botID)
+	return []string{
+		agg.Subject(evtstream.EventUserAccountCreated),
+		agg.Subject(evtstream.EventUserAccountDeleted),
+		agg.Subject(evtstream.EventUserKeyShreddingRequested),
+		agg.Subject(evtstream.EventUserKeyShredded),
+	}
+}
+
+// botAPIKeyEventSubjects returns the subjects of the events of a bot that add,
+// replace, or remove its API key verifiers.
+func botAPIKeyEventSubjects(botID string) []string {
+	agg := evtstream.UserAggregate(botID)
+	return []string{
+		agg.Subject(evtstream.EventBotAPIKeyCreated),
+		agg.Subject(evtstream.EventBotAPIKeyRotated),
+		agg.Subject(evtstream.EventBotAPIKeyAdded),
+		agg.Subject(evtstream.EventBotAPIKeyRevoked),
+	}
+}
+
+// botIncomingWebhookEventSubjects returns the subjects of the events of a bot
+// that add, replace, or remove its incoming webhook verifiers.
+func botIncomingWebhookEventSubjects(botID string) []string {
+	agg := evtstream.UserAggregate(botID)
+	return []string{
+		agg.Subject(evtstream.EventBotIncomingWebhookCreated),
+		agg.Subject(evtstream.EventBotIncomingWebhookRotated),
+		agg.Subject(evtstream.EventBotIncomingWebhookRevoked),
+	}
+}
+
+// botAPIKeyAuthSubjects returns the subjects of the events of a bot that can
+// change what bot API key authentication reads from UserAuthProjection:
+// MatchBotAPIKeyCredential, and the bot state that watchBotAPIKeyInvalidated
+// reads when a realtime connection registers right after the authentication
+// (deactivation and owner). Every one of these events is on the bot's own
+// aggregate. Keep this list complete when an event gets one of these effects.
+// A missing subject lets a replica accept a revoked key, or reject a valid
+// one, until its projection applies the event.
+func botAPIKeyAuthSubjects(botID string) []string {
+	agg := evtstream.UserAggregate(botID)
+	return slices.Concat(botLifecycleAuthSubjects(botID), botAPIKeyEventSubjects(botID), []string{
+		agg.Subject(evtstream.EventUserAccountDeactivationChanged),
+		agg.Subject(evtstream.EventBotOwnerReassigned),
+	})
+}
+
+// botOwnerWatchAuthSubjects returns the subjects of the events of a bot owner
+// that can change the owner state that watchBotAPIKeyInvalidated reads from
+// UserAuthProjection: the owner's deactivation. The owner's account creation
+// is not in the list, because the owner exists before the bot creation or
+// reassignment that names it. botAPIKeyAuthSubjects of the bot thus cover it.
+// Keep this list complete when an event of the owner gets this effect.
+func botOwnerWatchAuthSubjects(ownerID string) []string {
+	return []string{evtstream.UserAggregate(ownerID).Subject(evtstream.EventUserAccountDeactivationChanged)}
+}
+
+// botIncomingWebhookAuthSubjects returns the subjects of the events of a bot
+// that can change the result of
+// UserAuthProjection.BotIncomingWebhookCredential. Every one of these events
+// is on the bot's own aggregate. Keep this list complete when an event gets
+// this effect. A missing subject lets a replica accept a revoked webhook
+// credential, or reject a valid one, until its projection applies the event.
+func botIncomingWebhookAuthSubjects(botID string) []string {
+	return slices.Concat(botLifecycleAuthSubjects(botID), botIncomingWebhookEventSubjects(botID))
+}
+
+// botCredentialAuthSubjects returns the subjects of the events of a bot that
+// can change any credential list that the bot credential commands read from
+// UserAuthProjection: the API keys, the incoming webhooks, and the legacy API
+// key creation time. Keep this list complete when an event gets one of these
+// effects. A missing subject lets a command decide from an old credential list.
+func botCredentialAuthSubjects(botID string) []string {
+	return slices.Concat(botLifecycleAuthSubjects(botID), botAPIKeyEventSubjects(botID), botIncomingWebhookEventSubjects(botID))
+}
+
 // ValidateBotIncomingWebhookCredential authenticates an action-limited
 // incoming webhook credential against the latest verifier replayed from EVT.
-func (c *ChattoCore) ValidateBotIncomingWebhookCredential(ctx context.Context, token string) (*evtv1.User, error) {
+func (c *ChattoCore) ValidateBotIncomingWebhookCredential(ctx context.Context, token string) (*readmodel.User, error) {
 	botID, webhookID, ok := parseBotIncomingWebhookCredential(token)
 	if !ok {
 		return nil, ErrAuthTokenNotFound
 	}
-	agg := evtstream.UserAggregate(botID)
-	if err := c.userModel.waitForUsersCurrent(ctx, "bot incoming webhook authentication", agg.AllEventsFilter()); err != nil {
+	// Wait for the events of the bot, then for the events of its current
+	// owner, as ValidateBotAPIKeyCredential does.
+	if err := c.userModel.waitForUserProjectionsCurrent(ctx, "bot incoming webhook authentication",
+		[]string{evtstream.UserAggregate(botID).AllEventsFilter()}, botIncomingWebhookAuthSubjects(botID)); err != nil {
 		return nil, err
 	}
 	credential, ok := c.userModel.botIncomingWebhookCredential(botID, webhookID)
@@ -221,11 +307,15 @@ func (c *ChattoCore) ValidateBotIncomingWebhookCredential(ctx context.Context, t
 		return nil, ErrAuthTokenNotFound
 	}
 	bot, err := c.GetUser(ctx, botID)
-	if err != nil || !bot.GetIsBot() {
+	if err != nil || !bot.GetIsBot() || bot.GetDeactivated() || bot.GetBotOwnerUserId() == "" {
 		return nil, ErrAuthTokenNotFound
 	}
+	if err := c.userModel.waitForUsersCurrent(ctx, "bot incoming webhook owner",
+		evtstream.UserAggregate(bot.GetBotOwnerUserId()).AllEventsFilter()); err != nil {
+		return nil, err
+	}
 	owner, err := c.GetUser(ctx, bot.GetBotOwnerUserId())
-	if err != nil || owner.GetIsBot() {
+	if err != nil || owner.GetIsBot() || owner.GetDeactivated() {
 		return nil, ErrAuthTokenNotFound
 	}
 	c.credentialUsage.recordIfActive(botID, incomingWebhookUsageKey(webhookID), time.Now(), func() bool {
@@ -238,7 +328,7 @@ func (c *ChattoCore) ValidateBotIncomingWebhookCredential(ctx context.Context, t
 // ValidateBotAPIKey authenticates a bot's non-expiring API key against the
 // latest verifier replayed from EVT. It returns ErrAuthTokenNotFound for every
 // malformed, stale, deleted, or otherwise unusable key.
-func (c *ChattoCore) ValidateBotAPIKey(ctx context.Context, token string) (*evtv1.User, error) {
+func (c *ChattoCore) ValidateBotAPIKey(ctx context.Context, token string) (*readmodel.User, error) {
 	user, _, err := c.ValidateBotAPIKeyCredential(ctx, token)
 	return user, err
 }
@@ -246,13 +336,18 @@ func (c *ChattoCore) ValidateBotAPIKey(ctx context.Context, token string) (*evtv
 // ValidateBotAPIKeyCredential authenticates a bot API key and returns the
 // non-secret verifier generation needed to revoke long-lived transports when
 // a later durable revocation reaches this replica.
-func (c *ChattoCore) ValidateBotAPIKeyCredential(ctx context.Context, token string) (*evtv1.User, []byte, error) {
+func (c *ChattoCore) ValidateBotAPIKeyCredential(ctx context.Context, token string) (*readmodel.User, []byte, error) {
 	botID, ok := parseBotAPIKey(token)
 	if !ok {
 		return nil, nil, ErrAuthTokenNotFound
 	}
-	agg := evtstream.UserAggregate(botID)
-	if err := c.userModel.waitForUsersCurrent(ctx, "bot API key authentication", agg.AllEventsFilter()); err != nil {
+	// The owner of the bot is known only after the bot read, so the
+	// authentication waits in two steps: first for the events of the bot,
+	// then for the events of its current owner. Both steps read positions
+	// after the request started. Thus, a change that another replica wrote
+	// before the request is seen, also when it reassigned the bot.
+	if err := c.userModel.waitForUserProjectionsCurrent(ctx, "bot API key authentication",
+		[]string{evtstream.UserAggregate(botID).AllEventsFilter()}, botAPIKeyAuthSubjects(botID)); err != nil {
 		return nil, nil, err
 	}
 	presentedVerifier := c.botAPIKeyVerifier(token)
@@ -261,12 +356,31 @@ func (c *ChattoCore) ValidateBotAPIKeyCredential(ctx context.Context, token stri
 		return nil, nil, ErrAuthTokenNotFound
 	}
 	bot, err := c.GetUser(ctx, botID)
-	if err != nil || !bot.GetIsBot() {
+	if err != nil || !bot.GetIsBot() || bot.GetDeactivated() || bot.GetBotOwnerUserId() == "" {
 		return nil, nil, ErrAuthTokenNotFound
 	}
-	owner, err := c.GetUser(ctx, bot.GetBotOwnerUserId())
-	if err != nil || owner.GetIsBot() {
+	ownerID := bot.GetBotOwnerUserId()
+	if err := c.userModel.waitForUserProjectionsCurrent(ctx, "bot API key owner",
+		[]string{evtstream.UserAggregate(ownerID).AllEventsFilter()}, botOwnerWatchAuthSubjects(ownerID)); err != nil {
+		return nil, nil, err
+	}
+	owner, err := c.GetUser(ctx, ownerID)
+	if err != nil || owner.GetIsBot() || owner.GetDeactivated() {
 		return nil, nil, ErrAuthTokenNotFound
+	}
+	// Each step reads the positions for the two projections concurrently. A
+	// change that another replica writes during the authentication, such as a
+	// reassignment or a reactivation, can thus reach the Users projection
+	// before the User Auth projection. The realtime revocation watch reads the
+	// owner and the account states from the User Auth projection, and it closes
+	// the connection when they disagree with this decision. In that case, wait
+	// for the User Auth projection again. The new position reads start after
+	// the Users reads, so they include the change.
+	if authOwnerID, active := c.userModel.botAPIKeyAccess(botID); authOwnerID != ownerID || !active {
+		if err := c.userModel.waitForUserAuthSubjectsCurrent(ctx, "bot API key access",
+			slices.Concat(botAPIKeyAuthSubjects(botID), botOwnerWatchAuthSubjects(ownerID))...); err != nil {
+			return nil, nil, err
+		}
 	}
 	c.credentialUsage.recordIfActive(botID, botAPIKeyUsageKey(credential.ID), time.Now(), func() bool {
 		current, exists := c.userModel.matchBotAPIKeyCredential(botID, presentedVerifier)
@@ -285,48 +399,18 @@ func (c *ChattoCore) WatchBotAPIKeyInvalidated(botID string, verifier []byte) (<
 }
 
 func (c *ChattoCore) requireHumanUser(ctx context.Context, userID string) error {
-	if userID == "" {
-		return ErrNotAuthenticated
-	}
-	user, err := c.GetUser(ctx, userID)
-	if err != nil {
-		return err
-	}
-	if user.GetIsBot() {
-		return ErrHumanAccountRequired
-	}
-	return nil
+	return c.authorization.requireHumanUser(ctx, userID)
 }
 
-func (c *ChattoCore) requireBotManager(ctx context.Context, actorID, botID string) (*evtv1.User, error) {
-	if err := c.requireHumanUser(ctx, actorID); err != nil {
-		return nil, err
-	}
-	bot, err := c.GetUser(ctx, botID)
-	if err != nil {
-		return nil, err
-	}
-	if !bot.GetIsBot() {
-		return nil, ErrNotFound
-	}
-	if bot.GetBotOwnerUserId() == actorID {
-		return bot, nil
-	}
-	allowed, err := c.CanManageBots(ctx, actorID)
-	if err != nil {
-		return nil, err
-	}
-	if !allowed {
-		return nil, ErrPermissionDenied
-	}
-	return bot, nil
+func (c *ChattoCore) requireBotManager(ctx context.Context, actorID, botID string) (*readmodel.User, error) {
+	return c.authorization.requireBotManager(ctx, actorID, botID)
 }
 
 // requireBotViewer permits bot owners, bot managers, and account managers to
 // read bot metadata. It does not grant authority over bot credentials or
 // lifecycle operations.
-func (c *ChattoCore) requireBotViewer(ctx context.Context, actorID, botID string) (*evtv1.User, error) {
-	if err := c.requireHumanUser(ctx, actorID); err != nil {
+func (c *ChattoCore) requireBotViewer(ctx context.Context, actorID, botID string) (*readmodel.User, error) {
+	if err := c.authorization.requireUser(ctx, actorID); err != nil {
 		return nil, err
 	}
 	bot, err := c.GetUser(ctx, botID)
@@ -357,7 +441,7 @@ func (c *ChattoCore) requireBotViewer(ctx context.Context, actorID, botID string
 }
 
 func (c *ChattoCore) requireBotReassignmentManager(ctx context.Context, actorID string) error {
-	if err := c.requireHumanUser(ctx, actorID); err != nil {
+	if err := c.authorization.requireUser(ctx, actorID); err != nil {
 		return err
 	}
 	allowed, err := c.CanManageBots(ctx, actorID)
@@ -370,7 +454,7 @@ func (c *ChattoCore) requireBotReassignmentManager(ctx context.Context, actorID 
 	return nil
 }
 
-func (c *ChattoCore) botFromUser(user *evtv1.User) (*Bot, error) {
+func (c *ChattoCore) botFromUser(user *readmodel.User) (*Bot, error) {
 	if user == nil || !user.GetIsBot() {
 		return nil, ErrNotFound
 	}
@@ -452,12 +536,30 @@ func (c *ChattoCore) credentialUsageIsActive(botID, credentialKey string) bool {
 	return active
 }
 
-// CreateBot creates a passwordless bot owned by actorID and returns its raw key once.
+// CreateBot creates a passwordless bot for the human caller or a bot caller's
+// human owner, and returns its raw key once.
 func (c *ChattoCore) CreateBot(ctx context.Context, actorID, login, displayName string) (*Bot, error) {
 	return c.CreateBotWithAPIKeyName(ctx, actorID, login, displayName, defaultBotAPIKeyName)
 }
 
+// botCreationOwner keeps ownership flat: a bot creator delegates creation to
+// its human owner. The new bot never inherits the creator's permission grants.
+func (c *ChattoCore) botCreationOwner(ctx context.Context, actorID string) (string, error) {
+	if err := requireAuthenticatedActor(actorID); err != nil {
+		return "", err
+	}
+	actor, err := c.GetUser(ctx, actorID)
+	if err != nil {
+		return "", err
+	}
+	if actor.GetIsBot() {
+		return actor.GetBotOwnerUserId(), nil
+	}
+	return actorID, nil
+}
+
 // CreateBotWithAPIKeyName creates a bot and names its initial show-once API key.
+// A bot caller's human owner owns the new bot; creation grants no permissions.
 func (c *ChattoCore) CreateBotWithAPIKeyName(ctx context.Context, actorID, login, displayName, apiKeyName string) (*Bot, error) {
 	if apiKeyName != "" && strings.TrimSpace(apiKeyName) == "" {
 		return nil, invalidArgument("bot API key name must contain 1 to 64 characters")
@@ -466,9 +568,19 @@ func (c *ChattoCore) CreateBotWithAPIKeyName(ctx context.Context, actorID, login
 	if utf8.RuneCountInString(apiKeyName) > maxBotAPIKeyNameLength {
 		return nil, invalidArgument("bot API key name must contain 1 to 64 characters")
 	}
+	ownerID, err := c.botCreationOwner(ctx, actorID)
+	if err != nil {
+		return nil, err
+	}
 	check := func() error {
-		if err := c.requireHumanUser(ctx, actorID); err != nil {
+		currentOwnerID, err := c.botCreationOwner(ctx, actorID)
+		if err != nil {
 			return err
+		}
+		// Creation facts already contain ownerID. The user-family OCC check
+		// must not retry those facts after the creator changes ownership.
+		if currentOwnerID != ownerID {
+			return events.ErrConflict
 		}
 		allowed, err := c.CanCreateBots(ctx, actorID)
 		if err != nil {
@@ -485,7 +597,7 @@ func (c *ChattoCore) CreateBotWithAPIKeyName(ctx context.Context, actorID, login
 	var apiKey string
 	user, err := c.createUserWithOptions(ctx, actorID, login, displayName, "", userCreationOptions{
 		isBot:         true,
-		botOwnerID:    actorID,
+		botOwnerID:    ownerID,
 		botAPIKeyOut:  &apiKey,
 		botAPIKeyName: apiKeyName,
 		authorize:     check,
@@ -502,7 +614,7 @@ func (c *ChattoCore) CreateBotWithAPIKeyName(ctx context.Context, actorID, login
 	return bot, nil
 }
 
-// GetBot returns one bot visible to the human caller without optional
+// GetBot returns one bot visible to the caller without optional
 // credential-use telemetry. Response assembly can hydrate that state later.
 func (c *ChattoCore) GetBot(ctx context.Context, actorID, botID string) (*Bot, error) {
 	user, err := c.requireBotViewer(ctx, actorID, botID)
@@ -516,7 +628,7 @@ func (c *ChattoCore) GetBot(ctx context.Context, actorID, botID string) (*Bot, e
 // leaves optional credential-use telemetry unhydrated so callers can filter
 // and paginate before they read RUNTIME_STATE.
 func (c *ChattoCore) ListBots(ctx context.Context, actorID string) ([]*Bot, error) {
-	if err := c.requireHumanUser(ctx, actorID); err != nil {
+	if err := c.authorization.requireUser(ctx, actorID); err != nil {
 		return nil, err
 	}
 	manageAll, err := c.CanManageBots(ctx, actorID)
@@ -573,10 +685,10 @@ func (c *ChattoCore) CreateBotAPIKey(ctx context.Context, actorID, botID, name s
 	if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(filter, filterSeq)); err != nil {
 		return nil, err
 	}
-	if err := c.userModel.waitForUserAuthCurrent(ctx, "bot API key creation"); err != nil {
+	if err := c.userModel.waitForUserAuthSubjectsCurrent(ctx, "bot API key creation", botCredentialAuthSubjects(botID)...); err != nil {
 		return nil, err
 	}
-	var user *evtv1.User
+	var user *readmodel.User
 	if err := c.authorizeAtStableInputs(ctx, func() error {
 		var authorizeErr error
 		user, authorizeErr = c.requireBotManager(ctx, actorID, botID)
@@ -594,7 +706,9 @@ func (c *ChattoCore) CreateBotAPIKey(ctx context.Context, actorID, botID, name s
 	}})
 	subject := evtstream.UserAggregate(botID).SubjectFor(event)
 	seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{
-		Subject: subject, Event: event, HasOCC: true, ExpectedSeq: filterSeq, FilterSubject: filter,
+		Subject: subject,
+		Event:   event,
+		Expect:  events.ExpectFilterSeq(filter, filterSeq),
 	}})
 	if err != nil {
 		return nil, err
@@ -628,10 +742,10 @@ func (c *ChattoCore) RevokeBotAPIKey(ctx context.Context, actorID, botID, keyID 
 	if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(filter, filterSeq)); err != nil {
 		return nil, err
 	}
-	if err := c.userModel.waitForUserAuthCurrent(ctx, "bot API key revocation"); err != nil {
+	if err := c.userModel.waitForUserAuthSubjectsCurrent(ctx, "bot API key revocation", botCredentialAuthSubjects(botID)...); err != nil {
 		return nil, err
 	}
-	var user *evtv1.User
+	var user *readmodel.User
 	if err := c.authorizeAtStableInputs(ctx, func() error {
 		var authorizeErr error
 		user, authorizeErr = c.requireBotManager(ctx, actorID, botID)
@@ -671,7 +785,9 @@ func (c *ChattoCore) RevokeBotAPIKey(ctx context.Context, actorID, botID, keyID 
 	}
 	subject := evtstream.UserAggregate(botID).SubjectFor(event)
 	seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{
-		Subject: subject, Event: event, HasOCC: true, ExpectedSeq: filterSeq, FilterSubject: filter,
+		Subject: subject,
+		Event:   event,
+		Expect:  events.ExpectFilterSeq(filter, filterSeq),
 	}})
 	if err != nil {
 		return nil, err
@@ -732,10 +848,10 @@ func (c *ChattoCore) mutateBotIncomingWebhook(ctx context.Context, actorID, botI
 	if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(filter, filterSeq)); err != nil {
 		return nil, err
 	}
-	if err := c.userModel.waitForUserAuthCurrent(ctx, "bot incoming webhook mutation"); err != nil {
+	if err := c.userModel.waitForUserAuthSubjectsCurrent(ctx, "bot incoming webhook mutation", botCredentialAuthSubjects(botID)...); err != nil {
 		return nil, err
 	}
-	var user *evtv1.User
+	var user *readmodel.User
 	if err := c.authorizeAtStableInputs(ctx, func() error {
 		var authorizeErr error
 		user, authorizeErr = c.requireBotManager(ctx, actorID, botID)
@@ -770,7 +886,9 @@ func (c *ChattoCore) mutateBotIncomingWebhook(ctx context.Context, actorID, botI
 	}
 	subject := evtstream.UserAggregate(botID).SubjectFor(event)
 	seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{
-		Subject: subject, Event: event, HasOCC: true, ExpectedSeq: filterSeq, FilterSubject: filter,
+		Subject: subject,
+		Event:   event,
+		Expect:  events.ExpectFilterSeq(filter, filterSeq),
 	}})
 	if err != nil {
 		return nil, err
@@ -822,7 +940,7 @@ func (c *ChattoCore) ReassignBotOwner(ctx context.Context, actorID, botID, owner
 
 	userFilter := evtstream.UserSubjectFilter()
 
-	for attempt := 0; attempt < maxUserMutationRetries; attempt++ {
+	return retryOnConflict(ctx, "reassign bot owner", nil, func(int) (*Bot, error) {
 		userSeq, err := c.EventPublisher.LastSubjectSeq(ctx, userFilter)
 		if err != nil {
 			return nil, fmt.Errorf("read user-family OCC filter seq: %w", err)
@@ -831,7 +949,7 @@ func (c *ChattoCore) ReassignBotOwner(ctx context.Context, actorID, botID, owner
 			return nil, fmt.Errorf("wait for user projection: %w", err)
 		}
 
-		var bot *evtv1.User
+		var bot *readmodel.User
 		if err := c.authorizeAtStableInputs(ctx, func() error {
 			if err := c.requireBotReassignmentManager(ctx, actorID); err != nil {
 				return err
@@ -853,7 +971,7 @@ func (c *ChattoCore) ReassignBotOwner(ctx context.Context, actorID, botID, owner
 			}
 			return nil
 		}); err != nil {
-			return nil, err
+			return nil, stopRetry(err)
 		}
 		if bot.GetBotOwnerUserId() == ownerUserID {
 			return c.botFromUser(bot)
@@ -868,33 +986,26 @@ func (c *ChattoCore) ReassignBotOwner(ctx context.Context, actorID, botID, owner
 		}})
 		subject := evtstream.UserAggregate(botID).SubjectFor(event)
 		seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{
-			Subject: subject, Event: event, HasOCC: true, ExpectedSeq: userSeq, FilterSubject: userFilter,
+			Subject: subject,
+			Event:   event,
+			Expect:  events.ExpectFilterSeq(userFilter, userSeq),
 		}})
-		if err == nil {
-			position := events.SubjectPosition(subject, seqs[0])
-			if err := c.userModel.waitForUsers(ctx, position); err != nil {
-				return nil, fmt.Errorf("wait for reassigned bot projection: %w", err)
-			}
-			if err := c.userModel.waitForUserAuth(ctx, position); err != nil {
-				return nil, fmt.Errorf("wait for reassigned bot auth projection: %w", err)
-			}
-			updated, err := c.GetUser(ctx, botID)
-			if err != nil {
-				return nil, err
-			}
-			return c.botFromUser(updated)
-		}
-		if !errors.Is(err, events.ErrConflict) {
+		if err != nil {
 			return nil, err
 		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
+		position := events.SubjectPosition(subject, seqs[0])
+		if err := c.userModel.waitForUsers(ctx, position); err != nil {
+			return nil, fmt.Errorf("wait for reassigned bot projection: %w", err)
 		}
-	}
-	return nil, fmt.Errorf("bot owner reassignment OCC retry exhausted after %d attempts: %w", maxUserMutationRetries, events.ErrConflict)
+		if err := c.userModel.waitForUserAuth(ctx, position); err != nil {
+			return nil, fmt.Errorf("wait for reassigned bot auth projection: %w", err)
+		}
+		updated, err := c.GetUser(ctx, botID)
+		if err != nil {
+			return nil, err
+		}
+		return c.botFromUser(updated)
+	})
 }
 
 // DeleteBot permanently deletes a managed bot. Repeated calls are idempotent.
@@ -921,8 +1032,8 @@ func (c *ChattoCore) setBotUserPermissionState(ctx context.Context, actorID, bot
 	if state == PermissionStateDeny {
 		return fmt.Errorf("%w: bot permissions are an allowlist and do not support explicit denials", ErrInvalidArgument)
 	}
-	if !botPermissionDelegable(perm) {
-		return fmt.Errorf("%w: permission %s cannot be delegated to a bot", ErrInvalidArgument, perm)
+	if _, known := GetPermissionMetadata(perm); !known {
+		return fmt.Errorf("%w: unknown permission %s", ErrInvalidArgument, perm)
 	}
 	normalized := normalizePermissionScope(scope)
 	validateScope := func() error {
@@ -988,34 +1099,12 @@ func (c *ChattoCore) setBotUserPermissionState(ctx context.Context, actorID, bot
 			return err
 		}
 		if state == PermissionStateAllow {
-			kind, roomID, groupID := KindChannel, "", ""
-			switch normalized.Kind {
-			case MatrixScopeDM:
-				kind = KindDM
-			case MatrixScopeGroup:
-				groupID = normalized.ID
-			case MatrixScopeRoom:
-				roomID = normalized.ID
-			}
-			decision, err := c.PermResolver().resolveEntitlement(ctx, currentBot.GetBotOwnerUserId(), kind, roomID, groupID, perm)
+			ownerAllows, err := c.botOwnerAllowsGrant(ctx, currentBot.GetBotOwnerUserId(), perm, normalized)
 			if err != nil {
 				return err
 			}
-			if decision != DecisionAllow {
+			if !ownerAllows {
 				return ErrBotOwnerPermissionCeiling
-			}
-			// Delegating elevated authority requires the acting human to hold
-			// it actively at this scope, independently of the owner's ceiling.
-			if metadata, known := GetPermissionMetadata(perm); known && metadata.RequiresPrivilegedMode {
-				decision, err := c.PermResolver().resolveInContentView(ctx, func(readCtx context.Context) (DecisionKind, error) {
-					return c.PermResolver().resolveWithGroup(readCtx, actorID, kind, roomID, groupID, perm)
-				})
-				if err != nil {
-					return err
-				}
-				if decision != DecisionAllow {
-					return ErrPermissionDenied
-				}
 			}
 		}
 		return nil
@@ -1040,11 +1129,4 @@ func (c *ChattoCore) setBotUserPermissionState(ctx context.Context, actorID, bot
 		return err
 	}
 	return nil
-}
-
-func botPermissionDelegable(perm Permission) bool {
-	if _, known := GetPermissionMetadata(perm); !known {
-		return false
-	}
-	return perm != PermBotCreate && perm != PermBotManage && perm != PermUserDeleteSelf
 }

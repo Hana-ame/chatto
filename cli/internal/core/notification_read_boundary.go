@@ -5,11 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
+
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/jetstreamutil"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 const notificationReadBoundaryKeyPrefix = "notification_read_boundary."
@@ -73,9 +74,9 @@ func (m *NotificationOccurrenceModel) recordNotificationReadBoundary(ctx context
 		next.observedSequence = next.targetSequence
 	}
 	key := notificationReadBoundaryKey(userID, roomID, threadRootEventID)
-	for attempt := 0; attempt < maxNotificationStateWriteRetries; attempt++ {
+	for range maxNotificationStateWriteRetries {
 		current, err := m.kv.Get(ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			if revision, err := m.kv.Create(ctx, key, encodeNotificationReadBoundary(next), jetstream.KeyTTL(notificationTTL)); err == nil {
 				if err := m.core.notificationBoundaries.waitForRevision(ctx, key, revision); err != nil {
 					return notificationReadBoundary{}, err

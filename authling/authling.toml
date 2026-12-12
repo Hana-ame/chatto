@@ -4,7 +4,12 @@
 # Override with AUTHLING_SITE_NAME and AUTHLING_SITE_DESCRIPTION.
 [site]
 name = 'chatto.id'
-description = 'Your account for Chatto.'
+description = 'Your centralized identity for all your favorite Chatto servers.'
+
+# Current verified addresses that always have administrator access.
+# Override with AUTHLING_ADMIN_EMAILS (comma-separated). Restart after changes.
+[administration]
+admin_emails = []
 
 [http]
 bind_address = '127.0.0.1:8080'
@@ -18,6 +23,12 @@ password_minimum_length = 10
 # Override with AUTHLING_OIDC_ALLOW_UNREGISTERED_CLIENTS=true.
 allow_unregistered_clients = false
 signing_key_rotation_interval_days = 90
+
+# Profile-picture limits. Override with AUTHLING_PROFILE_PICTURES_MAX_UPLOAD_BYTES
+# and AUTHLING_PROFILE_PICTURES_STORE_MAX_BYTES. Zero store size means no limit.
+[profile_pictures]
+max_upload_bytes = 5242880
+store_max_bytes = 0
 
 [nats]
 replicas = 1

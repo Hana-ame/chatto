@@ -5,19 +5,24 @@ import (
 	"net"
 	"net/mail"
 	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"hmans.de/chatto/pkg/appconfig"
-	"hmans.de/chatto/pkg/natsauth"
+	"github.com/c2h5oh/datasize"
+	"github.com/chattocorp/chatto/cli/internal/assets"
+	"github.com/chattocorp/chatto/cli/pkg/natsauth"
+	"github.com/chattocorp/chatto/pkg/appconfig"
 )
 
 // ChattoConfig is the canonical aggregate configuration decoded from TOML and
 // environment variables before derived defaults, normalization, and validation.
 type ChattoConfig struct {
 	General         GeneralConfig         `toml:"general"`
-	Owners          OwnersConfig          `toml:"owners" comment:"Email addresses that confer owner status."`
+	Owners          OwnersConfig          `toml:"owners" comment:"Verified email addresses and AT Protocol DIDs that confer owner status."`
 	Webserver       WebserverConfig       `toml:"webserver"`
+	Frontend        FrontendConfig        `toml:"frontend,commented" comment:"Bundled frontend settings. The standalone frontend and the desktop app ignore them."`
 	Metrics         MetricsConfig         `toml:"metrics,commented" comment:"Process-local Prometheus metrics endpoint."`
 	Exporter        ExporterConfig        `toml:"exporter,commented" comment:"Deployment-wide Prometheus metrics exporter."`
 	MCP             MCPConfig             `toml:"mcp,commented" comment:"Experimental MCP integration on the public HTTP server. Disabled by default."`
@@ -27,7 +32,6 @@ type ChattoConfig struct {
 	OperatorAPI     OperatorAPIConfig     `toml:"operator_api,commented" comment:"Local root-equivalent operator API Unix socket. Disabled by default."`
 	Core            CoreConfig            `toml:"core" comment:"Core service configuration."`
 	Auth            AuthConfig            `toml:"auth" comment:"Authentication configuration."`
-	Limits          LimitsConfig          `toml:"limits,commented" comment:"Instance-wide resource limits. Use -1 for unlimited."`
 	Email           EmailConfig           `toml:"email" comment:"Transactional email transport configuration. SMTP is the default transport."`
 	SMTP            SMTPConfig            `toml:"smtp" comment:"SMTP configuration for transactional emails."`
 	Push            PushConfig            `toml:"push,commented" comment:"Web Push notification configuration."`
@@ -36,11 +40,25 @@ type ChattoConfig struct {
 	LiveKit         LiveKitConfig         `toml:"livekit,commented" comment:"LiveKit voice call configuration."`
 	NATS            NATSConfig            `toml:"nats"`
 	Bootstrap       BootstrapConfig       `toml:"bootstrap,commented" comment:"Dev/E2E-only: users, bots, and server data auto-created on first startup. ONLY honored by builds compiled with the 'bootstrap' build tag; release binaries ignore this section entirely."`
+
+	// LegacyLimits is read only for compatibility with older configurations.
+	LegacyLimits *struct {
+		MaxUsers *int `toml:"max_users" env:"CHATTO_LIMITS_MAX_USERS"`
+	} `toml:"limits,omitempty" env:",init"`
 }
 
 // ApplyDefaults fills derived config values that are safe to compute from other
 // fields. Keep validation separate so Validate can remain a pure check.
 func (c *ChattoConfig) ApplyDefaults() {
+	// Older operators set two limits. Use their maximum for every attachment
+	// until the operator removes the deprecated video setting.
+	if c.Video.MaxUploadSize > 0 {
+		generalLimit := datasize.ByteSize(c.Core.Assets.MaxUploadSize)
+		if generalLimit == 0 {
+			generalLimit = datasize.ByteSize(assets.DefaultMaxUploadSize)
+		}
+		c.Core.Assets.MaxUploadSize = ByteSize(max(generalLimit, c.Video.MaxUploadSize))
+	}
 	if c.NATS.Embedded.Enabled && c.NATS.Embedded.Port > 0 {
 		if c.NATS.Client.URL == "" {
 			c.NATS.Client.URL = embeddedNATSClientURL(c.NATS.Embedded)
@@ -59,9 +77,6 @@ func (c *ChattoConfig) ApplyDefaults() {
 
 	if c.LiveKit.ServerID == "" {
 		c.LiveKit.ServerID = c.LiveKit.InstanceID
-	}
-	if c.LiveKit.Enabled && c.LiveKit.WebhookURL == "" && c.Webserver.URL != "" {
-		c.LiveKit.WebhookURL = strings.TrimRight(c.Webserver.URL, "/") + "/webhooks/livekit"
 	}
 
 	for i := range c.Bootstrap.Users {
@@ -95,6 +110,9 @@ func embeddedNATSClientURL(cfg EmbeddedNATSConfig) string {
 // Validate checks the configuration for errors and returns a descriptive error if any are found.
 func (c *ChattoConfig) Validate() error {
 	var errs []string
+	if err := c.Owners.Validate(); err != nil {
+		errs = append(errs, err.Error())
+	}
 	if err := c.Core.Log.Validate(); err != nil {
 		errs = append(errs, err.Error())
 	}
@@ -164,10 +182,8 @@ func (c *ChattoConfig) Validate() error {
 			errs = append(errs, "exporter.s3_timeout must not be negative")
 		}
 	}
-	if c.MCP.Enabled {
-		if strings.TrimSpace(c.Webserver.URL) == "" {
-			errs = append(errs, "webserver.url is required when MCP is enabled")
-		}
+	if port := c.SearchProvider.Health.Port; port < 0 || port > 65535 {
+		errs = append(errs, "search_provider.health.port must be between 0 and 65535")
 	}
 	if c.SearchProvider.Enabled || strings.TrimSpace(c.SearchProvider.Directory) != "" || c.SearchProvider.Languages != nil {
 		searchDirectory := filepath.Clean(c.SearchProvider.DirectoryOrDefault())
@@ -239,7 +255,7 @@ func (c *ChattoConfig) Validate() error {
 		}
 		configuredOriginByRequestHost[requestHost] = origin
 	}
-	if c.Webserver.URL != "" {
+	if strings.TrimSpace(c.Webserver.URL) != "" {
 		if err := validateAbsoluteHTTPURL("webserver.url", c.Webserver.URL); err != nil {
 			errs = append(errs, err.Error())
 		} else {
@@ -284,11 +300,6 @@ func (c *ChattoConfig) Validate() error {
 	}
 
 	// External auth providers
-	switch c.Auth.AccountCreationPolicyOrDefault() {
-	case AccountCreationPolicyOpen, AccountCreationPolicyInviteOnly:
-	default:
-		errs = append(errs, "auth.account_creation_policy must be one of: open, invite_only")
-	}
 	if c.Auth.TokenTTL.Duration() < 0 {
 		errs = append(errs, "auth.token_ttl must not be negative")
 	}
@@ -297,11 +308,11 @@ func (c *ChattoConfig) Validate() error {
 	}
 
 	seenProviderIDs := make(map[string]struct{}, len(c.Auth.Providers))
+	// A role can be mapped by one provider only, so one provider owns its
+	// automatic assignments.
+	mappedRoleProviders := make(map[string]string)
 	for i, provider := range c.Auth.Providers {
 		prefix := fmt.Sprintf("auth.providers[%d]", i)
-		if c.Webserver.URL == "" {
-			errs = append(errs, "webserver.url is required when auth providers are configured")
-		}
 		if provider.ID == "" {
 			errs = append(errs, prefix+".id is required")
 		} else if strings.ContainsAny(provider.ID, "/?#") || strings.TrimSpace(provider.ID) != provider.ID {
@@ -312,13 +323,24 @@ func (c *ChattoConfig) Validate() error {
 			seenProviderIDs[provider.ID] = struct{}{}
 		}
 		if !IsAllowedAuthProviderType(provider.Type) {
-			errs = append(errs, prefix+".type must be one of: oidc, github, gitlab, google, discord")
+			errs = append(errs, prefix+".type must be one of: oidc, github, gitlab, google, discord, atproto")
 		}
-		if provider.ClientID == "" {
-			errs = append(errs, prefix+".client_id is required")
-		}
-		if provider.ClientSecret == "" && provider.Type != AuthProviderTypeOpenIDConnect {
-			errs = append(errs, prefix+".client_secret is required")
+		if provider.Type == AuthProviderTypeATProto {
+			// The server publishes its own client metadata and requests only
+			// identity, so operators configure no client or scopes.
+			if provider.ClientID != "" || provider.ClientSecret != "" {
+				errs = append(errs, prefix+": atproto providers do not use client_id or client_secret")
+			}
+			if len(provider.Scopes) > 0 || provider.RequestEmail != nil {
+				errs = append(errs, prefix+": atproto providers do not support scopes or request_email")
+			}
+		} else {
+			if provider.ClientID == "" {
+				errs = append(errs, prefix+".client_id is required")
+			}
+			if provider.ClientSecret == "" && provider.Type != AuthProviderTypeOpenIDConnect {
+				errs = append(errs, prefix+".client_secret is required")
+			}
 		}
 		if method := provider.TokenEndpointAuthMethod; method != "" {
 			if provider.Type != AuthProviderTypeOpenIDConnect {
@@ -336,6 +358,48 @@ func (c *ChattoConfig) Validate() error {
 			default:
 				errs = append(errs, prefix+".token_endpoint_auth_method must be client_secret_basic, client_secret_post, or none")
 			}
+		}
+		if provider.Type != AuthProviderTypeOpenIDConnect && (len(provider.AllowedGroups) > 0 || provider.GroupsClaim != "" || strings.TrimSpace(provider.GroupRoles) != "") {
+			errs = append(errs, prefix+".allowed_groups, groups_claim, and group_roles are only supported for OIDC")
+		}
+		groupRoles, err := ParseGroupRoles(provider.GroupRoles)
+		if provider.UpdateUsernames && !provider.ManageUsernames {
+			errs = append(errs, prefix+".update_usernames requires manage_usernames")
+		}
+		if provider.Type == AuthProviderTypeGoogle && provider.ManageUsernames {
+			// Explicit scopes replace the defaults selected by request_email.
+			emailRequested := provider.RequestEmailOrDefault()
+			if len(provider.Scopes) > 0 {
+				emailRequested = slices.Contains(provider.Scopes, "email") || slices.Contains(provider.Scopes, "https://www.googleapis.com/auth/userinfo.email")
+			}
+			if !emailRequested {
+				errs = append(errs, prefix+": managed Google usernames require email access; enable request_email or include email in explicit scopes")
+			}
+		}
+		if provider.UsernameClaim != "" && (provider.Type != AuthProviderTypeOpenIDConnect || strings.TrimSpace(provider.UsernameClaim) != provider.UsernameClaim) {
+			errs = append(errs, prefix+".username_claim requires OIDC and must not contain surrounding spaces")
+		}
+		if err != nil {
+			errs = append(errs, prefix+"."+err.Error())
+		}
+		for _, mapping := range groupRoles {
+			if IsReservedGroupRole(mapping.Role) {
+				errs = append(errs, fmt.Sprintf("%s.group_roles must not map to the %s role", prefix, mapping.Role))
+			}
+			if otherProvider, mapped := mappedRoleProviders[mapping.Role]; mapped && otherProvider != provider.ID {
+				errs = append(errs, fmt.Sprintf("%s.group_roles maps role %q, which provider %q also maps", prefix, mapping.Role, otherProvider))
+			}
+			mappedRoleProviders[mapping.Role] = provider.ID
+		}
+		if slices.Contains(provider.AllowedGroups, "") {
+			errs = append(errs, prefix+".allowed_groups entries must not be empty")
+		}
+		// A padded entry can never match an exact group name.
+		if slices.ContainsFunc(provider.AllowedGroups, func(group string) bool { return strings.TrimSpace(group) != group }) {
+			errs = append(errs, prefix+".allowed_groups entries must not contain leading or trailing spaces")
+		}
+		if provider.GroupsClaim != "" && strings.TrimSpace(provider.GroupsClaim) != provider.GroupsClaim {
+			errs = append(errs, prefix+".groups_claim must not contain leading or trailing spaces")
 		}
 		if provider.Type == AuthProviderTypeOpenIDConnect && provider.IssuerURL == "" {
 			errs = append(errs, prefix+".issuer_url is required when type = 'oidc'")
@@ -375,9 +439,6 @@ func (c *ChattoConfig) Validate() error {
 			errs = append(errs, "smtp.tls must be one of: mandatory, opportunistic, implicit")
 		}
 		if c.SMTP.Enabled {
-			if c.Webserver.URL == "" {
-				errs = append(errs, "webserver.url is required when SMTP is enabled")
-			}
 			if c.SMTP.Host == "" {
 				errs = append(errs, "smtp.host is required when SMTP is enabled")
 			}
@@ -389,9 +450,6 @@ func (c *ChattoConfig) Validate() error {
 			}
 		}
 	case EmailTransportJMAP:
-		if c.Webserver.URL == "" {
-			errs = append(errs, "webserver.url is required when JMAP email is enabled")
-		}
 		if c.Email.JMAP.SessionURL == "" {
 			errs = append(errs, "email.jmap.session_url is required when email.transport is jmap")
 		} else if err := validateAbsoluteHTTPSURL("email.jmap.session_url", c.Email.JMAP.SessionURL); err != nil {
@@ -411,9 +469,6 @@ func (c *ChattoConfig) Validate() error {
 
 	// Push notification configuration
 	if c.Push.Enabled {
-		if c.Webserver.URL == "" {
-			errs = append(errs, "webserver.url is required when push is enabled")
-		}
 		if c.Push.VAPIDPublicKey == "" {
 			errs = append(errs, "push.vapid_public_key is required when push is enabled")
 		}
@@ -426,10 +481,10 @@ func (c *ChattoConfig) Validate() error {
 	}
 
 	// LiveKit configuration
+	if c.LiveKit.MaxGlobalParticipantsOrDefault() < -1 {
+		return fmt.Errorf("livekit.max_global_participants must be -1 or greater")
+	}
 	if c.LiveKit.Enabled {
-		if c.Webserver.URL == "" {
-			errs = append(errs, "webserver.url is required when LiveKit is enabled")
-		}
 		if c.LiveKit.URL == "" {
 			errs = append(errs, "livekit.url is required when LiveKit is enabled")
 		}
@@ -441,15 +496,15 @@ func (c *ChattoConfig) Validate() error {
 		}
 	}
 
-	// Limits configuration: must be -1 (unlimited) or non-negative.
-	if c.Limits.MaxUsers != nil && *c.Limits.MaxUsers < -1 {
-		errs = append(errs, "limits.max_users must be -1 (unlimited) or a non-negative integer")
+	// Account policy bounds.
+	if max := c.Core.Accounts.MaxLoginLengthOrDefault(); max < 2 || max > LoginLengthCeiling {
+		errs = append(errs, fmt.Sprintf("core.accounts.max_login_length must be between 2 and %d", LoginLengthCeiling))
+	}
+	if c.Core.Accounts.MaxUsers != nil && *c.Core.Accounts.MaxUsers < -1 {
+		errs = append(errs, "core.accounts.max_users must be -1 (unlimited) or a non-negative integer")
 	}
 
-	// Asset cache configuration
-	if c.Core.Assets.Cache.Enabled && c.Core.Assets.Cache.TTL.Duration() < 0 {
-		errs = append(errs, "core.assets.cache.ttl must be positive when cache is enabled")
-	}
+	// Projection snapshot retention and process-local EVT read cache limits.
 	if c.Core.ProjectionSnapshotRetention.Duration() < 0 {
 		errs = append(errs, "core.projection_snapshot_retention must be positive")
 	}
@@ -501,6 +556,16 @@ func (c *ChattoConfig) Validate() error {
 	return nil
 }
 
+// ReadServerConfig loads the configuration for chatto run and its offline check.
+// Only the server needs a public URL for links and OAuth callbacks.
+func ReadServerConfig(configPath string) (ChattoConfig, error) {
+	cfg, err := ReadConfig(configPath)
+	if err == nil && strings.TrimSpace(cfg.Webserver.URL) == "" {
+		return cfg, fmt.Errorf("webserver.url is required for chatto run")
+	}
+	return cfg, err
+}
+
 // ReadConfig reads configuration from the specified file path (or "chatto.toml" if empty),
 // then overrides with environment variables, and validates the result.
 func ReadConfig(configPath string) (ChattoConfig, error) {
@@ -511,6 +576,16 @@ func ReadConfig(configPath string) (ChattoConfig, error) {
 	if err != nil {
 		return ChattoConfig{}, err
 	}
+
+	// Environment overrides TOML. Within each source, the canonical name wins.
+	if cfg.LegacyLimits != nil && cfg.LegacyLimits.MaxUsers != nil {
+		_, legacyEnv := os.LookupEnv("CHATTO_LIMITS_MAX_USERS")
+		_, canonicalEnv := os.LookupEnv("CHATTO_CORE_ACCOUNTS_MAX_USERS")
+		if cfg.Core.Accounts.MaxUsers == nil || (legacyEnv && !canonicalEnv) {
+			cfg.Core.Accounts.MaxUsers = cfg.LegacyLimits.MaxUsers
+		}
+	}
+	cfg.LegacyLimits = nil
 
 	// Apply Chatto-specific compatibility environment variables that cannot be
 	// represented by fixed struct tags.

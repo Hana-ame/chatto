@@ -22,64 +22,126 @@ machine-specific settings, and private prompts out of tracked files; use local
 settings such as `.conductor/settings.local.toml` or your tool's user-level
 configuration for those.
 
+## Server Compatibility Threshold Changes
+
+CI requires PR labels for any value change to the client's server compatibility
+thresholds, including decreases:
+
+| Constant                             | Required label                          |
+| ------------------------------------ | --------------------------------------- |
+| `MINIMUM_SUPPORTED_SERVER_VERSION`   | `server-compatibility:full-support`     |
+| `MINIMUM_CONNECTABLE_SERVER_VERSION` | `server-compatibility:connection-floor` |
+
+Changes to both thresholds require both labels. Explain the reason for each
+change in the PR. Adding or removing a label runs CI again. Comments and
+formatting changes do not require labels.
+
+Labels do not waive compatibility tests. Raise the connection threshold only
+as a last resort. Document the exact incompatibility, why reasonable alternatives
+are insufficient, the oldest server release that meets the requirement, and
+the required upgrade action. See
+[FDR-031](docs/fdr/FDR-031-client-server-compatibility-discovery.md).
+
+## MCP Tool Proposals
+
+Chatto's MCP catalog serves demonstrated agent workflows. ConnectRPC API
+completeness and CRUD symmetry are not goals for this catalog. Use the
+[FDR-043 tool-admission checklist](docs/fdr/FDR-043-model-context-protocol-integration.md#tool-admission-policy)
+before adding or expanding a tool. Keep tool registration explicit; do not
+generate tools from protobuf services.
+
+In the PR, provide the workflow and the gap in the current catalog, cost and
+output limits, human effects, canonical application operations, authorization
+and privacy checks, retry/outcome rules, primitive choice, and compatibility
+review. Link repeatable real-host tester evidence and automated boundary
+checks. A new tool class requires host evidence before admission. Use only
+synthetic accounts and content; do not attach credentials or private data.
+
+Update FDR-043 and the
+[complete catalog review](docs/MCP-INTEROPERABILITY.md#catalog-admission-review).
+The MCP maintainer reviews each tool's disposition with every catalog change
+and before a stable Chatto release that includes MCP. Record limits and
+exceptions; do not present an unmeasured case as a passed check. A recorded tester
+exception does not waive the admission checklist for another tool.
+
 ## Local Development Stack
 
 The root pnpm workspace contains the JavaScript apps, examples, and libraries.
 [`@chatto/client`](packages/chatto-client/README.md) is the Chatto client:
 connections, the realtime projection, the server and room stores, and the
-request helpers and message loop for bots. The bundled frontend and ChattoBot
-use it.
+request helpers and message loop for bots. The bundled frontend and the
+example bots in `examples/` use it.
 The independent [Runling](packages/runling/README.md) workflow and agent
 orchestrator lives in `packages/runling/` and is published to npm as `runling`.
 It keeps its own version and MIT license. The Chatto bot uses this local package.
 Use `mise check-runling`, `mise test-runling`, and `mise test-runling-package`
 to verify it without running the complete Chatto test suite.
 
-[ChattoBot](packages/chattobot/README.md) is a separate private workspace
-package. Run `mise dev-chattobot` to start its realtime bot and Runling console.
-Use `mise check-chattobot` and `mise test-chattobot` to verify it.
-
 Root pnpm scripts use Turborepo to build workspace dependencies before their
 consumers. Prefer `mise` tasks or root scripts such as `mise x -- pnpm run
 check:frontend`; a command inside a package only runs that package's script.
-Turbo caches library, frontend, and Runling builds. All Git worktrees share
-the cache in the main checkout's `.turbo/cache`, so a new worktree restores
-unchanged builds. Verification tasks run without Turbo caching. Remote caching
-and telemetry are disabled by the repository configuration and scripts. See [ADR-102](docs/adr/ADR-102-turborepo-workspace-tasks.md)
-for the task and cache boundaries.
+Turbo caches library, frontend, and Runling builds, and check results. All
+Git worktrees share the cache in the main checkout's `.turbo/cache`, so a new
+worktree restores unchanged builds. Lint and test tasks run without Turbo
+caching. Local runs use only the local cache, and the root script disables
+telemetry. CI also uses the GitHub Actions cache as a Turbo remote cache. See
+[ADR-102](docs/adr/ADR-102-turborepo-workspace-tasks.md) for the task and
+cache boundaries.
 
-Run Chatto, Authling, Mailpit, LiveKit, and the Runling bot:
+Run Chatto:
 
 ```sh
 mise dev
 ```
 
-`mise dev` first runs `mise setup`, which installs missing tools and
-dependencies. Then it builds the frontend and a Chatto binary that includes it,
-and runs the services in one supervised process group. Turbo restores unchanged
-frontend builds from a cache that all worktrees share. Restart `mise dev` to
-see a change in Chatto, its frontend, or Authling. `mise setup` installs
-the tools, the Chatto and Authling dependencies, and the LiveKit server. It
-does not build anything. Run it alone to prepare a checkout without starting
-the stack. Both tasks trust the repository's `mise.toml` files automatically.
-They need mise 2026.8.9 or later.
+`mise dev` installs missing tools and the Chatto dependencies. Then it builds
+the frontend and a Chatto binary that includes it, and runs Chatto. Turbo
+restores unchanged frontend builds from a cache that all worktrees share.
+Restart `mise dev` to see a change in Chatto or its frontend.
 
-All services use plain HTTP. In Conductor, the base port is `$CONDUCTOR_PORT`
+To also run Authling, the Runling bot, Mailpit, and LiveKit:
+
+```sh
+mise dev-full
+```
+
+Use `mise dev-full` for features that need email, voice calls, the Authling
+login, or replies from TestBot. It first runs `mise setup`, then runs the services as
+parallel mise tasks. Restart it to see a change in Chatto, its frontend, or
+Authling. Both commands use the same Chatto configuration and data.
+
+In Geordi, the **Full stack** tasks of `.geordi.yml` run the services of
+`mise dev-full` as separate tasks. Start **Chatto (Full)** to start
+Mailpit, LiveKit, Authling, and Chatto. Start **Full stack / Runling bot** to
+also start the Runling bot. You can stop or restart each service alone. The
+tasks use the named ports of the workspace, not the port offsets below.
+
+The Geordi workflow in `.geordi.yml` follows the phases of the `bazinga` skill
+(`.agents/skills/bazinga/SKILL.md`). Start it from the Workflow tab of a
+workspace. When you change the phases, update the skill and the workflow
+steps together.
+
+`mise setup` installs the tools, the Chatto and Authling dependencies, and the
+LiveKit server. It does not build anything. Run it alone to prepare a checkout
+without starting the stack. These tasks trust the repository's `mise.toml`
+files automatically. They need mise 2026.8.9 or later.
+
+By default, all services use plain HTTP. In Conductor, the base port is `$CONDUCTOR_PORT`
 and `<workspace>` is `ws` followed by this port, for example `ws55060`. Outside
 Conductor, `<workspace>` is `local` and the base port is `4000`. Set
 `CHATTO_DEV_WORKSPACE` to use a different `<workspace>`:
 
-| Service  | URL                                                |
-| -------- | -------------------------------------------------- |
-| Chatto   | `http://chatto.<workspace>.localhost:<base>`       |
-| Authling | `http://authling.<workspace>.localhost:<base + 2>` |
-| Runling  | `http://localhost:<base + 3>`                      |
-| Mailpit  | `http://localhost:<base + 9>`                      |
+| Service                    | URL                                                |
+| -------------------------- | -------------------------------------------------- |
+| Chatto                     | `http://chatto.<workspace>.localhost:<base>`       |
+| Authling (`mise dev-full`) | `http://authling.<workspace>.localhost:<base + 2>` |
+| Runling (`mise dev-full`)  | `http://localhost:<base + 3>`                      |
+| Mailpit (`mise dev-full`)  | `http://localhost:<base + 9>`                      |
 
 Browsers resolve names beneath `.localhost` to your computer. You do not need
 to change DNS or `/etc/hosts`. Each workspace has its own hostnames, so the
-workspaces do not share browser cookies. The comment above the `dev` task in
-`mise.toml` lists all ports.
+workspaces do not share browser cookies. The `[env]` section of `mise.toml`
+lists all ports.
 
 For hot module replacement during frontend work, run this command in another
 terminal:
@@ -89,31 +151,33 @@ mise dev-frontend
 ```
 
 Vite then serves the frontend at `http://chatto.<workspace>.localhost:<base + 1>`
-and sends API requests to the Chatto server of `mise dev`. To use a different
-Chatto server, set `CHATTO_BACKEND_URL`, for example
+and sends API requests to the Chatto server of `mise dev` or `mise dev-full`.
+To use a different Chatto server, set `CHATTO_BACKEND_URL`, for example
 `CHATTO_BACKEND_URL=https://dev.chatto.run mise dev-frontend`.
 
-Create an Authling account, read its verification code in Mailpit, then choose
+Both commands create Chatto owner `alice` and member `bob`; both use the
+development-only password `foobar123`. With `mise dev-full`, you can also create
+an Authling account, read its verification code in Mailpit, then choose
 **Authling** on the Chatto login screen. Chatto asks for a username at first
-login. The stack also creates Chatto owner `alice` and member `bob`; both use
-the development-only password `foobar123`.
+login.
 
-The stack starts the [Runling bot example](examples/runling-bot/README.md)
+`mise dev-full` starts the [Runling bot example](examples/runling-bot/README.md)
 on loopback at the base port plus three (`http://localhost:4003` outside
 Conductor). It uses the bootstrap TestBot account and receives the backend URL
 and API key path automatically. On an empty server, bootstrap also creates
 TestBot’s outbound webhook. Existing servers keep their saved configuration.
 
-Chatto uses Authling as its development OIDC provider. Chatto stores embedded
-NATS data in `cli/data/nats/` and search data in `cli/data/search/`. Authling
-identity data is in `.context/dev/<workspace>/authling/port-<port>/`.
+In `mise dev-full`, Chatto uses Authling as its development OIDC provider.
+Chatto stores embedded NATS data in `cli/data/nats/` and search data in
+`cli/data/search/`. Authling identity data is in `.context/dev/<workspace>/authling/port-<port>/`.
 
-These credentials and accounts are for local development only. Stop `mise dev`,
-or run `mise stop` from another terminal, to stop the services. `mise reset`
-stops the stack of the workspace and removes the Chatto data and the Authling
-data of all ports. To reset only one of them, run `mise stop`, then remove
-`cli/data/` or the Authling identity directory. The
-Authling issuer URL includes `<workspace>` and the port, and Authling cannot
+These credentials and accounts are for local development only. Stop
+`mise dev` or `mise dev-full` to stop the services. When they start, both
+commands check that their ports are free. If a port is in use, they list the
+process and stop with an error. They do not stop the other process. Stop the
+stack, then run `mise reset` to remove the Chatto data and the Authling data of
+all ports. To reset only one of them, remove `cli/data/` or the Authling
+identity directory. The Authling issuer URL includes `<workspace>` and the port, and Authling cannot
 change its issuer. Thus, a new `<workspace>` or port starts an empty
 Authling in a new state directory. Chatto users that you linked to the previous
 Authling accounts cannot sign in through the new Authling. If the previous port
@@ -121,6 +185,27 @@ returns, Authling uses its previous state again.
 
 If a worktree has NATS data in the former `cli/data/jetstream/` location, use
 the migration steps in [Local Chatto Data](#local-chatto-data).
+
+### Curated Seed Data
+
+`mise dev` adds a curated dataset on its first start: a server logo and banner,
+profiles for `alice` and `bob`, 24 fictional people with photos, bios, shared
+time zones, and some custom statuses, plus five channels
+with conversations from the last five days. The conversations include threads,
+reactions, Markdown, and mentions. The dataset is in
+`tools/fixtures/dev-seed/seed.yaml`, and `[bootstrap].fixture` in
+`cli/chatto.toml` selects it. Chatto applies it once, also to existing
+development data, and skips it when its first login already exists. To apply
+it again, stop the stack and run `mise reset`. Seeded people have no password.
+Sign in as `alice` to browse.
+
+To change the dataset, edit `seed.yaml` and see
+`tools/fixtures/dev-seed/README.md`. Seeding happens before the server accepts
+requests, so the first start takes a few seconds longer.
+
+`tools/fixtures/profile-photos/` holds 26 AI-generated portraits of fictional
+people (13 female, 13 male) under CC0. Use them for all seed data and tests
+that need faces; do not download portraits again.
 
 ### Generate Test Data
 
@@ -140,13 +225,57 @@ IDs and timestamps change. Each run adds data. A failed run can leave partial
 data. Add `--json` to get the generated IDs and text, or `--help` for options.
 Seeding is available only in development and test builds.
 
+To download face avatars automatically, opt in to Pravatar:
+
+```sh
+mise seed -- --seed 42 --users 20 --rooms 1 --messages 100 --thread-replies 99 --pravatar
+```
+
+The CLI downloads up to 20 portraits from `https://i.pravatar.cc`, then stores
+them as normal Chatto avatars. Larger datasets cycle through this pool. Requests
+use stable keys based on the seed and image index; the provider can change its
+images. Pravatar receives your IP address and these synthetic keys, but no
+account names, credentials, or Chatto server data. Viewing the avatars contacts
+only your Chatto server. Downloads are bounded and must succeed before any seed
+data is created. The command does not retry failed downloads automatically.
+
+For an offline source, use a directory of the photo library, or place JPEG, PNG,
+or WebP portraits in a local directory, and add `--avatar-dir`:
+
+```sh
+mise seed -- --seed 42 --users 20 --rooms 1 --messages 100 --thread-replies 99 --avatar-dir "$PWD/tools/fixtures/profile-photos/female" --json
+```
+
+The CLI converts images to avatar size, reads them in filename order, and cycles
+through them across users. Use up to 50 files, each within the normal 25 MiB image
+upload limit. The converted pool must fit within 2 MiB. Images are stored by
+Chatto; neither seeding nor viewing the avatars contacts an external image
+provider. Obtain images separately from a source you can use. The example above
+creates one root message with 99 replies for a populated thread preview.
+`--avatar-dir` and `--pravatar` cannot be combined. Without either option,
+seeding creates no avatars and makes no requests to an image provider.
+
+To populate an existing account's notification page across several days:
+
+```sh
+mise seed -- --seed 42 --users 6 --rooms 3 --messages 0 \
+  --notification-recipient alice --notifications 40 --notification-days 5
+```
+
+This adds mentions, replies, and reactions with historical message targets.
+One quarter start as read. The recipient joins the generated rooms and follows
+the generated reply threads. These additional messages are separate from the
+`--messages` count. Notification fixtures use in-app delivery, without Web Push.
+The recipient login must exist. Restart `mise dev` after changes to the seeder.
+
 ## Local Development with Conductor
 
-[Conductor](https://conductor.build) runs the regular root `mise dev` stack as
-native processes. Start the default **Dev stack** run mode to build and launch
-Chatto, Authling, the Runling bot, Mailpit, and LiveKit on the workspace's ten
-allocated ports. Chatto is at `http://chatto.<workspace>.localhost:<port>`.
-The Open button lists this URL and the other service URLs. The
+[Conductor](https://conductor.build) runs the root `mise` tasks as native
+processes. The default **dev** run mode runs `mise dev` and starts Chatto. The
+**dev_full** run mode runs `mise dev-full` and also starts Authling, the
+Runling bot, Mailpit, and LiveKit. Both use the workspace's ten allocated
+ports. Chatto is at `http://chatto.<workspace>.localhost:<port>`. The Open
+button lists this URL and the other service URLs. The
 [Local Development Stack](#local-development-stack) section describes
 the complete layout. Restart the stack after you change Chatto, its frontend,
 or Authling. For hot module replacement, also start the **Vite frontend** run
@@ -166,10 +295,9 @@ child processes.
 
 The Codex desktop environment is in `.codex/environments/environment.toml`.
 Select **Chatto** in the app's local environment settings. New worktrees use
-the same setup commands as Conductor. The **Dev stack**, **Storybook**, and
-**Docs website** actions run the corresponding `mise` tasks in the integrated
-terminal. The cleanup script stops workspace processes before Codex deletes
-the worktree.
+the same setup commands as Conductor. The **Chatto**, **Full dev stack**,
+**Vite frontend**, **Storybook**, and **Docs website** actions run the
+corresponding `mise` tasks in the integrated terminal.
 
 Start an action, then open its URL in the app's browser. With the default
 local settings, Chatto uses `http://chatto.local.localhost:4000` and Authling
@@ -205,11 +333,10 @@ To run the docs website development server:
 mise dev-docs-website
 ```
 
-To run only the bundled Chatto executable, without Authling and the other
-services:
+To run the Whatto Chatto development server:
 
 ```sh
-mise run chatto run
+mise dev-whatto-chatto
 ```
 
 To check SPDX/REUSE license metadata:
@@ -230,19 +357,62 @@ Prettier uses the nearest configuration file. The frontend keeps its Svelte and
 Tailwind plugin settings in `apps/frontend/.prettierrc`. Authling uses its own
 pnpm workspace and toolchain.
 
-`mise dev` uses Conductor's allocated port block and falls back to base port
-`4000` outside Conductor. `mise dev-frontend` uses the base port plus one.
+Pull requests check formatting only in files changed since the merge base with
+the target branch. To run the same check locally, use:
+
+```sh
+mise x -- pnpm format:changed
+mise x -- pnpm format:changed -- origin/release-0.5
+```
+
+The default base is `origin/main`. Fetch the base branch first. The local check
+includes staged and unstaged changes to tracked files; stage new files to include
+them. It uses the nearest Prettier configuration and the root `.prettierignore`.
+Deleted files, symlinks, and file types that Prettier does not support are skipped.
+The check does not change files. A formatting-configuration change does not cause
+a full-repository check.
+
+To check for unused files, dependencies, and duplicate exports in the root pnpm
+workspace, run `mise knip`. CI runs the same check. `knip.jsonc` records entry
+points that tools load by path and explains exceptions for external commands
+and dynamic dependencies. Check references before removing a reported file.
+Unused export and type checks remain disabled because libraries expose APIs
+to consumers outside this repository. Authling has a separate workspace and
+is not included in this check.
+
+`mise dev` and `mise dev-full` use Conductor's allocated port block and fall
+back to base port `4000` outside Conductor. `mise dev-frontend` uses the base
+port plus one.
 Storybook starts at port `6006` and the docs website at port `4321`. Both
-select the next free port when another workspace uses it. `mise run chatto run`
-uses the same Chatto, embedded NATS, LiveKit, and Mailpit ports as `mise dev`.
+select the next free port when another workspace uses it. `mise dev` runs
+`mise run chatto run`, which you can also run directly.
 Pass explicit CLI arguments after the task name, for example
 `mise chatto version`.
 
 ### Local Chatto Data
 
-The local `cli/chatto.toml` file is the source for local data paths. It keeps
-embedded NATS data in `cli/data/nats/` and the search index in
-`cli/data/search/`. The `mise dev` and `mise chatto` tasks use these paths.
+Stop development servers and builds before running `mise clean`. It removes
+Chatto binaries, release output, embedded frontend copies, frontend and Storybook
+builds, E2E binaries, docs output, mobile web copies, and the root workspace
+packages' build output. It also removes generated SvelteKit and Astro state
+and the frontend build-completion marker. The next build recreates these files
+or restores them from the build cache.
+
+The task preserves development data, backups, environment files, generated
+source committed to Git, test reports, dependency and Turbo caches, and native
+Swift/Xcode build caches. It preserves the rest of `.context/`, including mobile
+native builds.
+Authling is separate: run `mise clean` from `authling/` to remove its binaries,
+browser assets, and generated E2E files. Neither clean task resets application
+data.
+
+`cli/chatto.toml` is the development configuration of `mise dev`,
+`mise dev-full`, and `mise chatto`. The `chatto` task sets the values that
+depend on the workspace: ports, URLs, data paths, and TestBot. `mise dev-full`
+also enables email and LiveKit and adds the Authling login provider. The
+development stack keeps embedded NATS data in `cli/data/nats/` and the search
+index in `cli/data/search/`. Set `CHATTO_DEV_DATA_ROOT` to an absolute path to
+use a different data directory.
 
 Older worktrees can have embedded NATS data in `cli/data/jetstream/`. Stop all
 Chatto processes before you migrate this data. If
@@ -282,7 +452,9 @@ contains the data that you need.
 
 ## Local Bootstrap Users
 
-Local development instances are bootstrapped from `cli/chatto.toml` when the server is otherwise empty.
+On the first start of an empty server, `mise dev` and `mise dev-full` create
+these users from `cli/chatto.toml`. They also create TestBot, which replies
+only while the Runling bot of `mise dev-full` runs.
 
 | Login   | Email               | Password    | Role  |
 | ------- | ------------------- | ----------- | ----- |
@@ -290,6 +462,64 @@ Local development instances are bootstrapped from `cli/chatto.toml` when the ser
 | `bob`   | `bob@example.com`   | `foobar123` | user  |
 
 Use `alice` when you need server administration access.
+
+## CI Job Selection
+
+CI selects product jobs from the changed paths. Pull requests use the complete
+PR diff; pushes use the exact before and after commits. The `changes` job
+matches the paths against the filters in `.github/workflows/ci.yml`.
+`tools/ci-select-jobs.mjs` combines the filter results into the job outputs.
+
+- Sweet notes in any `.sweet/` directory and generated `CHANGELOG.md` files
+  do not select product jobs or Authling image builds. Release preparation
+  still runs for Sweet notes on `main`.
+- Chatto checks have two groups. Go sources, protobufs, Docker files, and
+  frontend build settings select the server tests and Go lint. Frontend
+  sources, workspace packages, protobufs, and Docker files select the
+  workspace type checks, lint, and unit tests. A change in one of the two
+  groups selects the browser tests.
+- Ordinary frontend source, translations, and tests do not select the Go
+  jobs or native desktop packaging.
+- Desktop shell files, the frontend desktop bridge, and desktop test scripts
+  select the full desktop platform matrix.
+- Frontend build settings, scripts and static assets, shared client packages,
+  and protobufs select one desktop build for each operating system in a pull
+  request: Linux, Linux arm64, macOS, and Windows. The macOS Intel and
+  universal builds and the native capture helper test run after the merge.
+- Shared build and dependency configuration selects all products. Release
+  version files and package manifests still select their product checks.
+- A release pull request that changes only release files selects no product
+  jobs. The checks ran on `main` before, and run again on `main` after the
+  merge, before CI makes a tag. If you push another change to a release
+  branch, CI selects jobs as for an ordinary pull request.
+- `NOTICE`, `LICENSES/`, the Sweet Release configuration, and the workflows
+  that do not run product jobs select no product jobs.
+- Workflow/tooling checks, license checks, and PR formatting checks run
+  independently of product selection.
+
+A pull request that changes the workflow selects all jobs. Thus, its CI run
+cannot show a filter that selects too few jobs. When you change the filters
+or the selection rules, add a case to `tools/ci-selection.test.mjs`, then run
+`mise lint-actions` and `node --test tools/ci-selection.test.mjs`. When you
+add a version file to a `.sweet.yml` manifest, add it to the `non-release`
+filter. Inspect the **Select jobs** step in CI to see the selection of a run.
+
+## Repository Tooling Tests
+
+Run `mise test-repo-tooling` to test repository checks, release policy,
+build-output cleanup, the development environment, CHIEF schemas, and Slack
+import tooling. The task installs workspace dependencies and discovers
+`tools/*.test.mjs` files automatically. It runs Node test files one at a time,
+then runs the development environment shell test and the Python suites through
+`mise test-interchange` and `mise test-slack`.
+
+Slack scripts, tests, documentation, and Slack-specific assets are in
+`tools/slack/`. The Slack task also checks converted Markdown with the
+frontend's Markdown engine and link policy.
+
+CI and `mise test` use this same task. Add new Node tooling tests as
+`tools/<name>.test.mjs` so both commands include them. The focused tasks, such
+as `mise test-dev-tooling` and `mise test-clean`, remain available.
 
 ## Synthetic Test Data
 
@@ -324,7 +554,7 @@ retains its separate, fixed workload.
 
 ## E2E Shards
 
-CI runs the non-media e2e tests on four runners. Each runner uses four workers.
+CI runs the non-media e2e tests on eight runners. Each runner uses four workers.
 The shard script collects the current suite, sorts tests by file and source
 line, then assigns consecutive tests to different runners. This spreads large
 groups of slow tests across the runners without a stored timing database.
@@ -333,12 +563,12 @@ Tests must run independently; do not use this split for serial suites.
 To run the first CI shard locally, start in `apps/frontend/`:
 
 ```sh
-mise x -- node scripts/run-e2e-shard.mjs 1/4 --grep-invert @ffmpeg
+mise x -- node scripts/run-e2e-shard.mjs 1/8 --grep-invert @ffmpeg
 ```
 
 Add `--list` to inspect the selection without starting test servers. The media
 and performance suites keep their separate CI jobs. CI uploads an
-`e2e-timings-N-of-4` JSON artifact for each shard, including successful runs.
+`e2e-timings-N-of-8` JSON artifact for each shard, including successful runs.
 Compare the slowest test step and complete job across repeated runs; summed
 test durations alone do not measure CI wall time.
 
@@ -346,3 +576,76 @@ The inactive-server notification tests advance the browser clock past the
 background poll interval. They wait for real projection catch-up and socket
 closure before and after the advance. Keep server requests and message delivery
 real when adding tests that control browser time.
+
+## Release notes
+
+Releasable packages use Sweet Release. Add a change note in each affected
+release unit with user-visible changes:
+
+```sh
+mise x -- sweet change .                   # Chatto, including client and desktop
+mise x -- sweet change packages/runling
+mise x -- sweet change authling
+```
+
+Choose `fix` for a patch release, `feature` for a minor release, or `breaking`
+for a breaking change. While these packages are below 1.0, breaking changes use
+a minor release. In Chatto, use `performance` for a faster or lighter server or
+client, and `polish` for a small visible change that most readers can skip,
+such as spacing, colours, or wording. Both use a patch release.
+
+For a change that most Chatto members or operators will want to know about, also
+add a `highlight` note in one or two short sentences. A highlight does not
+change the version; the `feature` or `fix` note of the same change does. The
+generated release pages show highlights first. When an upgrade requires action, add an `upgrade` note that gives the action and when to take it. This note does not change the version. Generated release pages show these notes immediately after the highlights. Help → What's new in the app
+lists stable releases and the current prerelease cycle, with highlights and a link to each GitHub release. See [FDR-060](docs/fdr/FDR-060-release-highlights.md). Describe the changed behavior and any required action. Commit
+the package's `.sweet/*.md` file with the change. Internal changes do not need
+a release note. Commit titles do not supply release notes.
+
+Changes to Sweet notes, manifests, repository configuration, or the preparation
+workflow on `main` create or update one release PR per package. Run the Prepare
+releases workflow manually to refresh a PR after unrelated changes or retry a
+failure. Correct release content on `main`; generated PR edits can be replaced.
+
+After all selected CI checks pass, CI tags each release commit in the full push
+range. The same CI run then publishes each tagged version. A manual tag push
+starts no build. The migration manifests record existing versions without
+creating replacement tags.
+
+Inspect pending notes with `mise x -- sweet status`. In a clean checkout, run
+`mise x -- sweet bump <package-path>` to preview a release and inspect the diff.
+This changes files but does not commit or publish them. See
+[the release guide](docs/RELEASING.md) for tag names, publication, and limits.
+
+### Writing change notes
+
+Write each Sweet note as a changelog entry for the affected reader: a member,
+administrator, operator, or integration author.
+
+- Describe what the reader will notice after the upgrade. Use “Reply now opens
+  the existing thread” rather than an implementation instruction such as
+  “Route replies into threads”.
+- For a fix, name the problem the reader experienced. For example: “Fixed
+  thread suggestions pointing to old conversations while browsing history.”
+- Use one note per meaningful change, usually one or two short sentences.
+  Group supporting changes, such as a button label, with the behavior they
+  support when that detail is useful.
+- If a change amends an existing unreleased note in the same release unit,
+  you can update that note or combine the notes and remove duplicates. Describe
+  the final behavior. Preserve required upgrade actions and the release type
+  needed for the combined change. Do not rewrite published release notes.
+- Include conditions only when readers need them to understand the change.
+  Always state required upgrade actions.
+- Keep implementation details, test results, and exhaustive exceptions in the
+  PR or decision record.
+- Describe the final behavior. Do not list each correction made while the
+  feature was developed.
+
+For example:
+
+> When the latest room message has a thread, Chatto now asks whether you want
+> to continue it or start a new conversation. Replies to a specific message
+> keep their chosen destination.
+
+Before you commit a note, ask: “Does this help the reader understand what
+changed for them after upgrading?” Shorten or omit text that does not.

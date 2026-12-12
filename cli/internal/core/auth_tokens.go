@@ -8,9 +8,9 @@ import (
 	"slices"
 	"time"
 
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 	"github.com/nats-io/nats.go/jetstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 // ============================================================================
@@ -60,23 +60,26 @@ func isBearerPresentation(presentation AuthTokenPresentation) bool {
 // transport. The name is kept for compatibility with the existing auth-token
 // service API.
 type AuthTokenData struct {
-	UserID                  string                      `json:"user_id"`
-	ClientID                string                      `json:"client_id,omitempty"`
-	Resource                string                      `json:"resource,omitempty"`
-	Scopes                  []string                    `json:"scopes,omitempty"`
-	Kind                    AuthTokenKind               `json:"kind,omitempty"`
-	Presentation            AuthTokenPresentation       `json:"presentation,omitempty"`
-	Source                  string                      `json:"source,omitempty"`
-	Request                 *evtv1.AuditRequestMetadata `json:"request,omitempty"`
-	CreatedAt               time.Time                   `json:"created_at"`
-	ExpiresAt               time.Time                   `json:"expires_at,omitempty"`
-	AuthGeneration          uint64                      `json:"auth_generation,omitempty"`
-	RenewableSessionID      string                      `json:"renewable_session_id,omitempty"`
-	AccessGeneration        uint64                      `json:"access_generation,omitempty"`
-	FreshAuthAt             time.Time                   `json:"fresh_auth_at,omitempty"`
-	FreshAuthMethod         string                      `json:"fresh_auth_method,omitempty"`
-	FreshAuthSource         string                      `json:"fresh_auth_source,omitempty"`
-	PrivilegedModeExpiresAt time.Time                   `json:"privileged_mode_expires_at,omitempty"`
+	UserID             string                      `json:"user_id"`
+	ClientID           string                      `json:"client_id,omitempty"`
+	Resource           string                      `json:"resource,omitempty"`
+	Scopes             []string                    `json:"scopes,omitempty"`
+	Kind               AuthTokenKind               `json:"kind,omitempty"`
+	Presentation       AuthTokenPresentation       `json:"presentation,omitempty"`
+	Source             string                      `json:"source,omitempty"`
+	Request            *evtv1.AuditRequestMetadata `json:"request,omitempty"`
+	CreatedAt          time.Time                   `json:"created_at"`
+	ExpiresAt          time.Time                   `json:"expires_at,omitzero"`
+	AuthGeneration     uint64                      `json:"auth_generation,omitempty"`
+	RenewableSessionID string                      `json:"renewable_session_id,omitempty"`
+	AccessGeneration   uint64                      `json:"access_generation,omitempty"`
+	FreshAuthAt        time.Time                   `json:"fresh_auth_at,omitzero"`
+	FreshAuthMethod    string                      `json:"fresh_auth_method,omitempty"`
+	FreshAuthSource    string                      `json:"fresh_auth_source,omitempty"`
+	// A separate storage field keeps older replicas from treating a partial
+	// selection as permission to activate every role.
+	PrivilegedModeExpiresAt time.Time `json:"selected_roles_expire_at,omitzero"`
+	PrivilegedRoles         []string  `json:"privileged_roles,omitempty"`
 }
 
 // revokedByAuthGeneration reports whether a newer auth generation already
@@ -95,24 +98,27 @@ func (c *ChattoCore) revokedByAuthGeneration(ctx context.Context, userID string,
 // ValidatedRuntimeCredential is the normalized result of validating an opaque
 // runtime credential handle from a specific presentation channel.
 type ValidatedRuntimeCredential struct {
-	Handle                  string
-	UserID                  string
-	ClientID                string
-	Resource                string
-	Scopes                  []string
-	Kind                    AuthTokenKind
-	Presentation            AuthTokenPresentation
-	Source                  string
-	Request                 *evtv1.AuditRequestMetadata
-	CreatedAt               time.Time
-	ExpiresAt               time.Time
-	AuthGeneration          uint64
-	RenewableSessionID      string
-	AccessGeneration        uint64
-	FreshAuthAt             time.Time
-	FreshAuthMethod         string
-	FreshAuthSource         string
+	Handle             string
+	UserID             string
+	ClientID           string
+	Resource           string
+	Scopes             []string
+	Kind               AuthTokenKind
+	Presentation       AuthTokenPresentation
+	Source             string
+	Request            *evtv1.AuditRequestMetadata
+	CreatedAt          time.Time
+	ExpiresAt          time.Time
+	AuthGeneration     uint64
+	RenewableSessionID string
+	AccessGeneration   uint64
+	FreshAuthAt        time.Time
+	FreshAuthMethod    string
+	FreshAuthSource    string
+	// A separate storage field keeps older replicas from treating a partial
+	// selection as permission to activate every role.
 	PrivilegedModeExpiresAt time.Time
+	PrivilegedRoles         []string
 }
 
 func authTokenKindForSource(source string) AuthTokenKind {
@@ -156,6 +162,7 @@ func validatedRuntimeCredentialFromAuthToken(handle string, data AuthTokenData) 
 		FreshAuthMethod:         data.FreshAuthMethod,
 		FreshAuthSource:         data.FreshAuthSource,
 		PrivilegedModeExpiresAt: data.PrivilegedModeExpiresAt,
+		PrivilegedRoles:         data.PrivilegedRoles,
 	}
 }
 
@@ -185,6 +192,10 @@ func (c *ChattoCore) authTokenKey(token string) string {
 // miss a just-issued record, show an older session generation, or show an
 // expiry that a renewal already moved. A rejection is decided again through the
 // stream leader, and only that pass removes invalid records.
+//
+// For the same reason, the first pass can use the fast auth generation check
+// inside the auth generation check window (ADR-127). The second pass, and
+// every caller that reads through the stream leader, uses the strict check.
 func (c *ChattoCore) ValidatePresentedRuntimeCredential(ctx context.Context, handle string, presentation AuthTokenPresentation) (ValidatedRuntimeCredential, error) {
 	credential, err := c.validateRuntimeCredential(ctx, handle, presentation, fastCredentialRead)
 	if !errors.Is(err, ErrAuthTokenNotFound) || handle == "" {
@@ -204,7 +215,7 @@ const (
 	authoritativeCredentialRead credentialRead = true
 )
 
-func (r credentialRead) get(ctx context.Context, kv *events.KeyValue, key string) (jetstream.KeyValueEntry, error) {
+func (r credentialRead) get(ctx context.Context, kv *jetstreamutil.KeyValue, key string) (jetstream.KeyValueEntry, error) {
 	if r == authoritativeCredentialRead {
 		return kv.Get(ctx, key)
 	}
@@ -213,7 +224,7 @@ func (r credentialRead) get(ctx context.Context, kv *events.KeyValue, key string
 
 // discard removes an invalid record after an authoritative read, and only the
 // revision that the read observed. A fast read removes nothing.
-func (r credentialRead) discard(ctx context.Context, kv *events.KeyValue, entry jetstream.KeyValueEntry) {
+func (r credentialRead) discard(ctx context.Context, kv *jetstreamutil.KeyValue, entry jetstream.KeyValueEntry) {
 	if r == authoritativeCredentialRead {
 		_ = kv.Delete(ctx, entry.Key(), jetstream.LastRevision(entry.Revision()))
 	}
@@ -270,6 +281,12 @@ func (c *ChattoCore) validateRuntimeCredential(ctx context.Context, handle strin
 		if session.UserID != tokenData.UserID || session.ClientID != tokenData.ClientID || session.Resource != tokenData.Resource || !slices.Equal(session.Scopes, tokenData.Scopes) || session.Kind != tokenData.kindOrDefault() || session.AuthGeneration != tokenData.AuthGeneration || tokenData.AccessGeneration > session.CurrentGeneration {
 			return reject()
 		}
+		if err := c.markRenewableSessionGenerationUsed(ctx, tokenData.RenewableSessionID, session, tokenData.AccessGeneration, tokenData.CreatedAt, now); err != nil {
+			if errors.Is(err, ErrRefreshTokenNotFound) {
+				return reject()
+			}
+			return ValidatedRuntimeCredential{}, err
+		}
 		// Fresh authentication belongs to the renewable session so a rotation
 		// racing a password re-verification cannot strand the newly issued access
 		// generation with stale copied metadata.
@@ -277,6 +294,7 @@ func (c *ChattoCore) validateRuntimeCredential(ctx context.Context, handle strin
 		tokenData.FreshAuthMethod = session.FreshAuthMethod
 		tokenData.FreshAuthSource = session.FreshAuthSource
 		tokenData.PrivilegedModeExpiresAt = session.PrivilegedModeExpiresAt
+		tokenData.PrivilegedRoles = session.PrivilegedRoles
 		return validatedRuntimeCredentialFromAuthToken(handle, tokenData), nil
 	}
 	if tokenData.kindOrDefault() == AuthTokenKindOAuthAccessToken {
@@ -288,7 +306,7 @@ func (c *ChattoCore) validateRuntimeCredential(ctx context.Context, handle strin
 		}
 	}
 
-	if err := c.RequireAuthenticationAllowed(ctx, tokenData.UserID, tokenData.AuthGeneration); err != nil {
+	if err := c.requireAuthenticationAllowed(ctx, tokenData.UserID, tokenData.AuthGeneration, authGenerationCheckFor(read)); err != nil {
 		if !errors.Is(err, ErrAuthenticationRevoked) {
 			return ValidatedRuntimeCredential{}, err
 		}

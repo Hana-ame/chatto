@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Katsed",
+      "title": "Katsefunktsioonid",
+      "new_message_header": "Uus sõnumipäis"
+    },
+    "desktop": {
+      "title": "Uuendused",
+      "subtitle": "Selle paigalduse uuendused",
+      "updates": "Rakenduse uuendused",
+      "unavailable": "Automaatsed uuendused pole selles paigalduses saadaval.",
+      "version": "Paigaldatud versioon: {version}",
+      "ready_link": "Uuendus on valmis",
+      "restart_warning": "Taaskäivitamine lõpetab aktiivsed kõned ja ekraani jagamise.",
+      "restart": "Taaskäivita uuendamiseks",
+      "check": "Otsi uuendusi",
+      "preferences": "Uuenduste eelistused",
+      "automatic": "Otsi ja laadi automaatselt alla",
+      "channel": "Väljalaskekanal",
+      "stable": "Stabiilne",
+      "beta": "Beeta",
+      "channel_help": "Automaatsed stabiilsed uuendused jaotatakse 36 tunni jooksul. Käsitsi kontrollimine ja Beeta jätavad selle viivituse vahele. Stabiilsele üleminek ei paigalda kunagi vanemat versiooni.",
+      "privacy": "Uuendused võtavad ühendust GitHubiga, mis saab teie IP-aadressi ja uuenduspäringud. Chatto ei saada konto ega ühendatud serverite teavet.",
+      "status": {
+        "idle": "Valmis uuendusi otsima.",
+        "checking": "Uuenduste otsimine…",
+        "downloading": "Uuenduse allalaadimine…",
+        "ready": "Valmis taaskäivitamiseks.",
+        "current": "Selles kanalis pole uuemat uuendust.",
+        "error": "Uuendustoiming ebaõnnestus. Proovige uuesti.",
+        "changed": "Saadaolev väljalase muutus. Kontrollige uuesti.",
+        "installing": "Taaskäivituse ettevalmistamine…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Hallake parooli, e-posti aadresse ja sisselogimisviise.",
+        "profile": "Uuendage oma nime, avatari ja profiiliandmeid.",
+        "time": "Vali, kuidas see server sulle kuupäevi ja kellaaegu kuvab",
+        "notifications": "Seadistage teatiste saamise viis",
+        "language": "Valige selle brauseri jaoks keel ja piirkondlik sõnastus.",
+        "bots": "Looge API kontosid ja kontrollige täpselt, mida nad saavad teha",
+        "general": "Serveri identiteet, kaubamärk ja sõnumid",
+        "neighbors": "Tutvustage sõbralikke Chatto servereid oma avalikus kataloogis",
+        "members": "Saate vaadata ja hallata serveriliikmeid ja nende rolle",
+        "registration": "Määrake, kuidas uued kontod selle serveriga liituvad.",
+        "invitations": "Looge ja hallake kutsekoode.",
+        "rooms": "Looge, redigeerige, korraldage ja arhiivige ruume",
+        "moderation": "Vaata üle aktiivsed ruumi kasutamise peatamised",
+        "roles": "Hallake rolle ja nende liikmeid.",
+        "permissions": "Hallake kogu serveri rolli vaikeseadeid",
+        "security": "Registreerumispiirangud ja konto kaitse",
+        "appearance": "Kohandage rakendust värvide, teemade ja kuvamisvalikutega.",
+        "composer": "Valige sõnumiredaktor ja sõnumite saatmise viis.",
+        "voice": "Seadistage mikrofon, kõlarid ja kõneeelistused.",
+        "system": "Kontrollige serveri seisundit, salvestusruumi ja taustaülesandeid.",
+        "event_log": "Sirvige serverisündmusi ja uurige muudatusi.",
+        "jobs": "Vaadake taustatöid ja proovige ebaõnnestunud töid uuesti."
+      },
+      "title": "Ülevaade",
+      "shield_active": "Privilegeeritud režiim on aktiivne",
+      "shield_notice": "Selles serveris oma lisaõiguste kasutamiseks aktiveerige privilegeeritud režiim oma nime kõrval oleva kilbinupuga."
+    },
     "nav": {
       "title": "Seaded",
       "back_to_server": "Tagasi serverisse",
@@ -31,7 +93,7 @@
         "drop_title": "Pildi kukutamine",
         "drop_subtitle": "Laadige üles oma avatarina",
         "alt": "Sinu avatar",
-        "description": "Laadige üles avatar. Piltide suurus muudetakse 256x256 pikslile.",
+        "description": "Laadige üles avatar. Piltide suurus muudetakse 512x512 pikslile.",
         "uploading": "Üleslaadimine...",
         "upload": "Avatari üleslaadimine",
         "change": "Muuda avatari",
@@ -118,10 +180,10 @@
       "conflict": "See profiil muutus sinu muutmise ajal. Laadi leht uuesti ja salvesta seejärel muudatused uuesti.",
       "save_button": "Salvesta muudatused",
       "bio": {
-        "label": "Bio",
+        "label": "Teave",
         "description": "Kuni {max} tähemärki, nähtav sinu profiilis.",
         "placeholder": "Räägi lühidalt endast",
-        "too_long": "Bio võib olla kuni {max} tähemärki."
+        "too_long": "Tekst võib olla kuni {max} tähemärki."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Tume",
           "description": "Kasutage selles brauseris tumedat liidest"
+        }
+      },
+      "animations": {
+        "title": "Animatsioonid",
+        "automatic": {
+          "label": "Automaatne",
+          "description": "Järgi süsteemi vähendatud liikumise eelistust"
+        },
+        "enabled": {
+          "label": "Lubatud",
+          "description": "Kuva alati animatsioonid"
+        },
+        "disabled": {
+          "label": "Keelatud",
+          "description": "Kuva muudatused ilma animatsioonideta"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Tõukemärguanded",
         "not_supported": "See brauser ei toeta tõukemärguandeid.",
+        "server_unconfigured": "Tõukemärguanded pole selles serveris saadaval. Serveri administraator pole neid seadistanud.",
         "ios_home_screen_title": "Lisage Chatto oma avakuvale",
         "ios_home_screen_description": "Toetatud iOS-i/iPadOS-i versioonides lisage Chatto avakuvale ja avage see tõukemärguannete lubamiseks rakenduse ikooni kaudu.",
         "blocked_title": "Tõukemärguanded on blokeeritud",
@@ -283,13 +361,6 @@
         "label": "Tõukemärguanded selles seadmes",
         "description": "{device} · Kehtib selle seadme kõigi serverite kohta.",
         "setup_failed": "Tõukemärguandeid ei õnnestunud seadistada: {reason}"
-      },
-      "push_prompt": {
-        "title": "Luba tõukemärguanded",
-        "message": "Saage märguandeid otsesõnumite, mainimiste ja vastuste kohta ka siis, kui Chatto on suletud.",
-        "enable": "Luba",
-        "enabled": "Tõukemärguanded on lubatud",
-        "not_now": "Mitte praegu"
       },
       "sound": {
         "title": "Teavitusheli",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Päri",
           "off": "Väljas",
-          "badge": "Märgis",
+          "badge": "Lugemata sisu täpp",
           "badge_hint": "Lisab ainult neutraalse lugemata sisu täpi. See ei loo teavitust, ei esita heli ega saada tõuketeavitust.",
-          "notification": "Teavitus",
+          "notification": "Rakendusesisene teavitus",
           "push_notification": "Tõuketeavitus"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Jälgitavad lõimed",
           "reaction": "Reaktsioonid sinu sõnumitele",
           "activity": "Tegevus",
+          "direct_call": "Otsekõned",
+          "room_call": "Ruumikõned",
           "room_invitation": "Ruumide kutsed"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Sõnumid, mis kasutavad @here, kui sinu olek ei ole võrguühenduseta.",
           "all": "Sõnumid, mis kasutavad @all ruumis, mille liige sa oled.",
           "followed_thread": "Uued vastused lõimedes, mida jälgid.",
-          "reaction": "Teiste liikmete lisatud reaktsioonid sinu sõnumitele."
+          "reaction": "Teiste liikmete lisatud reaktsioonid sinu sõnumitele.",
+          "direct_call": "Privaatses vestluses alustatud kõned.",
+          "room_call": "Kanaliruumis alustatud kõned.",
+          "room_invitation": "Kutsed ruumidega liitumiseks."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Parool",
         "add_description": "Lisage parool, et saaksite otse sisse logida ja oma viimase SSO pakkuja ühenduse katkestada.",
         "change_description": "Muutke otsesisselogimiseks kasutatavat parooli.",
+        "sso_managed": "Te ei saa parooli lisada ega muuta, sest see server kasutab ühekordset sisselogimist (SSO). Hallake oma sisselogimisandmeid oma identiteedipakkuja juures.",
         "current_label": "Praegune parool",
         "current_required": "Sisestage oma praegune parool.",
         "add_button": "Lisa parool",
@@ -442,6 +519,9 @@
         "already_set": "Sellel kontol on juba parool."
       },
       "sso": {
+        "username_unavailable": "Sisselogimisteenuse pakkuja kasutajanime ei saa määrata. Võta ühendust serveri haldajaga.",
+        "username_managed": "Sinu kasutajanime haldab sisselogimisteenuse pakkuja ja seda ei saa siin muuta.",
+        "unlink_disabled": "Serveri haldaja ei luba seda teenusepakkujat lahti ühendada.",
         "popup_blocked": "Luba selle saidi hüpikaknad ja proovi uuesti siduda.",
         "account_mismatch": "Logi selles serveris sisse õigesse kontosse ja alusta sidumist uuesti algsest aknast.",
         "provider_unavailable": "See sisselogimisteenuse pakkuja pole enam saadaval.",
@@ -453,7 +533,19 @@
         "not_linked": "Pole lingitud",
         "link_button": "Link",
         "link_failed": "Sisselogimisteenuse pakkuja linkimine ebaõnnestus",
+        "linked_close": "{provider} on nüüd seotud. Võite selle akna sulgeda.",
+        "link_confirm_body": "Pärast sidumist saate Chattosse sisse logida teenusega {provider}.",
+        "close_window": "Sulge aken",
         "fresh_auth_required": "Enne teise pakkuja linkimist logige uuesti sisse.",
+        "sso_fresh_auth_required": "Turvalisuse huvides logige enne sisselogimisviiside muutmist uuesti sisse. Logige välja, logige oma sisselogimisteenuse pakkuja kaudu sisse ja proovige uuesti.",
+        "reverification_failed": "Chatto ei saanud teie sisselogimist kinnitada. Proovige uuesti.",
+        "reverification_mismatch": "Logisite sisse identiteediga, mis kuulub teisele kontole. Kasutage selle kontoga seotud identiteeti.",
+        "reverify_modal": {
+          "title": "Kinnitage, et see olete teie",
+          "link_body": "Teenuse {provider} sidumiseks peab Chatto esmalt kinnitama, et see olete teie. Logige uuesti sisse teenusepakkujaga, mis on selle kontoga juba seotud. Seejärel jätkab Chatto teenusega {provider}.",
+          "disconnect_body": "Teenuse {provider} lahtisidumiseks peab Chatto esmalt kinnitama, et see olete teie. Logige uuesti sisse teenusepakkujaga, mis on selle kontoga juba seotud. Seejärel saate lahtisidumise kinnitada.",
+          "action": "Logi uuesti sisse teenusega {provider}"
+        },
         "provider_unconfigured": "Pakkuja pole enam konfigureeritud",
         "disconnect_button": "Katkesta ühendus",
         "disconnecting": "Ühenduse katkestamine...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Pakkuja ühendust ei saa katkestada",
-          "body": "{provider} on teie ainus sisselogimisviis. Esmalt lisage parool või linkige teine ​​pakkuja."
+          "body": "Enne pakkuja {provider} lahtiühendamist seadistage mõni muu selle serveri toetatud sisselogimisviis."
         },
         "fresh_auth_modal": {
-          "title": "Kinnitage parool",
-          "body": "Enne {provider} linkimist sisestage oma praegune parool.",
-          "action": "Jätka"
+          "title": "Kas siduda {provider}?",
+          "body": "Pärast sidumist saate teenuse {provider} kaudu Chattosse sisse logida. Jätkamiseks sisestage oma praegune Chatto parool.",
+          "password": "Chatto parool"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Kinnitage parool",
@@ -499,6 +591,8 @@
       "subtitle": "Looge API kontosid ja kontrollige täpselt, mida nad saavad teha",
       "singular": "bot",
       "list_title": "Botikontod",
+      "deactivated": "Deaktiveeritud",
+      "deactivated_notice": "See bot on deaktiveeritud. Server lükkab tema API-võtmed ja sissetulevad veebihaagid tagasi, kuni administraator ta uuesti aktiveerib.",
       "loading": "Bottide laadimine...",
       "empty_title": "Roboteid veel pole",
       "empty_body": "Looge robot, kui integratsioon vajab oma identiteeti ja õigusi.",

@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { GetServerRequest, GetServerResponse, ListNeighborhoodServersRequest, ListNeighborhoodServersResponse, ListNeighborsRequest, ListNeighborsResponse } from "./server_pb.js";
+import { GetServerRequest, GetServerResponse, ListFeaturesRequest, ListFeaturesResponse, ListNeighborhoodServersRequest, ListNeighborhoodServersResponse, ListNeighborsRequest, ListNeighborsResponse } from "./server_pb.js";
 import { MethodIdempotency, MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -29,6 +29,21 @@ export const ServerDiscoveryService = {
       idempotency: MethodIdempotency.NoSideEffects,
     },
     /**
+     * Lists product features without requiring a session. Clients may load this
+     * catalog on demand and cache it by server software version, locale, and
+     * version filter. Refresh when any of those values change. Older servers
+     * can return UNIMPLEMENTED; this does not prevent normal chat use.
+     *
+     * @generated from rpc chatto.discovery.v1.ServerDiscoveryService.ListFeatures
+     */
+    listFeatures: {
+      name: "ListFeatures",
+      I: ListFeaturesRequest,
+      O: ListFeaturesResponse,
+      kind: MethodKind.Unary,
+      idempotency: MethodIdempotency.NoSideEffects,
+    },
+    /**
      * Returns the public Neighbor directory without requiring a session.
      *
      * @generated from rpc chatto.discovery.v1.ServerDiscoveryService.ListNeighbors
@@ -44,9 +59,10 @@ export const ServerDiscoveryService = {
      * Returns the Neighborhood without requiring a session. The server
      * contacts other servers in the background and caches the result. A call
      * does not contact other servers, so a client can show the Neighborhood
-     * without revealing the user's network address to those servers. The
-     * server refreshes the Neighborhood at least once per hour and soon after
-     * its Neighbors change.
+     * without revealing the user's network address to those servers. When the
+     * cached Neighborhood is one hour old, or its Neighbors changed, a call
+     * starts a refresh in the background and returns the cached result. A later
+     * call returns the refreshed result.
      *
      * @generated from rpc chatto.discovery.v1.ServerDiscoveryService.ListNeighborhoodServers
      */

@@ -3,25 +3,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
-
-func TestAuthConfig_AccountCreationPolicy(t *testing.T) {
-	open := AuthConfig{}
-	if got := open.AccountCreationPolicyOrDefault(); got != AccountCreationPolicyOpen {
-		t.Fatalf("default policy = %q, want %q", got, AccountCreationPolicyOpen)
-	}
-	if open.InvitationRequired() {
-		t.Fatal("empty policy unexpectedly requires an invitation")
-	}
-
-	inviteOnly := AuthConfig{AccountCreationPolicy: AccountCreationPolicyInviteOnly}
-	if !inviteOnly.InvitationRequired() {
-		t.Fatal("invite_only policy does not require an invitation")
-	}
-}
 
 func TestAuthConfig_DirectLogin(t *testing.T) {
 	if !(&AuthConfig{}).DirectLoginOrDefault() {
@@ -31,6 +17,30 @@ func TestAuthConfig_DirectLogin(t *testing.T) {
 	disabled := false
 	if (&AuthConfig{DirectLogin: &disabled}).DirectLoginOrDefault() {
 		t.Fatal("disabled password login = true, want false")
+	}
+}
+
+func TestAuthConfig_DirectRegistrationEnabled(t *testing.T) {
+	enabled, disabled := true, false
+	tests := []struct {
+		name         string
+		registration *bool
+		login        *bool
+		want         bool
+	}{
+		{"defaults", nil, nil, true},
+		{"registration disabled", &disabled, nil, false},
+		{"login disabled", nil, &disabled, false},
+		{"registration enabled, login disabled", &enabled, &disabled, false},
+		{"both enabled", &enabled, &enabled, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := AuthConfig{DirectRegistration: tt.registration, DirectLogin: tt.login}
+			if got := cfg.DirectRegistrationEnabled(); got != tt.want {
+				t.Fatalf("DirectRegistrationEnabled() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -55,6 +65,38 @@ func TestAuthConfig_SessionTTLs(t *testing.T) {
 	}
 }
 
+func TestReadConfig_AuthRequestRateLimitFromTOMLAndEnv(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		toml string
+		env  string
+		want bool
+	}{
+		{name: "disabled by default"},
+		{name: "enabled in TOML", toml: "[auth]\nrequest_rate_limit_enabled = true", want: true},
+		{name: "enabled in environment", env: "true", want: true},
+		{name: "environment overrides TOML", toml: "[auth]\nrequest_rate_limit_enabled = true", env: "false"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			validCheckEnvironment(t)
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile("chatto.toml", []byte(test.toml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if test.env != "" {
+				t.Setenv("CHATTO_AUTH_REQUEST_RATE_LIMIT_ENABLED", test.env)
+			}
+			cfg, err := ReadConfig("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Auth.RequestRateLimitEnabled; got != test.want {
+				t.Fatalf("RequestRateLimitEnabled = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestEmailOTPConfig_Defaults(t *testing.T) {
 	c := &EmailOTPConfig{}
 	if got := c.ThrottlingEnabledOrDefault(); got != true {
@@ -71,7 +113,7 @@ func TestEmailOTPConfig_Defaults(t *testing.T) {
 	}
 
 	c = &EmailOTPConfig{
-		ThrottlingEnabled: boolPtr(false),
+		ThrottlingEnabled: new(false),
 		TTL:               Duration(45 * time.Minute),
 		MaxDeliveredCodes: 3,
 		MaxWrongAttempts:  2,
@@ -100,6 +142,7 @@ func TestReadConfig_EmailOTPFromTOML(t *testing.T) {
 
 	configContent := `
 [webserver]
+url = "http://localhost:4000"
 port = 4000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -139,9 +182,6 @@ max_wrong_attempts = 2
 	if got := cfg.Auth.EmailOTP.MaxWrongAttemptsOrDefault(); got != 2 {
 		t.Errorf("auth.email_otp.max_wrong_attempts from TOML = %d, want 2", got)
 	}
-	if got := cfg.Auth.AccountCreationPolicyOrDefault(); got != AccountCreationPolicyOpen {
-		t.Errorf("default account creation policy = %q, want open", got)
-	}
 	if got := cfg.Auth.TokenTTLOrDefault(); got != 30*24*time.Hour {
 		t.Errorf("auth.token_ttl from TOML = %v, want 30d", got)
 	}
@@ -159,6 +199,7 @@ func TestReadConfig_EmailOTPFromEnv(t *testing.T) {
 	t.Cleanup(func() { os.Chdir(originalDir) })
 
 	t.Setenv("CHATTO_WEBSERVER_PORT", "4000")
+	t.Setenv("CHATTO_WEBSERVER_URL", "http://localhost:4000")
 	t.Setenv("CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	t.Setenv("CHATTO_CORE_SECRET_KEY", "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
 	t.Setenv("CHATTO_CORE_ASSETS_SIGNING_SECRET", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
@@ -166,7 +207,6 @@ func TestReadConfig_EmailOTPFromEnv(t *testing.T) {
 	t.Setenv("CHATTO_AUTH_EMAIL_OTP_TTL", "45m")
 	t.Setenv("CHATTO_AUTH_EMAIL_OTP_MAX_DELIVERED_CODES", "6")
 	t.Setenv("CHATTO_AUTH_EMAIL_OTP_MAX_WRONG_ATTEMPTS", "3")
-	t.Setenv("CHATTO_AUTH_ACCOUNT_CREATION_POLICY", AccountCreationPolicyInviteOnly)
 	t.Setenv("CHATTO_AUTH_DIRECT_LOGIN", "false")
 	t.Setenv("CHATTO_AUTH_TOKEN_TTL", "45d")
 	t.Setenv("CHATTO_AUTH_ACCESS_TOKEN_TTL", "20m")
@@ -187,9 +227,6 @@ func TestReadConfig_EmailOTPFromEnv(t *testing.T) {
 	if got := cfg.Auth.EmailOTP.MaxWrongAttemptsOrDefault(); got != 3 {
 		t.Errorf("CHATTO_AUTH_EMAIL_OTP_MAX_WRONG_ATTEMPTS = %d, want 3", got)
 	}
-	if got := cfg.Auth.AccountCreationPolicyOrDefault(); got != AccountCreationPolicyInviteOnly {
-		t.Errorf("CHATTO_AUTH_ACCOUNT_CREATION_POLICY = %q, want invite_only", got)
-	}
 	if cfg.Auth.DirectLoginOrDefault() {
 		t.Error("CHATTO_AUTH_DIRECT_LOGIN = true, want false")
 	}
@@ -204,7 +241,7 @@ func TestReadConfig_EmailOTPFromEnv(t *testing.T) {
 func TestChattoConfig_Validate_EmailOTP(t *testing.T) {
 	base := func() ChattoConfig {
 		return ChattoConfig{
-			Webserver: WebserverConfig{Port: 4000, CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			Webserver: WebserverConfig{URL: "http://localhost:4000", Port: 4000, CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 			Core:      CoreConfig{SecretKey: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", Assets: AssetsConfig{SigningSecret: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}},
 		}
 	}
@@ -417,6 +454,28 @@ func TestChattoConfig_Validate_AuthProviders(t *testing.T) {
 		}
 	})
 
+	t.Run("atproto needs no client and rejects client settings", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			provider AuthProviderConfig
+			valid    bool
+		}{
+			{"minimal", AuthProviderConfig{ID: "bsky", Type: AuthProviderTypeATProto, ManageUsernames: true}, true},
+			{"client id", AuthProviderConfig{ID: "bsky", Type: AuthProviderTypeATProto, ClientID: "id"}, false},
+			{"client secret", AuthProviderConfig{ID: "bsky", Type: AuthProviderTypeATProto, ClientSecret: "secret"}, false},
+			{"scopes", AuthProviderConfig{ID: "bsky", Type: AuthProviderTypeATProto, Scopes: []string{"transition:generic"}}, false},
+			{"groups", AuthProviderConfig{ID: "bsky", Type: AuthProviderTypeATProto, AllowedGroups: []string{"staff"}}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := baseConfig()
+				cfg.Auth.Providers = []AuthProviderConfig{tc.provider}
+				if err := cfg.Validate(); (err == nil) != tc.valid {
+					t.Fatalf("Validate() = %v, valid %v", err, tc.valid)
+				}
+			})
+		}
+	})
+
 	t.Run("still requires secret for oauth-only provider", func(t *testing.T) {
 		cfg := baseConfig()
 		cfg.Auth.Providers = []AuthProviderConfig{{ID: "github", Type: AuthProviderTypeGitHub, ClientID: "id"}}
@@ -456,6 +515,48 @@ func TestChattoConfig_Validate_AuthProviders(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name     string
+		provider AuthProviderConfig
+		wantErr  string
+	}{
+		{"group roles", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupRoles: "chat-mods:moderator urn:corp:it:admin"}, ""},
+		{"managed google without email", AuthProviderConfig{Type: AuthProviderTypeGoogle, ManageUsernames: true}, "managed Google usernames require email access"},
+		{"managed google email disabled", AuthProviderConfig{Type: AuthProviderTypeGoogle, ManageUsernames: true, RequestEmail: new(false)}, "managed Google usernames require email access"},
+		{"managed google default email scopes", AuthProviderConfig{Type: AuthProviderTypeGoogle, ManageUsernames: true, RequestEmail: new(true)}, ""},
+		{"managed google explicit scopes omit email", AuthProviderConfig{Type: AuthProviderTypeGoogle, ManageUsernames: true, RequestEmail: new(true), Scopes: []string{"openid", "profile"}}, "managed Google usernames require email access"},
+		{"managed google explicit email scope", AuthProviderConfig{Type: AuthProviderTypeGoogle, ManageUsernames: true, Scopes: []string{"openid", "email"}}, ""},
+		{"managed google email scope URL", AuthProviderConfig{Type: AuthProviderTypeGoogle, ManageUsernames: true, Scopes: []string{"https://www.googleapis.com/auth/userinfo.email"}}, ""},
+		{"unmanaged google without email", AuthProviderConfig{Type: AuthProviderTypeGoogle}, ""},
+		{"managed github without email", AuthProviderConfig{Type: AuthProviderTypeGitHub, ManageUsernames: true}, ""},
+		{"group roles on github", AuthProviderConfig{Type: AuthProviderTypeGitHub, GroupRoles: "chat-mods:moderator"}, "only supported for OIDC"},
+		{"group roles without role", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupRoles: "chat-mods:"}, "must use group:role"},
+		{"group roles without colon", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupRoles: "chat-mods"}, "must use group:role"},
+		{"repeated group role", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupRoles: "a:moderator a:moderator"}, "repeats"},
+		{"group role owner", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupRoles: "admins:owner"}, "must not map to the owner role"},
+		{"group role everyone", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupRoles: "all:everyone"}, "must not map to the everyone role"},
+		{"oidc groups", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, AllowedGroups: []string{"chat-users"}, GroupsClaim: "roles"}, ""},
+		{"groups on github", AuthProviderConfig{Type: AuthProviderTypeGitHub, AllowedGroups: []string{"chat-users"}}, "only supported for OIDC"},
+		{"groups claim on discord", AuthProviderConfig{Type: AuthProviderTypeDiscord, GroupsClaim: "groups"}, "only supported for OIDC"},
+		{"empty group", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, AllowedGroups: []string{""}}, "must not be empty"},
+		{"padded group", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, AllowedGroups: []string{" chat-users"}}, "leading or trailing spaces"},
+		{"padded groups claim", AuthProviderConfig{Type: AuthProviderTypeOpenIDConnect, GroupsClaim: " groups"}, "leading or trailing spaces"},
+	} {
+		t.Run("groups/"+tc.name, func(t *testing.T) {
+			cfg := baseConfig()
+			provider := tc.provider
+			provider.ID, provider.ClientID, provider.ClientSecret, provider.IssuerURL = "test", "id", "secret", "https://issuer.example"
+			cfg.Auth.Providers = []AuthProviderConfig{provider}
+			err := cfg.Validate()
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("Validate() unexpected error = %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("Validate() error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+
 	t.Run("rejects oidc without issuer", func(t *testing.T) {
 		cfg := baseConfig()
 		cfg.Auth.Providers = []AuthProviderConfig{{ID: "hub", Type: AuthProviderTypeOpenIDConnect, ClientID: "id", ClientSecret: "secret"}}
@@ -473,4 +574,63 @@ func TestChattoConfig_Validate_AuthProviders(t *testing.T) {
 			t.Fatalf("Validate() error = %v, want issuer_url absolute URL error", err)
 		}
 	})
+}
+
+func TestAuthProviderConfig_AdmitsGroups(t *testing.T) {
+	restricted := AuthProviderConfig{AllowedGroups: []string{"chat-users", "admins"}}
+	for _, tc := range []struct {
+		name     string
+		provider AuthProviderConfig
+		groups   []string
+		want     bool
+	}{
+		{"no restriction", AuthProviderConfig{}, nil, true},
+		{"one group matches", restricted, []string{"other", "admins"}, true},
+		{"group names match exactly", restricted, []string{"Chat-Users"}, false},
+		{"missing groups", restricted, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.provider.AdmitsGroups(tc.groups); got != tc.want {
+				t.Fatalf("AdmitsGroups(%v) = %v, want %v", tc.groups, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAuthProviderConfig_GroupsClaimDefault(t *testing.T) {
+	if got := (AuthProviderConfig{}).GroupsClaimOrDefault(); got != "groups" {
+		t.Fatalf("GroupsClaimOrDefault() = %q, want groups", got)
+	}
+	if got := (AuthProviderConfig{GroupsClaim: "roles"}).GroupsClaimOrDefault(); got != "roles" {
+		t.Fatalf("GroupsClaimOrDefault() = %q, want roles", got)
+	}
+}
+
+func TestParseGroupRoles(t *testing.T) {
+	got, err := ParseGroupRoles(" chat-mods:moderator\n urn:corp:it:admin  helpers:moderator ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []GroupRole{{"chat-mods", "moderator"}, {"urn:corp:it", "admin"}, {"helpers", "moderator"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ParseGroupRoles() = %v, want %v", got, want)
+	}
+	if mappings, err := ParseGroupRoles(""); err != nil || len(mappings) != 0 {
+		t.Fatalf("ParseGroupRoles(empty) = %v, %v", mappings, err)
+	}
+}
+
+func TestChattoConfig_Validate_GroupRolesAcrossProviders(t *testing.T) {
+	cfg := ChattoConfig{
+		Webserver: WebserverConfig{URL: "https://chat.example", Port: 4000, CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+		Core:      CoreConfig{SecretKey: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", Assets: AssetsConfig{SigningSecret: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}},
+	}
+	cfg.Auth.Providers = []AuthProviderConfig{
+		{ID: "a", Type: AuthProviderTypeOpenIDConnect, ClientID: "id", IssuerURL: "https://a.example", GroupRoles: "mods:moderator helpers:moderator"},
+		{ID: "b", Type: AuthProviderTypeOpenIDConnect, ClientID: "id", IssuerURL: "https://b.example", GroupRoles: "staff:moderator"},
+	}
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), `maps role "moderator", which provider "a" also maps`) {
+		t.Fatalf("Validate() error = %v, want cross-provider role error", err)
+	}
 }

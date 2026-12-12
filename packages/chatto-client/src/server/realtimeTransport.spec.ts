@@ -4,6 +4,7 @@ import {
   RealtimeEvent,
   RealtimeClose,
   RealtimeCaughtUp,
+  RealtimeRecovery,
   RealtimeHeartbeat,
   RealtimeServerFrame,
   RealtimeSnapshot,
@@ -15,9 +16,14 @@ import { UserTypingEvent } from '@chatto/api-types/realtime/v1/events_pb';
 import {
   EventBusManager,
   setRealtimePollRandomForTests,
+  setRealtimeReconnectRandomForTests,
   setRealtimeSocketFactoryForTests
 } from './realtimeTransport.js';
-import type { ConnectionStatus, ServerConnection } from './serverConnection.js';
+import type {
+  ConnectionStatus,
+  RealtimeReconnectOptions,
+  ServerConnection
+} from './serverConnection.js';
 import { RealtimeProjectionSyncState } from './realtimeSync.js';
 import type { EventBus, ProjectionHandler } from '../realtime/eventBus.js';
 
@@ -82,7 +88,7 @@ class FakeServerConnection {
   authRequiredCalls = 0;
   browserRenewalCalls = 0;
   authRenewed = false;
-  #reconnect: ((reason: string) => void) | null = null;
+  #reconnect: ((reason: string, options?: RealtimeReconnectOptions) => void) | null = null;
   #wasDisconnected = false;
   #connectionFailed = false;
 
@@ -103,7 +109,9 @@ class FakeServerConnection {
     this.statusUpdates.push(status);
   }
 
-  registerRealtimeReconnect(handler: (reason: string) => void): () => void {
+  registerRealtimeReconnect(
+    handler: (reason: string, options?: RealtimeReconnectOptions) => void
+  ): () => void {
     this.#reconnect = handler;
     return () => {
       if (this.#reconnect === handler) this.#reconnect = null;
@@ -114,9 +122,13 @@ class FakeServerConnection {
     return this.#connectionFailed;
   }
 
-  forceReconnect(reason: string): void {
+  get realtimeConnectionFailed(): boolean {
+    return this.#connectionFailed;
+  }
+
+  forceReconnect(reason: string, options?: RealtimeReconnectOptions): void {
     this.#connectionFailed = false;
-    this.#reconnect?.(reason);
+    this.#reconnect?.(reason, options);
   }
 
   async handleAuthenticationRequired(): Promise<boolean> {
@@ -197,7 +209,10 @@ type LiveBusOptions = {
   projectionSupported?: boolean;
   sync?: RealtimeProjectionSyncState;
   reducer?: ProjectionHandler;
-  completeProjectionCatchUp?: (cursor: string) => Promise<void>;
+  completeProjectionCatchUp?: (
+    cursor: string,
+    authorizationRefreshGeneration?: number
+  ) => Promise<void>;
   waitForProjectionReconciliation?: () => Promise<void>;
 };
 
@@ -241,6 +256,7 @@ describe('eventBusManager realtime transport', () => {
   let consoleDebug: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    setRealtimeReconnectRandomForTests(() => 0);
     sockets = [];
     setRealtimeSocketFactoryForTests((url) => {
       const socket = new FakeRealtimeSocket(url);
@@ -253,6 +269,7 @@ describe('eventBusManager realtime transport', () => {
   });
 
   afterEach(() => {
+    setRealtimeReconnectRandomForTests(null);
     eventBusManager.stopAll();
     eventBusManager = new EventBusManager({ liveServers: 'selected' });
     setRealtimeSocketFactoryForTests(null);
@@ -363,10 +380,157 @@ describe('eventBusManager realtime transport', () => {
     expect(sync.authorizationRefreshRequired).toBe(true);
     finish();
     await expect(refreshed).resolves.toBe(true);
-    expect(reconcile).toHaveBeenCalledWith('current-cursor');
+    expect(reconcile).toHaveBeenCalledWith('current-cursor', undefined, false);
     expect(sync.authorizationRefreshRequired).toBe(false);
     expect(updates).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { recovery: RealtimeRecovery.RESUMED, snapshot: false, narrow: true },
+    { recovery: RealtimeRecovery.SNAPSHOT, snapshot: true, narrow: false },
+    { recovery: RealtimeRecovery.RESUMED, snapshot: true, narrow: false },
+    { recovery: RealtimeRecovery.LIVE_ONLY, snapshot: false, narrow: false },
+    { recovery: RealtimeRecovery.UNSPECIFIED, snapshot: false, narrow: false }
+  ])(
+    'uses a scoped privilege refresh only on confirmed resume ($recovery, snapshot=$snapshot)',
+    async ({ recovery, snapshot, narrow }) => {
+      vi.useFakeTimers();
+      const fake = new FakeServerConnection();
+      const sync = new RealtimeProjectionSyncState();
+      const completeCatchUp = vi.fn().mockResolvedValue(undefined);
+      startLiveBus(fake, { sync, completeProjectionCatchUp: completeCatchUp });
+      const original = sockets[0];
+      original.open();
+      await original.receive(
+        serverFrame({
+          case: 'caughtUp',
+          value: new RealtimeCaughtUp({ cursor: 'before' })
+        })
+      );
+      const generation = sync.invalidateAuthorization();
+      fake.forceReconnect('privileged mode changed', {
+        authorizationRefreshGeneration: generation
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const replacement = sockets.at(-1)!;
+      replacement.open();
+      expect(RealtimeSubscribe.fromBinary(replacement.sent[0]).resumeCursor).toBe('before');
+      if (snapshot) {
+        await replacement.receive(
+          serverFrame({
+            case: 'snapshot',
+            value: new RealtimeSnapshot({ server: new ServerPublicProfile() })
+          })
+        );
+      }
+      completeCatchUp.mockClear();
+      await replacement.receive(
+        serverFrame({
+          case: 'caughtUp',
+          value: new RealtimeCaughtUp({ cursor: 'after', recovery })
+        })
+      );
+
+      if (narrow) expect(completeCatchUp).toHaveBeenCalledWith('after', generation, false);
+      else expect(completeCatchUp).toHaveBeenCalledWith('after', undefined, false);
+      expect(sync.authorizationRefreshRequired).toBe(false);
+    }
+  );
+
+  it('keeps a scheduled privilege reconnect when runtime registrations refresh', async () => {
+    vi.useFakeTimers();
+    const fake = new FakeServerConnection();
+    const sync = new RealtimeProjectionSyncState();
+    const completeCatchUp = vi.fn().mockResolvedValue(undefined);
+    startLiveBus(fake, { sync, completeProjectionCatchUp: completeCatchUp });
+    const original = sockets[0];
+    original.open();
+    await original.receive(
+      serverFrame({
+        case: 'caughtUp',
+        value: new RealtimeCaughtUp({ cursor: 'before' })
+      })
+    );
+    const generation = sync.invalidateAuthorization();
+    fake.forceReconnect('privileged mode changed', { authorizationRefreshGeneration: generation });
+    // Applying the mutation response schedules a runtime registration update
+    // before the reconnect timer fires. It must not replace that reconnect.
+    eventBusManager.ensureBus({
+      serverId: TEST_SERVER,
+      connection: fake as unknown as ServerConnection,
+      projectionSupported: true,
+      sync,
+      projectionHandler: () => {},
+      completeProjectionCatchUp: completeCatchUp
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const replacement = sockets.at(-1)!;
+    replacement.open();
+    completeCatchUp.mockClear();
+    await replacement.receive(
+      serverFrame({
+        case: 'caughtUp',
+        value: new RealtimeCaughtUp({ cursor: 'after', recovery: RealtimeRecovery.RESUMED })
+      })
+    );
+
+    expect(completeCatchUp).toHaveBeenCalledWith('after', generation, false);
+  });
+
+  it.each(['network failure', 'read failure', 'not caught up', 'newer generation'])(
+    'falls back to full recovery after $0',
+    async (failure) => {
+      vi.useFakeTimers();
+      const fake = new FakeServerConnection();
+      const sync = new RealtimeProjectionSyncState();
+      const completeCatchUp = vi.fn().mockResolvedValue(undefined);
+      startLiveBus(fake, { sync, completeProjectionCatchUp: completeCatchUp });
+      const original = sockets[0];
+      original.open();
+      if (failure !== 'not caught up') {
+        await original.receive(
+          serverFrame({
+            case: 'caughtUp',
+            value: new RealtimeCaughtUp({ cursor: 'before' })
+          })
+        );
+      }
+      const generation = sync.invalidateAuthorization();
+      fake.forceReconnect('privileged mode changed', {
+        authorizationRefreshGeneration: generation
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      let replacement = sockets.at(-1)!;
+      replacement.open();
+      if (failure === 'newer generation') sync.invalidateAuthorization();
+      if (failure === 'read failure') {
+        completeCatchUp.mockRejectedValueOnce(new Error('read failed'));
+        await replacement.receive(
+          serverFrame({
+            case: 'caughtUp',
+            value: new RealtimeCaughtUp({ cursor: 'failed', recovery: RealtimeRecovery.RESUMED })
+          })
+        );
+      } else if (failure === 'network failure') replacement.serverClose();
+      if (failure === 'read failure' || failure === 'network failure') {
+        expect(sync.authorizationRefreshRequired).toBe(true);
+        await vi.advanceTimersByTimeAsync(5_000);
+        replacement = sockets.at(-1)!;
+        replacement.open();
+      }
+      completeCatchUp.mockClear();
+      await replacement.receive(
+        serverFrame({
+          case: 'caughtUp',
+          value: new RealtimeCaughtUp({ cursor: 'after', recovery: RealtimeRecovery.RESUMED })
+        })
+      );
+
+      expect(completeCatchUp).toHaveBeenCalledWith('after', undefined, false);
+      if (failure === 'newer generation') expect(sync.authorizationRefreshRequired).toBe(true);
+      else expect(sync.authorizationRefreshRequired).toBe(false);
+    }
+  );
 
   it('invalidates privileged authority when the server deadline closes the socket', async () => {
     vi.useFakeTimers();
@@ -486,7 +650,11 @@ describe('eventBusManager realtime transport', () => {
 
     expect(sync.phase).toBe('ready');
     expect(sync.resumeCursor).toBe('cursor-reset-caught-up');
-    expect(completeProjectionCatchUp).toHaveBeenCalledWith('cursor-reset-caught-up');
+    expect(completeProjectionCatchUp).toHaveBeenCalledWith(
+      'cursor-reset-caught-up',
+      undefined,
+      false
+    );
     expect(fake.status).toBe('connected');
   });
 
@@ -851,6 +1019,159 @@ describe('eventBusManager realtime transport', () => {
     expect(sockets).toHaveLength(2);
   });
 
+  it('jitters the first unexpected retry without reporting a lost connection', async () => {
+    vi.useFakeTimers();
+    setRealtimeReconnectRandomForTests(() => 0.5);
+    const { socket, fake } = await startAndSubscribe();
+    await socket.receive(
+      serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'ready' }) })
+    );
+    socket.serverClose();
+    expect(fake.status).toBe('connecting');
+    expect(fake.showConnectionLostIcon).toBe(false);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets).toHaveLength(2);
+    fake.forceReconnect('network recovered');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(3);
+  });
+
+  it('keeps server-directed retries without retry_after immediate', async () => {
+    vi.useFakeTimers();
+    setRealtimeReconnectRandomForTests(() => 1);
+    const { socket, fake } = await startAndSubscribe();
+    await socket.receive(
+      serverFrame({
+        case: 'close',
+        value: new RealtimeClose({
+          code: RealtimeCloseCode.PRIVILEGED_MODE_EXPIRED,
+          reconnect: true
+        })
+      })
+    );
+    expect(fake.status).toBe('connecting');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('backs off repeated post-subscribe failures and resets after caught-up', async () => {
+    vi.useFakeTimers();
+    await startAndSubscribe();
+    for (const delay of [0, 5_000, 10_000, 20_000, 40_000, 48_000]) {
+      const socket = sockets.at(-1)!;
+      await socket.receive(heartbeatFrame());
+      socket.serverClose();
+      const count = sockets.length;
+      if (delay) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(sockets).toHaveLength(count);
+      }
+      await vi.advanceTimersByTimeAsync(delay ? 1 : 0);
+      expect(sockets).toHaveLength(count + 1);
+    }
+    const socket = sockets.at(-1)!;
+    await socket.receive(
+      serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'ready' }) })
+    );
+    socket.serverClose();
+    const count = sockets.length;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(count + 1);
+  });
+
+  it('adds jitter above retry_after and exponential backoff', async () => {
+    vi.useFakeTimers();
+    setRealtimeReconnectRandomForTests(() => 1);
+    await startAndSubscribe();
+    for (const delay of [1_250, 6_250]) {
+      await sockets.at(-1)!.receive(
+        serverFrame({
+          case: 'close',
+          value: new RealtimeClose({
+            code: RealtimeCloseCode.TEMPORARILY_UNAVAILABLE,
+            reconnect: true,
+            retryAfter: { seconds: 1n, nanos: 0 }
+          })
+        })
+      );
+      const count = sockets.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(sockets).toHaveLength(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sockets).toHaveLength(count + 1);
+    }
+  });
+
+  it('keeps a slow catch-up alive when heartbeats arrive', async () => {
+    vi.useFakeTimers();
+    const pending = deferred<void>();
+    const fake = new FakeServerConnection();
+    startLiveBus(fake, { completeProjectionCatchUp: () => pending.promise });
+    const socket = sockets.at(-1)!;
+    await socket.receive(
+      serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'ready' }) })
+    );
+    for (let index = 0; index < 4; index++) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await socket.receive(heartbeatFrame());
+    }
+    expect(sockets).toHaveLength(1);
+    expect(socket.closeCalls).toEqual([]);
+    pending.resolve();
+    await flushPromises();
+    expect(fake.status).toBe('connected');
+  });
+
+  it('backs off repeated heartbeat stalls before caught-up', async () => {
+    vi.useFakeTimers();
+    await startAndSubscribe();
+    await vi.advanceTimersByTimeAsync(75_001);
+    expect(sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sockets).toHaveLength(3);
+  });
+
+  it('does not pre-empt a pending retry delay when the heartbeat watchdog fires', async () => {
+    vi.useFakeTimers();
+    const { socket } = await startAndSubscribe();
+    await socket.receive(
+      serverFrame({
+        case: 'close',
+        value: new RealtimeClose({
+          code: RealtimeCloseCode.TEMPORARILY_UNAVAILABLE,
+          reconnect: true,
+          retryAfter: { seconds: 120n, nanos: 0 }
+        })
+      })
+    );
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('recovers a socketless live transport after a non-reconnecting close stalls', async () => {
+    vi.useFakeTimers();
+    const { socket } = await startAndSubscribe();
+    await socket.receive(
+      serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'ready' }) })
+    );
+    await socket.receive(
+      serverFrame({
+        case: 'close',
+        value: new RealtimeClose({ code: RealtimeCloseCode.INVALID_REQUEST, reconnect: false })
+      })
+    );
+    await vi.advanceTimersByTimeAsync(74_999);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(sockets).toHaveLength(2);
+  });
+
   it('reconnects when heartbeats stall', async () => {
     vi.useFakeTimers();
     await startAndSubscribe();
@@ -933,7 +1254,7 @@ describe('eventBusManager realtime transport', () => {
     expect(sync.resumeCursor).toBe('before-replay');
     pendingRead.resolve();
     await vi.waitFor(() => expect(sync.resumeCursor).toBe('caught-up'));
-    expect(completeCatchUp).toHaveBeenCalledExactlyOnceWith('caught-up');
+    expect(completeCatchUp).toHaveBeenCalledExactlyOnceWith('caught-up', undefined, false);
     await socket.receive(projectionFrame('live-event'));
     await socket.receive(heartbeatFrame('idle-heartbeat'));
     await vi.waitFor(() => expect(sync.resumeCursor).toBe('idle-heartbeat'));
@@ -961,7 +1282,7 @@ describe('eventBusManager realtime transport', () => {
     await socket.receive(
       serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'hydrated' }) })
     );
-    expect(completeCatchUp).toHaveBeenCalledExactlyOnceWith('hydrated');
+    expect(completeCatchUp).toHaveBeenCalledExactlyOnceWith('hydrated', undefined, false);
     expect(sync.resumeCursor).toBeNull();
     hydration.resolve();
     await vi.waitFor(() => expect(sync.resumeCursor).toBe('hydrated'));
@@ -1032,6 +1353,88 @@ describe('eventBusManager realtime transport', () => {
     expect(inactiveSync.resumeCursor).toBe('inactive-ready');
     expect(active.status).toBe('connecting');
     expect(inactive.status).toBe('dormant');
+  });
+
+  it('marks the catch-up of an inactive poll and completes it again after a promotion', async () => {
+    const active = new FakeServerConnection();
+    const inactive = new FakeServerConnection();
+    inactive.realtimeUrl = 'ws://inactive.test/api/realtime';
+    const pollCatchUp = deferred<void>();
+    const completeCatchUp = vi
+      .fn<(cursor: string, generation?: number, inactivePoll?: boolean) => Promise<void>>()
+      .mockReturnValueOnce(pollCatchUp.promise)
+      .mockResolvedValue(undefined);
+    const registrations = [
+      {
+        serverId: 'active-server',
+        connection: active as unknown as ServerConnection,
+        projectionSupported: true,
+        sync: new RealtimeProjectionSyncState(),
+        projectionHandler: vi.fn()
+      },
+      {
+        serverId: 'inactive-server',
+        connection: inactive as unknown as ServerConnection,
+        projectionSupported: true,
+        sync: new RealtimeProjectionSyncState(),
+        projectionHandler: vi.fn(),
+        completeProjectionCatchUp: completeCatchUp
+      }
+    ];
+    eventBusManager.synchronizeAuthenticatedServers(registrations, 'active-server');
+    const pollSocket = sockets[1];
+    pollSocket.open();
+    const caughtUp = pollSocket.receive(
+      serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'poll-ready' }) })
+    );
+    await vi.waitFor(() =>
+      expect(completeCatchUp).toHaveBeenCalledExactlyOnceWith('poll-ready', undefined, true)
+    );
+
+    // The server becomes active while the poll's catch-up still runs.
+    eventBusManager.synchronizeAuthenticatedServers(registrations, 'inactive-server');
+    pollCatchUp.resolve();
+    await caughtUp;
+
+    await vi.waitFor(() => expect(inactive.status).toBe('connected'));
+    expect(completeCatchUp).toHaveBeenCalledTimes(2);
+    expect(completeCatchUp).toHaveBeenLastCalledWith('poll-ready');
+    expect(pollSocket.closeCalls).toEqual([]);
+  });
+
+  it('completes a poll in full when the server becomes active before caught_up', async () => {
+    const active = new FakeServerConnection();
+    const inactive = new FakeServerConnection();
+    inactive.realtimeUrl = 'ws://inactive.test/api/realtime';
+    const completeCatchUp = vi.fn().mockResolvedValue(undefined);
+    const registrations = [
+      {
+        serverId: 'active-server',
+        connection: active as unknown as ServerConnection,
+        projectionSupported: true,
+        sync: new RealtimeProjectionSyncState(),
+        projectionHandler: vi.fn()
+      },
+      {
+        serverId: 'inactive-server',
+        connection: inactive as unknown as ServerConnection,
+        projectionSupported: true,
+        sync: new RealtimeProjectionSyncState(),
+        projectionHandler: vi.fn(),
+        completeProjectionCatchUp: completeCatchUp
+      }
+    ];
+    eventBusManager.synchronizeAuthenticatedServers(registrations, 'active-server');
+    const pollSocket = sockets[1];
+    pollSocket.open();
+
+    eventBusManager.synchronizeAuthenticatedServers(registrations, 'inactive-server');
+    await pollSocket.receive(
+      serverFrame({ case: 'caughtUp', value: new RealtimeCaughtUp({ cursor: 'poll-ready' }) })
+    );
+
+    await vi.waitFor(() => expect(inactive.status).toBe('connected'));
+    expect(completeCatchUp).toHaveBeenCalledExactlyOnceWith('poll-ready', undefined, false);
   });
 
   it('reuses an inactive projection cursor when that server becomes active', async () => {

@@ -1,5 +1,6 @@
 {
   "preview": {
+    "hover_unavailable": "Aucun aperçu n’est disponible pour ce lien.",
     "dismiss": "Ignorer l'aperçu",
     "delete": "Supprimer l'aperçu",
     "open_link": "Ouvrir le lien",
@@ -11,7 +12,7 @@
     "youtube_title": "Vidéo YouTube",
     "youtube_dismiss": "Ignorer la vidéo",
     "youtube_delete": "Supprimer la vidéo",
-    "youtube_open": "Ouvert sur YouTube",
+    "youtube_open": "Ouvrir sur YouTube",
     "youtube_delete_embed": "Supprimer l'intégration"
   }
 }

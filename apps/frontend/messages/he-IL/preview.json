@@ -1,5 +1,6 @@
 {
   "preview": {
+    "hover_unavailable": "אין תצוגה מקדימה לקישור הזה.",
     "dismiss": "סגור תצוגה מקדימה",
     "delete": "מחק תצוגה מקדימה",
     "open_link": "פתח קישור",
@@ -11,7 +12,7 @@
     "youtube_title": "סרטון YouTube",
     "youtube_dismiss": "סגור סרטון",
     "youtube_delete": "מחק סרטון",
-    "youtube_open": "פתוח ב-YouTube",
+    "youtube_open": "פתח ב-YouTube",
     "youtube_delete_embed": "מחק הטמעה"
   }
 }

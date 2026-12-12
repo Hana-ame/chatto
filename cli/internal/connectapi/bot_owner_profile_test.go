@@ -4,13 +4,14 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	"github.com/stretchr/testify/require"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 )
 
 func TestPublicBotOwnerProfile(t *testing.T) {
 	env := newConnectAPITestEnv(t)
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	bot, err := env.core.CreateBot(env.ctx, env.viewer.Id, "owned_bot", "Owned Bot")
 	require.NoError(t, err)
 	reader, err := env.core.CreateUser(env.ctx, core.SystemActorID, "owner_reader", "Reader", "password123")
@@ -29,8 +30,9 @@ func TestPublicBotOwnerProfile(t *testing.T) {
 	snapshot, err := env.api.realtimeSnapshotUser(env.ctx, &core.HydratedUserContent{User: bot.User})
 	require.NoError(t, err)
 	require.Equal(t, env.viewer.Id, snapshot.GetBot().GetOwnerUserId())
-	adminSummary := (&adminUserManagementService{api: env.api}).adminMember(env.ctx, core.AdminMember{ID: bot.User.Id, IsBot: true, BotOwnerUserID: env.viewer.Id}).GetUser()
-	require.Equal(t, env.viewer.Id, adminSummary.GetBot().GetOwnerUserId())
+	adminMember, err := (&adminUserManagementService{api: env.api}).adminMember(env.ctx, core.AdminMember{ID: bot.User.Id, IsBot: true, BotOwnerUserID: env.viewer.Id})
+	require.NoError(t, err)
+	require.Equal(t, env.viewer.Id, adminMember.GetUser().GetBot().GetOwnerUserId())
 	humanSnapshot, err := env.api.realtimeSnapshotUser(env.ctx, &core.HydratedUserContent{User: reader})
 	require.NoError(t, err)
 	require.Nil(t, humanSnapshot.Bot)

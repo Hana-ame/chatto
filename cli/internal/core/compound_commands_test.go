@@ -9,8 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 )
 
 // limitCompoundBatch leaves space for only a prefix of a command. JetStream
@@ -33,7 +34,7 @@ func limitCompoundBatch(t *testing.T, ctx context.Context, core *ChattoCore, slo
 }
 
 func TestCompoundRoomUpdateRejectsEveryPartialBatch(t *testing.T) {
-	for slots := 0; slots < 4; slots++ {
+	for slots := range 5 {
 		t.Run(fmt.Sprint(slots), func(t *testing.T) {
 			core, _ := setupTestCore(t)
 			ctx := testContext(t)
@@ -48,9 +49,10 @@ func TestCompoundRoomUpdateRejectsEveryPartialBatch(t *testing.T) {
 			beforeSeq, err := core.EventPublisher.LastSubjectSeq(ctx, filter)
 			require.NoError(t, err)
 			_, err = core.RoomCommands().updateRoom(ctx, RoomUpdateInput{
-				ActorID: actor.Id, RoomID: room.Id, Name: proto.String("after"), Description: proto.String("after"),
-				Universal: proto.Bool(true), SlowModeSeconds: proto.Uint32(30),
-				ThreadingMode: evtv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED.Enum(),
+				ActorID: actor.Id, RoomID: room.Id, Name: new("after"), Description: new("after"),
+				Universal: new(true), SlowModeSeconds: proto.Uint32(30),
+				ThreadingMode:        evtv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED.Enum(),
+				ShowMembershipEvents: new(false),
 			}, func(ctx context.Context) error {
 				limitCompoundBatch(t, ctx, core, slots)
 				return nil
@@ -61,7 +63,7 @@ func TestCompoundRoomUpdateRejectsEveryPartialBatch(t *testing.T) {
 			require.Equal(t, beforeSeq, afterSeq, "a rejected batch must not persist any room field")
 			after, err := core.GetRoom(ctx, KindChannel, room.Id)
 			require.NoError(t, err)
-			require.True(t, proto.Equal(before, after))
+			require.Equal(t, before, after)
 		})
 	}
 }
@@ -69,7 +71,8 @@ func TestCompoundRoomUpdateRejectsEveryPartialBatch(t *testing.T) {
 func TestCompoundRoomUpdateRetriesAcrossReplicas(t *testing.T) {
 	for _, scenario := range []string{"omitted-name", "name-collision", "permission-revoked"} {
 		t.Run(scenario, func(t *testing.T) {
-			first, nc := setupTestCore(t)
+			ns, _ := testutil.StartNATS(t)
+			first := startReplica(t, ns, testCoreConfig())
 			ctx := testContext(t)
 			actor, err := first.CreateUser(ctx, SystemActorID, "compound-manager", "Manager", "password123")
 			require.NoError(t, err)
@@ -77,14 +80,13 @@ func TestCompoundRoomUpdateRetriesAcrossReplicas(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, first.GrantUserRoomPermission(ctx, SystemActorID, room.Id, actor.Id, PermRoomManage))
 			concurrentManagerID := newRoomManagerForTest(t, ctx, first, "compound-concurrent-manager", room.Id)
-			second, err := NewChattoCore(ctx, nc, first.config)
-			require.NoError(t, err)
-			startCoreServices(t, second)
-			input := RoomUpdateInput{ActorID: actor.Id, RoomID: room.Id, Description: proto.String("after"),
-				Universal: proto.Bool(true), SlowModeSeconds: proto.Uint32(30),
-				ThreadingMode: evtv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED.Enum()}
+			second := startReplica(t, ns, first.config)
+			input := RoomUpdateInput{ActorID: actor.Id, RoomID: room.Id, Description: new("after"),
+				Universal: new(true), SlowModeSeconds: proto.Uint32(30),
+				ShowMembershipEvents: new(false),
+				ThreadingMode:        evtv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED.Enum()}
 			if scenario == "name-collision" {
-				input.Name = proto.String("claimed")
+				input.Name = new("claimed")
 			}
 			attempts := 0
 			updated, updateErr := first.RoomCommands().updateRoom(ctx, input, func(ctx context.Context) error {
@@ -102,7 +104,7 @@ func TestCompoundRoomUpdateRetriesAcrossReplicas(t *testing.T) {
 					}
 				}
 				_, err := second.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-					ActorID: concurrentManagerID, RoomID: room.Id, Name: proto.String("concurrent"),
+					ActorID: concurrentManagerID, RoomID: room.Id, Name: new("concurrent"),
 				})
 				return err
 			})
@@ -114,8 +116,9 @@ func TestCompoundRoomUpdateRetriesAcrossReplicas(t *testing.T) {
 				require.True(t, updated.Universal)
 				require.EqualValues(t, 30, updated.SlowModeSeconds)
 				require.Equal(t, *input.ThreadingMode, updated.ThreadingMode)
+				require.False(t, updated.ShowMembershipEvents)
 				var previous uint64
-				for _, eventType := range []string{evtstream.EventRoomUpdated, evtstream.EventRoomUniversalChanged, evtstream.EventRoomSlowModeChanged, evtstream.EventRoomThreadingModeChanged} {
+				for _, eventType := range []string{evtstream.EventRoomUpdated, evtstream.EventRoomUniversalChanged, evtstream.EventRoomSlowModeChanged, evtstream.EventRoomThreadingModeChanged, evtstream.EventRoomMembershipEventsVisibilityChanged} {
 					seq, err := first.EventPublisher.LastSubjectSeq(ctx, evtstream.RoomAggregate(room.Id).Subject(eventType))
 					require.NoError(t, err)
 					if previous != 0 {
@@ -139,6 +142,7 @@ func TestCompoundRoomUpdateRetriesAcrossReplicas(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "before", unchanged.Description)
 			require.False(t, unchanged.Universal)
+			require.True(t, unchanged.ShowMembershipEvents)
 			require.Zero(t, unchanged.SlowModeSeconds)
 			require.Equal(t, evtv1.RoomThreadingMode_ROOM_THREADING_MODE_ENABLED, unchanged.ThreadingMode)
 		})
@@ -163,9 +167,7 @@ func TestCompoundReplyEchoDM(t *testing.T) {
 	echo, err := core.GetRoomEventByEventID(ctx, KindDM, room.Id, echoID)
 	require.NoError(t, err)
 	require.Equal(t, reply.Event.Id, echo.GetMessagePosted().GetEchoOfEventId())
-	meta, err := core.GetThreadMetadata(ctx, KindDM, room.Id, root.Event.Id)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, meta.ReplyCount)
+	require.EqualValues(t, 1, core.GetThreadMetadata(root.Event.Id).ReplyCount)
 	agg := evtstream.RoomAggregate(room.Id)
 	_, bodySeq, err := core.EventPublisher.SubjectEvents(ctx, agg.Subject(evtstream.EventMessageBody))
 	require.NoError(t, err)
@@ -214,7 +216,8 @@ func TestCompoundReplyEchoRejectsEveryPartialBatch(t *testing.T) {
 func TestCompoundReplyEchoRetriesAcrossReplicas(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
 		t.Run(fmt.Sprintf("revoke=%t", revoke), func(t *testing.T) {
-			first, nc := setupTestCore(t)
+			ns, _ := testutil.StartNATS(t)
+			first := startReplica(t, ns, testCoreConfig())
 			ctx := testContext(t)
 			actor, err := first.CreateUser(ctx, SystemActorID, "compound-author", "Author", "password123")
 			require.NoError(t, err)
@@ -225,9 +228,7 @@ func TestCompoundReplyEchoRetriesAcrossReplicas(t *testing.T) {
 			require.NoError(t, first.GrantUserRoomPermission(ctx, SystemActorID, room.Id, actor.Id, PermMessageEcho))
 			root, err := first.Messages().PostMessage(ctx, MessagePostInput{ActorID: actor.Id, RoomID: room.Id, Body: "root"})
 			require.NoError(t, err)
-			second, err := NewChattoCore(ctx, nc, first.config)
-			require.NoError(t, err)
-			startCoreServices(t, second)
+			second := startReplica(t, ns, first.config)
 			input := MessagePostInput{ActorID: actor.Id, RoomID: room.Id, Body: "reply", ThreadRootEventID: root.Event.Id, AlsoSendToChannel: true}
 			attempts := 0
 			reply, postErr := first.PostMessage(ctx, KindChannel, room.Id, actor.Id, input.Body, nil, root.Event.Id, "", nil, true,

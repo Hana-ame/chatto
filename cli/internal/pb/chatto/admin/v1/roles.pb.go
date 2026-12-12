@@ -8,10 +8,10 @@ package adminv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	v1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	fieldmaskpb "google.golang.org/protobuf/types/known/fieldmaskpb"
-	v1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -24,17 +24,25 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Role metadata plus administrative permission state.
+// Role metadata plus optional administrative totals.
+// Permission decisions are read through AdminPermissionService. Clients that
+// used permissions or permission_denials must migrate to GetRolePermissionMatrix
+// or ListRolePermissionDecisions. These reads require role.manage.
 type AdminRole struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Public role metadata shared with ordinary role catalog reads.
 	Role *v1.Role `protobuf:"bytes,1,opt,name=role,proto3" json:"role,omitempty"`
-	// Permissions granted by this role.
-	Permissions []string `protobuf:"bytes,2,rep,name=permissions,proto3" json:"permissions,omitempty"`
-	// Permissions denied by this role.
-	PermissionDenials []string `protobuf:"bytes,3,rep,name=permission_denials,json=permissionDenials,proto3" json:"permission_denials,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Active human members, including implicit membership for everyone.
+	// Reported by ListRoles only, for callers with role.manage or role.assign.
+	MemberCount *uint64 `protobuf:"varint,4,opt,name=member_count,json=memberCount,proto3,oneof" json:"member_count,omitempty"`
+	// Explicit permission grants across all scopes; excludes virtual owner access.
+	// Reported by ListRoles only, for callers with role.manage or role.assign.
+	PermissionGrantCount *uint64 `protobuf:"varint,5,opt,name=permission_grant_count,json=permissionGrantCount,proto3,oneof" json:"permission_grant_count,omitempty"`
+	// Explicit permission denials across all scopes.
+	// Reported by ListRoles only, for callers with role.manage or role.assign.
+	PermissionDenialCount *uint64 `protobuf:"varint,6,opt,name=permission_denial_count,json=permissionDenialCount,proto3,oneof" json:"permission_denial_count,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *AdminRole) Reset() {
@@ -74,18 +82,25 @@ func (x *AdminRole) GetRole() *v1.Role {
 	return nil
 }
 
-func (x *AdminRole) GetPermissions() []string {
-	if x != nil {
-		return x.Permissions
+func (x *AdminRole) GetMemberCount() uint64 {
+	if x != nil && x.MemberCount != nil {
+		return *x.MemberCount
 	}
-	return nil
+	return 0
 }
 
-func (x *AdminRole) GetPermissionDenials() []string {
-	if x != nil {
-		return x.PermissionDenials
+func (x *AdminRole) GetPermissionGrantCount() uint64 {
+	if x != nil && x.PermissionGrantCount != nil {
+		return *x.PermissionGrantCount
 	}
-	return nil
+	return 0
+}
+
+func (x *AdminRole) GetPermissionDenialCount() uint64 {
+	if x != nil && x.PermissionDenialCount != nil {
+		return *x.PermissionDenialCount
+	}
+	return 0
 }
 
 // Request the role catalog.
@@ -421,9 +436,11 @@ type CreateRoleRequest struct {
 	// Optional role description.
 	Description string `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	// Whether messages may notify users assigned to this role.
-	Pingable      bool `protobuf:"varint,4,opt,name=pingable,proto3" json:"pingable,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Pingable bool `protobuf:"varint,4,opt,name=pingable,proto3" json:"pingable,omitempty"`
+	// Grants from this role require explicit selection in Shield Mode.
+	RequiresShieldMode bool `protobuf:"varint,5,opt,name=requires_shield_mode,json=requiresShieldMode,proto3" json:"requires_shield_mode,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CreateRoleRequest) Reset() {
@@ -480,6 +497,13 @@ func (x *CreateRoleRequest) GetDescription() string {
 func (x *CreateRoleRequest) GetPingable() bool {
 	if x != nil {
 		return x.Pingable
+	}
+	return false
+}
+
+func (x *CreateRoleRequest) GetRequiresShieldMode() bool {
+	if x != nil {
+		return x.RequiresShieldMode
 	}
 	return false
 }
@@ -541,8 +565,10 @@ type UpdateRoleRequest struct {
 	Description *string `protobuf:"bytes,3,opt,name=description,proto3,oneof" json:"description,omitempty"`
 	// Whether messages may notify users assigned to this role, when changing it.
 	Pingable *bool `protobuf:"varint,4,opt,name=pingable,proto3,oneof" json:"pingable,omitempty"`
-	// Editable fields to apply or reset: display_name, description, pingable.
-	// Omit to infer populated fields; * selects all editable fields. An explicit
+	// Grants from this role require explicit selection in Shield Mode.
+	RequiresShieldMode *bool `protobuf:"varint,6,opt,name=requires_shield_mode,json=requiresShieldMode,proto3,oneof" json:"requires_shield_mode,omitempty"`
+	// Editable fields to apply or reset: display_name, description, pingable, requires_shield_mode.
+	// Omit to infer populated fields. A wildcard selects all metadata fields and includes requires_shield_mode only when its value is supplied. An explicit
 	// empty mask is invalid. Unselected values are ignored. Selected absent values
 	// reset the field to its default, subject to field validation.
 	UpdateMask    *fieldmaskpb.FieldMask `protobuf:"bytes,5,opt,name=update_mask,json=updateMask,proto3" json:"update_mask,omitempty"`
@@ -604,6 +630,13 @@ func (x *UpdateRoleRequest) GetDescription() string {
 func (x *UpdateRoleRequest) GetPingable() bool {
 	if x != nil && x.Pingable != nil {
 		return *x.Pingable
+	}
+	return false
+}
+
+func (x *UpdateRoleRequest) GetRequiresShieldMode() bool {
+	if x != nil && x.RequiresShieldMode != nil {
+		return *x.RequiresShieldMode
 	}
 	return false
 }
@@ -841,11 +874,15 @@ var File_chatto_admin_v1_roles_proto protoreflect.FileDescriptor
 
 const file_chatto_admin_v1_roles_proto_rawDesc = "" +
 	"\n" +
-	"\x1bchatto/admin/v1/roles.proto\x12\x0fchatto.admin.v1\x1a google/protobuf/field_mask.proto\x1a\x1bbuf/validate/validate.proto\x1a\x19chatto/api/v1/roles.proto\x1a\x19chatto/api/v1/users.proto\x1a\x1echatto/api/v1/pagination.proto\"\x85\x01\n" +
+	"\x1bchatto/admin/v1/roles.proto\x12\x0fchatto.admin.v1\x1a google/protobuf/field_mask.proto\x1a\x1bbuf/validate/validate.proto\x1a\x19chatto/api/v1/roles.proto\x1a\x19chatto/api/v1/users.proto\x1a\x1echatto/api/v1/pagination.proto\"\xc9\x02\n" +
 	"\tAdminRole\x12'\n" +
-	"\x04role\x18\x01 \x01(\v2\x13.chatto.api.v1.RoleR\x04role\x12 \n" +
-	"\vpermissions\x18\x02 \x03(\tR\vpermissions\x12-\n" +
-	"\x12permission_denials\x18\x03 \x03(\tR\x11permissionDenials\"\x12\n" +
+	"\x04role\x18\x01 \x01(\v2\x13.chatto.api.v1.RoleR\x04role\x12&\n" +
+	"\fmember_count\x18\x04 \x01(\x04H\x00R\vmemberCount\x88\x01\x01\x129\n" +
+	"\x16permission_grant_count\x18\x05 \x01(\x04H\x01R\x14permissionGrantCount\x88\x01\x01\x12;\n" +
+	"\x17permission_denial_count\x18\x06 \x01(\x04H\x02R\x15permissionDenialCount\x88\x01\x01B\x0f\n" +
+	"\r_member_countB\x19\n" +
+	"\x17_permission_grant_countB\x1a\n" +
+	"\x18_permission_denial_countJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\vpermissionsR\x12permission_denials\"\x12\n" +
 	"\x10ListRolesRequest\"\xb3\x01\n" +
 	"\x11ListRolesResponse\x120\n" +
 	"\x05roles\x18\x01 \x03(\v2\x1a.chatto.admin.v1.AdminRoleR\x05roles\x125\n" +
@@ -862,24 +899,27 @@ const file_chatto_admin_v1_roles_proto_rawDesc = "" +
 	"\x04page\x18\x02 \x01(\v2\x1a.chatto.api.v1.PageRequestR\x04page\"\x81\x01\n" +
 	"#AdminRoleServiceListMembersResponse\x12-\n" +
 	"\amembers\x18\x01 \x03(\v2\x13.chatto.api.v1.UserR\amembers\x12+\n" +
-	"\x04page\x18\x02 \x01(\v2\x17.chatto.api.v1.PageInfoR\x04page\"\xa4\x01\n" +
+	"\x04page\x18\x02 \x01(\v2\x17.chatto.api.v1.PageInfoR\x04page\"\xd6\x01\n" +
 	"\x11CreateRoleRequest\x12\x1b\n" +
 	"\x04name\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\x04name\x12*\n" +
 	"\fdisplay_name\x18\x02 \x01(\tB\a\xbaH\x04r\x02\x18PR\vdisplayName\x12*\n" +
 	"\vdescription\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xf4\x03R\vdescription\x12\x1a\n" +
-	"\bpingable\x18\x04 \x01(\bR\bpingable\"D\n" +
+	"\bpingable\x18\x04 \x01(\bR\bpingable\x120\n" +
+	"\x14requires_shield_mode\x18\x05 \x01(\bR\x12requiresShieldMode\"D\n" +
 	"\x12CreateRoleResponse\x12.\n" +
-	"\x04role\x18\x01 \x01(\v2\x1a.chatto.admin.v1.AdminRoleR\x04role\"\x9e\x02\n" +
+	"\x04role\x18\x01 \x01(\v2\x1a.chatto.admin.v1.AdminRoleR\x04role\"\xee\x02\n" +
 	"\x11UpdateRoleRequest\x12\x1b\n" +
 	"\x04name\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\x04name\x12/\n" +
 	"\fdisplay_name\x18\x02 \x01(\tB\a\xbaH\x04r\x02\x18PH\x00R\vdisplayName\x88\x01\x01\x12/\n" +
 	"\vdescription\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xf4\x03H\x01R\vdescription\x88\x01\x01\x12\x1f\n" +
-	"\bpingable\x18\x04 \x01(\bH\x02R\bpingable\x88\x01\x01\x12;\n" +
+	"\bpingable\x18\x04 \x01(\bH\x02R\bpingable\x88\x01\x01\x125\n" +
+	"\x14requires_shield_mode\x18\x06 \x01(\bH\x03R\x12requiresShieldMode\x88\x01\x01\x12;\n" +
 	"\vupdate_mask\x18\x05 \x01(\v2\x1a.google.protobuf.FieldMaskR\n" +
 	"updateMaskB\x0f\n" +
 	"\r_display_nameB\x0e\n" +
 	"\f_descriptionB\v\n" +
-	"\t_pingable\"D\n" +
+	"\t_pingableB\x17\n" +
+	"\x15_requires_shield_mode\"D\n" +
 	"\x12UpdateRoleResponse\x12.\n" +
 	"\x04role\x18\x01 \x01(\v2\x1a.chatto.admin.v1.AdminRoleR\x04role\"0\n" +
 	"\x11DeleteRoleRequest\x12\x1b\n" +
@@ -900,9 +940,9 @@ const file_chatto_admin_v1_roles_proto_rawDesc = "" +
 	"UpdateRole\x12\".chatto.admin.v1.UpdateRoleRequest\x1a#.chatto.admin.v1.UpdateRoleResponse\x12U\n" +
 	"\n" +
 	"DeleteRole\x12\".chatto.admin.v1.DeleteRoleRequest\x1a#.chatto.admin.v1.DeleteRoleResponse\x12[\n" +
-	"\fReorderRoles\x12$.chatto.admin.v1.ReorderRolesRequest\x1a%.chatto.admin.v1.ReorderRolesResponseB\xb4\x01\n" +
+	"\fReorderRoles\x12$.chatto.admin.v1.ReorderRolesRequest\x1a%.chatto.admin.v1.ReorderRolesResponseB\xc5\x01\n" +
 	"\x13com.chatto.admin.v1B\n" +
-	"RolesProtoP\x01Z3hmans.de/chatto/internal/pb/chatto/admin/v1;adminv1\xa2\x02\x03CAX\xaa\x02\x0fChatto.Admin.V1\xca\x02\x0fChatto\\Admin\\V1\xe2\x02\x1bChatto\\Admin\\V1\\GPBMetadata\xea\x02\x11Chatto::Admin::V1b\x06proto3"
+	"RolesProtoP\x01ZDgithub.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1;adminv1\xa2\x02\x03CAX\xaa\x02\x0fChatto.Admin.V1\xca\x02\x0fChatto\\Admin\\V1\xe2\x02\x1bChatto\\Admin\\V1\\GPBMetadata\xea\x02\x11Chatto::Admin::V1b\x06proto3"
 
 var (
 	file_chatto_admin_v1_roles_proto_rawDescOnce sync.Once
@@ -976,6 +1016,7 @@ func file_chatto_admin_v1_roles_proto_init() {
 	if File_chatto_admin_v1_roles_proto != nil {
 		return
 	}
+	file_chatto_admin_v1_roles_proto_msgTypes[0].OneofWrappers = []any{}
 	file_chatto_admin_v1_roles_proto_msgTypes[9].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

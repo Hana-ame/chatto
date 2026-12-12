@@ -1,0 +1,85 @@
+package web
+
+import (
+ "github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/web/ui"
+	"net/url"
+	"strconv"
+)
+
+// loginPage prefills email from a login hint or an earlier submission. With a
+// prefilled email, the password field receives focus.
+templ loginPage(message, oidcRequest, returnPath, email string) {
+	@layout("Sign in") {
+		@loginCard(message, oidcRequest, returnPath, email)
+	}
+}
+
+templ loginCard(message, oidcRequest, returnPath, email string) {
+	@ui.Heading("Sign in") {
+		if introduction := siteFromContext(ctx).Introduction; introduction != "" {
+			<p>{ introduction }</p>
+		}
+	}
+	@ui.Error(message)
+	<form class="form-stack" method="post" action="/login" hx-boost={ strconv.FormatBool(oidcRequest == "") } hx-push-url="true" hx-disabled-elt="find button[type='submit']">
+		if oidcRequest != "" {
+			<input type="hidden" name="oidc_request" value={ oidcRequest }/>
+		}
+		if returnPath != "" {
+			<input type="hidden" name="return_to" value={ returnPath }/>
+		}
+		@ui.Field("email", "Email address", "", templ.Attributes{"type": "email", "name": "email", "value": email, "autocomplete": "email", "autofocus": email == "", "required": true})
+		@ui.Field("password", "Password", "", templ.Attributes{"type": "password", "name": "password", "autocomplete": "current-password", "maxlength": "1024", "autofocus": email != "", "required": true})
+		<button class="button button-primary w-full" type="submit">Sign in</button>
+	</form>
+	<nav class="form-links" aria-label="Other sign-in options">
+		<a class="button button-quiet" href={ passwordResetURL(oidcRequest) }>Forgot your password?</a>
+		<a class="button button-quiet text-accent-text" href={ signupURL(oidcRequest) }>Create account</a>
+	</nav>
+}
+
+// signedInHomePage gives the signed-in person a focused account summary and
+// uses the same native sign-out action as the account page.
+templ signedInHomePage(profile accounts.Profile) {
+	@layout("Signed in") {
+		<div class="flex flex-col items-center text-center">
+			@profileAvatar(profile.PictureID, "avatar-large", "")
+			if profile.FullName != "" {
+				<h1 class="page-title mt-3">{ profile.FullName }</h1>
+				<p class="mt-1 text-muted">{ profile.PreferredUsername }</p>
+			} else if profile.PreferredUsername != "" {
+				<h1 class="page-title mt-3">{ profile.PreferredUsername }</h1>
+			} else {
+				<h1 class="page-title mt-3">Signed in</h1>
+			}
+		</div>
+		<div class="form-stack">
+			<a class="button button-primary w-full" href="/account">View account</a>
+			<form method="post" action="/logout">
+				<button class="button button-secondary w-full" type="submit">Sign out</button>
+			</form>
+		</div>
+	}
+}
+
+func loginURL(oidcRequest string) string {
+	if oidcRequest == "" {
+		return "/login"
+	}
+	return "/login?id=" + url.QueryEscape(oidcRequest)
+}
+
+func signupURL(oidcRequest string) string {
+	if oidcRequest == "" {
+		return "/signup"
+	}
+	return "/signup?id=" + url.QueryEscape(oidcRequest)
+}
+
+func passwordResetURL(oidcRequest string) string {
+	if oidcRequest == "" {
+		return "/password-reset"
+	}
+	return "/password-reset?id=" + url.QueryEscape(oidcRequest)
+}

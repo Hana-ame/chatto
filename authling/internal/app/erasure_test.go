@@ -12,13 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/authling/internal/web"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/logging"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/authling/internal/web"
 )
 
 func TestAccountErasureDeniesAccessReleasesEmailAndReplaysWithoutKeys(t *testing.T) {
@@ -72,7 +71,7 @@ func TestAccountErasureDeniesAccessReleasesEmailAndReplaysWithoutKeys(t *testing
 	code := completeAuthorization(t, handler, verifier, cookie)
 	tokens := issueOIDCTokens(t, handler, code, verifier)
 	pendingCode := completeAuthorization(t, handler, verifier, cookie)
-	if err := first.Accounts.RequestErasure(t.Context(), account.ID, account.AuthenticationVersion); err != nil {
+	if err := first.Accounts.RequestErasure(t.Context(), account.ID, account.AuthenticationVersion, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := first.Sessions.Validate(t.Context(), token); err == nil {
@@ -93,7 +92,7 @@ func TestAccountErasureDeniesAccessReleasesEmailAndReplaysWithoutKeys(t *testing
 	if _, err := first.Accounts.ChangePassword(t.Context(), change); !errors.Is(err, accounts.ErrCredentialChanged) {
 		t.Fatalf("password change: %v", err)
 	}
-	if _, err := first.Authorizations.Authorize(t.Context(), account.ID, authorizations.Client{ID: "test-client", Name: "Test", Host: "localhost"}, []string{"openid"}); !errors.Is(err, authorizations.ErrNotFound) {
+	if _, err := first.Authorizations.Authorize(t.Context(), account.ID, authorizations.Client{ID: "test-client", Name: "Test", Host: "localhost"}, []string{"openid"}, ""); !errors.Is(err, authorizations.ErrNotFound) {
 		t.Fatalf("authorize deleted: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://localhost:8080/oauth/userinfo", nil)
@@ -119,7 +118,7 @@ func TestAccountErasureDeniesAccessReleasesEmailAndReplaysWithoutKeys(t *testing
 		t.Fatal(err)
 	}
 	for _, ref := range refs {
-		if _, err := stores.Keys.Get(t.Context(), ref); !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+		if _, err := stores.Keys.Get(t.Context(), ref); !errors.Is(err, jetstream.ErrKeyNotFound) {
 			t.Fatalf("key was not purged: %v", err)
 		}
 	}
@@ -206,7 +205,7 @@ func TestErasureRejectsPasswordProofBeforeCredentialChange(t *testing.T) {
 	if _, err := runtime.Accounts.ChangePassword(t.Context(), proof); err != nil {
 		t.Fatal(err)
 	}
-	if err := runtime.Accounts.RequestErasure(context.Background(), account.ID, account.AuthenticationVersion); !errors.Is(err, accounts.ErrCredentialChanged) {
+	if err := runtime.Accounts.RequestErasure(context.Background(), account.ID, account.AuthenticationVersion, nil); !errors.Is(err, accounts.ErrCredentialChanged) {
 		t.Fatalf("stale erasure: %v", err)
 	}
 }
@@ -231,7 +230,7 @@ func TestActiveAccountKeyLossStillFailsStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopTestRuntime(t, first, cancel, runErrors)
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	second, err := New(t.Context(), cfg, logger)
 	if err != nil {
 		t.Fatal(err)

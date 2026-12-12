@@ -19,10 +19,15 @@ export type UserSummary = {
   login: string;
   displayName: string;
   deleted: boolean;
+  /** True while account access is disabled; absent means active. */
+  deactivated?: boolean;
   isBot?: boolean;
   /** Public human owner of an active bot; absent for other accounts. */
   bot?: { ownerUserId: string };
+  /** Avatar for list and message sizes; `null` without an avatar. */
   avatarUrl: string | null;
+  /** Larger avatar for profile views; absent when the server did not send one. */
+  avatarUrlLarge?: string | null;
   /** Public self-authored bio; `null` when unset. */
   bio?: string | null;
   /** Public IANA time zone the user shares; `null` when unset. */
@@ -43,9 +48,11 @@ export function mapUserSummary(user: APIUser): UserSummary {
     login: user.login,
     displayName: user.displayName,
     deleted: user.deleted,
+    ...(user.deactivated ? { deactivated: true } : {}),
     isBot: !!user.bot,
     ...(user.bot ? { bot: { ownerUserId: user.bot.ownerUserId } } : {}),
     avatarUrl: user.avatarUrl || null,
+    ...(user.avatarUrlLarge ? { avatarUrlLarge: user.avatarUrlLarge } : {}),
     bio: user.bio || null,
     timezone: user.timezone || null
   };

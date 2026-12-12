@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -186,7 +187,7 @@ func (c *ChattoCore) ExchangeAuthCodeForClientResourceSession(ctx context.Contex
 	// Atomically claim the code before validation and token issuance. A
 	// concurrent exchange that read the same revision must not also succeed.
 	if err := c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision())); err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) || isRuntimeStateRevisionConflict(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) || jetstreamutil.IsSequenceConflict(err) {
 			return BearerSessionCredentials{}, "", ErrAuthCodeNotFound
 		}
 		return BearerSessionCredentials{}, "", fmt.Errorf("failed to consume auth code: %w", err)
@@ -268,11 +269,4 @@ func verifyCodeChallenge(method, codeVerifier, codeChallenge string) bool {
 	hash := sha256.Sum256([]byte(codeVerifier))
 	computed := base64.RawURLEncoding.EncodeToString(hash[:])
 	return subtle.ConstantTimeCompare([]byte(computed), []byte(codeChallenge)) == 1
-}
-
-// GenerateCodeChallenge computes the S256 code challenge for a given verifier.
-// This is a convenience for tests; clients compute this themselves.
-func GenerateCodeChallenge(verifier string) string {
-	hash := sha256.Sum256([]byte(verifier))
-	return base64.RawURLEncoding.EncodeToString(hash[:])
 }

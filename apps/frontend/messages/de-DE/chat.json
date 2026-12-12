@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Entwurf öffnen in …",
+      "title": "Mit Chatto teilen",
+      "unavailable": "Dieser Inhalt ist nicht verfügbar. Teile ihn erneut aus der anderen App.",
+      "no_rooms": "Keine Räume verfügbar. Melde dich bei einem Server mit einem Raum an, in dem du schreiben kannst."
+    },
     "privileged_mode": {
       "enable": "Privilegierten Modus aktivieren",
       "disable": "Privilegierten Modus deaktivieren",
+      "select_roles": "Wähle die Rollen aus, die du für 15 Minuten aktivieren möchtest.",
       "confirmation": "Damit aktivierst du für 15 Minuten die zusätzlichen Berechtigungen, die dir auf diesem Server zugewiesen sind."
     },
     "notifications": {
+      "all_notifications": "Alle Benachrichtigungen",
+      "all_types": "Alle Typen",
+      "filter_status": "Status",
+      "filter_type": "Typ",
+      "reactions": "Reaktionen",
+      "replies": "Antworten",
+      "mentions": "Erwähnungen",
+      "next_unread_source": "Zur nächsten ungelesenen Quelle",
+      "no_unread": "Keine ungelesenen Benachrichtigungen",
       "title": "Benachrichtigungen",
       "subtitle": "Das ist neu",
-      "list_title": "Letzte Aktivität",
       "clear_read": "Gelesene löschen",
       "empty_title": "Keine Benachrichtigungen",
       "empty_body": "Du bist auf dem neuesten Stand!",
@@ -19,24 +34,43 @@
       "unread": "Ungelesen",
       "activity": "Neue Aktivität",
       "summary": {
-        "direct_message": "{actor} hat dir eine Direktnachricht gesendet.",
-        "reaction": "{actor} hat mit „{emoji}“ auf deine Nachricht in {channel} reagiert.",
-        "reaction_group": "{actor} und andere haben mit „{emoji}“ auf deine Nachricht in {channel} reagiert.",
-        "reply": "{actor} hat auf deine Nachricht geantwortet.",
-        "mention": "{actor} hat dich erwähnt.",
-        "followed_thread": "{actor} hat in einem Thread geantwortet, dem du folgst.",
-        "new_message": "{actor} hat eine neue Nachricht gepostet.",
-        "activity": "{actor} hat dir eine Benachrichtigung gesendet."
+        "direct_message": "{actor} hat dir geschrieben",
+        "reaction": "{actor} reagierte mit {emoji}",
+        "reaction_group": "{actor} und andere reagierten mit {emoji}",
+        "reply": "{actor} hat dir geantwortet",
+        "mention": "{actor} hat dich erwähnt",
+        "followed_thread": "{actor} hat in einem Thread geantwortet, dem du folgst",
+        "new_message": "{actor} hat eine neue Nachricht gepostet",
+        "activity": "{actor} hat dir eine Benachrichtigung gesendet",
+        "incoming_call": "{actor} hat einen Anruf gestartet",
+        "room_invitation": "{actor} hat dich in einen Raum eingeladen"
       }
     },
-    "sign_out": {
-      "title": "Abmelden",
-      "current_server": "Aktueller Server",
-      "all_servers": "Alle Server",
-      "description": "Melde dich nur vom ausgewählten Server ab oder trenne alle Server von diesem Client."
-    },
     "overview": {
-      "title": "Übersicht"
+      "title": "Übersicht",
+      "welcome_title": "Willkommen",
+      "happening_now": "Gerade aktiv",
+      "call_participants_count": {
+        "one": "{count} Person im Anruf",
+        "other": "{count} Personen im Anruf"
+      },
+      "catch_up": "Verpasst",
+      "catch_up_unread": "Ungelesene Nachrichten",
+      "neighbors": "Nachbarn",
+      "open_neighbor": "{server} öffnen",
+      "view_neighbor": "{server} im Serververzeichnis finden",
+      "setup": {
+        "title": "Richte deinen Server fertig ein",
+        "missing": "Es fehlt noch: {items}.",
+        "edit_profile": "Serverprofil bearbeiten",
+        "hide": "Einrichtungshinweis ausblenden",
+        "items": {
+          "logo": "Logo",
+          "banner": "Banner",
+          "description": "Beschreibung",
+          "welcome_message": "Willkommensnachricht"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Zurück zum Server",
@@ -44,22 +78,50 @@
       "administration": "Serveradministration"
     },
     "user_menu": {
+      "edit_profile": "Profil bearbeiten",
       "profile": "Benutzerprofil",
-      "send_message": "Nachricht senden",
+      "send_message": "Unterhaltung öffnen",
       "view_profile": "Profil anzeigen",
       "profile_requires_direct_message": "Eine Direktnachricht ist erforderlich, um dieses Profil anzusehen.",
       "manage_bot": "Bot verwalten",
       "view_in_admin": "In der Serveradministration anzeigen",
       "copy_user_id": "Benutzer-ID kopieren"
     },
+    "server_info": {
+      "title": "Serverinformationen",
+      "details": "Serverdetails"
+    },
+    "compatibility": {
+      "older_frontend": "Deine App unterstützt nicht alle Funktionen dieses Servers",
+      "frontend_upgrade": "Du verwendest App-Version {version}. Aktualisiere deine App oder bitte den Administrator des Servers, der deine App bereitstellt, um eine Aktualisierung. Der Zugriff auf Funktionen hängt auch von den Servereinstellungen und deinen Berechtigungen ab.",
+      "frontend_requires": "Erfordert App-Version {version} oder neuer",
+      "title": "Kompatibilität",
+      "view": "Kompatibilität anzeigen",
+      "limited": "Ältere Serverversion",
+      "supported": "Keine bekannten Kompatibilitätsprobleme",
+      "affected": "Betroffene Funktionen",
+      "requires": "Erfordert {version} oder neuer",
+      "thread_views_title": "Thread-Ansichten werden nur eingeschränkt unterstützt",
+      "thread_views_description": "Gefolgte Threads und von dir gestartete Threads werden auf diesem Server möglicherweise nicht getrennt angezeigt.",
+      "independent_slow_mode_title": "Unabhängiger langsamer Modus ist nicht verfügbar",
+      "independent_slow_mode_description": "Dieser Server verwendet eine gemeinsame Wartezeit für Kanalnachrichten und Thread-Antworten.",
+      "upgrade": "Bitte den Serveradministrator, für volle Unterstützung auf {version} oder neuer zu aktualisieren.",
+      "background_jobs_title": "Hintergrundaufträge sind nicht verfügbar",
+      "background_jobs_description": "Dieser Server kann Hintergrundaufträge in den Servereinstellungen weder anzeigen noch wiederholen.",
+      "shield_role_selection_title": "Rollenauswahl im privilegierten Modus",
+      "shield_role_selection_description": "Dieser Server aktiviert alle verfügbaren Berechtigungen gemeinsam."
+    },
     "server_gutter": {
+      "move_up": "Nach oben verschieben",
+      "move_down": "Nach unten verschieben",
       "add_server": "Server hinzufügen",
-      "log_in": "Bei diesem Server anmelden",
-      "sign_out": "Von diesem Server abmelden",
+      "log_in": "Beim Server anmelden",
+      "sign_out": "Vom Server abmelden",
       "version": "Version {version}",
       "unreachable": "Server nicht erreichbar",
       "connection_unavailable": "Verbindung nicht verfügbar",
-      "compatibility_server_too_old": "Dieser Server muss auf Chatto 0.5 oder neuer aktualisiert werden, bevor sich diese App verbinden kann.",
+      "protocol_unsupported": "Dieser Server unterstützt das Echtzeitprotokoll dieser App nicht.",
+      "compatibility_server_too_old": "Dieser Server muss auf Chatto {version} oder neuer aktualisiert werden, bevor sich diese App verbinden kann.",
       "compatibility_unknown": "Diese App kann die Kompatibilität anhand der Serverversion nicht bestimmen.",
       "go_to_notifications_count": {
         "one": "Zu {count} Benachrichtigung",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} Benachrichtigung",
         "other": "{count} Benachrichtigungen"
-      }
+      },
+      "sign_out_this_device": "Dieses Gerät",
+      "sign_out_all_devices": "Alle Geräte und Apps",
+      "sign_out_this_prompt": "Nur diese Sitzung wird beendet. Deine anderen Geräte und Apps bleiben angemeldet.",
+      "sign_out_failed": "Du konntest nicht von diesem Server abgemeldet werden. Versuch es erneut.",
+      "sign_out_all_auth_required": "Melde dich erneut an, um andere Geräte und Apps abzumelden.",
+      "sign_out_all_prompt": "Du wirst auf diesem Gerät und allen anderen Geräten und Apps von diesem Server abgemeldet."
     },
     "server_unavailable": {
       "too_old_title": "Server-Upgrade erforderlich",
@@ -88,9 +156,16 @@
       "body": "Melde dich an, um auf diesem Server Nachrichten zu lesen und zu senden."
     },
     "threads": {
-      "title": "Meine Threads",
-      "subtitle": "Threads, denen du folgst",
-      "list_title": "Gefolgte Threads",
+      "sort_label": "Threads sortieren",
+      "sort_activity": "Aktivität",
+      "sort_created": "Alter",
+      "tab_started": "Meine",
+      "tab_followed": "Gefolgt",
+      "tab_label": "Thread-Ansicht",
+      "empty_mine_title": "Keine von dir gestarteten Threads",
+      "empty_mine_body": "Threads, die du startest und denen du folgst, erscheinen hier.",
+      "title": "Threads",
+      "subtitle": "Neue Aktivitäten in deinen Threads",
       "filter_label": "Threads filtern",
       "filter_all": "Alle",
       "filter_unread": "Ungelesen",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Verifizierte Identitäten",
       "title": "Profil",
       "fallback_title": "Profil",
       "not_found": "Benutzer nicht gefunden",
       "bot": "Bot",
-      "local_time": "{time} Ortszeit ({zone})",
+      "local_time": "{time} Ortszeit",
       "permissions": {
         "title": "Was er tun kann",
         "empty": "Für dich sind keine aktiven Berechtigungen sichtbar.",
@@ -138,7 +214,40 @@
         "manage_messages": "Nachrichten verwalten"
       },
       "owned_by": "Gehört",
-      "open_card": "Profilkarte von {name} öffnen"
+      "time_offset": {
+        "ahead": "{offset} vor dir",
+        "behind": "{offset} hinter dir",
+        "same": "Gleiche Uhrzeit wie bei dir"
+      },
+      "member_since": "Mitglied seit {date}",
+      "roles": "Rollen",
+      "details": "Details",
+      "actions": "Aktionen"
+    },
+    "management_nav": {
+      "general": "Allgemein",
+      "neighbors": "Nachbarn",
+      "members": "Mitglieder",
+      "rooms": "Räume",
+      "moderation": "Moderation",
+      "roles": "Rollen",
+      "permissions": "Berechtigungen",
+      "security": "Sicherheit",
+      "event_log": "Ereignisprotokoll",
+      "system": "System",
+      "back_to_server": "Zurück zum Server",
+      "invites": "Einladungen",
+      "registration": "Registrierung",
+      "jobs": "Aufträge"
+    },
+    "owner_welcome": {
+      "title": "Dein Server ist bereit",
+      "intro": "Du bist der Eigentümer dieses Servers. Zum Schutz deines Kontos bleiben deine Eigentümerberechtigungen im normalen Gebrauch deaktiviert.",
+      "shield_active": "Der privilegierte Modus ist für die nächsten 15 Minuten aktiv. Du kannst deinen Server jetzt einrichten. Später aktivierst du ihn wieder mit der Schild-Schaltfläche neben deinem Namen.",
+      "shield_inactive": "Aktiviere den privilegierten Modus mit der Schild-Schaltfläche neben deinem Namen, um deinen Server einzurichten. Er bleibt 15 Minuten aktiv.",
+      "shield_failed": "Der privilegierte Modus konnte nicht aktiviert werden.",
+      "next_steps": "Nächste Schritte",
+      "continue_setup": "Einrichtung fortsetzen"
     }
   }
 }

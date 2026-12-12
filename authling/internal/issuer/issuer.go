@@ -10,19 +10,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/evtstream"
+	"github.com/chattocorp/chatto/authling/internal/ids"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/authling/internal/evtstream"
-	"hmans.de/authling/internal/ids"
-	"hmans.de/authling/internal/keyvault"
-	corev1 "hmans.de/authling/internal/pb/authling/core/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 const (
 	// SigningKeyPublicationLead keeps a prepared public key in JWKS for twice
 	// the endpoint's five-minute cache lifetime before it may sign tokens.
 	SigningKeyPublicationLead = 10 * time.Minute
-	// SigningKeyRetirementOverlap covers Authling's five-minute ID-token
+	// SigningKeyRetirementOverlap covers Authling's five-minute ID- and access-token
 	// lifetime, five minutes of verifier clock skew, and five minutes of
 	// reconciliation and operational margin before the old public key disappears.
 	SigningKeyRetirementOverlap = 15 * time.Minute

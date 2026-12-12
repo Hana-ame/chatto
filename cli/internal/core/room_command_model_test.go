@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"github.com/stretchr/testify/require"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
 )
 
 // newRoomManagerForTest creates an account with room.manage on roomID and
@@ -25,7 +26,7 @@ func newRoomManagerForTest(t *testing.T, ctx context.Context, c *ChattoCore, log
 
 // setRoomUniversalForTest changes the universal flag through the production
 // room command path. actorID must hold room.manage on roomID.
-func setRoomUniversalForTest(t *testing.T, ctx context.Context, c *ChattoCore, actorID, roomID string, universal bool) *evtv1.Room {
+func setRoomUniversalForTest(t *testing.T, ctx context.Context, c *ChattoCore, actorID, roomID string, universal bool) *readmodel.Room {
 	t.Helper()
 	room, err := c.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{ActorID: actorID, RoomID: roomID, Universal: &universal})
 	require.NoError(t, err)
@@ -73,7 +74,7 @@ func TestRoomCommandModelAuthorization(t *testing.T) {
 	if _, err := commands.UpdateRoom(ctx, RoomUpdateInput{
 		ActorID: actor.Id,
 		RoomID:  room.Id,
-		Name:    stringPtrForCoreTest("room-command-renamed"),
+		Name:    new("room-command-renamed"),
 	}); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("UpdateRoom without room.manage error = %v, want ErrPermissionDenied", err)
 	}
@@ -84,7 +85,7 @@ func TestRoomCommandModelAuthorization(t *testing.T) {
 	if _, err := commands.UpdateRoom(ctx, RoomUpdateInput{
 		ActorID: actor.Id,
 		RoomID:  room.Id,
-		Name:    stringPtrForCoreTest("room-command-renamed"),
+		Name:    new("room-command-renamed"),
 	}); err != nil {
 		t.Fatalf("UpdateRoom with room-scoped room.manage: %v", err)
 	}
@@ -402,7 +403,7 @@ func TestRoomCommandModelManageRoomMembersRejectsInvalidTargets(t *testing.T) {
 	if _, err := core.JoinRoom(ctx, banned.Id, KindChannel, banned.Id, room.Id); err != nil {
 		t.Fatalf("JoinRoom banned target: %v", err)
 	}
-	if _, err := core.BanMember(ctx, manager.Id, KindChannel, room.Id, banned.Id, "test ban", nil); err != nil {
+	if _, err := core.roomMemberships.BanMember(ctx, manager.Id, KindChannel, room.Id, banned.Id, "test ban", nil); err != nil {
 		t.Fatalf("BanMember: %v", err)
 	}
 	if _, err := commands.AddMember(ctx, RoomUserInput{
@@ -421,6 +422,7 @@ func TestBotOwnerRoomMembership(t *testing.T) {
 	require.NoError(t, err)
 	other, err := c.CreateUser(ctx, SystemActorID, "membership-other", "Other", "password")
 	require.NoError(t, err)
+	allowBotCreation(t, ctx, c, owner.Id)
 	bot, err := c.CreateBot(ctx, owner.Id, "membership_bot", "Membership Bot")
 	require.NoError(t, err)
 	room, err := c.CreateRoom(ctx, SystemActorID, KindChannel, "", "bot-membership", "")
@@ -439,7 +441,7 @@ func TestBotOwnerRoomMembership(t *testing.T) {
 	}
 	canJoin := func() bool {
 		t.Helper()
-		allowed, err := c.CanJoinRoomAt(ctx, bot.User.Id, KindChannel, room.Id)
+		allowed, err := c.authorization.CanJoinRoomAt(ctx, bot.User.Id, KindChannel, room.Id)
 		require.NoError(t, err)
 		return allowed
 	}
@@ -450,19 +452,17 @@ func TestBotOwnerRoomMembership(t *testing.T) {
 	}
 
 	require.False(t, canJoin())
-	_, err = commands.AddMember(ctx, input)
-	require.ErrorIs(t, err, ErrPermissionDenied, "bot needs an explicit grant")
-	grant(PermissionStateAllow)
-	require.True(t, canJoin())
+	_, err = commands.JoinRoom(ctx, RoomIDInput{ActorID: bot.User.Id, RoomID: room.Id})
+	require.ErrorIs(t, err, ErrPermissionDenied, "self-service joins need the bot's grant")
 	otherInput := input
 	otherInput.ActorID = other.Id
 	_, err = commands.AddMember(ctx, otherInput)
 	require.ErrorIs(t, err, ErrPermissionDenied)
 	_, err = commands.AddMember(ctx, input)
-	require.NoError(t, err)
+	require.NoError(t, err, "owner can add the bot without a bot join grant")
+	require.False(t, canJoin(), "adding a member must not grant self-service join authority")
 	_, err = commands.AddMember(ctx, input)
 	require.NoError(t, err, "join is idempotent")
-	require.True(t, joined())
 	require.True(t, joined())
 	canRead, err := c.CanReadMessages(ctx, bot.User.Id, KindChannel, room.Id)
 	require.NoError(t, err)
@@ -478,6 +478,14 @@ func TestBotOwnerRoomMembership(t *testing.T) {
 	removed, err = commands.RemoveMember(ctx, input)
 	require.NoError(t, err)
 	require.False(t, removed, "leave is idempotent")
+
+	_, err = commands.JoinRoom(ctx, RoomIDInput{ActorID: owner.Id, RoomID: room.Id})
+	require.NoError(t, err)
+	_, err = c.roomMemberships.BanMember(ctx, SystemActorID, KindChannel, room.Id, owner.Id, "membership test", nil)
+	require.NoError(t, err)
+	_, err = commands.AddMember(ctx, input)
+	require.ErrorIs(t, err, ErrPermissionDenied, "a banned owner cannot add its bot")
+	require.NoError(t, c.roomMemberships.UnbanMember(ctx, SystemActorID, KindChannel, room.Id, owner.Id, "membership test"))
 
 	grant(PermissionStateAllow)
 	_, err = commands.AddMember(ctx, input)
@@ -514,7 +522,7 @@ func TestBotOwnerRoomMembership(t *testing.T) {
 	require.NoError(t, err)
 	_, err = commands.AddMember(ctx, input)
 	require.NoError(t, err)
-	_, err = c.BanMember(ctx, SystemActorID, KindChannel, room.Id, bot.User.Id, "membership test", nil)
+	_, err = c.roomMemberships.BanMember(ctx, SystemActorID, KindChannel, room.Id, bot.User.Id, "membership test", nil)
 	require.NoError(t, err)
 	_, err = commands.AddMember(ctx, input)
 	require.ErrorIs(t, err, ErrPermissionDenied)
@@ -558,6 +566,7 @@ func TestBotManagerMembershipAndAuthorizationRetry(t *testing.T) {
 	manager, err := c.CreateUser(ctx, SystemActorID, "retry-manager", "Manager", "password")
 	require.NoError(t, err)
 	require.NoError(t, c.GrantUserPermission(ctx, SystemActorID, manager.Id, PermBotManage))
+	allowBotCreation(t, ctx, c, owner.Id)
 	bot, err := c.CreateBot(ctx, owner.Id, "retry_bot", "Retry Bot")
 	require.NoError(t, err)
 	room, err := c.CreateRoom(ctx, SystemActorID, KindChannel, "", "bot-retry", "")
@@ -565,25 +574,21 @@ func TestBotManagerMembershipAndAuthorizationRetry(t *testing.T) {
 	roomManagerID := newRoomManagerForTest(t, ctx, c, "retry-room-manager", room.Id)
 	input := RoomUserInput{ActorID: manager.Id, UserID: bot.User.Id, RoomID: room.Id}
 	_, err = c.RoomCommands().AddMember(ctx, input)
-	require.ErrorIs(t, err, ErrPermissionDenied, "global manager cannot bypass the bot allowlist")
-	require.NoError(t, c.SetUserPermissionState(ctx, owner.Id, bot.User.Id,
-		PermissionTargetScope{Kind: MatrixScopeRoom, ID: room.Id}, PermRoomJoin, PermissionStateAllow))
-	_, err = c.RoomCommands().AddMember(ctx, input)
-	require.NoError(t, err)
+	require.NoError(t, err, "bot manager uses its own join authority")
 	_, err = c.RoomCommands().RemoveMember(ctx, input)
 	require.NoError(t, err)
 
 	// The second authorization call follows room catch-up. Change that room's
 	// tail to force OCC failure, then reject the next authorization decision.
 	calls := 0
-	_, err = c.addMember(ctx, manager.Id, KindChannel, room.Id, bot.User.Id, func() error {
+	_, err = c.roomMemberships.addMember(ctx, manager.Id, KindChannel, room.Id, bot.User.Id, false, func() error {
 		calls++
 		if calls > 2 {
 			return ErrPermissionDenied
 		}
 		if calls == 2 {
 			_, err := c.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-				ActorID: roomManagerID, RoomID: room.Id, Description: stringPtrForCoreTest("concurrent change"),
+				ActorID: roomManagerID, RoomID: room.Id, Description: new("concurrent change"),
 			})
 			return err
 		}
@@ -610,7 +615,7 @@ func TestRoomRemovalRejectsUniversalChangeDuringRetry(t *testing.T) {
 	require.NoError(t, err)
 
 	calls := 0
-	err = c.removeUserWithoutSuspension(ctx, moderator.Id, KindChannel, room.Id, target.Id, "test removal", func() error {
+	err = c.roomMemberships.removeUserWithoutSuspension(ctx, moderator.Id, KindChannel, room.Id, target.Id, "test removal", func() error {
 		calls++
 		if calls == 2 {
 			universal := true
@@ -636,6 +641,7 @@ func TestAccountMembershipManagerOverridesJoinPermission(t *testing.T) {
 				require.NoError(t, err)
 				target := owner
 				if botTarget {
+					allowBotCreation(t, ctx, c, owner.Id)
 					bot, err := c.CreateBot(ctx, owner.Id, "managed_account_bot", "Bot")
 					require.NoError(t, err)
 					target = bot.User
@@ -659,10 +665,10 @@ func TestAccountMembershipManagerOverridesJoinPermission(t *testing.T) {
 				require.Equal(t, manager.Id, addEvents[0].GetActorId(), "EVT must identify the manager who overrides room.join")
 				require.Equal(t, target.Id, addEvents[0].GetRoomMemberAdded().GetUserId())
 
-				allowed, err := c.CanJoinRoomAt(ctx, target.Id, KindChannel, room.Id)
+				allowed, err := c.authorization.CanJoinRoomAt(ctx, target.Id, KindChannel, room.Id)
 				require.NoError(t, err)
 				require.False(t, allowed, "adding membership must not change permission grants")
-				members, err := c.GetRoomMemberReferencesForLookup(ctx, manager.Id, room.Id, []string{target.Id})
+				members, err := c.roomMemberships.GetRoomMemberReferencesForLookup(ctx, manager.Id, room.Id, []string{target.Id})
 				require.NoError(t, err)
 				require.Len(t, members, 1, "account managers need not join to inspect membership")
 				if authority == PermRoomManage {
@@ -687,7 +693,7 @@ func TestAccountMembershipManagerOverridesJoinPermission(t *testing.T) {
 				require.NoError(t, err)
 				_, err = c.RoomCommands().AddMember(ctx, input)
 				require.NoError(t, err)
-				_, err = c.BanMember(ctx, SystemActorID, KindChannel, room.Id, target.Id, "test", nil)
+				_, err = c.roomMemberships.BanMember(ctx, SystemActorID, KindChannel, room.Id, target.Id, "test", nil)
 				require.NoError(t, err)
 				_, err = c.RoomCommands().AddMember(ctx, input)
 				require.ErrorIs(t, err, ErrPermissionDenied, "a join override must not override a ban")

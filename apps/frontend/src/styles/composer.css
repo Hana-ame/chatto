@@ -1,0 +1,123 @@
+/* Shared preview typography. Source syntax stays visible; each editor owns
+   its block layout and editing controls. */
+.composer-code-palette {
+  --composer-quote-border: color-mix(in srgb, var(--color-muted), var(--color-action) 42%);
+  --composer-quote-text: color-mix(in srgb, var(--color-text), var(--color-muted) 48%);
+
+  & .ProseMirror pre {
+    @apply code-frame w-full;
+    overflow: clip;
+    line-height: 1.5;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  & .ProseMirror pre::before {
+    @apply sticky top-0 z-1 code-frame-header bg-surface font-mono tracking-wide uppercase;
+    /* Keep source text behind the pinned header while the composer scrolls. */
+    content: attr(data-language);
+    pointer-events: none;
+  }
+
+  & .ProseMirror pre code {
+    @apply block min-w-0;
+    font-size: inherit;
+    line-height: inherit;
+    color: var(--composer-code-text);
+    /* Only the composer scrolls. Wrap long SVG attributes without changing source. */
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: visible;
+  }
+
+  & .cm-code-fence {
+    @apply bg-background px-3 font-mono text-sm leading-normal;
+  }
+
+  & .cm-code-fence-open {
+    @apply mt-2 rounded-t-md pt-1;
+  }
+
+  & .cm-code-fence-end {
+    @apply mb-2 rounded-b-md pb-1;
+  }
+
+  & :is(.cm-code-fence-open, .cm-code-fence-close) {
+    @apply text-muted;
+  }
+
+  & .cm-code-fence-body {
+    direction: ltr;
+    unicode-bidi: isolate;
+    color: var(--composer-code-text);
+  }
+
+  & .ProseMirror blockquote,
+  & .cm-format-quote {
+    color: var(--composer-quote-text);
+    font-style: italic;
+  }
+
+  & .ProseMirror u,
+  & .cm-format-underline {
+    text-decoration: underline;
+  }
+
+  & .ProseMirror strong,
+  & .cm-format-strong {
+    font-weight: 600;
+  }
+
+  & .ProseMirror :is(h1, h2, h3, h4, h5, h6),
+  & .cm-format-heading {
+    font-size: inherit;
+    font-weight: 600;
+    text-decoration: underline;
+  }
+
+  & .ProseMirror a:not(.entity-link, .menu-entry, .link-hover-card),
+  & .cm-format-link,
+  & .cm-link-label {
+    color: var(--color-link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    overflow-wrap: break-word;
+  }
+
+  & .ProseMirror em,
+  & .cm-format-emphasis {
+    font-style: italic;
+  }
+
+  /* CodeMirror combines nested syntax tags on one span. */
+  & .ProseMirror blockquote em,
+  & .cm-format-quote.cm-format-emphasis {
+    font-style: normal;
+  }
+
+  /* Fenced code also receives this tag, but must not receive inline layout. */
+  & .cm-format-code {
+    font-style: normal;
+  }
+
+  & .ProseMirror code:not(pre code),
+  & .cm-line:not(.cm-code-fence) .cm-format-code {
+    border-radius: 0.25rem;
+    background: var(--color-surface-emphasized);
+    padding: 0.125rem 0.375rem;
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    font-style: normal;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  & .cm-format-marker {
+    color: var(--color-muted);
+  }
+
+  /* Link labels wrap the syntax spans that carry quote and emphasis styles. */
+  & .cm-link-label .cm-format-quote {
+    color: inherit;
+  }
+}

@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const maxUserMutationRetries = 5
@@ -19,7 +20,7 @@ func (c *ChattoCore) appendUserEvent(ctx context.Context, userID string, event *
 	}
 	subject := evtstream.UserAggregate(userID).SubjectFor(event)
 
-	for attempt := 0; attempt < maxUserMutationRetries; attempt++ {
+	return retryOnConflict(ctx, "append user event", nil, func(int) (uint64, error) {
 		filterSeq, err := c.EventPublisher.LastSubjectSeq(ctx, filter)
 		if err != nil {
 			return 0, fmt.Errorf("read user OCC filter seq: %w", err)
@@ -32,33 +33,24 @@ func (c *ChattoCore) appendUserEvent(ctx context.Context, userID string, event *
 		}
 		if check != nil {
 			if err := check(); err != nil {
-				return 0, err
+				return 0, stopRetry(err)
 			}
 		}
 
-		seq, err := c.EventPublisher.AppendAtFilter(ctx, subject, event, filter, filterSeq)
-		if err == nil {
-			if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(subject, seq)); err != nil {
-				return 0, fmt.Errorf("wait for user projection: %w", err)
-			}
-			if isUserAuthEvent(event) {
-				if err := c.userModel.waitForUserAuth(ctx, events.SubjectPosition(subject, seq)); err != nil {
-					return 0, fmt.Errorf("wait for user auth projection: %w", err)
-				}
-			}
-			return seq, nil
-		}
-		if !errors.Is(err, events.ErrConflict) {
+		seq, err := c.EventPublisher.AppendAt(ctx, subject, event, events.ExpectFilterSeq(filter, filterSeq))
+		if err != nil {
 			return 0, err
 		}
-
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
+		if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(subject, seq)); err != nil {
+			return 0, fmt.Errorf("wait for user projection: %w", err)
 		}
-	}
-	return 0, fmt.Errorf("user OCC retry exhausted after %d attempts: %w", maxUserMutationRetries, events.ErrConflict)
+		if isUserAuthEvent(event) {
+			if err := c.userModel.waitForUserAuth(ctx, events.SubjectPosition(subject, seq)); err != nil {
+				return 0, fmt.Errorf("wait for user auth projection: %w", err)
+			}
+		}
+		return seq, nil
+	})
 }
 
 func (c *ChattoCore) appendUserBatch(ctx context.Context, userID string, entries []evtstream.BatchEntry, filter string, check func() error) (uint64, error) {
@@ -79,7 +71,7 @@ func (c *ChattoCore) appendUserBatchAttempts(ctx context.Context, userID string,
 		filter = evtstream.UserAggregate(userID).AllEventsFilter()
 	}
 
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := range attempts {
 		filterSeq, err := c.EventPublisher.LastSubjectSeq(ctx, filter)
 		if err != nil {
 			return 0, fmt.Errorf("read user OCC filter seq: %w", err)
@@ -97,9 +89,7 @@ func (c *ChattoCore) appendUserBatchAttempts(ctx context.Context, userID string,
 		}
 
 		chunk := append([]evtstream.BatchEntry(nil), entries...)
-		chunk[0].HasOCC = true
-		chunk[0].ExpectedSeq = filterSeq
-		chunk[0].FilterSubject = filter
+		chunk[0].Expect = events.ExpectFilterSeq(filter, filterSeq)
 
 		seqs, err := c.EventPublisher.AppendBatch(ctx, chunk)
 		if err == nil {
@@ -109,9 +99,9 @@ func (c *ChattoCore) appendUserBatchAttempts(ctx context.Context, userID string,
 			if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(lastSubject, lastSeq)); err != nil {
 				return 0, fmt.Errorf("wait for user projection: %w", err)
 			}
-			for i := len(chunk) - 1; i >= 0; i-- {
-				if isUserAuthEvent(chunk[i].Event) {
-					if err := c.userModel.waitForUserAuth(ctx, events.SubjectPosition(chunk[i].Subject, seqs[i])); err != nil {
+			for i, entry := range slices.Backward(chunk) {
+				if isUserAuthEvent(entry.Event) {
+					if err := c.userModel.waitForUserAuth(ctx, events.SubjectPosition(entry.Subject, seqs[i])); err != nil {
 						return 0, fmt.Errorf("wait for user auth projection: %w", err)
 					}
 					break
@@ -147,11 +137,13 @@ func isUserAuthEvent(event *evtv1.Event) bool {
 		*evtv1.Event_BotApiKeyRevoked,
 		*evtv1.Event_BotOwnerReassigned,
 		*evtv1.Event_UserPasswordHashChanged,
+		*evtv1.Event_UserSessionsRevoked,
 		*evtv1.Event_UserOidcSubjectLinked,
 		*evtv1.Event_UserExternalIdentityLinked,
 		*evtv1.Event_UserExternalIdentityUnlinked,
 		*evtv1.Event_OauthConsentGranted,
 		*evtv1.Event_UserAccountDeleted,
+		*evtv1.Event_UserAccountDeactivationChanged,
 		*evtv1.Event_UserKeyShreddingRequested,
 		*evtv1.Event_UserKeyShredded:
 		return true
@@ -172,9 +164,22 @@ func (c *ChattoCore) appendUserBatchWithMentionableCheckAttempts(ctx context.Con
 	if len(entries) == 0 {
 		return 0, nil
 	}
+	return c.appendUserBatchWithMentionableCompose(ctx, userID, attempts, func() ([]evtstream.BatchEntry, error) {
+		if check != nil {
+			if err := check(); err != nil {
+				return nil, err
+			}
+		}
+		return entries, nil
+	})
+}
+
+// appendUserBatchWithMentionableCompose rebuilds facts after each stream-wide
+// OCC conflict. The composer may read caught-up projections to choose the batch.
+func (c *ChattoCore) appendUserBatchWithMentionableCompose(ctx context.Context, userID string, attempts int, compose func() ([]evtstream.BatchEntry, error)) (uint64, error) {
 	filter := evtstream.EventSubjectFilter()
 
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := range attempts {
 		filterSeq, err := c.EventPublisher.LastSubjectSeq(ctx, filter)
 		if err != nil {
 			return 0, fmt.Errorf("read mentionable OCC filter seq: %w", err)
@@ -193,25 +198,24 @@ func (c *ChattoCore) appendUserBatchWithMentionableCheckAttempts(ctx context.Con
 		if err := c.userModel.waitForUserAuthCurrent(ctx, "user mutation"); err != nil {
 			return 0, fmt.Errorf("wait for user auth projection: %w", err)
 		}
-		if check != nil {
-			if err := check(); err != nil {
-				return 0, err
-			}
+		entries, err := compose()
+		if err != nil {
+			return 0, err
 		}
-
+		if len(entries) == 0 {
+			return 0, nil
+		}
 		chunk := append([]evtstream.BatchEntry(nil), entries...)
-		chunk[0].HasOCC = true
-		chunk[0].ExpectedSeq = filterSeq
-		chunk[0].FilterSubject = filter
+		chunk[0].Expect = events.ExpectFilterSeq(filter, filterSeq)
 
 		seqs, err := c.EventPublisher.AppendBatch(ctx, chunk)
 		if err == nil {
 			lastDomainIndex := len(chunk) - 1
 			lastSeq := seqs[lastDomainIndex]
 			lastSubject := chunk[lastDomainIndex].Subject
-			for i := len(chunk) - 1; i >= 0; i-- {
-				if _, ok := evtstream.ParseUserSubject(chunk[i].Subject); ok {
-					if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(chunk[i].Subject, seqs[i])); err != nil {
+			for i, entry := range slices.Backward(chunk) {
+				if _, ok := evtstream.ParseUserSubject(entry.Subject); ok {
+					if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(entry.Subject, seqs[i])); err != nil {
 						return 0, fmt.Errorf("wait for user projection: %w", err)
 					}
 					break
@@ -220,9 +224,9 @@ func (c *ChattoCore) appendUserBatchWithMentionableCheckAttempts(ctx context.Con
 			if err := c.mentionables.waitFor(ctx, events.SubjectPosition(lastSubject, lastSeq)); err != nil {
 				return 0, fmt.Errorf("wait for mentionables projection: %w", err)
 			}
-			for i := len(chunk) - 1; i >= 0; i-- {
-				if isUserAuthEvent(chunk[i].Event) {
-					if err := c.userModel.waitForUserAuth(ctx, events.SubjectPosition(chunk[i].Subject, seqs[i])); err != nil {
+			for i, entry := range slices.Backward(chunk) {
+				if isUserAuthEvent(entry.Event) {
+					if err := c.userModel.waitForUserAuth(ctx, events.SubjectPosition(entry.Subject, seqs[i])); err != nil {
 						return 0, fmt.Errorf("wait for user auth projection: %w", err)
 					}
 					break

@@ -3,26 +3,29 @@ package bleve
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+
 	blevesearch "github.com/blevesearch/bleve/v2"
 	"github.com/charmbracelet/log"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/chacha20poly1305"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	searchv1 "hmans.de/chatto/internal/pb/chatto/search/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	searchv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/search/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 type staticLegacyKeys struct{ key []byte }
@@ -127,6 +130,47 @@ func TestProjectionThreadScopeIncludesRootAndRepliesAcrossEditsAndRestore(t *tes
 	}
 }
 
+func TestProjectionQueryPagination(t *testing.T) {
+	index, err := blevesearch.NewMemOnly(newIndexMapping(nil))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = index.Close() })
+	for i, body := range []string{"needle", "needle", "needle", "needle extra words", "needle extra words", "needle extra words and more"} {
+		id := fmt.Sprintf("message-%d", i)
+		require.NoError(t, index.Index(messageDocumentID(id), messageDocument{
+			MessageID: id, RoomID: "room", AuthorID: "author", Body: body,
+			CreatedAt: time.Unix(int64(i/2), 0), Visible: true,
+		}))
+	}
+	projection := &Projection{index: index}
+	for _, order := range []searchv1.SearchOrder{searchv1.SearchOrder_SEARCH_ORDER_RELEVANCE, searchv1.SearchOrder_SEARCH_ORDER_NEWEST} {
+		t.Run(order.String(), func(t *testing.T) {
+			request := &searchv1.QueryRequest{RequiredTerms: []string{"needle"}, Order: order, PageSize: 100}
+			all, err := projection.query(context.Background(), request)
+			require.NoError(t, err)
+			require.Len(t, all.Hits, 6)
+			for _, size := range []uint32{1, 2, 4} {
+				t.Run(fmt.Sprintf("page-size-%d", size), func(t *testing.T) {
+					request.PageSize = size
+					request.Cursor = nil
+					var ids []string
+					for page := 0; ; page++ {
+						require.Less(t, page, 6, "pagination must terminate")
+						response, err := projection.query(context.Background(), request)
+						require.NoError(t, err)
+						require.NotEmpty(t, response.Hits, "each cursor must reach more results")
+						ids = append(ids, hitIDs(response)...)
+						if len(response.NextCursor) == 0 {
+							break
+						}
+						request.Cursor = response.NextCursor
+					}
+					require.Equal(t, hitIDs(all), ids)
+				})
+			}
+		})
+	}
+}
+
 func TestProjectionIndexesRestoresAndRemovesMessages(t *testing.T) {
 	key, err := encryption.GenerateKey()
 	require.NoError(t, err)
@@ -198,47 +242,55 @@ func TestProjectionIndexesRestoresAndRemovesMessages(t *testing.T) {
 	require.Equal(t, uint64(7), checkpoint.CutoffSequence)
 }
 
-func TestProjectionStartupBatchCommitsMessageAndCheckpointOnce(t *testing.T) {
-	key, err := encryption.GenerateKey()
-	require.NoError(t, err)
-	directory := t.TempDir() + "/index"
-	projection, err := NewProjection(directory, []string{"de", "en"}, nil, staticLegacyKeys{key: key}, nil, log.New(nil))
-	require.NoError(t, err)
-	request := events.ProjectionCheckpointRequest{
-		ProjectionKey: "message_search", ContractID: projection.CheckpointContractID(),
-		StreamName: "EVT", StreamIdentity: "evt-incarnation-v1:dddddddddddddddddddddddddddddddd",
-		FirstSequence: 1, LastSequence: 2,
+func TestProjectionBatchCommitsMessageAndCheckpointOnce(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		t.Run(fmt.Sprintf("live=%t", live), func(t *testing.T) {
+			key, err := encryption.GenerateKey()
+			require.NoError(t, err)
+			directory := t.TempDir() + "/index"
+			projection, err := NewProjection(directory, []string{"de", "en"}, nil, staticLegacyKeys{key: key}, nil, log.New(nil))
+			require.NoError(t, err)
+			request := events.ProjectionCheckpointRequest{
+				ProjectionKey: "message_search", ContractID: projection.CheckpointContractID(),
+				StreamName: "EVT", StreamIdentity: "evt-incarnation-v1:dddddddddddddddddddddddddddddddd",
+				FirstSequence: 1, LastSequence: 2,
+			}
+			_, err = projection.RestoreCheckpoint(context.Background(), request)
+			require.NoError(t, err)
+			batches := 0
+			projection.commitBatch = func(batch *blevesearch.Batch) error {
+				batches++
+				return projection.index.Batch(batch)
+			}
+
+			createdAt := time.Unix(100, 0)
+			bodyEvent := legacyBodyEvent(t, key, "M1", "B1", "R1", "U1", "batched searchable body", createdAt, nil)
+			postedEvent := messagePostedEvent("M1", "R1", "U1", createdAt)
+			apply := projection.ApplyStartupBatch
+			if live {
+				apply = projection.ApplyLiveBatch
+			}
+			require.NoError(t, apply([]evtstream.SequencedEvent{
+				{Event: bodyEvent, Sequence: 1},
+				{Event: postedEvent, Sequence: 2},
+			}))
+			require.Equal(t, 1, batches)
+
+			response, err := projection.query(context.Background(), &searchv1.QueryRequest{
+				RequiredTerms: []string{"batched"}, Order: searchv1.SearchOrder_SEARCH_ORDER_RELEVANCE, PageSize: 10,
+			})
+			require.NoError(t, err)
+			require.Equal(t, []string{"M1"}, hitIDs(response))
+			require.NoError(t, projection.Close())
+
+			projection, err = NewProjection(directory, []string{"de", "en"}, nil, staticLegacyKeys{key: key}, nil, log.New(nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = projection.Close() })
+			checkpoint, err := projection.RestoreCheckpoint(context.Background(), request)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), checkpoint.CutoffSequence)
+		})
 	}
-	_, err = projection.RestoreCheckpoint(context.Background(), request)
-	require.NoError(t, err)
-	batches := 0
-	projection.commitBatch = func(batch *blevesearch.Batch) error {
-		batches++
-		return projection.index.Batch(batch)
-	}
-
-	createdAt := time.Unix(100, 0)
-	bodyEvent := legacyBodyEvent(t, key, "M1", "B1", "R1", "U1", "batched searchable body", createdAt, nil)
-	postedEvent := messagePostedEvent("M1", "R1", "U1", createdAt)
-	require.NoError(t, projection.ApplyStartupBatch([]evtstream.SequencedEvent{
-		{Event: bodyEvent, Sequence: 1},
-		{Event: postedEvent, Sequence: 2},
-	}))
-	require.Equal(t, 1, batches)
-
-	response, err := projection.query(context.Background(), &searchv1.QueryRequest{
-		RequiredTerms: []string{"batched"}, Order: searchv1.SearchOrder_SEARCH_ORDER_RELEVANCE, PageSize: 10,
-	})
-	require.NoError(t, err)
-	require.Equal(t, []string{"M1"}, hitIDs(response))
-	require.NoError(t, projection.Close())
-
-	projection, err = NewProjection(directory, []string{"de", "en"}, nil, staticLegacyKeys{key: key}, nil, log.New(nil))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = projection.Close() })
-	checkpoint, err := projection.RestoreCheckpoint(context.Background(), request)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), checkpoint.CutoffSequence)
 }
 
 func TestProjectionStartupBatchAppliesDeletesAgainstPendingMessages(t *testing.T) {
@@ -282,7 +334,7 @@ func TestProjectionStartupReplayKeepsBoltMetadataBounded(t *testing.T) {
 	createdAt := time.Unix(100, 0)
 	sequence := uint64(0)
 	batch := make([]evtstream.SequencedEvent, 0, startupReplayBatchSize)
-	for i := uint32(0); i < 4096; i++ {
+	for i := range uint32(4096) {
 		// Multiplicative hashing prevents this fixture from accidentally testing
 		// only bbolt's cheapest monotonically increasing key pattern.
 		messageID := fmt.Sprintf("M%08x", i*2654435761)
@@ -832,7 +884,7 @@ func TestProjectionIgnoresMismatchedBodyRevisionID(t *testing.T) {
 	t.Cleanup(func() { _ = projection.Close() })
 	applyLegacyMessage(t, projection, key, "M1", "B1", "R1", "U1", "original body", time.Unix(100, 0), 1)
 
-	encrypted, err := encryption.Encrypt(key, []byte("poisoned revision"))
+	encrypted, err := encryptLegacyBody(key, []byte("poisoned revision"))
 	require.NoError(t, err)
 	require.NoError(t, projection.Apply(&evtv1.Event{
 		Id: "B2",
@@ -969,9 +1021,9 @@ func applyLegacyBody(t *testing.T, projection *Projection, key []byte, messageID
 	require.NoError(t, projection.Apply(legacyBodyEvent(t, key, messageID, bodyEventID, roomID, authorID, text, createdAt, assetIDs), seq))
 }
 
-func legacyBodyEvent(t *testing.T, key []byte, messageID, bodyEventID, roomID, authorID, text string, createdAt time.Time, assetIDs []string) *evtv1.Event {
+func legacyBodyEvent(t testing.TB, key []byte, messageID, bodyEventID, roomID, authorID, text string, createdAt time.Time, assetIDs []string) *evtv1.Event {
 	t.Helper()
-	encrypted, err := encryption.Encrypt(key, []byte(text))
+	encrypted, err := encryptLegacyBody(key, []byte(text))
 	require.NoError(t, err)
 	body := &evtv1.MessageBody{
 		AuthorId: authorID, CreatedAt: timestamppb.New(createdAt), BodyEventId: bodyEventID,
@@ -1052,4 +1104,19 @@ func TestProjectionEchoesNeverCreateSearchCopies(t *testing.T) {
 			require.Empty(t, state.Body)
 		})
 	}
+}
+
+// encryptLegacyBody encrypts plaintext in the legacy direct-key body format
+// (ChaCha20-Poly1305 without associated data) that encryption.Decrypt reads.
+// Current servers do not write this format.
+func encryptLegacyBody(key, plaintext []byte) (*encryption.EncryptedData, error) {
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, chacha20poly1305.NonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return &encryption.EncryptedData{Ciphertext: aead.Seal(nil, nonce, plaintext, nil), Nonce: nonce}, nil
 }

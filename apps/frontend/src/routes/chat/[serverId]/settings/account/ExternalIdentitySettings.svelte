@@ -1,46 +1,58 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { errorMessage } from '$lib/utils/errorMessage';
   import { Code, ConnectError } from '@connectrpc/connect';
+  import { page } from '$app/state';
+  import {
+    reverificationErrorMessage,
+    reverificationProviders,
+    reverificationStartUrl
+  } from '$lib/auth/freshAuthReverification';
+  import ReverificationChoice from '$lib/components/auth/ReverificationChoice.svelte';
+  import { leavePage } from '$lib/navigation/leavePage';
+  import DisconnectContinuation, {
+    disconnectContinuationPath
+  } from './DisconnectContinuation.svelte';
+  import {
+    identityLinkReturnPath,
+    identityLinkReverificationPath,
+    linkStartFailure,
+    onProviderLinked,
+    remoteIdentityLinkUrl
+  } from '$lib/auth/identityLink';
+  import { DisconnectEligibility } from '@chatto/api-types/api/v1/external_identities_pb';
+  import { disconnectEligibilityWithFallback } from '@chatto/client/api/actionAvailability';
+  import { identityDisconnectUnavailableMessage } from '$lib/actionAvailability';
   import Interval from '$lib/lifecycle/Interval.svelte';
   import {
-    openAuthorizationWindow,
     authorizationWindowFeatures,
-    type AuthorizationWindow
+    openAuthorizationWindow
   } from '$lib/oauth/authorizationWindow';
-  import IdentityLinkContinuation from './IdentityLinkContinuation.svelte';
   import type { CurrentUserState } from '@chatto/client/auth/currentUser';
+  import { randomOAuthValue } from '@chatto/client/auth/oauth';
   import {
     createExternalIdentityAPI,
     type ExternalIdentityProviderInfo,
     type LinkedExternalIdentityInfo
   } from '$lib/api/externalIdentities';
-  import { Panel, LoadingFog, ConfirmDialog, Dialog, FormDialog, Hint } from '$lib/ui';
+  import { Panel, LoadingDots, ConfirmDialog, Dialog, FormDialog, Hint } from '$lib/ui';
   import { m } from '$lib/i18n/messages';
-  import { createQuery } from '$lib/query/client';
+  import { providerIcon } from '$lib/auth/providerIcon';
+  import { profileDetailsKey } from '$lib/query/keys';
+  import { createQuery, queryClient } from '$lib/query/client';
   import { settingsQueryKeys } from '$lib/query/settings';
   import { serverRegistry } from '$lib/client';
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { createSessionGuard, type SessionSnapshot } from '$lib/state/server/sessionGuard.svelte';
   import { Button, TextInput } from '$lib/ui/form';
 
-  let {
-    currentUser,
-    accountSettingsPath
-  }: {
-    currentUser: CurrentUserState;
-    accountSettingsPath: string;
-  } = $props();
+  let { currentUser }: { currentUser: CurrentUserState } = $props();
 
   const serverScope = useServerScope();
   // Private identity data and provider links belong to the accepted account only.
   const accountId = $derived(serverScope.store.accountId);
   const session = createSessionGuard(serverScope, 'server-session');
 
-  type LinkVariables = SessionSnapshot & {
-    provider: ExternalIdentityProviderInfo;
-    currentPassword?: string;
-    redirectPath: string;
-  };
   type DisconnectVariables = SessionSnapshot & {
     subjectHash: string;
     providerLabel: string;
@@ -48,18 +60,13 @@
   };
 
   const identitiesQuery = createQuery(() => {
-    const activeServerId = serverScope.serverId;
     const activeConnection = serverScope.connection;
     const activeUserId = accountId ?? '';
     return {
-      queryKey: settingsQueryKeys.externalIdentities(
-        activeServerId,
-        activeConnection,
-        activeUserId
-      ),
+      queryKey: settingsQueryKeys.externalIdentities(serverScope, activeUserId),
       queryFn: ({ signal }) => activeConnection.getAPI(createExternalIdentityAPI).list({ signal }),
       enabled: activeUserId !== '',
-      // A provider callback returns to this route and must not reuse the pre-link snapshot.
+      // The link window can link a provider while this page is not mounted.
       refetchOnMount: 'always' as const
     };
   });
@@ -72,13 +79,30 @@
   let actionError = $state('');
   // Keep refreshes bound to the account and session that opened this window.
   let providerLinkWindow = $state.raw<{
-    window: AuthorizationWindow;
+    isClosed: () => Promise<boolean>;
     scope: SessionSnapshot;
     userId: string;
     providerId: string;
   } | null>(null);
-  let checkingWindow = false;
+  // A browser can require a new click after the asynchronous link-start request.
+  let blockedLaunch = $state.raw<{
+    url: string;
+    provider: ExternalIdentityProviderInfo;
+    scope: SessionSnapshot;
+    userId: string;
+  } | null>(null);
   let checkingLink = false;
+
+  // Provider isolation can make a live popup report closed. The link window
+  // page on this origin can still ask this page to read the final state.
+  onMount(() => {
+    if (!serverRegistry.isOriginServer(serverScope.serverId)) return;
+    return onProviderLinked((userId) => {
+      if (!accountId || userId !== accountId) return;
+      resetProfileIdentities(accountId);
+      void identitiesQuery.refetch();
+    });
+  });
 
   function providerLinkIsCurrent() {
     return (
@@ -88,8 +112,36 @@
     );
   }
 
-  function refreshAfterProviderLink() {
-    if (providerLinkIsCurrent()) void identitiesQuery.refetch();
+  function resetProfileIdentities(userId: string) {
+    void queryClient.resetQueries({
+      queryKey: profileDetailsKey(serverScope, userId),
+      exact: true
+    });
+  }
+
+  // A closed window may have completed the link just before the final poll.
+  async function refreshAfterProviderLink() {
+    const pending = providerLinkWindow;
+    if (pending && providerLinkIsCurrent())
+      await readProviderLink(pending, { cancelRefetch: true });
+  }
+
+  async function readProviderLink(
+    pending: NonNullable<typeof providerLinkWindow>,
+    options: { cancelRefetch: boolean }
+  ) {
+    const result = await identitiesQuery.refetch(options);
+    if (
+      !session.isCurrent(pending.scope) ||
+      pending.userId !== accountId ||
+      !result.isSuccess ||
+      !result.data.providers.some(
+        (provider) => provider.id === pending.providerId && provider.linked
+      )
+    )
+      return false;
+    resetProfileIdentities(pending.userId);
+    return true;
   }
 
   // The provider window has no opener and can be on another origin. Confirm
@@ -99,15 +151,13 @@
     if (!pending || checkingLink || !providerLinkIsCurrent()) return;
     checkingLink = true;
     try {
-      const result = await identitiesQuery.refetch({ cancelRefetch: false });
-      if (providerLinkWindow !== pending || !providerLinkIsCurrent()) return;
       if (
-        result.isSuccess &&
-        result.data.providers.some(
-          (provider) => provider.id === pending.providerId && provider.linked
-        )
+        (await readProviderLink(pending, { cancelRefetch: false })) &&
+        providerLinkWindow === pending &&
+        providerLinkIsCurrent()
       ) {
         providerLinkWindow = null;
+        await currentUser.load();
         // The remote window closes itself. A detached cross-origin window
         // cannot be closed by its former opener in Chromium.
       }
@@ -118,78 +168,80 @@
 
   async function checkProviderLinkWindow() {
     const pending = providerLinkWindow;
-    if (!pending || checkingWindow) return;
-    if (!providerLinkIsCurrent()) {
+    if (!pending) return;
+    if (
+      (!providerLinkIsCurrent() || (await pending.isClosed())) &&
+      pending === providerLinkWindow
+    ) {
+      refreshAfterProviderLink();
       providerLinkWindow = null;
+    }
+  }
+
+  function launchProviderWindow(provider: ExternalIdentityProviderInfo, url: string) {
+    const userId = accountId;
+    if (!userId) return;
+    const popup = window.open(url, '_blank', authorizationWindowFeatures(window));
+    if (!popup) {
+      blockedLaunch = { url, provider, scope: session.snapshot(), userId };
       return;
     }
-    checkingWindow = true;
-    try {
-      if ((await pending.window.isClosed()) && providerLinkWindow === pending) {
-        refreshAfterProviderLink();
-        providerLinkWindow = null;
-      }
-    } finally {
-      checkingWindow = false;
+    popup.opener = null;
+    blockedLaunch = null;
+    providerLinkWindow = {
+      isClosed: async () => popup.closed,
+      scope: session.snapshot(),
+      userId,
+      providerId: provider.id
+    };
+  }
+
+  function retryBlockedLaunch() {
+    const pending = blockedLaunch;
+    blockedLaunch = null;
+    if (pending && session.isCurrent(pending.scope) && accountId === pending.userId) {
+      launchProviderWindow(pending.provider, pending.url);
     }
   }
 
   function openProviderLink(provider: ExternalIdentityProviderInfo) {
     actionError = '';
-    const userId = accountId;
-    if (!userId) return;
-    const url = new URL('/chat/-/settings/account', serverScope.connection.connectBaseUrl);
-    url.searchParams.set('link_provider', provider.id);
-    url.searchParams.set('link_user', userId);
-    const authorizationWindow = openAuthorizationWindow(
-      '_blank',
+    if (!accountId) return;
+    if (serverRegistry.isOriginServer(serverScope.serverId)) {
+      void startProviderLink(provider);
+      return;
+    }
+    // Remote passwords belong on the account server's origin.
+    const url = remoteIdentityLinkUrl(
+      serverScope.connection.connectBaseUrl,
+      provider.id,
+      accountId
+    );
+    const popup = openAuthorizationWindow(
+      `chatto-identity-link-${randomOAuthValue(12)}`,
       authorizationWindowFeatures(window)
     );
-    if (!authorizationWindow) {
+    if (!popup) {
       actionError = m('settings.account.sso.popup_blocked');
       return;
     }
-    authorizationWindow.detachOpener();
+    popup.detachOpener();
     const pending = {
-      window: authorizationWindow,
+      isClosed: popup.isClosed,
       scope: session.snapshot(),
-      userId,
+      userId: accountId,
       providerId: provider.id
     };
     providerLinkWindow = pending;
-    void authorizationWindow.navigate(url.href).catch(() => {
+    void popup.navigate(url).catch(() => {
       if (providerLinkWindow !== pending) return;
       if (providerLinkIsCurrent()) actionError = m('settings.account.sso.link_failed');
       providerLinkWindow = null;
-      void authorizationWindow.close();
+      void popup.close();
     });
   }
 
-  function continueProviderLink(providerId: string, userId: string) {
-    if (!userId || userId !== accountId) {
-      actionError = m('settings.account.sso.account_mismatch');
-      return;
-    }
-    const provider = providers.find((provider) => provider.id === providerId);
-    if (!provider) {
-      actionError = m('settings.account.sso.provider_unavailable');
-      return;
-    }
-    if (provider.linked) window.close();
-    else void startProviderLink(provider);
-  }
-
-  function completeProviderLink(providerId: string, userId: string) {
-    if (!userId || userId !== accountId) {
-      actionError = m('settings.account.sso.account_mismatch');
-      return;
-    }
-    if (providers.some((provider) => provider.id === providerId && provider.linked)) {
-      window.close();
-    }
-  }
-
-  let linkFreshAuthProvider = $state<ExternalIdentityProviderInfo | null>(null);
+  let linkConfirmation = $state.raw<{ provider: ExternalIdentityProviderInfo } | null>(null);
   let linkCurrentPassword = $state('');
   let linkFreshAuthError = $state('');
   let disconnectTarget = $state<{ subjectHash: string; providerLabel: string } | null>(null);
@@ -200,6 +252,7 @@
   let disconnectCurrentPassword = $state('');
   let disconnectFreshAuthError = $state('');
   let blockedDisconnectProviderLabel = $state('');
+  let blockedDisconnectSubjectHash = $state('');
   let showDisconnectBlockedModal = $state(false);
 
   // Track requests in flight here, not with mutation state: an observer reports
@@ -214,6 +267,8 @@
   });
 
   const hasPassword = $derived(currentUser.user?.hasPassword ?? false);
+  const directLoginEnabled = $derived(serverScope.store.serverInfo.directLoginEnabled);
+  const canUsePasswordProof = $derived(hasPassword && directLoginEnabled);
   const unconfiguredLinkedIdentities = $derived(
     linkedIdentities.filter(
       (identity) =>
@@ -221,68 +276,65 @@
     )
   );
   const hasRows = $derived(providers.length > 0 || unconfiguredLinkedIdentities.length > 0);
-  const disconnectWouldRemoveLastMethod = $derived(!hasPassword && linkedIdentities.length <= 1);
+  // Older servers lack the hint, so retain their count-based fallback.
+  // Explicit decisions remain authoritative until the list refreshes.
+  function canDisconnectIdentity(subjectHash: string | null) {
+    return disconnectAvailability(subjectHash) === DisconnectEligibility.ALLOWED;
+  }
 
-  function providerIcon(type: string): string {
-    switch (type) {
-      case 'github':
-        return 'icon-[mdi--github]';
-      case 'gitlab':
-        return 'icon-[mdi--gitlab]';
-      case 'google':
-        return 'icon-[mdi--google]';
-      case 'discord':
-        return 'icon-[mdi--discord]';
-      default:
-        return 'icon-[mdi--shield-account]';
-    }
+  /** Name of the linked account at the provider, when the server resolved one. */
+  function linkedAccountLabel(subjectHash: string | null) {
+    return linkedIdentities.find((identity) => identity.subjectHash === subjectHash)?.accountLabel;
+  }
+
+  function disconnectAvailability(subjectHash: string | null) {
+    const identity = linkedIdentities.find((identity) => identity.subjectHash === subjectHash);
+    return disconnectEligibilityWithFallback(
+      identity?.disconnectEligibility,
+      canUsePasswordProof,
+      linkedIdentities.length
+    );
   }
 
   async function startProviderLink(
     provider: ExternalIdentityProviderInfo,
     currentPassword?: string
   ) {
-    const returnURL = new URL(accountSettingsPath, window.location.origin);
-    returnURL.searchParams.set('link_provider', provider.id);
-    returnURL.searchParams.set('link_user', accountId ?? '');
-    returnURL.searchParams.set('link_complete', '1');
-    const variables: LinkVariables = {
-      ...session.snapshot(),
-      provider,
-      currentPassword,
-      redirectPath: returnURL.pathname + returnURL.search + returnURL.hash
-    };
+    const scope = session.snapshot();
+    const userId = accountId;
     actionError = '';
     linkingProviderId = provider.id;
     try {
-      const startUrl = await variables.connection.getAPI(createExternalIdentityAPI).startLink({
+      const startUrl = await scope.connection.getAPI(createExternalIdentityAPI).startLink({
         providerId: provider.id,
-        redirectPath: variables.redirectPath,
+        // The provider callback opens the link window in the popup.
+        redirectPath: identityLinkReturnPath(provider.id, accountId ?? ''),
         currentPassword
       });
-      if (!session.isCurrent(variables)) return;
-      window.location.href = startUrl;
+      if (!session.isCurrent(scope) || userId !== accountId) return;
+      linkConfirmation = null;
+      linkCurrentPassword = '';
+      launchProviderWindow(provider, startUrl);
     } catch (err) {
-      if (!session.isCurrent(variables)) return;
-      if (
-        err instanceof ConnectError &&
-        err.code === Code.FailedPrecondition &&
-        hasPassword &&
-        currentPassword === undefined
-      ) {
-        linkFreshAuthProvider = provider;
+      if (!session.isCurrent(scope) || userId !== accountId) return;
+      const failure = linkStartFailure(err, {
+        passwordSent: currentPassword !== undefined,
+        canUsePasswordProof,
+        directLoginEnabled,
+        canReverify: reverifiers.length > 0
+      });
+      if (failure.kind === 'reverification_required') {
+        // The link window explains the re-verification and then links.
+        if (accountId)
+          launchProviderWindow(provider, identityLinkReverificationPath(provider.id, accountId));
+      } else if (failure.kind === 'password_required') {
+        linkConfirmation = { provider };
         linkCurrentPassword = '';
         linkFreshAuthError = '';
-      } else if (
-        err instanceof ConnectError &&
-        err.code === Code.FailedPrecondition &&
-        currentPassword === undefined
-      ) {
-        actionError = m('settings.account.sso.fresh_auth_required');
-      } else if (currentPassword !== undefined) {
-        linkFreshAuthError = errorMessage(err, m('settings.account.sso.link_failed'));
+      } else if (failure.kind === 'password_rejected') {
+        linkFreshAuthError = failure.message;
       } else {
-        actionError = errorMessage(err, m('settings.account.sso.link_failed'));
+        actionError = failure.message;
       }
     } finally {
       linkingProviderId = '';
@@ -291,18 +343,18 @@
 
   function closeLinkFreshAuthDialog() {
     if (linkingProviderId) return;
-    linkFreshAuthProvider = null;
+    linkConfirmation = null;
     linkCurrentPassword = '';
     linkFreshAuthError = '';
   }
 
   async function confirmLinkFreshAuth(e: Event) {
     e.preventDefault();
-    if (!linkFreshAuthProvider || !linkCurrentPassword) {
+    if (!linkConfirmation || !linkCurrentPassword) {
       linkFreshAuthError = m('settings.account.password.current_required');
       return;
     }
-    const provider = linkFreshAuthProvider;
+    const { provider } = linkConfirmation;
     linkFreshAuthError = '';
     await startProviderLink(provider, linkCurrentPassword);
   }
@@ -318,8 +370,9 @@
 
   function openDisconnectDialog(subjectHash: string, providerLabel: string) {
     actionError = '';
-    if (disconnectWouldRemoveLastMethod) {
+    if (!canDisconnectIdentity(subjectHash)) {
       blockedDisconnectProviderLabel = providerLabel;
+      blockedDisconnectSubjectHash = subjectHash;
       showDisconnectBlockedModal = true;
       return;
     }
@@ -329,6 +382,7 @@
   function closeDisconnectDialog() {
     if (disconnectingSubjectHash) return;
     disconnectTarget = null;
+    disconnectReverified = false;
   }
 
   function closeDisconnectFreshAuthDialog() {
@@ -341,6 +395,7 @@
   function closeDisconnectBlockedModal() {
     showDisconnectBlockedModal = false;
     blockedDisconnectProviderLabel = '';
+    blockedDisconnectSubjectHash = '';
   }
 
   async function confirmDisconnectIdentity(currentPassword?: string) {
@@ -353,6 +408,8 @@
     currentPassword?: string
   ) {
     const { subjectHash, providerLabel } = target;
+    const reverifiedAttempt = disconnectReverified;
+    disconnectReverified = false;
     const variables: DisconnectVariables = {
       ...session.snapshot(),
       subjectHash,
@@ -368,27 +425,60 @@
       if (!session.isCurrent(variables)) {
         return;
       }
+      if (accountId) resetProfileIdentities(accountId);
       disconnectTarget = null;
       disconnectFreshAuthTarget = null;
       disconnectCurrentPassword = '';
       disconnectFreshAuthError = '';
       await identitiesQuery.refetch();
+      await currentUser.load();
     } catch (err) {
       if (!session.isCurrent(variables)) {
         return;
       }
-      if (
-        err instanceof ConnectError &&
-        err.code === Code.FailedPrecondition &&
-        currentPassword === undefined
-      ) {
+      if (err instanceof ConnectError && err.code === Code.FailedPrecondition) {
         disconnectTarget = null;
-        if (hasPassword) {
+        // Another session can remove a method after the list was loaded. Read
+        // the authoritative hint again before treating this as a freshness error.
+        const refreshed = await identitiesQuery.refetch();
+        if (!session.isCurrent(variables)) return;
+        const identity = refreshed.data?.linkedIdentities.find(
+          (identity) => identity.subjectHash === subjectHash
+        );
+        if (
+          identity &&
+          disconnectEligibilityWithFallback(
+            identity.disconnectEligibility,
+            canUsePasswordProof,
+            refreshed.data?.linkedIdentities.length ?? 0
+          ) !== DisconnectEligibility.ALLOWED
+        ) {
+          disconnectFreshAuthTarget = null;
+          disconnectCurrentPassword = '';
+          disconnectFreshAuthError = '';
+          blockedDisconnectProviderLabel = providerLabel;
+          blockedDisconnectSubjectHash = subjectHash;
+          showDisconnectBlockedModal = true;
+          return;
+        }
+        if (currentPassword !== undefined) {
+          disconnectFreshAuthError = errorMessage(err, m('settings.account.sso.disconnect_failed'));
+          return;
+        }
+        if (canUsePasswordProof) {
           disconnectFreshAuthTarget = { subjectHash, providerLabel };
           disconnectCurrentPassword = '';
           disconnectFreshAuthError = '';
+        } else if (
+          !reverifiedAttempt &&
+          reverifiers.length > 0 &&
+          serverRegistry.isOriginServer(serverScope.serverId)
+        ) {
+          reverificationPrompt = { subjectHash, providerLabel, error: '' };
         } else {
-          actionError = m('settings.account.sso.disconnect_fresh_auth_required');
+          actionError = directLoginEnabled
+            ? m('settings.account.sso.disconnect_fresh_auth_required')
+            : m('settings.account.sso.sso_fresh_auth_required');
         }
       } else if (currentPassword !== undefined) {
         disconnectFreshAuthError = errorMessage(err, m('settings.account.sso.disconnect_failed'));
@@ -399,6 +489,56 @@
     } finally {
       disconnectingSubjectHash = '';
     }
+  }
+
+  // Linked providers that can confirm a recent sign-in without a password.
+  const reverifiers = $derived(reverificationProviders(providers));
+  // The open disconnect confirmation resumes a re-verification. A freshness
+  // failure of that attempt shows the fallback instead of another round trip.
+  // The flag covers only that one attempt.
+  let disconnectReverified = false;
+  // Explains the re-verification before a disconnect leaves the page.
+  let reverificationPrompt = $state.raw<{
+    subjectHash: string;
+    providerLabel: string;
+    error: string;
+  } | null>(null);
+  let reverifyingProviderId = $state('');
+
+  /** Re-verify for the prompted disconnect, which resumes on this page. */
+  function startDisconnectReverification(provider: ExternalIdentityProviderInfo) {
+    const userId = accountId;
+    const prompt = reverificationPrompt;
+    if (!userId || !prompt) return;
+    reverifyingProviderId = provider.id;
+    leavePage(
+      reverificationStartUrl(
+        provider,
+        disconnectContinuationPath(page.url.pathname, prompt.subjectHash, userId)
+      )
+    );
+  }
+
+  function continueDisconnect(subjectHash: string, userId: string, errorCode: string) {
+    if (!userId || userId !== accountId) {
+      actionError = m('settings.account.sso.account_mismatch');
+      return;
+    }
+    const identity = linkedIdentities.find((identity) => identity.subjectHash === subjectHash);
+    if (!identity) return;
+    if (errorCode) {
+      const message = reverificationErrorMessage(errorCode);
+      if (reverifiers.length === 0) actionError = message;
+      else
+        reverificationPrompt = {
+          subjectHash,
+          providerLabel: identity.providerLabel,
+          error: message
+        };
+      return;
+    }
+    disconnectReverified = true;
+    openDisconnectDialog(subjectHash, identity.providerLabel);
   }
 
   async function confirmDisconnectFreshAuth(e: Event) {
@@ -426,102 +566,139 @@
 {/if}
 
 {#if serverRegistry.isOriginServer(serverScope.serverId) && accountId && identitiesQuery.isSuccess && !identitiesQuery.isFetching}
-  <IdentityLinkContinuation oncontinue={continueProviderLink} oncomplete={completeProviderLink} />
+  <DisconnectContinuation ondisconnect={continueDisconnect} />
 {/if}
 
-<Panel title={m('settings.account.sso.title')} icon="iconify icon-[uil--link]">
-  <div class="flex max-w-md flex-col gap-4">
-    {#if loading}
-      <LoadingFog class="h-32 w-full" label={m('settings.account.sso.loading')} />
-    {:else}
-      {#if error}
+<Panel title={m('settings.account.sso.title')} icon="iconify icon-[uil--link]" noPadding>
+  {#if loading}
+    <LoadingDots class="h-32 w-full" label={m('settings.account.sso.loading')} />
+  {:else}
+    {#if error}
+      <div class="p-4">
         <Hint tone="danger">{error}</Hint>
-      {/if}
-      {#if !hasRows}
-        <p class="text-sm text-muted">{m('settings.account.sso.none_configured')}</p>
-      {:else}
-        <div class="flex flex-col gap-3">
-          {#each providers as provider (provider.id)}
-            <div class="flex items-center justify-between gap-3 rounded border border-border p-3">
-              <div class="flex min-w-0 items-center gap-3">
-                <span
-                  aria-hidden="true"
-                  class={['iconify text-lg text-muted', providerIcon(provider.type)]}
-                ></span>
-                <div class="min-w-0">
-                  <div class="truncate text-sm font-medium">{provider.label}</div>
-                  <div class="text-xs text-muted">
-                    {#if provider.linked}
-                      {m('settings.account.sso.linked')}
-                    {:else}
-                      {m('settings.account.sso.not_linked')}
-                    {/if}
-                  </div>
-                </div>
-              </div>
-              {#if provider.linked}
-                {#if provider.linkedIdentitySubjectHash}
-                  <Button
-                    variant="danger-secondary"
-                    size="sm"
-                    loading={disconnectingSubjectHash === provider.linkedIdentitySubjectHash}
-                    disabled={linkingProviderId !== '' || disconnectingSubjectHash !== ''}
-                    onclick={() => openDisconnectProvider(provider)}
-                  >
-                    <span aria-hidden="true" class="iconify icon-[uil--link-broken]"></span>
-                    {disconnectButtonLabel(provider.linkedIdentitySubjectHash)}
-                  </Button>
-                {:else}
-                  <span class="text-sm text-muted">{m('settings.account.sso.linked')}</span>
-                {/if}
-              {:else}
+      </div>
+    {/if}
+    {#if !hasRows}
+      <p class="p-4 text-sm text-muted">{m('settings.account.sso.none_configured')}</p>
+    {:else}
+      <ul class="divide-y divide-border">
+        {#each providers as provider (provider.id)}
+          <li
+            data-testid="sso-provider-row"
+            class="flex items-center justify-between gap-4 px-4 py-3"
+          >
+            {@render identity(
+              provider.type,
+              provider.label,
+              provider.linked,
+              provider.linked
+                ? m('settings.account.sso.linked')
+                : m('settings.account.sso.not_linked'),
+              provider.linkedIdentitySubjectHash
+            )}
+            {#if provider.linked}
+              {#if provider.linkedIdentitySubjectHash}
                 <Button
-                  variant="secondary"
+                  variant="danger-secondary"
                   size="sm"
-                  loading={linkingProviderId === provider.id}
-                  disabled={linkingProviderId !== '' ||
-                    disconnectingSubjectHash !== '' ||
-                    providerLinkWindow !== null}
-                  onclick={() => openProviderLink(provider)}
+                  loading={disconnectingSubjectHash === provider.linkedIdentitySubjectHash}
+                  disabled={!canDisconnectIdentity(provider.linkedIdentitySubjectHash) ||
+                    linkingProviderId !== '' ||
+                    disconnectingSubjectHash !== ''}
+                  onclick={() => openDisconnectProvider(provider)}
                 >
-                  <span aria-hidden="true" class="iconify icon-[uil--link]"></span>
-                  {m('settings.account.sso.link_button')}
+                  <span aria-hidden="true" class="iconify icon-[uil--link-broken]"></span>
+                  {disconnectButtonLabel(provider.linkedIdentitySubjectHash)}
                 </Button>
               {/if}
-            </div>
-          {/each}
-
-          {#each unconfiguredLinkedIdentities as identity (identity.subjectHash)}
-            <div class="flex items-center justify-between gap-3 rounded border border-border p-3">
-              <div class="flex min-w-0 items-center gap-3">
-                <span
-                  aria-hidden="true"
-                  class={['iconify text-lg text-muted', providerIcon(identity.providerType)]}
-                ></span>
-                <div class="min-w-0">
-                  <div class="truncate text-sm font-medium">{identity.providerLabel}</div>
-                  <div class="text-xs text-muted">
-                    {m('settings.account.sso.provider_unconfigured')}
-                  </div>
-                </div>
-              </div>
+            {:else}
               <Button
-                variant="danger-secondary"
+                variant="secondary"
                 size="sm"
-                loading={disconnectingSubjectHash === identity.subjectHash}
-                disabled={linkingProviderId !== '' || disconnectingSubjectHash !== ''}
-                onclick={() => openDisconnectIdentity(identity)}
+                loading={linkingProviderId === provider.id}
+                disabled={linkingProviderId !== '' ||
+                  disconnectingSubjectHash !== '' ||
+                  providerLinkWindow !== null}
+                onclick={() => openProviderLink(provider)}
               >
-                <span aria-hidden="true" class="iconify icon-[uil--link-broken]"></span>
-                {disconnectButtonLabel(identity.subjectHash)}
+                <span aria-hidden="true" class="iconify icon-[uil--link]"></span>
+                {m('settings.account.sso.link_button')}
               </Button>
-            </div>
-          {/each}
-        </div>
-      {/if}
+            {/if}
+          </li>
+        {/each}
+
+        {#each unconfiguredLinkedIdentities as linkedIdentity (linkedIdentity.subjectHash)}
+          <li
+            data-testid="sso-provider-row"
+            class="flex items-center justify-between gap-4 px-4 py-3"
+          >
+            {@render identity(
+              linkedIdentity.providerType,
+              linkedIdentity.providerLabel,
+              false,
+              m('settings.account.sso.provider_unconfigured'),
+              linkedIdentity.subjectHash
+            )}
+            <Button
+              variant="danger-secondary"
+              size="sm"
+              loading={disconnectingSubjectHash === linkedIdentity.subjectHash}
+              disabled={!canDisconnectIdentity(linkedIdentity.subjectHash) ||
+                linkingProviderId !== '' ||
+                disconnectingSubjectHash !== ''}
+              onclick={() => openDisconnectIdentity(linkedIdentity)}
+            >
+              <span aria-hidden="true" class="iconify icon-[uil--link-broken]"></span>
+              {disconnectButtonLabel(linkedIdentity.subjectHash)}
+            </Button>
+          </li>
+        {/each}
+      </ul>
     {/if}
-  </div>
+  {/if}
 </Panel>
+
+<!-- Provider icon, name, link status, and any reason the identity cannot be disconnected. -->
+{#snippet identity(
+  type: string,
+  label: string,
+  linked: boolean,
+  status: string,
+  subjectHash: string | null
+)}
+  {@const account = linkedAccountLabel(subjectHash)}
+  <div class="flex min-w-0 items-center gap-3">
+    <span
+      class={[
+        'flex size-10 shrink-0 items-center justify-center rounded-md bg-surface text-xl',
+        linked ? 'text-text' : 'text-muted'
+      ]}
+    >
+      <span aria-hidden="true" class={['iconify', providerIcon(type)]}></span>
+    </span>
+    <div class="min-w-0">
+      <div class="truncate font-medium">{label}</div>
+      <div class="flex min-w-0 items-center gap-1 text-sm text-muted">
+        <span class={['flex shrink-0 items-center gap-1', linked && 'text-success']}>
+          {#if linked}
+            <span aria-hidden="true" class="iconify icon-[uil--check-circle]"></span>
+          {/if}
+          {status}
+        </span>
+        {#if account}
+          <span aria-hidden="true">·</span>
+          <bdi class="truncate" dir="ltr" title={account}>{account}</bdi>
+        {/if}
+      </div>
+      {#if subjectHash && !canDisconnectIdentity(subjectHash)}
+        <p class="text-sm text-muted">
+          {identityDisconnectUnavailableMessage(disconnectAvailability(subjectHash), label)}
+        </p>
+      {/if}
+    </div>
+  </div>
+{/snippet}
 
 {#if disconnectTarget}
   <ConfirmDialog
@@ -579,9 +756,10 @@
   onclose={closeDisconnectBlockedModal}
 >
   <Hint tone="warning">
-    {m('settings.account.sso.disconnect_blocked_modal.body', {
-      provider: blockedDisconnectProviderLabel
-    })}
+    {identityDisconnectUnavailableMessage(
+      disconnectAvailability(blockedDisconnectSubjectHash),
+      blockedDisconnectProviderLabel
+    )}
   </Hint>
 
   {#snippet dismissAction()}
@@ -591,13 +769,48 @@
   {/snippet}
 </Dialog>
 
-{#if linkFreshAuthProvider}
-  {@const freshAuthProvider = linkFreshAuthProvider}
+{#if reverificationPrompt}
+  {@const prompt = reverificationPrompt}
+  <Dialog
+    visible
+    title={m('settings.account.sso.reverify_modal.title')}
+    size="sm"
+    onclose={() => {
+      if (!reverifyingProviderId) reverificationPrompt = null;
+    }}
+  >
+    <ReverificationChoice
+      providers={reverifiers}
+      body={m('settings.account.sso.reverify_modal.disconnect_body', {
+        provider: prompt.providerLabel
+      })}
+      error={prompt.error}
+      busyProviderId={reverifyingProviderId}
+      onselect={startDisconnectReverification}
+    />
+  </Dialog>
+{/if}
+
+{#if blockedLaunch}
+  <ConfirmDialog
+    visible
+    tone="info"
+    title={blockedLaunch.provider.label}
+    actionLabel={m('auth.login.continue_with_provider', { provider: blockedLaunch.provider.label })}
+    onconfirm={retryBlockedLaunch}
+    onclose={() => (blockedLaunch = null)}
+  >
+    {m('settings.account.sso.popup_blocked')}
+  </ConfirmDialog>
+{/if}
+
+{#if linkConfirmation}
+  {@const freshAuthProvider = linkConfirmation.provider}
   <FormDialog
     visible
-    title={m('settings.account.sso.fresh_auth_modal.title')}
+    title={m('settings.account.sso.fresh_auth_modal.title', { provider: freshAuthProvider.label })}
     size="sm"
-    submitLabel={m('settings.account.sso.fresh_auth_modal.action')}
+    submitLabel={m('auth.login.continue_with_provider', { provider: freshAuthProvider.label })}
     submitIcon="iconify icon-[uil--link]"
     loading={linkingProviderId === freshAuthProvider.id}
     disabled={!linkCurrentPassword || linkingProviderId !== ''}
@@ -615,7 +828,7 @@
 
     <TextInput
       id="sso-link-current-password"
-      label={m('settings.account.password.current_label')}
+      label={m('settings.account.sso.fresh_auth_modal.password')}
       type="password"
       bind:value={linkCurrentPassword}
       disabled={linkingProviderId !== ''}

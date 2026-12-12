@@ -11,19 +11,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/log"
 	lkauth "github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/twitchtv/twirp"
-	"golang.org/x/sync/errgroup"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/jetstreamutil"
-	"hmans.de/chatto/internal/kms"
-	"hmans.de/chatto/internal/lease"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	"github.com/chattocorp/chatto/cli/internal/lease"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 const (
@@ -36,12 +36,7 @@ const (
 	callReconcileLeaseRenewEvery      = 15 * time.Second
 	callReconcileLeaseRetryEvery      = 5 * time.Second
 	liveKitReconcileFailureKey        = "livekit.reconciliation.list_failures"
-	callKeyCleanupConsumerName        = "chatto-call-key-cleanup-v1"
-	callKeyCleanupMaxPending          = 16
-	callKeyCleanupAckWait             = 2 * time.Minute
 	callKeyCleanupRetryDelay          = 30 * time.Second
-	callKeyCleanupHeartbeat           = 30 * time.Second
-	callKeyCleanupAckTimeout          = 5 * time.Second
 )
 
 type liveKitParticipantSnapshot struct {
@@ -60,16 +55,28 @@ type liveKitParticipantRemover interface {
 	RemoveCallParticipant(ctx context.Context, legacySpaceID, roomID, callID, userID string) error
 }
 
+// callLogger is the logging surface that CallModel uses. *log.Logger
+// satisfies it, and tests replace it to record warnings.
+type callLogger interface {
+	Warn(msg any, keyvals ...any)
+}
+
+// CallModel owns call-state projection reads, call lifecycle and participant
+// facts, call access material, and the elected LiveKit reconciliation. With a
+// participant limit, a join reads occupancy at the room event position and
+// guards its batch with that position, so concurrent room changes cause a
+// retry and the join fact reserves the place.
 type CallModel struct {
-	publisher          *evtstream.Publisher
-	callState          events.ProjectionHandle[*CallStateProjection]
-	callKeys           kms.CallKeyStore
-	livekit            liveKitParticipantLister
-	reconcileLease     *lease.Lease
-	memoryCacheKV      jetstream.KeyValue
-	logger             events.Logger
-	keyCleanupConsumer jetstream.Consumer
-	keyCleanupWorker   *events.DurableWorker
+	maxGlobalParticipants int // Shared across rooms. Set once before Run.
+	publisher             *evtstream.Publisher
+	callState             events.ProjectionHandle[*CallStateProjection]
+	callKeys              kms.CallKeyStore
+	livekit               liveKitParticipantLister
+	reconcileLease        *lease.Lease
+	memoryCacheKV         jetstream.KeyValue
+	logger                callLogger
+	// effectLogger receives the call-key cleanup worker's diagnostics.
+	effectLogger *log.Logger
 }
 
 type liveKitFailureCleanupSummary struct {
@@ -122,45 +129,24 @@ func NewCallModel(
 	livekit liveKitParticipantLister,
 	reconcileLease *lease.Lease,
 	memoryCacheKV jetstream.KeyValue,
-	logger events.Logger,
+	logger *log.Logger,
 ) *CallModel {
 	model := &CallModel{
-		publisher:      publisher,
-		callState:      callState,
-		callKeys:       callKeys,
-		livekit:        livekit,
-		reconcileLease: reconcileLease,
-		memoryCacheKV:  memoryCacheKV,
-		logger:         logger,
+		maxGlobalParticipants: -1,
+		publisher:             publisher,
+		callState:             callState,
+		callKeys:              callKeys,
+		livekit:               livekit,
+		reconcileLease:        reconcileLease,
+		memoryCacheKV:         memoryCacheKV,
+		effectLogger:          logger,
+	}
+	// Assign only a non-nil logger: a nil *log.Logger in the interface field
+	// would pass the nil checks before each warning.
+	if logger != nil {
+		model.logger = logger
 	}
 	return model
-}
-
-func (s *CallModel) configureKeyCleanup(ctx context.Context, stream jetstream.Stream) error {
-	consumer, err := evtstream.CreateEffectConsumer(ctx, stream, evtstream.EffectConsumerConfig{
-		Name:           callKeyCleanupConsumerName,
-		Description:    "Shared durable queue for ended Chatto call-key deletion",
-		FilterSubjects: []string{evtstream.RoomEventTypeFilter(evtstream.EventCallEnded)},
-		AckWait:        callKeyCleanupAckWait,
-		MaxAckPending:  callKeyCleanupMaxPending,
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		return fmt.Errorf("create call-key cleanup consumer: %w", err)
-	}
-	worker, err := evtstream.NewEffectWorker(consumer, s.processKeyCleanupDelivery, evtstream.EffectWorkerOptions{
-		MaxConcurrent:     callKeyCleanupMaxPending,
-		RetryDelay:        callKeyCleanupRetryDelay,
-		AckTimeout:        callKeyCleanupAckTimeout,
-		HeartbeatInterval: callKeyCleanupHeartbeat,
-		Logger:            s.logger,
-	})
-	if err != nil {
-		return fmt.Errorf("configure call-key cleanup worker: %w", err)
-	}
-	s.keyCleanupConsumer = consumer
-	s.keyCleanupWorker = worker
-	return nil
 }
 
 func (s *CallModel) waitFor(ctx context.Context, pos events.StreamPosition) error {
@@ -186,7 +172,8 @@ func (s *CallModel) activeRoomIDs() []string {
 	return s.callState.Projection().ActiveRoomIDs()
 }
 
-func (c *ChattoCore) EnableLiveKitCallReconciliation(cfg config.LiveKitConfig) error {
+// ConfigureLiveKitCalls applies admission and reconciliation settings before Run.
+func (c *ChattoCore) ConfigureLiveKitCalls(cfg config.LiveKitConfig) error {
 	if c.callModel == nil {
 		return fmt.Errorf("call model is not initialized")
 	}
@@ -197,6 +184,7 @@ func (c *ChattoCore) EnableLiveKitCallReconciliation(cfg config.LiveKitConfig) e
 	if client, ok := lister.(*liveKitRoomClient); ok {
 		client.core = c
 	}
+	c.callModel.maxGlobalParticipants = cfg.MaxGlobalParticipantsOrDefault()
 	c.callModel.livekit = lister
 	return nil
 }
@@ -488,19 +476,34 @@ func (s *CallModel) AppendLeftForCall(ctx context.Context, roomID, userID, expec
 }
 
 func (s *CallModel) appendParticipantTransition(ctx context.Context, roomID, userID string, joined bool, expectedCallID string, source evtv1.CallParticipantEventSource) error {
-	return s.appendParticipantTransitionAuthorized(ctx, roomID, userID, joined, expectedCallID, source, nil)
+	return s.appendParticipantTransitionAuthorized(ctx, roomID, userID, joined, expectedCallID, source, -1, nil)
 }
 
-func (s *CallModel) appendParticipantTransitionAuthorized(ctx context.Context, roomID, userID string, joined bool, expectedCallID string, source evtv1.CallParticipantEventSource, authorize func(CallRoomSnapshot) error) error {
+func (s *CallModel) appendParticipantTransitionAuthorized(ctx context.Context, roomID, userID string, joined bool, expectedCallID string, source evtv1.CallParticipantEventSource, maxParticipants int, authorize func(CallRoomSnapshot) error) error {
 	aggregate := evtstream.RoomAggregate(roomID)
 	filter := aggregate.AllEventsFilter()
-	for attempt := 0; attempt < callReconcileMaxRetries; attempt++ {
-		if authorize != nil {
-			if err := s.waitForLatestRoomTransition(ctx, filter); err != nil {
+	for attempt := range callReconcileMaxRetries {
+		var admissionTail events.StreamPosition
+		var snapshot CallRoomSnapshot
+		var participantCount int
+		if maxParticipants >= 0 {
+			tail, err := s.publisher.LastSubjectPosition(ctx, evtstream.RoomSubjectFilter())
+			if err != nil {
 				return err
 			}
+			if err := s.callState.Projector().WaitFor(ctx, tail); err != nil {
+				return err
+			}
+			admissionTail = tail
+			snapshot, participantCount = s.callState.Projection().admissionSnapshot(roomID)
+		} else {
+			if authorize != nil {
+				if err := s.waitForLatestRoomTransition(ctx, filter); err != nil {
+					return err
+				}
+			}
+			snapshot = s.roomSnapshot(roomID)
 		}
-		snapshot := s.callState.Projection().RoomSnapshot(roomID)
 		if expectedCallID != "" && snapshot.Call.CallID != expectedCallID {
 			return nil
 		}
@@ -516,9 +519,18 @@ func (s *CallModel) appendParticipantTransitionAuthorized(ctx context.Context, r
 			return nil
 		}
 
+		if maxParticipants >= 0 && participantCount >= maxParticipants {
+			return ErrCallParticipantLimit
+		}
+
 		entries, endedKeyRef, cleanupKeyRef, err := s.callTransitionBatch(ctx, aggregate, snapshot, roomID, userID, joined, source)
 		if err != nil {
 			return err
+		}
+		if maxParticipants >= 0 {
+			// Every change to call occupancy is a room event. This guard covers
+			// both the target room generation and competing joins in other rooms.
+			entries[0].Expect = events.ExpectFilterSeq(evtstream.RoomSubjectFilter(), admissionTail.Seq)
 		}
 		seqs, err := s.publisher.AppendBatch(ctx, entries)
 		if err == nil {
@@ -534,7 +546,7 @@ func (s *CallModel) appendParticipantTransitionAuthorized(ctx context.Context, r
 			return nil
 		}
 		if cleanupKeyRef != "" {
-			if cleanupErr := s.callKeys.ShredCallKey(context.WithoutCancel(ctx), cleanupKeyRef); cleanupErr != nil {
+			if cleanupErr := s.callKeys.ShredCallKey(context.WithoutCancel(ctx), cleanupKeyRef); cleanupErr != nil && s.logger != nil {
 				s.logger.Warn("failed to clean up unused call key after append conflict", "error", cleanupErr, "key_ref", cleanupKeyRef)
 			}
 		}
@@ -570,11 +582,9 @@ func (s *CallModel) callTransitionBatch(ctx context.Context, aggregate evtstream
 			joinedEvent := newCallParticipantEvent(roomID, userID, callID, true, source)
 			return []evtstream.BatchEntry{
 				{
-					Subject:       aggregate.SubjectFor(started),
-					Event:         started,
-					ExpectedSeq:   snapshot.Seq,
-					FilterSubject: aggregate.AllEventsFilter(),
-					HasOCC:        true,
+					Subject: aggregate.SubjectFor(started),
+					Event:   started,
+					Expect:  events.ExpectFilterSeq(aggregate.AllEventsFilter(), snapshot.Seq),
 				},
 				{
 					Subject: aggregate.SubjectFor(joinedEvent),
@@ -585,11 +595,9 @@ func (s *CallModel) callTransitionBatch(ctx context.Context, aggregate evtstream
 
 		joinedEvent := newCallParticipantEvent(roomID, userID, callID, true, source)
 		return []evtstream.BatchEntry{{
-			Subject:       aggregate.SubjectFor(joinedEvent),
-			Event:         joinedEvent,
-			ExpectedSeq:   snapshot.Seq,
-			FilterSubject: aggregate.AllEventsFilter(),
-			HasOCC:        true,
+			Subject: aggregate.SubjectFor(joinedEvent),
+			Event:   joinedEvent,
+			Expect:  events.ExpectFilterSeq(aggregate.AllEventsFilter(), snapshot.Seq),
 		}}, "", "", nil
 	}
 
@@ -603,11 +611,9 @@ func (s *CallModel) callTransitionBatch(ctx context.Context, aggregate evtstream
 	}
 	leftEvent := newCallParticipantEvent(roomID, userID, callID, false, source)
 	entries := []evtstream.BatchEntry{{
-		Subject:       aggregate.SubjectFor(leftEvent),
-		Event:         leftEvent,
-		ExpectedSeq:   snapshot.Seq,
-		FilterSubject: aggregate.AllEventsFilter(),
-		HasOCC:        true,
+		Subject: aggregate.SubjectFor(leftEvent),
+		Event:   leftEvent,
+		Expect:  events.ExpectFilterSeq(aggregate.AllEventsFilter(), snapshot.Seq),
 	}}
 	var endedKeyRef string
 	if len(snapshot.Participants) == 1 && snapshot.Call.CallID == callID {
@@ -759,8 +765,7 @@ func (s *CallModel) reconcileWithLiveKit(ctx context.Context, cleanupContext fun
 	}
 	snapshots, err := s.livekit.ListCallParticipants(ctx)
 	if err != nil {
-		var permissionErr *callPermissionReconcileError
-		if errors.As(err, &permissionErr) {
+		if _, ok := errors.AsType[*callPermissionReconcileError](err); ok {
 			return err
 		}
 		counterCtx, counterCancel := cleanupContext()
@@ -866,20 +871,26 @@ func (s *CallModel) cleanupUnmatchedLiveKitSnapshot(ctx context.Context, snapsho
 	return nil
 }
 
+// ensureUnmatchedCallEndedFact records one ended fact for a call that LiveKit
+// still reports. The check and the write share the call-ended subject guard,
+// so replicas that reconcile the same call at the same time record it once.
 func (s *CallModel) ensureUnmatchedCallEndedFact(ctx context.Context, snapshot liveKitParticipantSnapshot) error {
 	agg := evtstream.RoomAggregate(snapshot.RoomID)
 	subject := agg.Subject(evtstream.EventCallEnded)
-	endedEvents, _, err := s.publisher.SubjectEvents(ctx, subject)
-	if err != nil {
-		return fmt.Errorf("read unmatched LiveKit call endings: %w", err)
-	}
-	for _, event := range endedEvents {
-		if event.GetVoiceCallEnded().GetCallId() == snapshot.CallID {
-			return nil
-		}
-	}
 	ended := newCallEndedEvent(snapshot.RoomID, SystemActorID, snapshot.CallID, evtv1.CallParticipantEventSource_CALL_PARTICIPANT_EVENT_SOURCE_RECONCILIATION)
-	if _, err := s.publisher.AppendEventually(ctx, subject, ended); err != nil {
+	_, err := s.publisher.ExecuteMutation(ctx, events.AtSubject(subject), func(ctx context.Context, _ events.MutationAttempt) ([]evtstream.MutationEntry, error) {
+		endedEvents, _, err := s.publisher.SubjectEvents(ctx, subject)
+		if err != nil {
+			return nil, fmt.Errorf("read unmatched LiveKit call endings: %w", err)
+		}
+		for _, event := range endedEvents {
+			if event.GetVoiceCallEnded().GetCallId() == snapshot.CallID {
+				return nil, nil
+			}
+		}
+		return []evtstream.MutationEntry{{Subject: subject, Event: ended}}, nil
+	})
+	if err != nil {
 		return fmt.Errorf("record unmatched LiveKit call end: %w", err)
 	}
 	return nil
@@ -907,10 +918,10 @@ func (s *CallModel) recordLiveKitListFailure(ctx context.Context) (int, error) {
 	// A different replica may successfully reconcile and delete this key between
 	// failed passes, which makes the counter reflect consecutive failures at the
 	// reconciler role level.
-	for attempt := 0; attempt < callReconcileMaxRetries; attempt++ {
+	for range callReconcileMaxRetries {
 		entry, err := s.memoryCacheKV.Get(ctx, liveKitReconcileFailureKey)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
 				state := liveKitListFailureState{Count: 1, UpdatedAt: time.Now().UTC()}
 				data, err := json.Marshal(state)
 				if err != nil {
@@ -952,7 +963,7 @@ func (s *CallModel) resetLiveKitListFailures(ctx context.Context) error {
 	if s.memoryCacheKV == nil {
 		return nil
 	}
-	if err := s.memoryCacheKV.Delete(ctx, liveKitReconcileFailureKey); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+	if err := s.memoryCacheKV.Delete(ctx, liveKitReconcileFailureKey); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return err
 	}
 	return nil
@@ -975,20 +986,32 @@ func (s *CallModel) endActiveCallsAfterLiveKitFailure(ctx context.Context) liveK
 	return summary
 }
 
-func (s *CallModel) Run(ctx context.Context) error {
-	if s == nil || s.keyCleanupWorker == nil {
-		return fmt.Errorf("call-key cleanup worker is not configured")
-	}
-	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return s.keyCleanupWorker.Run(gctx) })
-	if s.livekit != nil {
-		if s.reconcileLease != nil {
-			g.Go(func() error { return s.reconcileLease.Run(gctx, s.runReconciliationLoop) })
-		} else {
-			g.Go(func() error { return s.runReconciliationLoop(gctx) })
+// runner decides from the current LiveKit configuration whether the model
+// reconciles calls with LiveKit, and returns the function that runs the model.
+// ChattoCore.Run calls it before it starts any background work, so the
+// decision happens before boot completes and does not race with later
+// configuration changes.
+func (s *CallModel) runner() func(context.Context) error {
+	if s == nil {
+		return func(context.Context) error {
+			return fmt.Errorf("call model is not configured")
 		}
 	}
-	return g.Wait()
+	reconcile := s.livekit != nil
+	reconcileLease := s.reconcileLease
+	return func(ctx context.Context) error {
+		switch {
+		case !reconcile:
+			// Without LiveKit, the model has no background work. The effect
+			// handoff hands ended calls to call-key cleanup.
+			<-ctx.Done()
+			return nil
+		case reconcileLease != nil:
+			return reconcileLease.Run(ctx, s.runReconciliationLoop)
+		default:
+			return s.runReconciliationLoop(ctx)
+		}
+	}
 }
 
 func (s *CallModel) runReconciliationLoop(ctx context.Context) error {
@@ -1016,8 +1039,7 @@ func (s *CallModel) reconcileBestEffort(ctx context.Context) error {
 	if err := s.reconcileWithLiveKit(reconcileCtx, func() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(ctx, callReconcileAPITimeout)
 	}); err != nil && !strings.Contains(err.Error(), context.Canceled.Error()) {
-		var listErr *liveKitListFailureError
-		if errors.As(err, &listErr) {
+		if listErr, ok := errors.AsType[*liveKitListFailureError](err); ok {
 			if !listErr.cleanupAttempted {
 				if s.logger != nil {
 					s.logger.Warn(
@@ -1045,6 +1067,21 @@ func (s *CallModel) reconcileBestEffort(ctx context.Context) error {
 		if s.logger != nil {
 			s.logger.Warn("LiveKit call-state reconciliation failed", "error", err)
 		}
+	}
+	return nil
+}
+
+// cleanupMembershipEndedCallKey performs the immediate cleanup attempt after a
+// committed membership batch. The durable call cleanup worker still owns retry.
+func (s *CallModel) cleanupMembershipEndedCallKey(ctx context.Context, keyRef string) error {
+	if keyRef == "" {
+		return nil
+	}
+	if s == nil || s.callKeys == nil {
+		return fmt.Errorf("call key store is not initialized")
+	}
+	if err := s.cleanupQueuedCallKey(ctx, keyRef); err != nil {
+		return fmt.Errorf("shred ended call key: %w", err)
 	}
 	return nil
 }

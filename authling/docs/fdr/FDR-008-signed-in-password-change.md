@@ -1,7 +1,7 @@
 # FDR-008: Signed-in Password Change
 
 **Status:** Experimental
-**Last reviewed:** 2026-09-14
+**Last reviewed:** 2026-11-13
 
 ## Overview
 
@@ -30,6 +30,10 @@ OpenID Connect `sub` remain unchanged.
   password authenticates the same account.
 - Already issued OIDC ID and access tokens are not revoked. They expire after
   five minutes, and relying-party sessions remain under relying-party control.
+
+- All account refresh families are invalidated by the password change.
+  Durable app grants remain active, so applications can authorize again without
+  another consent decision. New tokens use current account claims. See [FDR-010](FDR-010-oidc-authorization-grants.md).
 
 ## Design Decisions
 
@@ -84,8 +88,8 @@ Every older Authling browser session becomes invalid, while the completing
 browser receives a replacement session bound to the exact new generation.
 
 **Why:** Credential rotation is frequently a response to suspected compromise.
-Generation checks revoke sessions across replicas and restarts without relying
-on the enumerable session inventory introduced by FDR-009.
+Generation checks revoke sessions across replicas and restarts without
+enumerating them.
 
 **Tradeoff:** Other trusted Authling browser sessions cannot be preserved
 selectively in this initial feature.

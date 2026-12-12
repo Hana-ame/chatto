@@ -1,7 +1,10 @@
 package http_server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/assets"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/core/linkpreview"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/pkg/signedurl"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/assets"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/core"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/signedurl"
 )
 
 const protectedAssetCacheControl = "private, no-store"
@@ -36,7 +41,7 @@ func (s *HTTPServer) setupAssetRoutes() {
 	// The serveServerAsset handler detects and routes transform requests appropriately
 	// These handlers probe both NATS and S3 backends automatically
 	s.router.GET("/assets/server/*path", s.serveServerAsset)
-	s.router.GET("/assets/neighborhood/:name", s.serveNeighborhoodImage)
+	s.router.GET("/assets/remote/:preset/:signature", s.serveRemoteImage)
 	s.router.GET("/assets/files/:assetID", s.serveStableAttachment)
 	// 【本地改动 2026-08-18】带 {fn.ext} 尾段的新 URL 走公开入口（无 ticket）。
 	// gin's router is a radix tree, so the static ":filename" segment does not
@@ -71,12 +76,43 @@ type transformRequest struct {
 	// 旧 /image/ 与 /t/ 链接：URL 生成层不再产出它们，但旧客户端缓存、CDN 与被
 	// 粘贴出去的 URL 仍会打到这里，必须仍然可用（返回原字节 + X-Cache: BYPASS）。
 	BypassTransform bool
-	// FetchAsset returns the asset data and content type.
+	// FetchAsset returns the asset data and content type. Concurrent requests
+	// for the same derivative call it only once, after Authorize.
 	// The reader will be closed if it implements io.Closer.
 	FetchAsset func(ctx context.Context) (io.Reader, string, error)
 	// Authorize checks if access is allowed. Return true if authorized.
-	// If nil, asset is considered public and no authorization is needed.
+	// It runs before the cache lookup and FetchAsset, so it must not depend on
+	// FetchAsset. If nil, asset is considered public and no authorization is
+	// needed.
 	Authorize func(c *gin.Context) bool
+	// Remote marks a public source on another host, whose image can change
+	// at its URL and can fail. The pipeline then sends a content-based ETag
+	// and a short Cache-Control, caches animated GIFs to spare the remote
+	// host, and lets clients cache failures briefly. See ADR-128.
+	Remote bool
+	// StaleAssetID names an older cached derivative of the same image. When
+	// the source fails, the pipeline serves that copy instead of an error.
+	// The remote image route uses it for the previous cache generation.
+	StaleAssetID string
+}
+
+// cacheControl returns the Cache-Control header of a successful response.
+func (r transformRequest) cacheControl() string {
+	if r.Remote {
+		return remoteImageCacheControl
+	}
+	return transformedAssetCacheControl(r.Authorize == nil)
+}
+
+// etag returns the ETag of one derivative. Stored assets never change at
+// their URL, so their ETag names the asset and size. A remote image can
+// change, so its ETag names the content.
+func (r transformRequest) etag(params *signedurl.TransformParams, data []byte) string {
+	if r.Remote {
+		sum := sha256.Sum256(data)
+		return fmt.Sprintf("\"%s\"", hex.EncodeToString(sum[:16]))
+	}
+	return fmt.Sprintf("\"%s-%d-%d-%s\"", r.AssetID, params.Width, params.Height, params.Fit)
 }
 
 type assetDeliveryMode int
@@ -92,7 +128,9 @@ func protectedAssetDeliveryMode(attachment *evtv1.Attachment) assetDeliveryMode 
 	if attachment == nil {
 		return deliveryChattoStream
 	}
-	if !attachmentCanUsePresignedRedirect(attachment.GetContentType()) {
+	// S3 serves the stored type verbatim, without Chatto's sandbox policy.
+	contentType, passive := originalAttachmentResponseType(attachment.GetContentType())
+	if !passive {
 		return deliveryChattoStream
 	}
 	if storage := attachment.GetStorage(); storage != nil {
@@ -100,7 +138,6 @@ func protectedAssetDeliveryMode(attachment *evtv1.Attachment) assetDeliveryMode 
 			return deliveryChattoStream
 		}
 	}
-	contentType := strings.ToLower(attachment.GetContentType())
 	if strings.HasPrefix(contentType, "video/") || strings.HasPrefix(contentType, "audio/") {
 		return deliveryS3Redirect
 	}
@@ -213,6 +250,14 @@ func (s *HTTPServer) serveServerAsset(c *gin.Context) {
 	c.Header("Cache-Control", "public, max-age=31536000, immutable")
 	c.Header("ETag", fmt.Sprintf("\"%s\"", key))
 	c.Header("Vary", "Accept-Encoding")
+	if requestETagMatches(c.GetHeader("If-None-Match"), c.Writer.Header().Get("ETag")) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+
+	if serveServerVideoRange(c, contentType, info.Size, reader) {
+		return
+	}
 
 	c.DataFromReader(
 		http.StatusOK,
@@ -223,27 +268,61 @@ func (s *HTTPServer) serveServerAsset(c *gin.Context) {
 	)
 }
 
-// serveNeighborhoodImage serves one public, content-addressed copy of a
-// Neighborhood server logo or banner. The route needs no authentication
-// because discovery stores only public profile images in its own bucket.
-func (s *HTTPServer) serveNeighborhoodImage(c *gin.Context) {
-	name := c.Param("name")
-	reader, info, err := s.core.OpenNeighborhoodImage(c.Request.Context(), name)
-	if err != nil {
-		if !errors.Is(err, core.ErrNeighborhoodImageNotFound) {
-			s.logger.Warn("Failed to read Neighborhood image", "error", err)
-		}
-		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
-		return
-	}
-	defer reader.Close()
+// maxBufferedServerVideoSize bounds the public server video that
+// serveServerAsset reads into memory to answer a byte-range request. The
+// link_preview_media job stores no larger MP4.
+const maxBufferedServerVideoSize = linkpreview.MaxMediaSize
 
-	// The name is the SHA-256 hash of the image bytes, so the content at one
-	// URL never changes.
-	c.Header("Cache-Control", "public, max-age=31536000, immutable")
-	c.Header("ETag", fmt.Sprintf("\"%s\"", name))
-	c.Header("X-Content-Type-Options", "nosniff")
-	c.DataFromReader(http.StatusOK, int64(info.Size), "image/webp", reader, nil)
+// bufferedServerVideoSlots bounds the byte-range responses that buffer a
+// server video at the same time in this process, so unauthenticated requests
+// can hold at most 4 × maxBufferedServerVideoSize bytes.
+var bufferedServerVideoSlots = make(chan struct{}, 4)
+
+// bufferedServerVideoSlotWait bounds how long a range request waits for a
+// free slot. Normal contention ends well within it, and the request keeps
+// range support. Beyond it, the request streams the complete video, so slow
+// or stalled clients cannot block video delivery. A variable, so that tests
+// can shorten it.
+var bufferedServerVideoSlotWait = 10 * time.Second
+
+// bufferedServerVideoWriteTimeout bounds how long one buffered response may
+// take to send, and so how long a slow reader holds a slot.
+const bufferedServerVideoWriteTimeout = time.Minute
+
+// serveServerVideoRange answers a byte-range request for a public server
+// video and reports whether it did. Browsers request video in ranges, and
+// Safari plays only video that answers them. The object stores give no
+// seekable reader, so the video is read into memory. While all slots are in
+// use, the request waits for a free one for at most
+// bufferedServerVideoSlotWait. Requests without a Range header, videos larger
+// than the limit, and requests that waited too long stream the complete video
+// instead.
+func serveServerVideoRange(c *gin.Context, contentType string, size int64, reader io.Reader) bool {
+	if !strings.HasPrefix(contentType, "video/") || size > maxBufferedServerVideoSize || c.GetHeader("Range") == "" {
+		return false
+	}
+	wait := time.NewTimer(bufferedServerVideoSlotWait)
+	defer wait.Stop()
+	select {
+	case bufferedServerVideoSlots <- struct{}{}:
+		defer func() { <-bufferedServerVideoSlots }()
+	case <-wait.C:
+		return false
+	case <-c.Request.Context().Done():
+		// The client went away; there is nobody to answer.
+		return true
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, maxBufferedServerVideoSize+1))
+	if err != nil || int64(len(data)) > maxBufferedServerVideoSize {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
+		return true
+	}
+	// A writer without deadline support keeps the server's defaults; the
+	// slot count still bounds the memory.
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(bufferedServerVideoWriteTimeout))
+	c.Header("Content-Type", contentType)
+	http.ServeContent(c.Writer, c.Request, "", time.Time{}, bytes.NewReader(data))
+	return true
 }
 
 // serveStableAttachment serves the canonical authenticated asset URL:
@@ -281,11 +360,7 @@ func (s *HTTPServer) serveStableAttachment(c *gin.Context) {
 		defer closer.Close()
 	}
 
-	contentType := info.ContentType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	setOriginalAttachmentSecurityHeaders(c, contentType)
+	contentType := setOriginalAttachmentSecurityHeaders(c, info.ContentType)
 	if download {
 		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
 			"filename": attachmentDownloadFilename(attachment.GetFilename()),
@@ -418,33 +493,47 @@ func attachmentDownloadFilename(filename string) string {
 	return filename
 }
 
-func setOriginalAttachmentSecurityHeaders(c *gin.Context, contentType string) {
+// setOriginalAttachmentSecurityHeaders sets the security headers for an
+// original attachment response and returns the Content-Type to send with it.
+func setOriginalAttachmentSecurityHeaders(c *gin.Context, storedContentType string) string {
+	contentType, passive := originalAttachmentResponseType(storedContentType)
 	c.Header("X-Content-Type-Options", "nosniff")
-	if originalAttachmentNeedsSandbox(contentType) {
+	if !passive {
 		c.Header("Content-Security-Policy", originalAttachmentSandboxCSP)
 		// The document may load external resources after preview consent. Do not
 		// expose its ticketed URL through those requests' Referer headers.
 		c.Header("Referrer-Policy", "no-referrer")
 	}
+	return contentType
 }
 
-func attachmentCanUsePresignedRedirect(contentType string) bool {
-	return !originalAttachmentNeedsSandbox(contentType)
+// passiveAttachmentMediaTypes are the media types that a browser displays
+// without running uploaded scripts. Original attachments of these types do
+// not need the sandbox policy, and only these types may redirect to S3.
+var passiveAttachmentMediaTypes = map[string]bool{
+	"image/png":       true,
+	"image/jpeg":      true,
+	"image/gif":       true,
+	"image/webp":      true,
+	"image/avif":      true,
+	"text/plain":      true,
+	"application/pdf": true,
 }
 
-func originalAttachmentNeedsSandbox(contentType string) bool {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		mediaType = strings.TrimSpace(strings.Split(contentType, ";")[0])
+// originalAttachmentResponseType returns the canonical Content-Type for an
+// original attachment response and whether the type is passive. The
+// stored type is client-declared and older records were not normalized, so
+// every response is classified again here. Types that are not on the passive
+// allowlist, including malformed and unknown types, need the sandbox policy.
+func originalAttachmentResponseType(storedContentType string) (contentType string, passive bool) {
+	contentType, ok := core.CanonicalContentType(storedContentType)
+	if !ok {
+		return contentType, false
 	}
-	mediaType = strings.ToLower(mediaType)
-
-	switch mediaType {
-	case "text/html", "application/xhtml+xml", "image/svg+xml", "application/xml", "text/xml":
-		return true
-	default:
-		return strings.HasSuffix(mediaType, "+xml")
-	}
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return contentType, passiveAttachmentMediaTypes[mediaType] ||
+		strings.HasPrefix(mediaType, "video/") ||
+		strings.HasPrefix(mediaType, "audio/")
 }
 
 // serveStableTransformedAttachment serves an authenticated image derivative:
@@ -609,6 +698,10 @@ func (s *HTTPServer) resolveAttachmentForViewer(c *gin.Context, ctx context.Cont
 	return attachment, true
 }
 
+// resolveHLS authorizes one HLS playlist or segment request. Every request
+// checks the source-video access ticket and the room membership of its user
+// again, so membership loss revokes a playlist ticket that was already issued.
+// Callers accept only segment IDs and roles from the durable HLS manifest.
 func (s *HTTPServer) resolveHLS(c *gin.Context) (*evtv1.AssetProcessedHLS, string, bool) {
 	assetID := c.Param("assetID")
 	access := c.Query("access")
@@ -849,111 +942,185 @@ func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transfo
 	// Build cache key with prefix to distinguish between asset types
 	cacheKey := core.ImageCacheKey(req.CachePrefix, req.AssetID, params.Width, params.Height, params.Fit)
 
-	// Try cache first
-	if cached, err := s.core.GetCachedResize(ctx, cacheKey); err == nil && cached != nil {
-		s.logger.Debug("Cache hit for transformed asset",
-			"asset_id", req.AssetID,
-			"cache_key", cacheKey)
-
-		// Still need to check authorization if required
-		if req.Authorize != nil && !req.Authorize(c) {
-			return
-		}
-
-		c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
-		c.Header("ETag", fmt.Sprintf("\"%s-%d-%d-%s\"", req.AssetID, params.Width, params.Height, params.Fit))
-		c.Header("Vary", transformedAssetVary(req.Authorize == nil))
-		c.Header("X-Cache", "HIT")
-		c.Data(http.StatusOK, assets.DetectImageContentType(cached), cached)
+	if req.Authorize != nil && !req.Authorize(c) {
 		return
 	}
 
-	// Cache miss - fetch the asset first
-	// (FetchAsset may cache metadata like room ID needed by Authorize)
+	// 【本地改动 2026-12-13 合并上游】上游把取源与编码收进 s.imageTransforms.do
+	// 的两个闭包后，contentType / data 不再在函数作用域内，fork 原先写在编码之前
+	// 的 BypassTransform 分支无法原样保留。改为在读缓存与共享编码之前提前短路：
+	// 语义完全一致（返回存储的原字节 + X-Cache: BYPASS，不读也不写 resize 缓存）。
+	if req.BypassTransform {
+		s.serveBypassedTransform(c, ctx, req)
+		return
+	}
+
+	// Try cache first
+	if cached, err := s.cachedDerivative(ctx, req, cacheKey); err == nil && cached != nil {
+		s.logger.Debug("Cache hit for transformed asset",
+			"asset_id", req.AssetID,
+			"cache_key", cacheKey)
+		s.writeTransformedImage(c, req, params, cached, assets.DetectImageContentType(cached), "HIT")
+		return
+	}
+
+	// Cache miss. Only the request that does the shared transform opens the
+	// source, so waiting requests do not buffer source bytes.
+	result, err := s.imageTransforms.do(ctx, cacheKey,
+		func() ([]byte, error) {
+			reader, contentType, err := req.FetchAsset(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errTransformSourceNotFound, err)
+			}
+			if closer, ok := reader.(io.Closer); ok {
+				defer closer.Close()
+			}
+			if contentType == "" || !isImageContentType(contentType) {
+				return nil, errTransformSourceNotImage
+			}
+			data, err := io.ReadAll(reader)
+			if err != nil {
+				return nil, fmt.Errorf("read asset: %w", err)
+			}
+			return data, nil
+		},
+		func(data []byte) (*transformedImage, error) {
+			var result *assets.TransformResult
+			var err error
+			if req.JPEGQuality > 0 {
+				result, err = assets.TransformImageWithOptions(data, params.Width, params.Height, assets.FitMode(params.Fit), assets.TransformOptions{
+					JPEGQuality: req.JPEGQuality,
+				})
+			} else {
+				result, err = assets.TransformImage(data, params.Width, params.Height, assets.FitMode(params.Fit))
+			}
+			if err != nil {
+				return nil, fmt.Errorf("transform image: %w", err)
+			}
+			transformedData, err := io.ReadAll(result.Reader)
+			if err != nil {
+				return nil, fmt.Errorf("read transformed image: %w", err)
+			}
+			// Store in cache (fire-and-forget). Animated GIFs are large, so only
+			// remote ones are cached, to spare the remote host.
+			if result.ContentType != "image/gif" || req.Remote {
+				store := s.core.StoreCachedResize
+				if req.Remote {
+					// Remote keys never change content within a generation, so
+					// an existing object is never replaced.
+					store = s.core.StoreCachedResizeIfAbsent
+				}
+				go func() {
+					if err := store(context.Background(), cacheKey, transformedData); err != nil {
+						s.logger.Warn("Failed to cache transformed image", "error", err, "cache_key", cacheKey)
+					}
+				}()
+			}
+			return &transformedImage{Data: transformedData, ContentType: result.ContentType}, nil
+		},
+	)
+	if err != nil && req.StaleAssetID != "" {
+		staleKey := core.ImageCacheKey(req.CachePrefix, req.StaleAssetID, params.Width, params.Height, params.Fit)
+		if stale, staleErr := s.cachedDerivative(ctx, req, staleKey); staleErr == nil && stale != nil {
+			s.logger.Debug("Serving an older copy after a failed source", "error", err, "asset_id", req.AssetID)
+			s.writeTransformedImage(c, req, params, stale, assets.DetectImageContentType(stale), "STALE")
+			return
+		}
+	}
+	if err != nil && req.Remote {
+		// Clients can ask again soon, but not on every render.
+		c.Header("Cache-Control", remoteImageFailureCacheControl)
+	}
+	switch {
+	case errors.Is(err, errTransformSourceNotFound):
+		if errors.Is(err, remoteimage.ErrRejected) {
+			// Remote hosts often lack an image; that is not a server failure.
+			s.logger.Debug("Remote image unavailable", "error", err, "asset_id", req.AssetID)
+		} else {
+			s.logger.Error("Failed to get asset", "error", err, "asset_id", req.AssetID)
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
+		return
+	case errors.Is(err, errTransformSourceNotImage):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Asset is not an image"})
+		return
+	case err != nil && req.Remote:
+		// A remote image that passed the header check can still be corrupt.
+		s.logger.Debug("Remote image could not be transformed", "error", err, "asset_id", req.AssetID)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
+		return
+	case err != nil:
+		s.logger.Error("Failed to transform image", "error", err, "asset_id", req.AssetID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to transform image"})
+		return
+	}
+
+	s.writeTransformedImage(c, req, params, result.Data, result.ContentType, "MISS")
+}
+
+// serveBypassedTransform answers a transform request with the stored original
+// bytes, without reading or writing the resize cache.
+//
+// 【本地改动 2026-09-13】fork 取消请求期缩放：URL 生成层已不再产出
+// /image/{w}x{h}/{fit} 与 /t/{sig} 链接，这个分支只服务于已经发出去的旧链接
+// （旧客户端缓存、CDN、被粘贴到别处的 URL）。它们必须仍然可用——返回存储的
+// 原字节，不读也不写 resize 缓存。
+// 【本地改动 2026-12-13 合并上游】从 serveTransformedAssetWithParams 的编码前
+// 分支提为独立方法，适配上游的 s.imageTransforms.do 共享编码结构。
+func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context, req transformRequest) {
 	reader, contentType, err := req.FetchAsset(ctx)
 	if err != nil {
 		s.logger.Error("Failed to get asset", "error", err, "asset_id", req.AssetID)
 		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
 		return
 	}
-	// Close the reader if it implements io.Closer
 	if closer, ok := reader.(io.Closer); ok {
 		defer closer.Close()
 	}
-
-	// Check authorization after fetching (Authorize can use metadata cached by FetchAsset)
-	if req.Authorize != nil && !req.Authorize(c) {
-		return
-	}
-
-	// Check if content type is an image
 	if contentType == "" || !isImageContentType(contentType) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Asset is not an image"})
 		return
 	}
-
-	// Read asset data into bytes for transformation
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		s.logger.Error("Failed to read asset", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read asset"})
 		return
 	}
-
-	// 【本地改动 2026-09-13】fork 取消请求期缩放：URL 生成层已不再产出
-	// /image/{w}x{h}/{fit} 与 /t/{sig} 链接，这个分支只服务于已经发出去的旧链接
-	// （旧客户端缓存、CDN、被粘贴到别处的 URL）。它们必须仍然可用——返回存储的
-	// 原字节，不读也不写 resize 缓存。
-	if req.BypassTransform {
-		c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
-		c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
-		c.Header("Vary", transformedAssetVary(req.Authorize == nil))
-		// 与 HIT/MISS 并列的新取值：这个 /image/ 请求没有走任何编码。
-		c.Header("X-Cache", "BYPASS")
-		c.Data(http.StatusOK, contentType, data)
-		return
-	}
-
-	// Transform the image
-	var result *assets.TransformResult
-	if req.JPEGQuality > 0 {
-		result, err = assets.TransformImageWithOptions(data, params.Width, params.Height, assets.FitMode(params.Fit), assets.TransformOptions{
-			JPEGQuality: req.JPEGQuality,
-		})
-	} else {
-		result, err = assets.TransformImage(data, params.Width, params.Height, assets.FitMode(params.Fit))
-	}
-	if err != nil {
-		s.logger.Error("Failed to transform image", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to transform image"})
-		return
-	}
-
-	// Read transformed bytes for caching and response
-	transformedData, err := io.ReadAll(result.Reader)
-	if err != nil {
-		s.logger.Error("Failed to read transformed image", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read transformed image"})
-		return
-	}
-
-	// Store in cache (fire-and-forget, skip animated GIFs which are large)
-	if result.ContentType != "image/gif" && s.core.ImageCacheEnabled() {
-		go func() {
-			if err := s.core.StoreCachedResize(context.Background(), cacheKey, transformedData); err != nil {
-				s.logger.Warn("Failed to cache transformed image", "error", err, "cache_key", cacheKey)
-			}
-		}()
-	}
-
-	// Set cache headers for long-term caching (immutable content)
 	c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
-	c.Header("ETag", fmt.Sprintf("\"%s-%d-%d-%s\"", req.AssetID, params.Width, params.Height, params.Fit))
+	c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
 	c.Header("Vary", transformedAssetVary(req.Authorize == nil))
-	c.Header("X-Cache", "MISS")
+	// 与 HIT/MISS 并列的新取值：这个 /image/ 请求没有走任何编码。
+	c.Header("X-Cache", "BYPASS")
+	c.Data(http.StatusOK, contentType, data)
+}
 
-	// Serve the transformed image with appropriate content type
-	c.Data(http.StatusOK, result.ContentType, transformedData)
+// cachedDerivative reads a cached derivative, or nil when there is none. A
+// read that overlaps a concurrent replacement of the object can stall, so
+// remote derivatives, which a second writer can rarely replace, get a short
+// read deadline and count as missing when it passes.
+func (s *HTTPServer) cachedDerivative(ctx context.Context, req transformRequest, key string) ([]byte, error) {
+	if req.Remote {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remoteImageCacheReadTimeout)
+		defer cancel()
+	}
+	return s.core.GetCachedResize(ctx, key)
+}
+
+// writeTransformedImage sends one derivative with its cache headers. It
+// answers a matching conditional request for a public asset with 304.
+func (s *HTTPServer) writeTransformedImage(c *gin.Context, req transformRequest, params *signedurl.TransformParams, data []byte, contentType, cacheState string) {
+	public := req.Authorize == nil
+	c.Header("Cache-Control", req.cacheControl())
+	c.Header("ETag", req.etag(params, data))
+	c.Header("Vary", transformedAssetVary(public))
+	c.Header("X-Cache", cacheState)
+	if public && requestETagMatches(c.GetHeader("If-None-Match"), c.Writer.Header().Get("ETag")) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	c.Data(http.StatusOK, contentType, data)
 }
 
 func transformedAssetCacheControl(public bool) string {
@@ -1025,7 +1192,10 @@ func isImageContentType(contentType string) bool {
 		// 【本地改动 2026-09-12】HEIC:服务端 ffmpeg 没有 heif 解码器,这类
 		// 图片无法编码成 AVIF,只能原样存储;这里认它是图片,让附件 bypass
 		// 路径把原字节原样回给浏览器,而不是 400 "Asset is not an image"。
-		contentType == "image/heic"
+		contentType == "image/heic" ||
+		// 【本地改动 2026-12-13 合并上游】上游新增 image/heif，与 fork 的
+		// image/avif / image/heic 取并集。
+		contentType == "image/heif"
 }
 
 // getContentType returns the MIME type based on file extension.

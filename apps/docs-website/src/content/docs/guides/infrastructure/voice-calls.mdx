@@ -5,59 +5,18 @@ description: How to set up and configure voice and video call capabilities in Ch
 
 import { Aside, Steps, Tabs, TabItem } from "@astrojs/starlight/components";
 
-Chatto supports real-time voice and video calls inside rooms using [LiveKit](https://livekit.io/), an open-source WebRTC media server. When enabled, any room member can start or join a call directly from the room header.
+Chatto uses [LiveKit](https://livekit.io/) for voice and video calls. Deploy it
+as a separate service and configure Chatto to use its API and webhooks.
 
 ## How It Works
 
-LiveKit runs as a **separate service** alongside Chatto. Chatto handles authentication and call state, while LiveKit handles the WebRTC media transport:
+Chatto checks room membership and permissions, then issues a short-lived LiveKit
+token and a key for the call. The member's client connects directly to LiveKit.
+Current Chatto clients encrypt call media end to end. When the last participant
+leaves, the call ends and Chatto destroys its key.
 
-1. A user joins the call from the room header.
-2. Chatto verifies the user's room membership and generates a short-lived LiveKit JWT token.
-3. The user's browser connects directly to the LiveKit server using the token and a per-call E2EE key from Chatto.
-4. Other room members see active call indicators update in real time.
-
-The first person to select **Start call** and join creates the call and a fresh E2EE key. When the last person leaves, the call ends and Chatto shreds that key.
-
-Screen sharing can include audio from a browser tab when the browser supports it. In Chrome, select a browser tab and enable **Share tab audio** in the browser picker. Chatto does not request whole-system audio because that could capture remote call playback and feed it back into the room.
-
-Chatto Desktop uses the same screen-share button but provides its own chooser
-on macOS 15 and newer. It shows previews of application windows and complete
-displays. Application-window sharing includes that application's audio;
-complete-display sharing is video-only so call audio cannot be captured and
-echoed back to other participants. The first use asks for macOS **Screen &
-System Audio Recording** permission and may require Chatto Desktop to be
-restarted after access is granted. In ordinary web browsers, the button keeps
-using the browser's window/tab/screen chooser.
-
-Chatto records call start/join/leave/end facts durably and reconciles active participants against LiveKit webhooks, so call indicators recover after server restarts. These call facts update the active call UI without appearing as room timeline messages. LiveKit media is end-to-end encrypted by current Chatto clients; older clients that do not support this call encryption cannot decode encrypted media.
-
-## Connection quality
-
-An amber network icon on a participant card means a poor connection; a red
-disconnected icon means the connection is lost. Click the icon to read its status.
-Your current-user card shows the same warning for your connection, even outside
-the call sidebar. These warnings describe network quality, not microphone volume.
-
-## Adjust another participant's volume
-
-During a call, open the three-dot menu in a participant card's header, or
-right-click the card. On touch devices, long-press the card. Adjust
-**Voice volume** for their microphone. Open the screen-share card's menu to
-adjust **Stream volume** for shared audio.
-Microphone volume is also available on camera cards and from that
-participant's entry in the members list.
-Each control ranges from 0% to 200%; 100% keeps the original level. Higher
-levels amplify quiet audio and can distort audio that is already loud.
-
-These settings affect only what you hear. This browser remembers them per
-server and participant. **Mute locally** silences both sources and keeps your
-levels. Sliders move in 5% steps, with a mark at 100% to help restore the original level.
-The volume curve approximates perceived loudness: 50% applies -10 dB and 200% applies
-+10 dB. Existing saved positions use this curve; 100% stays unchanged.
-
-Boost requires browser Web Audio support. If boost is unavailable, the controls
-show a 100% limit. Browsers without Web Audio output selection use the system
-output for calls. Select **Enable call audio** if playback is blocked.
+LiveKit webhooks and periodic participant checks keep call state consistent after
+server restarts. Keep webhook delivery working as well as the media connection.
 
 ## Call permissions
 
@@ -99,6 +58,26 @@ not require a call permission. Call management is not part of these permissions.
 
 ## Setup
 
+For a new local installation, generate both configuration files:
+
+```bash
+chatto init --with-livekit
+livekit-server --config livekit.yaml
+```
+
+Run `chatto run` in a separate terminal. The flag enables LiveKit in
+`chatto.toml` and creates `livekit.yaml` in the same directory. Both files use
+matching random credentials. LiveKit sends webhooks to
+`http://localhost:4000/webhooks/livekit`. The command refuses to replace either
+file. With `-c /path/to/chatto.toml`, it creates `/path/to/livekit.yaml`.
+
+These settings are for local use. Before deployment, configure the public
+LiveKit URL, TLS, media network settings, and the Chatto webhook URL as described
+below. Browsers connect directly to LiveKit for calls, which exposes their IP
+addresses to that server.
+
+For an existing installation, follow these steps:
+
 <Steps>
 
 1. **Install and run LiveKit**
@@ -138,7 +117,6 @@ not require a call permission. Call management is not part of these permissions.
    url = 'wss://livekit.example.com'
    api_key = 'your-api-key'
    api_secret = 'your-api-secret'
-   # webhook_url = 'https://chatto.example.com/webhooks/livekit'  # defaults to {webserver.url}/webhooks/livekit
    ```
    </TabItem>
    </Tabs>
@@ -150,7 +128,6 @@ not require a call permission. Call management is not part of these permissions.
    CHATTO_LIVEKIT_URL=wss://livekit.example.com
    CHATTO_LIVEKIT_API_KEY=your-api-key
    CHATTO_LIVEKIT_API_SECRET=your-api-secret
-   # CHATTO_LIVEKIT_WEBHOOK_URL=https://chatto.example.com/webhooks/livekit  # defaults to {webserver.url}/webhooks/livekit
    ```
 
 3. **Configure LiveKit webhooks**
@@ -170,7 +147,52 @@ not require a call permission. Call management is not part of these permissions.
 
    Calls will be available immediately. Call controls appear in room headers when LiveKit is configured.
 
+5. **Check the setup**
+
+   Open **Manage Server → System** and examine the **Calls (LiveKit)** panel. See [Check the setup](#check-the-setup).
+
 </Steps>
+
+## Check the setup
+
+Server owners can check the LiveKit setup without a test call. Open **Manage
+Server → System**. The **Health** panel shows a **Calls** check when LiveKit
+is configured. The **Calls (LiveKit)** panel shows the details.
+Chatto never shows the API secret or the webhook signing secret.
+
+Each time you open or refresh the page, Chatto calls the LiveKit server API
+once with the configured API key and secret. The panel shows one of these
+results:
+
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| Connected | LiveKit accepted the API key and secret. | Nothing. |
+| Not configured | LiveKit is not enabled, or a required setting is empty. | Configure the `[livekit]` section. |
+| Unreachable | Chatto cannot connect to the LiveKit URL. | Make sure that LiveKit runs and that the Chatto server can reach `livekit.url`. Check DNS, firewalls, and TLS certificates. |
+| Credentials rejected | LiveKit rejected the API key or secret. | Make sure that `api_key` and `api_secret` match a key pair in `livekit.yaml`. |
+| Error | The server at the URL sent an unexpected reply. | Make sure that `livekit.url` points to LiveKit, not to a different service or proxy page. |
+
+The panel also shows these warnings:
+
+- **The LiveKit URL is not encrypted.** The URL uses `ws://` or `http://`, and
+  the Chatto URL is not `localhost`, a `.localhost` name, or a loopback address.
+  Browsers cannot connect to an unencrypted URL from an HTTPS page. Use
+  `wss://`.
+- **The last webhook had a signature that is not valid.** LiveKit signs
+  webhooks with a key that Chatto does not accept. Set `webhook.api_key` in
+  `livekit.yaml` to the Chatto API key, or set `livekit.webhook_api_key` and
+  `livekit.webhook_api_secret` in Chatto.
+- **No webhook since the server started.** LiveKit sends webhooks only when
+  calls start or change, so this is normal after a restart. If calls ran and
+  this message stays, make sure that `webhook.urls` in `livekit.yaml` contains
+  the **Webhook URL** that the panel shows.
+
+Webhook times come from the server process that handled the page request.
+They reset when that process restarts. If you run more than one replica, each
+replica shows only the webhooks that it received.
+
+Chatto cannot check TURN relays. If calls fail only on some networks, see
+[TURN for Restrictive Networks](#turn-for-restrictive-networks).
 
 ## Production Considerations
 
@@ -263,50 +285,12 @@ certificate must match the advertised TURN domain.
 
 Use a dedicated TURN server such as [coturn](https://github.com/coturn/coturn) when you need tighter network separation, a shared TURN service for multiple LiveKit deployments, or TURN/TLS on port 443 without moving LiveKit itself. Configure static credentials on the TURN server and list it under LiveKit's `rtc.turn_servers` configuration. The same coturn deployment can provide the private STUN endpoint listed in `rtc.stun_servers`, but these settings serve different paths: `stun_servers` discovers the LiveKit host's public IP, while `turn_servers` gives browsers a media relay.
 
-## Features
-
-- **Mute/unmute** — Toggle your microphone during a call
-- **Audio device selection** — Switch between microphones without leaving the call
-- **Camera toggle** — Turn your camera on and off during a call
-- **Video device selection** — Switch between cameras without leaving the call
-- **Active call indicators** — Rooms with active calls show a call indicator in the room list
-- **Audio level visualization** — A soft accent-coloured glow behind participant names grows brighter and broader with speaking volume, then fades away in silence. Screen-share tiles use their own shared audio, not the microphone. Video stays clear. Reduced motion keeps the glow stationary.
-
 ## Device preferences and microphone test
 
-The glow on your participant card shows microphone activity. If it does not
-appear when you speak, use the call toolbar's gear to open Voice & video
-preferences and test your input device.
-
-Open **App Preferences → Voice & video** to choose a microphone, speaker,
-and camera for the selected server. Choices stay in this browser. Enable
-**Join calls with microphone muted** to start calls quietly. Selecting a
-camera does not turn it on.
-Changing a device here during a call also switches that call's device.
-
-If a saved device is missing, calls use the system default and keep the saved
-choice for a later call. Successful device changes during a call are also
-saved. Speaker selection depends on browser support.
-
-Select **Start microphone test** to see the input level while the browser
-records a local sample. The speaker stays silent during recording. Select
-**Stop and play**, or wait 10 seconds, to end capture and hear the sample through
-the selected speaker. Select **Play again** to repeat it. The sample stays in
-browser memory until you start another test, change the microphone, or leave
-the page. The test does not connect to LiveKit. Leave the selected server's call
-before running it.
-
-Under **Microphone processing**, **Voice Boosting** enhances your microphone
-audio and is enabled by default. Clear the checkbox if it causes audio problems.
-Use the microphone test to compare the sound with Voice Boosting on and off.
-Your choice is saved for this browser and server.
-
-Use **Noise gate threshold** to suppress quiet background sounds. Set the marker
-above the background noise level but below your speech level. Select **Off** to
-disable the gate. You can also adjust this threshold from the call's device menu.
-
-If camera names are unavailable, opening this page requests camera access
-through the browser. Capture stops immediately after discovery.
+Microphone processing, device selection, and participant volume are client
+preferences. They need no LiveKit server configuration. When you test a deployment,
+check media delivery from two devices before you investigate one client's audio
+preferences. See [Check the setup](#check-the-setup) for server diagnostics.
 
 ## Disabling Voice & Video Calls
 

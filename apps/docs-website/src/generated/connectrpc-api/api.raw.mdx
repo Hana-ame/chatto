@@ -163,6 +163,210 @@ permissions remain separate entries; clients can group them for display.
 | `permissions` | repeated [`EffectivePermission`](#chatto-api-v1-EffectivePermission) | Effective grants visible to the caller. |
 
 
+<a id="chatto-api-v1-RoomInvitationService"></a>
+
+## RoomInvitationService
+
+Invitations grant membership only after the recipient accepts them.
+
+<a id="chatto-api-v1-RoomInvitationService-CreateRoomInvitation"></a>
+
+### CreateRoomInvitation
+
+Requires room membership and room.invite. A duplicate from the same sender returns the pending invitation.
+A pending invitation from a different sender returns INVALID_ARGUMENT.
+
+```http
+POST /api/connect/chatto.api.v1.RoomInvitationService/CreateRoomInvitation
+```
+
+<a id="chatto-api-v1-CreateRoomInvitationRequest"></a>
+
+#### Input: CreateRoomInvitationRequest
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | No field description provided. |
+| `recipient_id` | `string` | No field description provided. |
+| `include_history` | `bool` | In a private room, share conversations from before the recipient joins. By default, the recipient can read only conversations started after joining. Requires the sender to be able to read the full history. Has no effect in other rooms. |
+
+
+<a id="chatto-api-v1-CreateRoomInvitationResponse"></a>
+
+#### Result: CreateRoomInvitationResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation` | [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomInvitationService-GetRoomInvitation"></a>
+
+### GetRoomInvitation
+
+Returns NOT_FOUND for absent or inaccessible invitations.
+
+```http
+POST /api/connect/chatto.api.v1.RoomInvitationService/GetRoomInvitation
+```
+
+<a id="chatto-api-v1-GetRoomInvitationRequest"></a>
+
+#### Input: GetRoomInvitationRequest
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation_id` | `string` | No field description provided. |
+
+
+<a id="chatto-api-v1-GetRoomInvitationResponse"></a>
+
+#### Result: GetRoomInvitationResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation` | [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomInvitationService-BatchGetRoomInvitations"></a>
+
+### BatchGetRoomInvitations
+
+Omits absent and inaccessible invitations. Accepts at most 100 IDs.
+
+```http
+POST /api/connect/chatto.api.v1.RoomInvitationService/BatchGetRoomInvitations
+```
+
+<a id="chatto-api-v1-BatchGetRoomInvitationsRequest"></a>
+
+#### Input: BatchGetRoomInvitationsRequest
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation_ids` | `repeated string` | No field description provided. |
+
+
+<a id="chatto-api-v1-BatchGetRoomInvitationsResponse"></a>
+
+#### Result: BatchGetRoomInvitationsResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitations` | repeated [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomInvitationService-ListRoomInvitations"></a>
+
+### ListRoomInvitations
+
+Lists the caller's received or sent invitations, newest first. Default 50, maximum 100.
+
+```http
+POST /api/connect/chatto.api.v1.RoomInvitationService/ListRoomInvitations
+```
+
+<a id="chatto-api-v1-ListRoomInvitationsRequest"></a>
+
+#### Input: ListRoomInvitationsRequest
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `page` | [`PageRequest`](#chatto-api-v1-PageRequest) | No field description provided. |
+| `sent` | `bool` | Select sent invitations instead of invitations received by the caller. |
+| `pending_only` | `bool` | Restrict to unexpired pending invitations. |
+
+
+<a id="chatto-api-v1-ListRoomInvitationsResponse"></a>
+
+#### Result: ListRoomInvitationsResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitations` | repeated [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | No field description provided. |
+| `page` | [`PageInfo`](#chatto-api-v1-PageInfo) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomInvitationService-AcceptRoomInvitation"></a>
+
+### AcceptRoomInvitation
+
+Recipient-only. Rechecks sender authority and bypasses only room.join.
+
+```http
+POST /api/connect/chatto.api.v1.RoomInvitationService/AcceptRoomInvitation
+```
+
+<a id="chatto-api-v1-AcceptRoomInvitationRequest"></a>
+
+#### Input: AcceptRoomInvitationRequest
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation_id` | `string` | No field description provided. |
+
+
+<a id="chatto-api-v1-AcceptRoomInvitationResponse"></a>
+
+#### Result: AcceptRoomInvitationResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation` | [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomInvitationService-DeclineRoomInvitation"></a>
+
+### DeclineRoomInvitation
+
+Recipient-only. Does not change membership or notification preferences.
+
+```http
+POST /api/connect/chatto.api.v1.RoomInvitationService/DeclineRoomInvitation
+```
+
+<a id="chatto-api-v1-DeclineRoomInvitationRequest"></a>
+
+#### Input: DeclineRoomInvitationRequest
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation_id` | `string` | No field description provided. |
+
+
+<a id="chatto-api-v1-DeclineRoomInvitationResponse"></a>
+
+#### Result: DeclineRoomInvitationResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation` | [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | No field description provided. |
+
+
 <a id="chatto-api-v1-AssetService"></a>
 
 ## AssetService
@@ -257,6 +461,110 @@ room read state, attachments, and live typing. Resource-specific services
 should still be preferred when an operation is not naturally room-scoped or
 when the resource needs an independent CRUD/batch surface.
 
+<a id="chatto-api-v1-RoomService-GetNotice"></a>
+
+### GetNotice
+
+Reads a channel notice. Requires current room membership, including in
+archived rooms. A room without a notice returns an empty body.
+
+```http
+POST /api/connect/chatto.api.v1.RoomService/GetNotice
+```
+
+<a id="chatto-api-v1-GetNoticeRequest"></a>
+
+#### Input: GetNoticeRequest
+
+Reads the current channel notice, including its version when cleared.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | No field description provided. |
+
+
+<a id="chatto-api-v1-GetNoticeResponse"></a>
+
+#### Result: GetNoticeResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `notice` | [`RoomNotice`](#chatto-api-v1-RoomNotice) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomService-PublishNotice"></a>
+
+### PublishNotice
+
+Publishes, corrects, or explicitly republishes a notice. Requires current
+membership and room.manage-notice. Archived rooms reject writes. A stale
+expected_version returns ABORTED; preserve the draft and reload before retry.
+
+```http
+POST /api/connect/chatto.api.v1.RoomService/PublishNotice
+```
+
+<a id="chatto-api-v1-PublishNoticeRequest"></a>
+
+#### Input: PublishNoticeRequest
+
+Publishes or replaces a notice. Replacements preserve dismissals unless
+republish is true. A new publication always has a fresh dismissal revision.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | No field description provided. |
+| `body` | `string` | No field description provided. |
+| `expected_version` | `string` | No field description provided. |
+| `republish` | `bool` | True announces the replacement to members who dismissed the previous notice. False preserves dismissals. A first publication always announces the notice. |
+
+
+<a id="chatto-api-v1-PublishNoticeResponse"></a>
+
+#### Result: PublishNoticeResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `notice` | [`RoomNotice`](#chatto-api-v1-RoomNotice) | No field description provided. |
+
+
+<a id="chatto-api-v1-RoomService-ClearNotice"></a>
+
+### ClearNotice
+
+Clears a notice under the same access and version rules as PublishNotice.
+
+```http
+POST /api/connect/chatto.api.v1.RoomService/ClearNotice
+```
+
+<a id="chatto-api-v1-ClearNoticeRequest"></a>
+
+#### Input: ClearNoticeRequest
+
+Clears the current notice without removing its concurrency version.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | No field description provided. |
+| `expected_version` | `string` | No field description provided. |
+
+
+<a id="chatto-api-v1-ClearNoticeResponse"></a>
+
+#### Result: ClearNoticeResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `notice` | [`RoomNotice`](#chatto-api-v1-RoomNotice) | No field description provided. |
+
+
 <a id="chatto-api-v1-RoomService-GetRoomReadState"></a>
 
 ### GetRoomReadState
@@ -348,6 +656,8 @@ Request to create a channel room.
 | `group_id` | `string` | Required. Room group that should contain the new channel. |
 | `universal` | `bool` | Whether the new channel should grant effective membership to eligible server members. |
 | `threading_mode` | [`RoomThreadingMode`](#chatto-api-v1-RoomThreadingMode) | Threading policy for the new channel. UNSPECIFIED selects ENABLED. |
+| `private` | `bool` | Create a private channel and add the caller as its first member. Requires Chatto 0.7.0-beta.0 or later. A private room stays private for its lifetime and cannot be universal. |
+| `format` | [`RoomFormat`](#chatto-api-v1-RoomFormat) | Format of the new channel. UNSPECIFIED selects CHAT. |
 
 
 <a id="chatto-api-v1-CreateRoomResponse"></a>
@@ -386,9 +696,12 @@ mask stay unchanged.
 | `name` | `optional string` | New visible 1–30-code-point Unicode room name, when changing it. The server trims and stores it in NFC form. Control characters and Unicode line or paragraph separators are rejected. |
 | `description` | `optional string` | New room description, when changing it. Empty clears the description. |
 | `universal` | `optional bool` | New universal membership state, when changing it. Direct-message rooms cannot be universal. |
-| `slow_mode_seconds` | `optional uint32` | New per-user posting interval in seconds. Zero disables slow mode. The maximum supported interval is six hours. Direct-message rooms cannot use slow mode. |
+| `slow_mode_seconds` | `optional uint32` | New per-user root posting interval in seconds. Zero disables slow mode. The maximum supported interval is six hours. Direct-message rooms cannot use slow mode. |
 | `threading_mode` | optional [`RoomThreadingMode`](#chatto-api-v1-RoomThreadingMode) | New threading policy. Direct-message rooms cannot set this field, and an explicitly supplied UNSPECIFIED or unknown value is rejected. |
-| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: name, description, universal, slow_mode_seconds, threading_mode. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. |
+| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: name, description, universal, slow_mode_seconds, threading_mode, thread_slow_mode_seconds, show_membership_events, format. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. A wildcard preserves format when the request omits its value. |
+| `thread_slow_mode_seconds` | `optional uint32` | Per-user interval within each thread. The root starts its author's timer. Zero disables it. Updating this field does not change the root interval. |
+| `show_membership_events` | `optional bool` | Whether clients show join/leave activity in this channel's history and live timeline. Requires room.manage. Selecting an absent value resets to true. |
+| `format` | optional [`RoomFormat`](#chatto-api-v1-RoomFormat) | New channel format. Selecting an absent value resets to CHAT. |
 
 
 <a id="chatto-api-v1-UpdateRoomResponse"></a>
@@ -541,6 +854,9 @@ Starts a direct-message room for the current human user and the requested
 participant set, or fetches its existing DM. message.post is required
 only when the DM must be created. A valid request from a bot receives
 PERMISSION_DENIED and cannot use this RPC to fetch an existing DM.
+New DMs support the caller and at most one other user. New group DMs
+receive INVALID_ARGUMENT; use a channel room instead. Existing group
+DMs can still be fetched.
 
 ```http
 POST /api/connect/chatto.api.v1.RoomService/StartDM
@@ -550,10 +866,12 @@ POST /api/connect/chatto.api.v1.RoomService/StartDM
 
 #### Input: StartDMRequest
 
-Request to start a direct-message room for a human caller, or fetch an
-existing one. A human caller can fetch an existing DM without message.post.
-A valid request from a bot receives PERMISSION_DENIED, including when the
-room already exists.
+Request to start a direct-message room, or fetch an existing one.
+Human and bot callers need message.post at DM scope to create a room.
+Participants can fetch an existing DM without message.post.
+New DMs have at most two distinct participants, including the caller.
+Larger new participant sets receive INVALID_ARGUMENT. Use a channel room
+for new group conversations. Existing group DMs remain accessible.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -717,7 +1035,8 @@ Batch room member response.
 Adds an account as an explicit channel-room member. room.manage for this
 room or user.manage-accounts overrides the target's missing room.join.
 Bot owners and bot.manage holders may also add bots, but without either
-override the bot needs effective room.join, bounded by its owner's authority.
+override the acting human needs effective room.join. The bot's own
+room.join is required only when the bot joins itself through JoinRoom.
 Preserves permission grants. Suspensions, archived, universal, and DM rooms prevent adding.
 
 ```http
@@ -734,6 +1053,7 @@ Request to add a user to a channel room.
 | --- | --- | --- |
 | `room_id` | `string` | Required. Channel room to add the user to. |
 | `user_id` | `string` | Required. User to add as an explicit room member. |
+| `include_history` | `bool` | In a private room, share conversations from before the member joins. By default, the member can read only conversations started after joining. Requires the caller to be a member who can read the full history. Has no effect in other rooms. |
 
 
 <a id="chatto-api-v1-AddMemberResponse"></a>
@@ -899,7 +1219,7 @@ Current pinned messages in one channel room.
 
 ### CreatePinnedMessage
 
-Pins a current message. The caller must have room.manage and must be able
+Pins a current message. The caller must have message.pin and must be able
 to read the message. Repeating an existing pin is idempotent. Direct-message
 rooms are rejected.
 
@@ -934,7 +1254,7 @@ Result of pinning a message.
 
 ### DeletePinnedMessage
 
-Removes a current pin. The caller must have room.manage. Removing a
+Removes a current pin. The caller must have message.pin. Removing a
 missing pin is idempotent. Direct-message rooms are rejected.
 
 ```http
@@ -1447,9 +1767,11 @@ Authenticated viewer snapshot needed by application shells.
 
 ### ActivatePrivilegedMode
 
-Activates elevation-required permissions for a fixed, non-sliding window.
-Returns FAILED_PRECONDITION when the caller is a bot or has no eligible
-permission entitlement.
+Starts a window of up to 15 minutes with all currently assigned protected roles.
+During an active window, a retry keeps the stored selection and deadline,
+even if all selected roles have been revoked. Deactivate to change the selection.
+Returns FAILED_PRECONDITION for a bot or when starting a new activation
+without any assigned protected roles.
 
 ```http
 POST /api/connect/chatto.api.v1.ViewerService/ActivatePrivilegedMode
@@ -1459,7 +1781,7 @@ POST /api/connect/chatto.api.v1.ViewerService/ActivatePrivilegedMode
 
 #### Input: ActivatePrivilegedModeRequest
 
-Request to activate all currently entitled elevation-required permissions.
+Request to activate all assigned protected roles.
 
 
 <a id="chatto-api-v1-ActivatePrivilegedModeResponse"></a>
@@ -1475,11 +1797,51 @@ Result of activating privileged mode for the current session.
 | `viewer_permissions` | [`ServerViewerPermissions`](#chatto-api-v1-ServerViewerPermissions) | Effective server permission decisions after activation. |
 
 
+<a id="chatto-api-v1-ViewerService-ActivatePrivilegedRoles"></a>
+
+### ActivatePrivilegedRoles
+
+Activates the selected protected roles for up to 15 minutes.
+Each request, including a retry, returns FAILED_PRECONDITION for a bot or
+a caller with no assigned protected roles. Otherwise an empty selection
+returns INVALID_ARGUMENT, and an unavailable role returns PERMISSION_DENIED.
+During an active window, a retry with the same eligible selection keeps the
+deadline. A different eligible selection returns INVALID_ARGUMENT. Deactivate
+before changing the selection. A rejected retry preserves the selection and deadline.
+
+```http
+POST /api/connect/chatto.api.v1.ViewerService/ActivatePrivilegedRoles
+```
+
+<a id="chatto-api-v1-ActivatePrivilegedRolesRequest"></a>
+
+#### Input: ActivatePrivilegedRolesRequest
+
+Request to activate grants from specific protected roles.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `role_names` | `repeated string` | One or more assigned protected roles. An empty selection returns INVALID_ARGUMENT for an eligible user. |
+
+
+<a id="chatto-api-v1-ActivatePrivilegedRolesResponse"></a>
+
+#### Result: ActivatePrivilegedRolesResponse
+
+Result of activating privileged mode for the current session.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `privileged_mode` | [`PrivilegedModeState`](#chatto-api-v1-PrivilegedModeState) | Current privileged-mode state after activation. |
+| `capabilities` | [`ViewerCapabilities`](#chatto-api-v1-ViewerCapabilities) | Permission-derived capabilities that are effective after activation. |
+| `viewer_permissions` | [`ServerViewerPermissions`](#chatto-api-v1-ServerViewerPermissions) | Effective server permission decisions after activation. |
+
+
 <a id="chatto-api-v1-ViewerService-DeactivatePrivilegedMode"></a>
 
 ### DeactivatePrivilegedMode
 
-Deactivates elevation-required permissions immediately. Returns
+Deactivates the selected protected roles immediately. Returns
 FAILED_PRECONDITION when the caller is a bot.
 
 ```http
@@ -1490,7 +1852,7 @@ POST /api/connect/chatto.api.v1.ViewerService/DeactivatePrivilegedMode
 
 #### Input: DeactivatePrivilegedModeRequest
 
-Request to deactivate all elevation-required permissions for this session.
+Request to deactivate all selected protected roles for this session.
 
 
 <a id="chatto-api-v1-DeactivatePrivilegedModeResponse"></a>
@@ -2284,8 +2646,8 @@ Response after cancelling an upload.
 
 ## BotService
 
-Creates and manages bot accounts owned by human users. Bot API keys cannot
-call this service.
+Creates and manages bot accounts owned by human users. Bot API keys can
+call this service with explicit permissions, bounded by their owner's authority.
 
 <a id="chatto-api-v1-BotService-ListBotWebhookFailures"></a>
 
@@ -2600,7 +2962,8 @@ Response containing accessible bots in first-seen request order.
 
 ### CreateBot
 
-Creates a bot owned by the authenticated human caller. Requires bot.create.
+Creates a bot owned by the human caller or a bot caller's human owner.
+Requires bot.create. The new bot starts without permission grants.
 
 ```http
 POST /api/connect/chatto.api.v1.BotService/CreateBot
@@ -2610,7 +2973,7 @@ POST /api/connect/chatto.api.v1.BotService/CreateBot
 
 #### Input: CreateBotRequest
 
-Request creation of a bot owned by the authenticated human caller.
+Request creation of a bot owned by the human caller or a bot caller's human owner.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -2669,6 +3032,8 @@ Result of deleting a bot account.
 ### CreateBotApiKey
 
 Creates one named API key. A bot can have at most 20 active API keys.
+Requires bot ownership or bot.manage. The key uses the target bot's authority,
+which can exceed the caller's authority.
 
 ```http
 POST /api/connect/chatto.api.v1.BotService/CreateBotApiKey
@@ -2838,6 +3203,361 @@ permission allowlist are unchanged.
 | `bot` | [`Bot`](#chatto-api-v1-Bot) | Reassigned bot. |
 
 
+<a id="chatto-api-v1-ThreadService"></a>
+
+## ThreadService
+
+Manages thread follow state for the current user.
+
+<a id="chatto-api-v1-ThreadService-GetThreadReadState"></a>
+
+### GetThreadReadState
+
+Reads the current viewer's stored marker without changing it. Requires the
+same membership and read access as MarkThreadAsRead. Missing resources
+return NOT_FOUND; inaccessible resources return PERMISSION_DENIED.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/GetThreadReadState
+```
+
+<a id="chatto-api-v1-GetThreadReadStateRequest"></a>
+
+#### Input: GetThreadReadStateRequest
+
+Request current thread read state without changing it.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Room ID. |
+| `thread_root_event_id` | `string` | Root message ID. |
+
+
+<a id="chatto-api-v1-GetThreadReadStateResponse"></a>
+
+#### Result: GetThreadReadStateResponse
+
+Current thread read state.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | [`ThreadReadState`](#chatto-api-v1-ThreadReadState) | State for the requested thread and viewer. |
+
+
+<a id="chatto-api-v1-ThreadService-BatchGetThreadReadStates"></a>
+
+### BatchGetThreadReadStates
+
+Reads up to 100 states under the same authorization as GetThreadReadState.
+Missing and inaccessible resources are omitted; duplicates use first-seen order.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/BatchGetThreadReadStates
+```
+
+<a id="chatto-api-v1-BatchGetThreadReadStatesRequest"></a>
+
+#### Input: BatchGetThreadReadStatesRequest
+
+Request thread read states. Duplicates are removed in first-seen order.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `targets` | repeated [`ThreadReadStateTarget`](#chatto-api-v1-ThreadReadStateTarget) | Up to 100 room/thread targets. Missing or inaccessible targets are omitted. |
+
+
+<a id="chatto-api-v1-BatchGetThreadReadStatesResponse"></a>
+
+#### Result: BatchGetThreadReadStatesResponse
+
+Accessible thread read states in first-seen request order.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `states` | repeated [`ThreadReadState`](#chatto-api-v1-ThreadReadState) | States for the current viewer. An absent marker does not omit the state. |
+
+
+<a id="chatto-api-v1-ThreadService-ListThreadParticipants"></a>
+
+### ListThreadParticipants
+
+Lists distinct authors of non-retracted replies,
+excluding erased users. Each author appears once. Requires the same
+membership and message-read access as GetThreadEvents.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/ListThreadParticipants
+```
+
+<a id="chatto-api-v1-ListThreadParticipantsRequest"></a>
+
+#### Input: ListThreadParticipantsRequest
+
+Request a complete thread participant collection, ordered by user ID ascending.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Room containing the thread. |
+| `thread_root_event_id` | `string` | Root message ID. |
+| `page` | [`PageRequest`](#chatto-api-v1-PageRequest) | Defaults to 50 results. Maximum: 100. Zero uses the default. |
+
+
+<a id="chatto-api-v1-ListThreadParticipantsResponse"></a>
+
+#### Result: ListThreadParticipantsResponse
+
+A page of distinct reply authors. A thread without replies has no participants.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_ids` | `repeated string` | User IDs in this page. Use UserService.BatchGetUsers for profiles. |
+| `page` | [`PageInfo`](#chatto-api-v1-PageInfo) | Count and continuation for all current participants. |
+
+
+<a id="chatto-api-v1-ThreadService-ListFollowedThreads"></a>
+
+### ListFollowedThreads
+
+Returns followed threads in rooms where the current user is a member.
+All threads also require message.read or an active relationship with
+message.read-interactions. Direct-message threads are returned only when
+include_direct_message_threads is true.
+The result includes enough root and latest-reply data for clients to render
+the list without extra per-thread fetches.
+Activity can reorder the live result between offset pages. After a thread
+activity update, clients must restart paging at offset zero.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/ListFollowedThreads
+```
+
+<a id="chatto-api-v1-ListFollowedThreadsRequest"></a>
+
+#### Input: ListFollowedThreadsRequest
+
+Request for a page of followed threads for the current user.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `page` | [`PageRequest`](#chatto-api-v1-PageRequest) | Defaults to 20 results when absent or limit is zero. Maximum: 100. |
+| `include_direct_message_threads` | `bool` | Include followed direct-message threads. Defaults to false so older clients retain the channel-only result shape. |
+| `unread_only` | `bool` | Return only threads with replies that the viewer has not read. The page total then counts only these threads. Older servers ignore this field and return all followed threads. |
+| `root_author_filter` | [`ThreadRootAuthorFilter`](#chatto-api-v1-ThreadRootAuthorFilter) | Filter root authors before pagination and total counts. Threads whose root author is unavailable are omitted when a filter is selected. |
+| `order` | [`ThreadOrder`](#chatto-api-v1-ThreadOrder) | Sort before pagination. Older servers ignore this field and use activity order. |
+
+
+<a id="chatto-api-v1-ListFollowedThreadsResponse"></a>
+
+#### Result: ListFollowedThreadsResponse
+
+Response containing one followed-thread page.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `threads` | repeated [`FollowedThread`](#chatto-api-v1-FollowedThread) | Followed threads in the requested order; newest activity first by default. |
+| `includes` | [`RoomTimelineIncludes`](#chatto-api-v1-RoomTimelineIncludes) | Hot-path related entities needed to render this feed page without per-thread hydration. |
+| `page` | [`PageInfo`](#chatto-api-v1-PageInfo) | Page metadata. |
+
+
+<a id="chatto-api-v1-ThreadService-FollowThread"></a>
+
+### FollowThread
+
+Follows a thread for the current user. Room membership plus message.read or
+an active relationship with message.read-interactions are required.
+Followed threads can be surfaced in clients and can participate in thread
+notification behavior.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/FollowThread
+```
+
+<a id="chatto-api-v1-FollowThreadRequest"></a>
+
+#### Input: FollowThreadRequest
+
+Request to follow one message thread.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Required. Room containing the thread. |
+| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
+
+
+<a id="chatto-api-v1-FollowThreadResponse"></a>
+
+#### Result: FollowThreadResponse
+
+Result of following a thread.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | [`ThreadFollowState`](#chatto-api-v1-ThreadFollowState) | Current follow state after the operation. |
+
+
+<a id="chatto-api-v1-ThreadService-UnfollowThread"></a>
+
+### UnfollowThread
+
+Stops following a thread for the current user. Room membership plus
+message.read or an active relationship with message.read-interactions are
+required. The response reports
+the resulting follow state so clients can update local UI immediately.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/UnfollowThread
+```
+
+<a id="chatto-api-v1-UnfollowThreadRequest"></a>
+
+#### Input: UnfollowThreadRequest
+
+Request to stop following one message thread.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Required. Room containing the thread. |
+| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
+
+
+<a id="chatto-api-v1-UnfollowThreadResponse"></a>
+
+#### Result: UnfollowThreadResponse
+
+Result of unfollowing a thread.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | [`ThreadFollowState`](#chatto-api-v1-ThreadFollowState) | Current follow state after the operation. |
+
+
+<a id="chatto-api-v1-ThreadService-GetThreadEvents"></a>
+
+### GetThreadEvents
+
+Returns one page of events in a message thread. Room membership is
+required. Reads also require message.read or an active relationship with
+message.read-interactions. Initial pages include the thread root message; cursor pages
+return replies in the requested direction.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/GetThreadEvents
+```
+
+<a id="chatto-api-v1-GetThreadEventsRequest"></a>
+
+#### Input: GetThreadEventsRequest
+
+Request for a page of events in one thread.
+
+Omit the cursor to load the latest visible part of the thread, including the
+root message. Set before to a previously returned start_cursor to page toward
+older replies, or after to a previously returned end_cursor to page toward
+newer replies without repeating the root message.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Required. Room containing the thread. |
+| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
+| `limit` | `int32` | Maximum replies. Values at or below zero use 50; values above 500 use 500. The initial page also includes the root message outside this limit. |
+| `cursor.before` | `string` | Return thread events older than this opaque cursor. |
+| `cursor.after` | `string` | Return thread events newer than this opaque cursor. |
+
+
+<a id="chatto-api-v1-GetThreadEventsResponse"></a>
+
+#### Result: GetThreadEventsResponse
+
+Response containing one thread timeline page.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `page` | [`RoomTimelinePage`](#chatto-api-v1-RoomTimelinePage) | Loaded timeline page. |
+| `viewer_state` | [`ThreadViewerState`](#chatto-api-v1-ThreadViewerState) | Current viewer state, independent of the loaded message window. |
+
+
+<a id="chatto-api-v1-ThreadService-GetThreadEventsAround"></a>
+
+### GetThreadEventsAround
+
+Returns a thread timeline window centered around a specific event. Use this
+to open a reply from a notification or search result in context. Returns
+NOT_FOUND when the thread root or anchor event is missing or hidden.
+Returns PERMISSION_DENIED when room membership is missing, both read modes
+are missing, or an interaction-scoped account has no relationship with the
+thread.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/GetThreadEventsAround
+```
+
+<a id="chatto-api-v1-GetThreadEventsAroundRequest"></a>
+
+#### Input: GetThreadEventsAroundRequest
+
+Request for thread events around a specific event.
+
+Use this when a client needs to jump to a known reply and render surrounding
+thread context.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Required. Room containing the thread. |
+| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
+| `event_id` | `string` | Required. Anchor event ID inside the thread. The event should belong to the requested thread. |
+| `limit` | `int32` | Maximum replies around the anchor. Values at or below zero use 50; values above 500 use 500. The root message is included outside this limit. |
+
+
+<a id="chatto-api-v1-GetThreadEventsAroundResponse"></a>
+
+#### Result: GetThreadEventsAroundResponse
+
+Response containing a thread timeline window around a specific event.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `page` | [`RoomTimelinePage`](#chatto-api-v1-RoomTimelinePage) | Loaded timeline page. |
+| `target_index` | `int32` | Zero-based index of the anchor event within page.events. |
+| `viewer_state` | [`ThreadViewerState`](#chatto-api-v1-ThreadViewerState) | Current viewer state, independent of the loaded message window. |
+
+
+<a id="chatto-api-v1-ThreadService-MarkThreadAsRead"></a>
+
+### MarkThreadAsRead
+
+Marks a thread timeline as read through the supplied event without changing
+the room-level read marker. Room membership plus message.read or an active
+relationship with message.read-interactions are required.
+
+```http
+POST /api/connect/chatto.api.v1.ThreadService/MarkThreadAsRead
+```
+
+<a id="chatto-api-v1-MarkThreadAsReadRequest"></a>
+
+#### Input: MarkThreadAsReadRequest
+
+Request to mark a message thread as read.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Required. Room containing the thread. |
+| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
+| `up_to_event_id` | `string` | Highest thread event ID the current user has read. The event should belong to the thread identified by thread_root_event_id. |
+
+
+<a id="chatto-api-v1-MarkThreadAsReadResponse"></a>
+
+#### Result: MarkThreadAsReadResponse
+
+Result of marking a message thread as read.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `previous_last_read_at` | `google.protobuf.Timestamp` | Previous thread read timestamp, when one existed. |
+| `last_read_at` | `google.protobuf.Timestamp` | Resulting thread read timestamp. A stale request retains the newer marker. Absent when no marker exists. |
+
+
 <a id="chatto-api-v1-MessageSearchService"></a>
 
 ## MessageSearchService
@@ -2911,6 +3631,7 @@ Request to search current message bodies visible to the authenticated user.
 | `cursor` | `string` | Opaque cursor returned by the preceding response. It is bound to the authenticated user and every other query field. |
 | `scope` | [`MessageSearchScope`](#chatto-api-v1-MessageSearchScope) | Candidate scope. Followed threads are selected before result pagination. |
 | `group_by` | [`MessageSearchGroupBy`](#chatto-api-v1-MessageSearchGroupBy) | Result grouping. The server deduplicates threads before pagination. |
+| `root_author_filter` | [`ThreadRootAuthorFilter`](#chatto-api-v1-ThreadRootAuthorFilter) | Select root authors within FOLLOWED_THREADS before search and pagination. Other scopes require UNSPECIFIED. This does not restrict reply authors; author_id and from: still select the authors of matching messages. |
 
 
 <a id="chatto-api-v1-SearchMessagesResponse"></a>
@@ -2958,7 +3679,7 @@ the original message. Users are ordered by user ID ascending.
 | --- | --- | --- |
 | `room_id` | `string` | Room containing the message. |
 | `message_event_id` | `string` | Message or channel echo ID. |
-| `emoji` | `string` | Emoji shortcode, such as "thumbsup". |
+| `emoji` | `string` | Exact reaction name returned by the server, without surrounding colons. |
 | `page` | [`PageRequest`](#chatto-api-v1-PageRequest) | Defaults to 50 results. Maximum: 100. Zero uses the default. |
 
 
@@ -2978,9 +3699,10 @@ Complete reaction membership is available by paging this collection.
 
 ### FetchLinkPreview
 
-Fetches and caches metadata for a composer URL. Authentication is required
+Fetches and caches metadata for a URL. Authentication is required
 to avoid exposing the preview fetcher as an unauthenticated network proxy.
-Successful responses include a short-lived token accepted by CreateMessage.
+Successful responses include a short-lived token accepted by CreateMessage,
+unless omit_preview_token is set for a display-only read.
 
 ```http
 POST /api/connect/chatto.api.v1.MessageService/FetchLinkPreview
@@ -2995,6 +3717,7 @@ Request to fetch server-side link preview metadata for a URL.
 | Field | Type | Description |
 | --- | --- | --- |
 | `url` | `string` | URL to preview. |
+| `omit_preview_token` | `bool` | Set for display-only reads to skip creation of a message-composer token. Older servers can ignore this field and still return a token. |
 
 
 <a id="chatto-api-v1-FetchLinkPreviewResponse"></a>
@@ -3006,7 +3729,7 @@ Result of fetching link preview metadata.
 | Field | Type | Description |
 | --- | --- | --- |
 | `preview` | [`LinkPreview`](#chatto-api-v1-LinkPreview) | Preview metadata, or absent when the URL cannot be previewed. |
-| `preview_token` | `string` | Short-lived opaque token to pass to CreateMessage.link_preview_token when the user posts this preview. |
+| `preview_token` | `string` | Short-lived opaque token to pass to CreateMessage.link_preview_token when the user posts this preview. Empty when omit_preview_token is true. |
 
 
 <a id="chatto-api-v1-MessageService-CreateMessage"></a>
@@ -3042,6 +3765,7 @@ Request to create a message in a room or thread.
 | `link_preview_token` | `string` | Short-lived token returned by FetchLinkPreview for the selected URL. The server resolves the token to cached, server-fetched metadata during post. |
 | `create_thread` | `bool` | True to establish the new root message as a thread immediately. Requires message.post (which includes thread posting). Cannot be combined with thread_root_event_id. |
 | `attachment_descriptions` | repeated [`MessageAttachmentDescriptionInput`](#chatto-api-v1-MessageAttachmentDescriptionInput) | Optional descriptions for assets in attachment_asset_ids. Asset IDs must be unique in this list. At most one description can target each asset. |
+| `idempotency_key` | `optional string` | Optional caller-generated UUID for this send. Reuse it with the same room and request when a response is lost. For 30 minutes after first acceptance, an exact retry returns the same message ID; changed arguments are rejected. Retries do not extend this period. After expiry, the key can be used again. Omit the key for ordinary posting without duplicate protection. |
 
 
 <a id="chatto-api-v1-CreateMessageResponse"></a>
@@ -3329,12 +4053,18 @@ treats it as an alias for the original thread reply and stores the reaction
 on that original event. The server returns `RESOURCE_EXHAUSTED` when the
 current user already has 20 distinct emoji reactions on the canonical
 message; adding an emoji that already exists remains an idempotent success.
+Names contain 1–128 ASCII letters, digits, underscores, plus signs, or hyphens,
+without surrounding colons. Known emoji also accept valid Slack-style skin-tone
+suffixes, such as thumbsup::skin-tone-4. The full name must fit in 128 characters.
+Names are case-sensitive, must be in the bundled emoji catalogue, and are
+stored unchanged. Unknown names return INVALID_ARGUMENT. Unicode glyphs are
+not accepted; clients must send a supported shortcode name.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `room_id` | `string` | Required. Room containing the message event. |
 | `message_event_id` | `string` | Required. Event ID of the message being reacted to, or a channel echo of the message. |
-| `emoji` | `string` | Required. Emoji shortcode name, such as "thumbsup" or "heart". |
+| `emoji` | `string` | Required. Supported reaction name, such as "heart" or "joy". |
 
 
 <a id="chatto-api-v1-AddReactionResponse"></a>
@@ -3375,7 +4105,7 @@ from that original event.
 | --- | --- | --- |
 | `room_id` | `string` | Required. Room containing the message event. |
 | `message_event_id` | `string` | Required. Event ID of the message whose reaction should be removed, or a channel echo of the message. |
-| `emoji` | `string` | Required. Emoji shortcode name, such as "thumbsup" or "heart". |
+| `emoji` | `string` | Required. Exact reaction name returned by the server, without surrounding colons. |
 
 
 <a id="chatto-api-v1-RemoveReactionResponse"></a>
@@ -3946,357 +4676,6 @@ Authenticated server runtime configuration response.
 | `runtime` | [`ServerRuntimeConfig`](#chatto-api-v1-ServerRuntimeConfig) | Authenticated runtime settings used by clients. |
 
 
-<a id="chatto-api-v1-ThreadService"></a>
-
-## ThreadService
-
-Manages thread follow state for the current user.
-
-<a id="chatto-api-v1-ThreadService-GetThreadReadState"></a>
-
-### GetThreadReadState
-
-Reads the current viewer's stored marker without changing it. Requires the
-same membership and read access as MarkThreadAsRead. Missing resources
-return NOT_FOUND; inaccessible resources return PERMISSION_DENIED.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/GetThreadReadState
-```
-
-<a id="chatto-api-v1-GetThreadReadStateRequest"></a>
-
-#### Input: GetThreadReadStateRequest
-
-Request current thread read state without changing it.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Room ID. |
-| `thread_root_event_id` | `string` | Root message ID. |
-
-
-<a id="chatto-api-v1-GetThreadReadStateResponse"></a>
-
-#### Result: GetThreadReadStateResponse
-
-Current thread read state.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `state` | [`ThreadReadState`](#chatto-api-v1-ThreadReadState) | State for the requested thread and viewer. |
-
-
-<a id="chatto-api-v1-ThreadService-BatchGetThreadReadStates"></a>
-
-### BatchGetThreadReadStates
-
-Reads up to 100 states under the same authorization as GetThreadReadState.
-Missing and inaccessible resources are omitted; duplicates use first-seen order.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/BatchGetThreadReadStates
-```
-
-<a id="chatto-api-v1-BatchGetThreadReadStatesRequest"></a>
-
-#### Input: BatchGetThreadReadStatesRequest
-
-Request thread read states. Duplicates are removed in first-seen order.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `targets` | repeated [`ThreadReadStateTarget`](#chatto-api-v1-ThreadReadStateTarget) | Up to 100 room/thread targets. Missing or inaccessible targets are omitted. |
-
-
-<a id="chatto-api-v1-BatchGetThreadReadStatesResponse"></a>
-
-#### Result: BatchGetThreadReadStatesResponse
-
-Accessible thread read states in first-seen request order.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `states` | repeated [`ThreadReadState`](#chatto-api-v1-ThreadReadState) | States for the current viewer. An absent marker does not omit the state. |
-
-
-<a id="chatto-api-v1-ThreadService-ListThreadParticipants"></a>
-
-### ListThreadParticipants
-
-Lists distinct authors of non-retracted replies, excluding erased users.
-The root author is included only if they also replied. Requires the same
-membership and message-read access as GetThreadEvents.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/ListThreadParticipants
-```
-
-<a id="chatto-api-v1-ListThreadParticipantsRequest"></a>
-
-#### Input: ListThreadParticipantsRequest
-
-Request a complete thread participant collection, ordered by user ID ascending.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Room containing the thread. |
-| `thread_root_event_id` | `string` | Root message ID. |
-| `page` | [`PageRequest`](#chatto-api-v1-PageRequest) | Defaults to 50 results. Maximum: 100. Zero uses the default. |
-
-
-<a id="chatto-api-v1-ListThreadParticipantsResponse"></a>
-
-#### Result: ListThreadParticipantsResponse
-
-A page of distinct reply authors. An empty thread returns an empty page.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `user_ids` | `repeated string` | User IDs in this page. Use UserService.BatchGetUsers for profiles. |
-| `page` | [`PageInfo`](#chatto-api-v1-PageInfo) | Count and continuation for all current participants. |
-
-
-<a id="chatto-api-v1-ThreadService-ListFollowedThreads"></a>
-
-### ListFollowedThreads
-
-Returns followed threads in rooms where the current user is a member.
-All threads also require message.read or an active relationship with
-message.read-interactions. Direct-message threads are returned only when
-include_direct_message_threads is true.
-The result includes enough root and latest-reply data for clients to render
-the list without extra per-thread fetches.
-Activity can reorder the live result between offset pages. After a thread
-activity update, clients must restart paging at offset zero.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/ListFollowedThreads
-```
-
-<a id="chatto-api-v1-ListFollowedThreadsRequest"></a>
-
-#### Input: ListFollowedThreadsRequest
-
-Request for a page of followed threads for the current user.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `page` | [`PageRequest`](#chatto-api-v1-PageRequest) | Defaults to 20 results when absent or limit is zero. Maximum: 100. |
-| `include_direct_message_threads` | `bool` | Include followed direct-message threads. Defaults to false so older clients retain the channel-only result shape. |
-| `unread_only` | `bool` | Return only threads with replies that the viewer has not read. The page total then counts only these threads. Older servers ignore this field and return all followed threads. |
-
-
-<a id="chatto-api-v1-ListFollowedThreadsResponse"></a>
-
-#### Result: ListFollowedThreadsResponse
-
-Response containing one followed-thread page.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `threads` | repeated [`FollowedThread`](#chatto-api-v1-FollowedThread) | Followed threads in newest-activity-first order. |
-| `includes` | [`RoomTimelineIncludes`](#chatto-api-v1-RoomTimelineIncludes) | Hot-path related entities needed to render this feed page without per-thread hydration. |
-| `page` | [`PageInfo`](#chatto-api-v1-PageInfo) | Page metadata. |
-
-
-<a id="chatto-api-v1-ThreadService-FollowThread"></a>
-
-### FollowThread
-
-Follows a thread for the current user. Room membership plus message.read or
-an active relationship with message.read-interactions are required.
-Followed threads can be surfaced in clients and can participate in thread
-notification behavior.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/FollowThread
-```
-
-<a id="chatto-api-v1-FollowThreadRequest"></a>
-
-#### Input: FollowThreadRequest
-
-Request to follow one message thread.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Required. Room containing the thread. |
-| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
-
-
-<a id="chatto-api-v1-FollowThreadResponse"></a>
-
-#### Result: FollowThreadResponse
-
-Result of following a thread.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `state` | [`ThreadFollowState`](#chatto-api-v1-ThreadFollowState) | Current follow state after the operation. |
-
-
-<a id="chatto-api-v1-ThreadService-UnfollowThread"></a>
-
-### UnfollowThread
-
-Stops following a thread for the current user. Room membership plus
-message.read or an active relationship with message.read-interactions are
-required. The response reports
-the resulting follow state so clients can update local UI immediately.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/UnfollowThread
-```
-
-<a id="chatto-api-v1-UnfollowThreadRequest"></a>
-
-#### Input: UnfollowThreadRequest
-
-Request to stop following one message thread.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Required. Room containing the thread. |
-| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
-
-
-<a id="chatto-api-v1-UnfollowThreadResponse"></a>
-
-#### Result: UnfollowThreadResponse
-
-Result of unfollowing a thread.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `state` | [`ThreadFollowState`](#chatto-api-v1-ThreadFollowState) | Current follow state after the operation. |
-
-
-<a id="chatto-api-v1-ThreadService-GetThreadEvents"></a>
-
-### GetThreadEvents
-
-Returns one page of events in a message thread. Room membership is
-required. Reads also require message.read or an active relationship with
-message.read-interactions. Initial pages include the thread root message; cursor pages
-return replies in the requested direction.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/GetThreadEvents
-```
-
-<a id="chatto-api-v1-GetThreadEventsRequest"></a>
-
-#### Input: GetThreadEventsRequest
-
-Request for a page of events in one thread.
-
-Omit the cursor to load the latest visible part of the thread, including the
-root message. Set before to a previously returned start_cursor to page toward
-older replies, or after to a previously returned end_cursor to page toward
-newer replies without repeating the root message.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Required. Room containing the thread. |
-| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
-| `limit` | `int32` | Maximum replies. Values at or below zero use 50; values above 500 use 500. The initial page also includes the root message outside this limit. |
-| `cursor.before` | `string` | Return thread events older than this opaque cursor. |
-| `cursor.after` | `string` | Return thread events newer than this opaque cursor. |
-
-
-<a id="chatto-api-v1-GetThreadEventsResponse"></a>
-
-#### Result: GetThreadEventsResponse
-
-Response containing one thread timeline page.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `page` | [`RoomTimelinePage`](#chatto-api-v1-RoomTimelinePage) | Loaded timeline page. |
-
-
-<a id="chatto-api-v1-ThreadService-GetThreadEventsAround"></a>
-
-### GetThreadEventsAround
-
-Returns a thread timeline window centered around a specific event. Use this
-to open a reply from a notification or search result in context. Returns
-NOT_FOUND when the thread root or anchor event is missing or hidden.
-Returns PERMISSION_DENIED when room membership is missing, both read modes
-are missing, or an interaction-scoped account has no relationship with the
-thread.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/GetThreadEventsAround
-```
-
-<a id="chatto-api-v1-GetThreadEventsAroundRequest"></a>
-
-#### Input: GetThreadEventsAroundRequest
-
-Request for thread events around a specific event.
-
-Use this when a client needs to jump to a known reply and render surrounding
-thread context.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Required. Room containing the thread. |
-| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
-| `event_id` | `string` | Required. Anchor event ID inside the thread. The event should belong to the requested thread. |
-| `limit` | `int32` | Maximum replies around the anchor. Values at or below zero use 50; values above 500 use 500. The root message is included outside this limit. |
-
-
-<a id="chatto-api-v1-GetThreadEventsAroundResponse"></a>
-
-#### Result: GetThreadEventsAroundResponse
-
-Response containing a thread timeline window around a specific event.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `page` | [`RoomTimelinePage`](#chatto-api-v1-RoomTimelinePage) | Loaded timeline page. |
-| `target_index` | `int32` | Zero-based index of the anchor event within page.events. |
-
-
-<a id="chatto-api-v1-ThreadService-MarkThreadAsRead"></a>
-
-### MarkThreadAsRead
-
-Marks a thread timeline as read through the supplied event without changing
-the room-level read marker. Room membership plus message.read or an active
-relationship with message.read-interactions are required.
-
-```http
-POST /api/connect/chatto.api.v1.ThreadService/MarkThreadAsRead
-```
-
-<a id="chatto-api-v1-MarkThreadAsReadRequest"></a>
-
-#### Input: MarkThreadAsReadRequest
-
-Request to mark a message thread as read.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `room_id` | `string` | Required. Room containing the thread. |
-| `thread_root_event_id` | `string` | Required. Event ID of the root message for the thread. |
-| `up_to_event_id` | `string` | Highest thread event ID the current user has read. The event should belong to the thread identified by thread_root_event_id. |
-
-
-<a id="chatto-api-v1-MarkThreadAsReadResponse"></a>
-
-#### Result: MarkThreadAsReadResponse
-
-Result of marking a message thread as read.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `previous_last_read_at` | `google.protobuf.Timestamp` | Previous thread read timestamp, when one existed. |
-| `last_read_at` | `google.protobuf.Timestamp` | Resulting thread read timestamp. A stale request retains the newer marker. Absent when no marker exists. |
-
-
 <a id="chatto-api-v1-UserService"></a>
 
 ## UserService
@@ -4361,6 +4740,7 @@ Request one visible user by stable user ID or login.
 | --- | --- | --- |
 | `target.user_id` | `string` | Target stable user ID. |
 | `target.login` | `string` | Target login identifier. |
+| `include_verified_identities` | `bool` | Include public identities that this server has verified for the user. |
 
 
 <a id="chatto-api-v1-GetUserResponse"></a>
@@ -4372,6 +4752,7 @@ User directory response.
 | Field | Type | Description |
 | --- | --- | --- |
 | `user` | [`DirectoryMember`](#chatto-api-v1-DirectoryMember) | Requested user. |
+| `verified_identities` | repeated [`VerifiedIdentity`](#chatto-api-v1-VerifiedIdentity) | Public identities, ordered by method and value. Empty unless requested. |
 
 
 <a id="chatto-api-v1-UserService-BatchGetUsers"></a>
@@ -4407,14 +4788,99 @@ Batch user directory response.
 | `users` | repeated [`DirectoryMember`](#chatto-api-v1-DirectoryMember) | Found users. The server preserves first-seen request order and de-duplicates repeated IDs. |
 
 
+<a id="chatto-api-v1-UserService-SyncUsers"></a>
+
+### SyncUsers
+
+Lists the users that changed after a sync cursor, or every user when the
+request has no cursor. Use it to keep a copy of the user directory.
+Requires authentication only, as ListUsers does. Returns UNAVAILABLE
+when the server cannot yet answer for the cursor; try again.
+
+```http
+POST /api/connect/chatto.api.v1.UserService/SyncUsers
+```
+
+<a id="chatto-api-v1-SyncUsersRequest"></a>
+
+#### Input: SyncUsersRequest
+
+Request for the users that changed after a sync cursor.
+
+A client that keeps a copy of the user directory uses this call to get the
+complete directory one time, and then only the changes. Without a cursor,
+the responses list every user. With a cursor, they list the users that
+were created, changed, or deleted after the response that gave that cursor.
+
+A cursor is valid for 14 days and only for the account that received it.
+When a cursor is not usable, the server ignores it, sets `reset`, and lists
+every user.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `cursor` | `string` | Opaque cursor from `next_cursor` of an earlier response. Empty requests the complete directory. |
+| `limit` | `int32` | Maximum number of users in the response. Zero uses the default of 500. Maximum: 500. |
+
+
+<a id="chatto-api-v1-SyncUsersResponse"></a>
+
+#### Result: SyncUsersResponse
+
+One part of a user directory sync.
+
+Users are in the order of their last change, oldest first. A user that
+changes during a sync with more than one response can occur again in a
+later response; the later row is the current one. A response can have
+fewer users than the limit, or none, when `has_more` is true: the server
+omits accounts without a readable profile.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `users` | repeated [`DirectoryMember`](#chatto-api-v1-DirectoryMember) | Changed users. A deleted account has only `user.id` and `user.deleted`. A complete listing has no accounts that were deleted before the listing started. An account that is deleted during the listing can occur as a deleted row in a later response. |
+| `next_cursor` | `string` | Cursor for the next request. Store it only after you applied this response. |
+| `has_more` | `bool` | True when more users are available now. Send `next_cursor` again until this is false. |
+| `reset` | `bool` | True when the request cursor was not usable and this sync lists every user. After the last response of such a sync, remove each stored user that the sync did not list. Each response of that sync has this value. |
+| `directory_size` | `int64` | Number of users in the complete directory. A client can use it to decide whether to keep a complete copy. |
+
+
+<a id="chatto-api-v1-UserService-ListPresences"></a>
+
+### ListPresences
+
+Lists the effective public presence of all users who are not offline.
+Realtime presence events report later changes. Requires authentication
+only.
+
+```http
+POST /api/connect/chatto.api.v1.UserService/ListPresences
+```
+
+<a id="chatto-api-v1-ListPresencesRequest"></a>
+
+#### Input: ListPresencesRequest
+
+Request for the presence of all users who are not offline.
+
+
+<a id="chatto-api-v1-ListPresencesResponse"></a>
+
+#### Result: ListPresencesResponse
+
+Presence of all users who are not offline.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `presences` | repeated [`UserPresence`](#chatto-api-v1-UserPresence) | One row for each user who is online, away, or in do-not-disturb. A user who is not in the list is offline. |
+
+
 <a id="chatto-api-v1-UserService-UpdateUserProfile"></a>
 
 ### UpdateUserProfile
 
 Updates the target user's login, display name, and/or bio. Users can
 update themselves. Updating another human requires user.manage-accounts.
-A human who updates a bot needs ownership of the bot,
-user.manage-accounts, or bot.manage. A bot cannot target another account.
+A caller who updates another bot needs ownership of the bot,
+user.manage-accounts, or bot.manage. Bot callers use the same permission checks.
 A login change returns FAILED_PRECONDITION while the target's
 username-change cooldown is active. A successful login change starts a
 new cooldown. This also applies when a bot owner or bot manager changes a
@@ -4460,9 +4926,9 @@ Result of a user profile update.
 
 Uploads and sets an avatar for the target user. Users can update
 themselves. Updating another human requires user.manage-accounts.
-A human who updates a bot needs ownership of the bot,
+A caller who updates another bot needs ownership of the bot,
 user.manage-accounts, or bot.manage.
-A bot cannot target another account. Unknown or deleted targets return
+Bot callers use the same permission checks. Unknown or deleted targets return
 NOT_FOUND. Invalid IDs or missing images return INVALID_ARGUMENT.
 
 ```http
@@ -4682,6 +5148,7 @@ Records the caller's intent to join a room call.
 Requires room membership and call.join. If no call is active, also
 requires call.start. Publishing permissions do not grant admission.
 
+Returns RESOURCE_EXHAUSTED if a new participant would exceed the server limit.
 Returns joined=false when LiveKit is not configured.
 
 ```http
@@ -4717,6 +5184,9 @@ Response from recording a join intent.
 Issues a LiveKit token for joining the room's active call.
 
 Requires room membership and call.join. A call must already be active.
+On a server with a participant limit, this request also reserves a place
+in the call. It returns RESOURCE_EXHAUSTED if the call needs a new place
+and the server is full.
 The token permits microphone, camera, and screen-share sources only when
 call.voice, call.camera, and call.screenshare respectively allow them.
 A caller without publishing permissions can listen and watch.
@@ -4881,6 +5351,7 @@ Public role metadata used for rendering role mentions, labels, and catalogs.
 | `is_system` | `bool` | Whether this is a built-in role. |
 | `position` | `int32` | Display/order position. |
 | `pingable` | `bool` | Whether messages may notify users assigned to this role. |
+| `requires_shield_mode` | `bool` | Grants from this role require explicit selection in Shield Mode. |
 
 
 
@@ -4936,12 +5407,30 @@ Public user fields.
 | `login` | `string` | Login name. |
 | `display_name` | `string` | Display name, when set. |
 | `deleted` | `bool` | True when the user account has been deleted. |
-| `avatar_url` | `optional string` | Avatar image URL, when available. |
+| `avatar_url` | `optional string` | Avatar image URL for list and message sizes, when available. |
 | `presence_status` | [`PresenceStatus`](#chatto-api-v1-PresenceStatus) | Current live presence status. |
 | `custom_status` | [`CustomUserStatus`](#chatto-api-v1-CustomUserStatus) | Custom profile status, when set. |
 | `bio` | `optional string` | Short Markdown biography shown on the user's profile, when set. |
 | `timezone` | `optional string` | IANA time zone the user chose to share on their profile (for example "Europe/Berlin"). Absent means the user has not enabled time-zone sharing or has no stored time zone. |
 | `bot` | [`BotInfo`](#chatto-api-v1-BotInfo) | Present for a bot identity; absent for humans and deleted-account references. |
+| `deactivated` | `bool` | True while the account cannot use this server. Data is retained and access can be restored. |
+| `avatar_url_large` | `optional string` | Larger avatar image URL for profile views, up to 512 px square. Set with avatar_url; older servers omit it, so fall back to avatar_url. |
+
+
+
+<a id="chatto-api-v1-VerifiedIdentity"></a>
+
+### VerifiedIdentity
+
+A public identity that the server associates with a user through a verification method.
+The server operator vouches for the association, including links the operator establishes.
+Each (method, value) pair occurs once per profile. Clients can display unfamiliar methods.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `method` | `string` | Stable, extensible verification method key, for example "atproto". |
+| `method_label` | `string` | Human-readable name of the method, for example "AT Protocol". |
+| `value` | `string` | Public identity text for display, for example an AT Protocol handle without @. |
 
 
 
@@ -4956,7 +5445,7 @@ Built-in keys currently include:
 - dm.start
 - admin.view-users
 - user.manage-accounts
-- user.invite
+- user.manage-invites
 - role.assign
 - role.view
 - role.manage
@@ -5013,6 +5502,26 @@ Effective decision for one permission key.
 | --- | --- | --- |
 | `permission` | `string` | Stable permission key, such as "server.manage". |
 | `granted` | `bool` | Whether the permission is currently granted. |
+
+
+
+<a id="chatto-api-v1-RoomInvitation"></a>
+
+### RoomInvitation
+
+An invitation visible only to its sender and recipient.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | No field description provided. |
+| `room_id` | `string` | No field description provided. |
+| `sender_id` | `string` | No field description provided. |
+| `recipient_id` | `string` | No field description provided. |
+| `created_at` | `google.protobuf.Timestamp` | No field description provided. |
+| `expires_at` | `google.protobuf.Timestamp` | No field description provided. |
+| `status` | [`RoomInvitationStatus`](#chatto-api-v1-RoomInvitationStatus) | No field description provided. |
+| `can_accept` | `bool` | True only for the recipient while current room and sender rules permit acceptance. |
+| `include_history` | `optional bool` | Whether a private-room invitation includes conversations from before joining. Absent on servers without this history policy. |
 
 
 
@@ -5082,6 +5591,25 @@ client-provided metadata fields.
 | `embed_type` | `optional string` | Embed provider or type, when recognized. |
 | `embed_id` | `optional string` | Provider-specific embed ID, when recognized. |
 | `social_post` | [`SocialPostPreview`](#chatto-api-v1-SocialPostPreview) | Structured, provider-neutral social-post data for native rendering. |
+| `media` | [`MediaPreview`](#chatto-api-v1-MediaPreview) | Inline image or animated GIF, when the URL points at an image instead of an HTML page. embed_type is "media". Clients that do not show it can use image_url as a still preview image. |
+
+
+
+<a id="chatto-api-v1-MediaPreview"></a>
+
+### MediaPreview
+
+Inline image or animated GIF of a link preview. Chatto stores a copy of the
+image, so readers do not contact the original site.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `url` | `string` | URL of the stored original image. An animated GIF keeps its animation. |
+| `width` | `uint32` | Display width of the original image in pixels. |
+| `height` | `uint32` | Display height of the original image in pixels. |
+| `animated` | `bool` | True when the original is an animated GIF. |
+| `video_url` | `optional string` | URL of a muted MP4 converted from an animated GIF, when available. Clients should show it as a looping video instead of the GIF. |
+| `content_type` | `string` | Canonical content type of the stored original, such as "image/gif". |
 
 
 
@@ -5219,8 +5747,8 @@ be absent while processing is pending or when the source is unavailable.
 | `width` | `int32` | Image or video width in pixels, when known. |
 | `height` | `int32` | Image or video height in pixels, when known. |
 | `asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for the original asset, when available. |
-| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for a thumbnail image, when available. |
-| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video-specific processing metadata, when this attachment is a video. |
+| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for a thumbnail image, when available. GIFs routed to video processing use the generated video thumbnail. The URL is absent when that thumbnail is unavailable. |
+| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video processing metadata for videos and animated GIFs. |
 | `description` | `optional string` | User-provided description for accessibility and attachment details. Absent when the attachment has no description. |
 
 
@@ -5305,6 +5833,7 @@ canonical thread has been established.
 | Field | Type | Description |
 | --- | --- | --- |
 | `can_reply_in_thread` | `optional bool` | Whether the viewer can reply in this message's canonical thread, including starting the first reply to a root. Includes read access, room policy, and broad or interaction-scoped posting authority. Absent when not resolved. |
+| `thread_slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest reply time in this message's canonical thread, including when the root has no replies. Absent when disabled, expired, or bypassed. |
 
 
 
@@ -5319,8 +5848,8 @@ Aggregated state for one message thread.
 | `thread_root_event_id` | `string` | Event ID of the root message for the thread. |
 | `reply_count` | `int32` | Number of replies in this message's thread. |
 | `last_reply_at` | `google.protobuf.Timestamp` | Creation time of the most recent reply in this message's thread. |
-| `participant_preview_user_ids` | `repeated string` | Preview of up to five user IDs that have participated in this message's thread. |
-| `participant_count` | `int32` | Total number of distinct users that have participated in this message's thread. |
+| `participant_preview_user_ids` | `repeated string` | Preview of up to twelve distinct current reply authors, excluding erased users. The root author appears first only if they have a current reply. |
+| `participant_count` | `int32` | Total number of distinct current reply authors, excluding erased users. |
 | `viewer_state` | [`ThreadViewerState`](#chatto-api-v1-ThreadViewerState) | State resolved for the current user. |
 
 
@@ -5335,6 +5864,7 @@ Viewer-specific follow and reply-read state for one message thread.
 | --- | --- | --- |
 | `is_following` | `optional bool` | Whether the current user follows this message's thread, when known. |
 | `has_unread_replies` | `optional bool` | True when the thread contains replies after the current user's read cursor, when known. |
+| `slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest time the viewer may reply. Absent when disabled, expired, or bypassed. The root message starts its author's thread cooldown. |
 
 
 
@@ -5353,8 +5883,8 @@ Room-scoped binary asset metadata and freshly signed URLs.
 | `width` | `int32` | Media width when known. |
 | `height` | `int32` | Media height when known. |
 | `asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for the original asset bytes. |
-| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for a transformed image thumbnail. |
-| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video processing state when this asset is a video attachment. |
+| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed thumbnail image URL, when available. GIFs routed to video processing use the generated video thumbnail without image transform options. Absent when that thumbnail is unavailable. |
+| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video processing state for videos and animated GIFs. |
 
 
 
@@ -5589,8 +6119,28 @@ Public room metadata returned by room commands.
 | `archived` | `bool` | True when the room is archived and hidden from active room lists. |
 | `group_id` | `string` | Room group ID for channel rooms. Empty for direct-message rooms. |
 | `universal` | `bool` | True when a channel grants effective membership to eligible server members. |
-| `slow_mode_seconds` | `uint32` | Minimum number of seconds a non-exempt member must wait between message posts. Channel rooms only; zero means slow mode is disabled. |
-| `threading_mode` | [`RoomThreadingMode`](#chatto-api-v1-RoomThreadingMode) | Threading policy for this channel room. Direct-message rooms report UNSPECIFIED because they do not support threads. |
+| `slow_mode_seconds` | `uint32` | Minimum number of seconds a non-exempt member must wait between root message posts. Channel rooms only; zero means slow mode is disabled. |
+| `threading_mode` | [`RoomThreadingMode`](#chatto-api-v1-RoomThreadingMode) | Effective threading policy for this room. Direct-message rooms always report ENABLED. |
+| `thread_slow_mode_seconds` | `optional uint32` | Per-user interval within each thread, including its root. Zero disables the interval. Absent on servers without independent thread slow mode. |
+| `created_at` | `google.protobuf.Timestamp` | When the room was created. Absent when unavailable on an older server. |
+| `show_membership_events` | `optional bool` | Whether clients show room join/leave activity. Absence on older servers means true. Membership state and event delivery are not affected. |
+| `private` | `bool` | True when a channel requires an invitation or a manager add for access. This value is fixed at creation. |
+| `format` | [`RoomFormat`](#chatto-api-v1-RoomFormat) | Format of this channel. Direct-message rooms report UNSPECIFIED. |
+
+
+
+<a id="chatto-api-v1-RoomNotice"></a>
+
+### RoomNotice
+
+Current member-only notice in a channel room.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `body` | `string` | Markdown source. Empty means the notice has been cleared. |
+| `version` | `string` | Opaque write version. Send it with every mutation. Empty before first publish. |
+| `publication_id` | `string` | Opaque dismissal revision. Corrections preserve it; publish and republish replace it. Empty when there is no published notice. |
+| `published_at` | `google.protobuf.Timestamp` | Time of publication or explicit republishing. Corrections preserve it. Absent when cleared or unavailable on an older server. |
 
 
 
@@ -5681,7 +6231,10 @@ Viewer-specific state and permission decisions for one room.
 | `is_member` | `bool` | True when the current user is an effective room member. |
 | `has_unread` | `bool` | True when the room has neutral Badge attention for the current user. This state is independent of the user's last-read message cursor. |
 | `permissions` | repeated [`PermissionGrant`](#chatto-api-v1-PermissionGrant) | Effective room-scoped permission decisions after room state constraints. |
-| `slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest time the current user may create another message. Absent when slow mode is disabled, expired, or bypassed by moderation permissions. |
+| `slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest time the current user may create another root message. Absent when slow mode is disabled, expired, or bypassed by moderation permissions. |
+| `invitation` | [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | Pending invitation for this viewer; does not grant access to room content. |
+| `can_rejoin` | `optional bool` | Whether current permissions and room state allow joining without an invitation, even if already a member. Absent on servers that do not report this decision. |
+| `can_share_history` | `bool` | True if the caller can read the entire private-room history without privileged mode. Sharing also requires permission to invite or add members. |
 
 
 
@@ -5697,7 +6250,9 @@ viewer.
 | `room` | [`Room`](#chatto-api-v1-Room) | Public room metadata. |
 | `viewer_state` | [`RoomViewerState`](#chatto-api-v1-RoomViewerState) | State and permission decisions resolved for the current user. |
 | `member_user_ids` | `repeated string` | Complete participant user IDs for a DM, including participants whose accounts were deleted. Clients show those as deleted users. Empty for channel rooms. |
-| `has_message_history` | `optional bool` | Whether this DM has received a root message. Absent for channel rooms. |
+| `has_message_history` | `optional bool` | Whether this DM has an ordinary root message that the viewer can read. Absent for channel rooms. |
+| `last_message_at` | `google.protobuf.Timestamp` | Creation time of the latest ordinary DM message that the viewer can read, including thread replies. Interaction-only access includes related threads. Edits and retractions do not change this value; historical imports are excluded. Absent for other room kinds or when no ordinary message is readable. Older servers can omit this field. Absence does not prove inactivity. |
+| `last_root_message_at` | `google.protobuf.Timestamp` | Creation time of the latest ordinary DM root message, excluding thread replies. Uses the same visibility, import, and absence rules as last_message_at. |
 
 
 
@@ -5760,6 +6315,7 @@ Public metadata for a configured external login provider.
 | `linked` | `bool` | True when this provider is already linked to the authenticated user. |
 | `linked_identity_subject_hash` | `string` | Linked identity subject hash for this provider, when linked. |
 | `provider` | [`ProviderMetadata`](#chatto-api-v1-ProviderMetadata) | Shared provider metadata. |
+| `reverification_available` | `bool` | True when the signed-in browser can confirm a recent sign-in through this provider by opening `/auth/providers/{id}/reverify` with a `redirect` path. The provider must be an OpenID Connect provider linked to the user, and the request must use a browser cookie session. A successful re-verification marks the current session fresh for 30 minutes and returns with `reverified=1`; a failure returns with an `error` code. Always false for bearer credentials. |
 
 
 
@@ -5775,6 +6331,37 @@ Linked provider identity metadata for the authenticated user's settings UI.
 | `provider_type` | `string` | Provider type recorded when the identity was linked. |
 | `provider_label` | `string` | Current or fallback provider label. |
 | `subject_hash` | `string` | Stable one-way subject hash, useful only as a UI/list key. |
+| `disconnect_eligibility` | [`DisconnectEligibility`](#chatto-api-v1-DisconnectEligibility) | Disconnect eligibility evaluated by ListExternalIdentities. |
+| `account_label` | `string` | Human-readable name of the linked account at the provider, for example an AT Protocol handle without @. Empty when the server cannot resolve one, including for provider types that do not supply a public account name. |
+
+
+
+<a id="chatto-api-v1-AccountActions"></a>
+
+### AccountActions
+
+Self-service decisions for the current viewer. Each action owns its states.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `change_username` | [`UsernameChangeAvailability`](#chatto-api-v1-UsernameChangeAvailability) | Changing the username, excluding input-specific exceptions such as case-only edits. |
+| `change_password` | optional [`PasswordChangeAvailability`](#chatto-api-v1-PasswordChangeAvailability) | Setting an initial password or changing an existing password. Absent on older servers. |
+| `delete_account` | optional [`AccountDeletionAvailability`](#chatto-api-v1-AccountDeletionAvailability) | Starting self-service account deletion. Absent on older servers. |
+
+
+
+<a id="chatto-api-v1-UsernameChangeAvailability"></a>
+
+### UsernameChangeAvailability
+
+Snapshot for changing a username. Missing means not reported. Commands still
+check policy and input, including case-only exceptions. ALLOWED enables it
+only when available_at is absent or has passed.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | [`UsernameChangeAvailability.State`](#chatto-api-v1-UsernameChangeAvailability-State) | Unknown states remain disabled. Commands recheck authority and policy. |
+| `available_at` | `google.protobuf.Timestamp` | Independent earliest attempt time. Absent means no time restriction. Clients enable ALLOWED when this time passes; they should update a visible control once per second while waiting and stop its timer when it is removed or no longer waiting. This time never overrides a blocking or unknown state. |
 
 
 
@@ -5786,9 +6373,38 @@ State of explicit privileged-mode activation for this authenticated session.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `available` | `bool` | Whether the user has an elevation-required permission entitlement. This includes owner entitlement and explicit allows at any supported scope. |
-| `active` | `bool` | Whether elevated permissions are effective for this session now. |
+| `available` | `bool` | Whether the user has an assigned protected role. |
+| `active` | `bool` | Whether protected roles have been activated for this session now. |
 | `expires_at` | `google.protobuf.Timestamp` | Absolute activation deadline. Present only while privileged mode is active. |
+| `role_selection` | [`PrivilegedRoleSelection`](#chatto-api-v1-PrivilegedRoleSelection) | Present when this server supports selective activation, even when no roles are available. |
+
+
+
+<a id="chatto-api-v1-PrivilegedPermissionPreview"></a>
+
+### PrivilegedPermissionPreview
+
+Permission and capability decisions for the role configuration identified by basis.
+Use effective viewer decisions for access to resources and actions.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `viewer_permissions` | [`ServerViewerPermissions`](#chatto-api-v1-ServerViewerPermissions) | Server-level permission decisions for that role state. |
+| `grants` | repeated [`CapabilityGrant`](#chatto-api-v1-CapabilityGrant) | Capability decisions for that role state. |
+| `basis` | [`PrivilegedPermissionPreview.Basis`](#chatto-api-v1-PrivilegedPermissionPreview-Basis) | Ignore the preview if the basis is unknown or does not match the current Shield Mode state. |
+
+
+
+<a id="chatto-api-v1-PrivilegedRoleSelection"></a>
+
+### PrivilegedRoleSelection
+
+Protected roles that the caller can select for this session.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `available_roles` | `repeated string` | Assigned protected roles. An empty list means there are no roles to activate. |
+| `permission_preview` | [`PrivilegedPermissionPreview`](#chatto-api-v1-PrivilegedPermissionPreview) | Alternative grants for Settings discovery. Absent for users without protected roles and on older servers. |
 
 
 
@@ -5824,7 +6440,7 @@ Server-level display settings for the authenticated user.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `timezone` | `optional string` | Optional IANA timezone override. Absent means no choice has been recorded. Empty means the user explicitly chose the browser's local timezone. Both use browser-local time; only absence permits automatic device reporting. |
+| `timezone` | `optional string` | Optional IANA timezone override. Absent means no choice has been recorded. Empty means the user explicitly chose the browser's local timezone. Both use browser-local time. Save a named zone only after an explicit user choice. |
 | `time_format` | [`TimeFormat`](#chatto-api-v1-TimeFormat) | Preferred time format. |
 | `share_timezone` | `optional bool` | Whether the stored time zone may appear on the user's public profile. New servers always set this field. Its absence means the server does not support private time zones and may publish any stored time zone. |
 
@@ -5853,10 +6469,11 @@ Current authenticated user's public profile plus self-only settings.
 | --- | --- | --- |
 | `has_verified_email` | `bool` | Whether the account has at least one verified email address. |
 | `settings` | [`UserSettings`](#chatto-api-v1-UserSettings) | Current user's display settings. |
-| `viewer_can_delete_account` | `bool` | Whether the authenticated user may delete this account. |
+| `viewer_can_delete_account` | `bool` | **Deprecated.** Whether the authenticated user may delete this account. New clients use actions.delete_account and fall back to this field only when that action is absent. |
 | `last_login_change` | `google.protobuf.Timestamp` | Last time a login credential changed, when known. |
 | `profile` | [`User`](#chatto-api-v1-User) | Public user fields for the authenticated user. |
 | `has_password` | `bool` | Whether this account currently has a password sign-in credential. |
+| `actions` | [`AccountActions`](#chatto-api-v1-AccountActions) | Self-service account action snapshots. Absent on older servers. |
 
 
 
@@ -5983,6 +6600,36 @@ Safe summary of one recorded outbound webhook failure.
 
 
 
+<a id="chatto-api-v1-FollowedThread"></a>
+
+### FollowedThread
+
+One followed thread for the current user.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `root_message` | [`Message`](#chatto-api-v1-Message) | Renderable root message, when the root is still visible. |
+| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | Room containing the thread. |
+| `thread` | [`ThreadSummary`](#chatto-api-v1-ThreadSummary) | Aggregated thread state. |
+| `latest_reply` | [`Message`](#chatto-api-v1-Message) | Most recent visible reply, when the thread has one. |
+| `direct_message_participant_user_ids` | `repeated string` | User IDs used to derive a direct-message conversation label. Empty for channel rooms. |
+
+
+
+<a id="chatto-api-v1-ThreadFollowState"></a>
+
+### ThreadFollowState
+
+Current follow state for one thread and viewer.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Room containing the thread. |
+| `thread_root_event_id` | `string` | Event ID of the root message for the thread. |
+| `following` | `bool` | True when the current user follows the thread. |
+
+
+
 <a id="chatto-api-v1-MessageSearchResult"></a>
 
 ### MessageSearchResult
@@ -6100,6 +6747,20 @@ An `@here` message that included the viewer.
 
 
 
+<a id="chatto-api-v1-IncomingCall"></a>
+
+### IncomingCall
+
+Dismiss marks this occurrence as read. Joining on any device or ending the
+call removes the occurrence. Open the room to see its current call status.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | Room that hosts the call. Its kind selects the call notification policy. |
+| `call_id` | `string` | Session ID of the call that triggered this occurrence. |
+
+
+
 <a id="chatto-api-v1-NotificationDeliveryModes"></a>
 
 ### NotificationDeliveryModes
@@ -6119,6 +6780,9 @@ Presence is significant: absent fields inherit in a stored policy.
 | `followed_rooms` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | **Deprecated.** Deprecated compatibility slot. Use room_messages at room scope. |
 | `reactions` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | No field description provided. |
 | `room_messages` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode for root messages posted directly to joined channel rooms. Thread messages and direct messages use their own signal classes. |
+| `room_invitations` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode for invitations to join a channel room. |
+| `direct_calls` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode when a call starts in a direct message. Supported modes are Off, In-app notification, and Push notification. |
+| `room_calls` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode when a call starts in a channel room. Supported modes are Off, In-app notification, and Push notification. |
 
 
 
@@ -6149,7 +6813,7 @@ One exact Notifications 2.0 source occurrence.
 | `actor` | [`User`](#chatto-api-v1-User) | User who caused the source activity, when still visible. |
 | `signal` | [`NotificationSignal`](#chatto-api-v1-NotificationSignal) | Immutable cause and destination represented by this occurrence. |
 | `unread` | `bool` | Whether this occurrence still contributes unread attention. |
-| `expires_at` | `google.protobuf.Timestamp` | Absolute expiry, 90 days after the source activity. |
+| `expires_at` | `google.protobuf.Timestamp` | Absolute expiry: the invitation deadline for room invitations, otherwise 90 days after source activity. Handled invitations are removed earlier. |
 | `attention_level` | [`NotificationAttentionLevel`](#chatto-api-v1-NotificationAttentionLevel) | Source-time visual importance of this occurrence. |
 
 
@@ -6179,7 +6843,7 @@ group.
 | --- | --- | --- |
 | `scope.server` | `google.protobuf.Empty` | Selects the authenticated viewer's server-wide policy. |
 | `scope.room_group_id` | `string` | Selects one existing room group's policy. |
-| `scope.room_id` | `string` | Selects one room's policy and requires current room membership. |
+| `scope.room_id` | `string` | Selects one room's policy. Requires membership or a pending invitation. |
 
 
 
@@ -6217,6 +6881,8 @@ navigation semantics for them.
 | `kind.followed_room_activity` | [`FollowedRoomActivity`](#chatto-api-v1-FollowedRoomActivity) | **Deprecated.** No field description provided. |
 | `kind.reaction_received` | [`ReactionReceived`](#chatto-api-v1-ReactionReceived) | No field description provided. |
 | `kind.room_message_received` | [`RoomMessageReceived`](#chatto-api-v1-RoomMessageReceived) | No field description provided. |
+| `kind.room_invitation_received` | [`RoomInvitationReceived`](#chatto-api-v1-RoomInvitationReceived) | No field description provided. |
+| `kind.incoming_call` | [`IncomingCall`](#chatto-api-v1-IncomingCall) | No field description provided. |
 
 
 
@@ -6258,6 +6924,21 @@ A message mentioning a role held by the viewer.
 
 
 
+<a id="chatto-api-v1-RoomInvitationReceived"></a>
+
+### RoomInvitationReceived
+
+An invitation to join a room. Its destination is the room, not a message.
+Attention ends when the invitation is handled or reaches the containing
+NotificationOccurrence's expires_at deadline.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | No field description provided. |
+| `invitation_id` | `string` | Stable invitation identifier. |
+
+
+
 <a id="chatto-api-v1-RoomMessageReceived"></a>
 
 ### RoomMessageReceived
@@ -6295,39 +6976,22 @@ Authenticated server runtime settings used by clients.
 | `vapid_public_key` | `optional string` | Optional VAPID public key for Web Push registration. |
 | `livekit_url` | `optional string` | Optional LiveKit URL for voice and video calls. |
 | `video_processing_enabled` | `bool` | Whether video processing is enabled. |
-| `max_upload_size` | `int64` | Maximum general upload size in bytes. |
-| `max_video_upload_size` | `int64` | Maximum video upload size in bytes. |
+| `max_upload_size` | `int64` | Maximum upload size in bytes for all files, including GIFs and videos. |
+| `max_video_upload_size` | `int64` | **Deprecated.** Deprecated alias of max_upload_size. Both fields have the same value. |
 | `message_edit_window_seconds` | `int32` | Message edit window in seconds. |
 
 
 
-<a id="chatto-api-v1-FollowedThread"></a>
+<a id="chatto-api-v1-UserPresence"></a>
 
-### FollowedThread
+### UserPresence
 
-One followed thread for the current user.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `root_message` | [`Message`](#chatto-api-v1-Message) | Renderable root message, when the root is still visible. |
-| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | Room containing the thread. |
-| `thread` | [`ThreadSummary`](#chatto-api-v1-ThreadSummary) | Aggregated thread state. |
-| `latest_reply` | [`Message`](#chatto-api-v1-Message) | Most recent visible reply, when the thread has one. |
-| `direct_message_participant_user_ids` | `repeated string` | User IDs used to derive a direct-message conversation label. Empty for channel rooms. |
-
-
-
-<a id="chatto-api-v1-ThreadFollowState"></a>
-
-### ThreadFollowState
-
-Current follow state for one thread and viewer.
+Presence of one user.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `room_id` | `string` | Room containing the thread. |
-| `thread_root_event_id` | `string` | Event ID of the root message for the thread. |
-| `following` | `bool` | True when the current user follows the thread. |
+| `user_id` | `string` | Stable user ID. |
+| `status` | [`PresenceStatus`](#chatto-api-v1-PresenceStatus) | Effective public presence. Never OFFLINE or UNSPECIFIED in a ListPresences response. |
 
 
 
@@ -6396,6 +7060,21 @@ Scope of effective authority. Channel scopes never include direct messages.
 | `EFFECTIVE_PERMISSION_SCOPE_KIND_DM` | `4` | Direct-message authority; membership is always required. |
 
 
+<a id="chatto-api-v1-RoomInvitationStatus"></a>
+
+### RoomInvitationStatus
+
+Current lifecycle state. Expiry does not extend when the invitation is read.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `ROOM_INVITATION_STATUS_UNSPECIFIED` | `0` | No value description provided. |
+| `ROOM_INVITATION_STATUS_PENDING` | `1` | No value description provided. |
+| `ROOM_INVITATION_STATUS_ACCEPTED` | `2` | No value description provided. |
+| `ROOM_INVITATION_STATUS_DECLINED` | `3` | No value description provided. |
+| `ROOM_INVITATION_STATUS_EXPIRED` | `4` | No value description provided. |
+
+
 <a id="chatto-api-v1-ImageFitMode"></a>
 
 ### ImageFitMode
@@ -6437,6 +7116,19 @@ Processing state for a video attachment.
 | `MESSAGE_VIDEO_PROCESSING_STATUS_PROCESSING` | `1` | Video processing is still running. |
 | `MESSAGE_VIDEO_PROCESSING_STATUS_COMPLETED` | `2` | Video processing completed successfully. |
 | `MESSAGE_VIDEO_PROCESSING_STATUS_FAILED` | `3` | Video processing failed. |
+
+
+<a id="chatto-api-v1-RoomFormat"></a>
+
+### RoomFormat
+
+How a channel room presents its conversation and calls.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `ROOM_FORMAT_UNSPECIFIED` | `0` | A direct-message room or a server that does not report room formats. |
+| `ROOM_FORMAT_CHAT` | `1` | Opens the conversation by default. |
+| `ROOM_FORMAT_CALL` | `2` | Opens the call view by default. |
 
 
 <a id="chatto-api-v1-RoomKind"></a>
@@ -6493,6 +7185,79 @@ Policy controlling whether self-service account creation requires an invitation.
 | `ACCOUNT_CREATION_POLICY_INVITE_ONLY` | `2` | Every self-service account creation path requires a valid invitation. |
 
 
+<a id="chatto-api-v1-DisconnectEligibility"></a>
+
+### DisconnectEligibility
+
+State of disconnecting a linked identity. Only ALLOWED enables the action.
+UNSPECIFIED means not evaluated; older-server fallbacks may use account state.
+Unknown future states remain disabled.
+This does not replace fresh authentication or the mutation's eligibility check.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `DISCONNECT_ELIGIBILITY_UNSPECIFIED` | `0` | Eligibility was not evaluated, including responses from older servers. |
+| `DISCONNECT_ELIGIBILITY_ALLOWED` | `1` | Another enabled sign-in method would remain. |
+| `DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD` | `2` | Disconnecting would leave no enabled sign-in method. |
+| `DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR` | `3` | The operator disabled user-initiated unlinking for this provider. |
+
+
+<a id="chatto-api-v1-AccountDeletionAvailability"></a>
+
+### AccountDeletionAvailability
+
+State of self-service account deletion. Only ALLOWED enables the action;
+commands still check authority and authentication.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `ACCOUNT_DELETION_AVAILABILITY_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `ACCOUNT_DELETION_AVAILABILITY_ALLOWED` | `1` | The user can attempt to start account deletion. |
+| `ACCOUNT_DELETION_AVAILABILITY_PERMISSION_DENIED` | `2` | The viewer lacks permission to delete this account. |
+| `ACCOUNT_DELETION_AVAILABILITY_UNSUPPORTED_ACCOUNT` | `3` | This account type does not support self-service deletion. |
+
+
+<a id="chatto-api-v1-PasswordChangeAvailability"></a>
+
+### PasswordChangeAvailability
+
+State of setting or changing a password. Only ALLOWED enables the action;
+commands still validate passwords and authentication.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `PASSWORD_CHANGE_AVAILABILITY_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `PASSWORD_CHANGE_AVAILABILITY_ALLOWED` | `1` | The user can attempt to set or change a password. |
+| `PASSWORD_CHANGE_AVAILABILITY_DIRECT_LOGIN_DISABLED` | `2` | The operator disabled direct login and password self-service. |
+| `PASSWORD_CHANGE_AVAILABILITY_UNSUPPORTED_ACCOUNT` | `3` | This account type does not support password self-service. |
+
+
+<a id="chatto-api-v1-UsernameChangeAvailability-State"></a>
+
+### UsernameChangeAvailability.State
+
+State of username self-service, including its primary blocking condition.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `STATE_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `STATE_ALLOWED` | `1` | Policy permits a username change, subject to available_at. |
+| `STATE_PROVIDER_MANAGED` | `2` | A linked provider manages the username. |
+
+
+<a id="chatto-api-v1-PrivilegedPermissionPreview-Basis"></a>
+
+### PrivilegedPermissionPreview.Basis
+
+Protected roles used to evaluate this preview.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `BASIS_UNSPECIFIED` | `0` | The role configuration is unknown. Clients must ignore this preview. |
+| `BASIS_ALL_PROTECTED_ROLES_ACTIVE` | `1` | All assigned protected roles are active. Sent while Shield Mode is off. |
+| `BASIS_NO_PROTECTED_ROLES_ACTIVE` | `2` | No protected roles are active. Sent while Shield Mode is on. |
+
+
 <a id="chatto-api-v1-TimeFormat"></a>
 
 ### TimeFormat
@@ -6535,6 +7300,32 @@ Availability of best-effort credential last-use telemetry.
 | `CREDENTIAL_LAST_USED_STATE_UNAVAILABLE` | `3` | Last-use telemetry is temporarily unavailable. |
 
 
+<a id="chatto-api-v1-ThreadOrder"></a>
+
+### ThreadOrder
+
+Ordering for followed threads. Equal dates use a stable thread identity order.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `THREAD_ORDER_UNSPECIFIED` | `0` | Use newest activity first. |
+| `THREAD_ORDER_ACTIVITY` | `1` | Use newest activity first. |
+| `THREAD_ORDER_CREATED` | `2` | Use newest root-message creation first. Unknown creation dates come last. |
+
+
+<a id="chatto-api-v1-ThreadRootAuthorFilter"></a>
+
+### ThreadRootAuthorFilter
+
+Selects threads by the author of their root message, not their replies.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `THREAD_ROOT_AUTHOR_FILTER_UNSPECIFIED` | `0` | Include all root authors. |
+| `THREAD_ROOT_AUTHOR_FILTER_VIEWER` | `1` | Include only roots authored by the authenticated viewer. |
+| `THREAD_ROOT_AUTHOR_FILTER_OTHERS` | `2` | Include only roots authored by other users. |
+
+
 <a id="chatto-api-v1-MessageSearchGroupBy"></a>
 
 ### MessageSearchGroupBy
@@ -6559,6 +7350,7 @@ Ordering for message or grouped-thread search results.
 | `MESSAGE_SEARCH_ORDER_RELEVANCE` | `1` | Highest message score first; grouped results use their best matching message. |
 | `MESSAGE_SEARCH_ORDER_NEWEST` | `2` | Newest matching message first, also when results are grouped. |
 | `MESSAGE_SEARCH_ORDER_THREAD_ACTIVITY` | `3` | Return threads with the most recent activity first. Requires thread grouping. |
+| `MESSAGE_SEARCH_ORDER_THREAD_CREATED` | `4` | Newest root-message creation first, with unknown dates last. Requires thread grouping. Older servers can reject this order. |
 
 
 <a id="chatto-api-v1-MessageSearchScope"></a>

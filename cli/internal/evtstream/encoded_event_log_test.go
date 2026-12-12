@@ -7,8 +7,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	. "hmans.de/chatto/internal/evtstream"
-	. "hmans.de/chatto/pkg/events"
+	. "github.com/chattocorp/chatto/cli/internal/evtstream"
+	. "github.com/chattocorp/chatto/pkg/events"
 )
 
 func TestPublisherStoresCanonicalCoreEventBytes(t *testing.T) {
@@ -21,12 +21,7 @@ func TestPublisherStoresCanonicalCoreEventBytes(t *testing.T) {
 		t.Fatalf("proto.Marshal: %v", err)
 	}
 
-	seq, err := publisher.AppendAt(
-		ctx,
-		RoomAggregate("R-compatible").Subject(EventUserJoinedRoom),
-		event,
-		0,
-	)
+	seq, err := publisher.AppendAt(ctx, RoomAggregate("R-compatible").Subject(EventUserJoinedRoom), event, ExpectSubjectSeq(0))
 	if err != nil {
 		t.Fatalf("AppendAt: %v", err)
 	}
@@ -77,7 +72,7 @@ func TestPublisherReadsExistingCoreEventBytes(t *testing.T) {
 
 func TestEncodedEventLogWriteRemainsReadableByChattoPublisher(t *testing.T) {
 	js, stream := setupTestStream(t)
-	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	eventLog := NewEncodedEventLog(js, stream, nil)
 	publisher := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
 	subject := RoomAggregate("R-rollback").Subject(EventUserJoinedRoom)
@@ -87,7 +82,7 @@ func TestEncodedEventLogWriteRemainsReadableByChattoPublisher(t *testing.T) {
 		t.Fatalf("proto.Marshal: %v", err)
 	}
 
-	seq, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: event.GetId(), Data: data}, 0)
+	seq, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: event.GetId(), Data: data}, ExpectSubjectSeq(0))
 	if err != nil {
 		t.Fatalf("AppendAt: %v", err)
 	}

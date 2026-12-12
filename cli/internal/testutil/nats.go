@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -29,7 +31,7 @@ func StartNATS(t testing.TB) (*server.Server, *nats.Conn) {
 	ns, err := server.NewServer(&server.Options{
 		JetStream:  true,
 		DontListen: true,
-		StoreDir:   t.TempDir(),
+		StoreDir:   StoreDir(t),
 		NoSigs:     true,
 	})
 	if err != nil {
@@ -47,12 +49,70 @@ func StartNATS(t testing.TB) (*server.Server, *nats.Conn) {
 	}
 
 	t.Cleanup(func() {
+		// A shutdown writes the state of every stream and consumer to disk.
+		// With the resources of a complete core, this write takes most of
+		// the teardown time of a test. The store directory is removed after
+		// the shutdown, so delete the streams first. The shutdown then has
+		// nothing to write.
+		deleteAllStreams(ns, nc)
 		nc.Close()
 		ns.Shutdown()
 		ns.WaitForShutdown()
 	})
 
 	return ns, nc
+}
+
+// deleteAllStreams deletes every stream of the connection's account, with
+// its consumers. It does nothing when the test has already stopped the server
+// or closed the connection. It ignores errors, because the caller removes the
+// store directory afterwards.
+func deleteAllStreams(ns *server.Server, nc *nats.Conn) {
+	if !ns.Running() || !nc.IsConnected() {
+		return
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var names []string
+	for name := range js.StreamNames(ctx).Name() {
+		names = append(names, name)
+	}
+	for _, name := range names {
+		_ = js.DeleteStream(ctx, name)
+	}
+}
+
+// StoreDir returns a new temporary JetStream store directory for one test.
+// Unlike t.TempDir, its cleanup retries the removal. nats-server can still
+// write consumer state after Shutdown returns: a consumer store does not wait
+// for a flush in progress when its state is not dirty. A single removal then
+// fails with "directory not empty".
+func StoreDir(t testing.TB) string {
+	t.Helper()
+
+	dir, err := os.MkdirTemp("", "chatto-nats-*")
+	if err != nil {
+		t.Fatalf("create JetStream store directory: %v", err)
+	}
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			err := os.RemoveAll(dir)
+			if err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("remove JetStream store directory: %v", err)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	return dir
 }
 
 // StartSharedNATS returns a fresh in-process connection to a package-shared
@@ -73,7 +133,7 @@ func StartSharedNATS(t testing.TB) (*server.Server, *nats.Conn) {
 	}
 	t.Cleanup(nc.Close)
 
-	ResetChattoJetStream(t, nc)
+	ResetChattoJetStream(t, ns, nc)
 
 	return ns, nc
 }
@@ -99,10 +159,17 @@ func ShutdownSharedNATS() {
 	sharedNATSOnce = sync.Once{}
 }
 
-// ResetChattoJetStream deletes the durable resources Chatto test cores create.
-// It deliberately targets current Chatto resource names rather than deleting
-// every stream in the account, so ad-hoc test streams remain opt-in.
-func ResetChattoJetStream(t testing.TB, nc *nats.Conn) {
+// ResetChattoJetStream deletes every current Chatto resource in the
+// natsresources registry. It deliberately targets those names rather than
+// deleting every stream in the account, so ad-hoc test streams remain opt-in.
+//
+// nats-server moves a deleted stream's directory to a "."-prefixed name and
+// removes it in the background. If an earlier removal of that name is still
+// in progress, the move fails, the server ignores the error, and the old
+// message blocks stay in place. A stream created later with the same name
+// then recovers the old messages. Thus, the reset also removes both
+// directories itself before it returns.
+func ResetChattoJetStream(t testing.TB, ns *server.Server, nc *nats.Conn) {
 	t.Helper()
 
 	sharedNATSMu.Lock()
@@ -116,34 +183,46 @@ func ResetChattoJetStream(t testing.TB, nc *nats.Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	for _, bucket := range []string{
-		"ENCRYPTION_KEYS",
-		"RUNTIME_STATE",
-		"MEMORY_CACHE",
-	} {
-		if err := js.DeleteKeyValue(ctx, bucket); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-			t.Fatalf("delete KV bucket %s: %v", bucket, err)
+	for _, resource := range natsresources.Current() {
+		var err error
+		switch resource.Kind {
+		case natsresources.KindKeyValue:
+			err = js.DeleteKeyValue(ctx, resource.Name)
+		case natsresources.KindObjectStore:
+			err = js.DeleteObjectStore(ctx, resource.Name)
+		default:
+			err = js.DeleteStream(ctx, resource.Name)
 		}
-	}
-
-	for _, bucket := range []string{
-		"ASSET_CACHE",
-		"PROJECTION_SNAPSHOTS",
-		"SERVER_ASSETS",
-	} {
-		if err := js.DeleteObjectStore(ctx, bucket); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
-			t.Fatalf("delete object store %s: %v", bucket, err)
-		}
-	}
-
-	for _, stream := range []string{"EVT", "NOTIFICATIONS"} {
-		if err := js.DeleteStream(ctx, stream); err != nil && !errors.Is(err, jetstream.ErrStreamNotFound) {
-			t.Fatalf("delete stream %s: %v", stream, err)
+		if err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) && !errors.Is(err, jetstream.ErrStreamNotFound) {
+			t.Fatalf("delete %s: %v", resource.Name, err)
 		}
 	}
 
 	if err := nc.FlushTimeout(2 * time.Second); err != nil {
 		t.Fatalf("flush after JetStream reset: %v", err)
+	}
+	removeDeletedStreamDirectories(t, ns)
+}
+
+// removeDeletedStreamDirectories removes the directories of every deleted
+// Chatto stream in every account.
+func removeDeletedStreamDirectories(t testing.TB, ns *server.Server) {
+	t.Helper()
+
+	accounts, err := filepath.Glob(filepath.Join(ns.JetStreamConfig().StoreDir, "*", "streams"))
+	if err != nil {
+		t.Fatalf("find JetStream stream directories: %v", err)
+	}
+	for _, streams := range accounts {
+		for _, resource := range natsresources.Current() {
+			for _, dir := range []string{resource.StreamName(), "." + resource.StreamName()} {
+				// The server can remove the same directory at the same time;
+				// os.RemoveAll then still succeeds.
+				if err := os.RemoveAll(filepath.Join(streams, dir)); err != nil {
+					t.Fatalf("remove deleted stream directory %s: %v", dir, err)
+				}
+			}
+		}
 	}
 }
 

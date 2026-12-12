@@ -1,5 +1,6 @@
 {
   "preview": {
+    "hover_unavailable": "このリンクのプレビューはありません。",
     "dismiss": "プレビューを閉じる",
     "delete": "プレビューを削除",
     "open_link": "リンクを開く",
@@ -11,7 +12,7 @@
     "youtube_title": "YouTube ビデオ",
     "youtube_dismiss": "ビデオを閉じる",
     "youtube_delete": "動画を削除",
-    "youtube_open": "YouTube でオープン",
+    "youtube_open": "YouTube で開く",
     "youtube_delete_embed": "埋め込みを削除"
   }
 }

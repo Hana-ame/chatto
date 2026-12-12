@@ -1,16 +1,16 @@
-<!-- @component Public bot permissions. The query refreshes every 30 seconds
-while mounted and discards cached data when the profile closes. -->
+<!-- @component Public bot permissions as a Section Card. The query refreshes
+every 30 seconds while mounted and discards cached data when the profile closes. -->
 <script lang="ts">
-  import { createPermissionAPI, type MatrixData } from '@chatto/client/api/permissions';
+  import { createPermissionAPI } from '@chatto/client/api/permissions';
   import { createEffectivePermissionAPI } from '@chatto/client/api/effectivePermissions';
   import { m } from '$lib/i18n/messages';
   import { createQuery } from '$lib/query/client';
   import { serverSessionQueryRoot } from '$lib/query/keys';
   import { useServerScope } from '$lib/state/server/scope.svelte';
-  import RoomGroupSection from '$lib/components/chat/RoomGroupSection.svelte';
-  import { serverStorageKey } from '@chatto/client/storage/serverStorage';
   import { Button } from '$lib/ui/form';
-  import { LoadingFog } from '$lib/ui';
+  import { InfoRow, LoadingDots } from '$lib/ui';
+  import PaneSection from '$lib/components/chat/PaneSection.svelte';
+  import { serverStorageKey } from '@chatto/client/storage/serverStorage';
   import {
     groupBotPermissions,
     compactEffectivePermissions,
@@ -21,7 +21,7 @@ while mounted and discards cached data when the profile closes. -->
   let {
     botId,
     botOwnerId,
-    class: className = 'mt-6'
+    class: className
   }: {
     botId: string;
     botOwnerId?: string;
@@ -30,11 +30,7 @@ while mounted and discards cached data when the profile closes. -->
   } = $props();
   const scope = useServerScope();
   const query = createQuery(() => ({
-    queryKey: [
-      ...serverSessionQueryRoot(scope.serverId, scope.connection),
-      'bot-permissions',
-      botId
-    ],
+    queryKey: [...serverSessionQueryRoot(scope), 'bot-permissions', botId],
     queryFn: ({ signal }) =>
       scope.connection.getAPI(createEffectivePermissionAPI).listEffectivePermissions(botId, signal),
     refetchInterval: 30_000,
@@ -48,30 +44,12 @@ while mounted and discards cached data when the profile closes. -->
         scope.store.permissions.canManageBots)
   );
   const configuration = createQuery(() => ({
-    queryKey: [
-      ...serverSessionQueryRoot(scope.serverId, scope.connection),
-      'bot-permission-configuration',
-      botId
-    ],
+    queryKey: [...serverSessionQueryRoot(scope), 'bot-permission-configuration', botId],
     enabled: canManage,
     queryFn: async ({ signal }) => {
       const api = scope.connection.getAPI(createPermissionAPI);
-      const matrix: MatrixData = { applicablePermissions: [], scopes: [], cells: [] };
-      let offset = 0;
-      while (true) {
-        const page = await api.getUserPermissionMatrix(botId, {
-          signal,
-          page: { limit: 100, offset }
-        });
-        if (!page) throw new Error('Missing bot permission configuration');
-        matrix.applicablePermissions.push(...page.applicablePermissions);
-        matrix.scopes.push(...page.scopes);
-        matrix.cells.push(...page.cells);
-        if (!page.page.hasMore) break;
-        if (!page.scopes.length) throw new Error('Empty bot configuration scope page');
-        offset += page.scopes.length;
-      }
-      matrix.applicablePermissions = [...new Set(matrix.applicablePermissions)];
+      const matrix = await api.getUserPermissionMatrix(botId, { signal });
+      if (!matrix) throw new Error('Missing bot permission configuration');
       return matrix;
     },
     refetchInterval: 30_000,
@@ -86,29 +64,29 @@ while mounted and discards cached data when the profile closes. -->
 
 {#snippet permissionGroups(groups: BotPermissionGroup[])}
   {#each groups as group (group.id)}
-    <div class="flex items-start gap-2">
-      <span class="mt-0.5 sidebar-icon text-muted" aria-hidden="true">
-        <span aria-hidden="true" class={['iconify', group.icon]}></span>
-      </span>
-      <div class="min-w-0 flex-1 space-y-1">
+    <div>
+      <InfoRow icon={group.icon}>
         <h4 class="font-medium break-words"><bdi>{group.label}</bdi></h4>
-        <ul role="list" class="space-y-1 text-muted">
-          {#each group.actions as action (action.id)}
-            <li class="break-words">{action.text}</li>
-          {/each}
-        </ul>
+      </InfoRow>
+      <!-- Check marks share the scope icon column, so each action keeps the full text width. -->
+      <div role="list" class="text-muted">
+        {#each group.actions as action (action.id)}
+          <InfoRow icon="icon-[uil--check]" role="listitem">
+            <span class="break-words">{action.text}</span>
+          </InfoRow>
+        {/each}
       </div>
     </div>
   {/each}
 {/snippet}
 
 {#snippet permissionContent()}
-  <div class="space-y-4 px-1 pt-2 pb-2">
+  <div class="info-row-list gap-3">
     {#if query.isError}
       <p role="alert" class="text-muted">{m('chat.profile.permissions.error')}</p>
       <Button variant="secondary" onclick={() => query.refetch()}>{m('common.retry')}</Button>
     {:else if query.isPending}
-      <LoadingFog class="h-24 w-full" />
+      <LoadingDots class="h-24 w-full" />
     {:else}
       {#if active.length > 0}
         {@render permissionGroups(active)}
@@ -135,8 +113,8 @@ while mounted and discards cached data when the profile closes. -->
   </div>
 {/snippet}
 
-<div class={['-mx-4', className]}>
-  <RoomGroupSection
+<div class={['-mx-4', className]} data-testid="bot-permissions">
+  <PaneSection
     label={m('chat.profile.permissions.title')}
     persistKey={serverStorageKey(scope.serverId, 'bot-profile-permissions-collapsed')}
     items={[{ id: 'permissions' }]}

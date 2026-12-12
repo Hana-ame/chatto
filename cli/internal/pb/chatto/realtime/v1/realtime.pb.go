@@ -7,11 +7,11 @@
 package realtimev1
 
 import (
+	v1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
-	v1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -146,7 +146,9 @@ const (
 	RealtimeCloseCode_REALTIME_CLOSE_CODE_UNSUPPORTED_PROTOCOL RealtimeCloseCode = 2
 	// The server cannot accept or continue a realtime session at present.
 	RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE RealtimeCloseCode = 3
-	// The caller is no longer authenticated.
+	// With reconnect=true, the access token expired. Renew the credential, then
+	// reconnect with the same cursor. With reconnect=false, the credential is
+	// revoked or invalid; do not reconnect automatically.
 	RealtimeCloseCode_REALTIME_CLOSE_CODE_AUTHENTICATION_REQUIRED RealtimeCloseCode = 4
 	// The caller must renew its session before reconnecting.
 	RealtimeCloseCode_REALTIME_CLOSE_CODE_SESSION_RENEWAL_REQUIRED RealtimeCloseCode = 5
@@ -433,6 +435,10 @@ func (*RealtimeServerFrame_Snapshot) isRealtimeServerFrame_Frame() {}
 // replace the complete local family.
 // Large and paginated resources, such as message history, are not part of the
 // snapshot and remain available through ConnectRPC.
+// Rooms include the same viewer state as RoomDirectoryService.ListRooms:
+// neutral Badge attention, permissions, root Slow Mode deadline, and invitation.
+// No ListRooms read after caught_up is needed to fill these fields.
+// Last-read message cursors are separate: read them through RoomService.GetRoomReadState.
 type RealtimeSnapshot struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Current public server profile.
@@ -641,6 +647,13 @@ type RealtimeEvent struct {
 	//	*RealtimeEvent_RolePermissionsChanged
 	//	*RealtimeEvent_ViewerPermissionsChanged
 	//	*RealtimeEvent_ViewerPresencePreferenceChanged
+	//	*RealtimeEvent_RoomInvitationCreated
+	//	*RealtimeEvent_RoomInvitationAccepted
+	//	*RealtimeEvent_RoomInvitationDeclined
+	//	*RealtimeEvent_RoomNoticeChanged
+	//	*RealtimeEvent_UserAccountDeactivationChanged
+	//	*RealtimeEvent_RoomMembershipEventsVisibilityChanged
+	//	*RealtimeEvent_RoomFormatChanged
 	Event         isRealtimeEvent_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1143,6 +1156,69 @@ func (x *RealtimeEvent) GetViewerPresencePreferenceChanged() *ViewerPresencePref
 	return nil
 }
 
+func (x *RealtimeEvent) GetRoomInvitationCreated() *RoomInvitationCreatedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_RoomInvitationCreated); ok {
+			return x.RoomInvitationCreated
+		}
+	}
+	return nil
+}
+
+func (x *RealtimeEvent) GetRoomInvitationAccepted() *RoomInvitationAcceptedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_RoomInvitationAccepted); ok {
+			return x.RoomInvitationAccepted
+		}
+	}
+	return nil
+}
+
+func (x *RealtimeEvent) GetRoomInvitationDeclined() *RoomInvitationDeclinedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_RoomInvitationDeclined); ok {
+			return x.RoomInvitationDeclined
+		}
+	}
+	return nil
+}
+
+func (x *RealtimeEvent) GetRoomNoticeChanged() *RoomNoticeChangedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_RoomNoticeChanged); ok {
+			return x.RoomNoticeChanged
+		}
+	}
+	return nil
+}
+
+func (x *RealtimeEvent) GetUserAccountDeactivationChanged() *UserAccountDeactivationChangedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_UserAccountDeactivationChanged); ok {
+			return x.UserAccountDeactivationChanged
+		}
+	}
+	return nil
+}
+
+func (x *RealtimeEvent) GetRoomMembershipEventsVisibilityChanged() *RoomMembershipEventsVisibilityChangedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_RoomMembershipEventsVisibilityChanged); ok {
+			return x.RoomMembershipEventsVisibilityChanged
+		}
+	}
+	return nil
+}
+
+func (x *RealtimeEvent) GetRoomFormatChanged() *RoomFormatChangedEvent {
+	if x != nil {
+		if x, ok := x.Event.(*RealtimeEvent_RoomFormatChanged); ok {
+			return x.RoomFormatChanged
+		}
+	}
+	return nil
+}
+
 type isRealtimeEvent_Event interface {
 	isRealtimeEvent_Event()
 }
@@ -1339,6 +1415,34 @@ type RealtimeEvent_ViewerPresencePreferenceChanged struct {
 	ViewerPresencePreferenceChanged *ViewerPresencePreferenceChangedEvent `protobuf:"bytes,68,opt,name=viewer_presence_preference_changed,json=viewerPresencePreferenceChanged,proto3,oneof"`
 }
 
+type RealtimeEvent_RoomInvitationCreated struct {
+	RoomInvitationCreated *RoomInvitationCreatedEvent `protobuf:"bytes,69,opt,name=room_invitation_created,json=roomInvitationCreated,proto3,oneof"`
+}
+
+type RealtimeEvent_RoomInvitationAccepted struct {
+	RoomInvitationAccepted *RoomInvitationAcceptedEvent `protobuf:"bytes,70,opt,name=room_invitation_accepted,json=roomInvitationAccepted,proto3,oneof"`
+}
+
+type RealtimeEvent_RoomInvitationDeclined struct {
+	RoomInvitationDeclined *RoomInvitationDeclinedEvent `protobuf:"bytes,71,opt,name=room_invitation_declined,json=roomInvitationDeclined,proto3,oneof"`
+}
+
+type RealtimeEvent_RoomNoticeChanged struct {
+	RoomNoticeChanged *RoomNoticeChangedEvent `protobuf:"bytes,72,opt,name=room_notice_changed,json=roomNoticeChanged,proto3,oneof"`
+}
+
+type RealtimeEvent_UserAccountDeactivationChanged struct {
+	UserAccountDeactivationChanged *UserAccountDeactivationChangedEvent `protobuf:"bytes,73,opt,name=user_account_deactivation_changed,json=userAccountDeactivationChanged,proto3,oneof"`
+}
+
+type RealtimeEvent_RoomMembershipEventsVisibilityChanged struct {
+	RoomMembershipEventsVisibilityChanged *RoomMembershipEventsVisibilityChangedEvent `protobuf:"bytes,74,opt,name=room_membership_events_visibility_changed,json=roomMembershipEventsVisibilityChanged,proto3,oneof"`
+}
+
+type RealtimeEvent_RoomFormatChanged struct {
+	RoomFormatChanged *RoomFormatChangedEvent `protobuf:"bytes,75,opt,name=room_format_changed,json=roomFormatChanged,proto3,oneof"`
+}
+
 func (*RealtimeEvent_RoomCreated) isRealtimeEvent_Event() {}
 
 func (*RealtimeEvent_RoomUpdated) isRealtimeEvent_Event() {}
@@ -1435,6 +1539,20 @@ func (*RealtimeEvent_ViewerPermissionsChanged) isRealtimeEvent_Event() {}
 
 func (*RealtimeEvent_ViewerPresencePreferenceChanged) isRealtimeEvent_Event() {}
 
+func (*RealtimeEvent_RoomInvitationCreated) isRealtimeEvent_Event() {}
+
+func (*RealtimeEvent_RoomInvitationAccepted) isRealtimeEvent_Event() {}
+
+func (*RealtimeEvent_RoomInvitationDeclined) isRealtimeEvent_Event() {}
+
+func (*RealtimeEvent_RoomNoticeChanged) isRealtimeEvent_Event() {}
+
+func (*RealtimeEvent_UserAccountDeactivationChanged) isRealtimeEvent_Event() {}
+
+func (*RealtimeEvent_RoomMembershipEventsVisibilityChanged) isRealtimeEvent_Event() {}
+
+func (*RealtimeEvent_RoomFormatChanged) isRealtimeEvent_Event() {}
+
 // Application-level heartbeat.
 type RealtimeHeartbeat struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1490,9 +1608,13 @@ type RealtimeClose struct {
 	Code RealtimeCloseCode `protobuf:"varint,1,opt,name=code,proto3,enum=chatto.realtime.v1.RealtimeCloseCode" json:"code,omitempty"`
 	// Safe human-readable close message.
 	Message string `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
-	// Whether the client should reconnect automatically.
+	// Whether the client should reconnect automatically. For AUTHENTICATION_REQUIRED,
+	// true requires credential renewal first, then reconnect with the same cursor.
+	// False means the credential is revoked or invalid; do not retry automatically.
 	Reconnect bool `protobuf:"varint,3,opt,name=reconnect,proto3" json:"reconnect,omitempty"`
-	// Suggested delay before reconnect.
+	// Optional minimum delay before reconnect. When present, wait at least this
+	// long. When absent and reconnect is true, the client chooses its own delay
+	// and can reconnect at once. This field has no meaning when reconnect is false.
 	RetryAfter    *durationpb.Duration `protobuf:"bytes,4,opt,name=retry_after,json=retryAfter,proto3" json:"retry_after,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1584,7 +1706,7 @@ const file_chatto_realtime_v1_realtime_proto_rawDesc = "" +
 	"\factive_calls\x18\x05 \x03(\v2\x19.chatto.api.v1.ActiveCallR\vactiveCalls\"l\n" +
 	"\x10RealtimeCaughtUp\x12\x16\n" +
 	"\x06cursor\x18\x01 \x01(\tR\x06cursor\x12@\n" +
-	"\brecovery\x18\x02 \x01(\x0e2$.chatto.realtime.v1.RealtimeRecoveryR\brecovery\"\x81'\n" +
+	"\brecovery\x18\x02 \x01(\x0e2$.chatto.realtime.v1.RealtimeRecoveryR\brecovery\"\xa5-\n" +
 	"\rRealtimeEvent\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x129\n" +
 	"\n" +
@@ -1640,7 +1762,14 @@ const file_chatto_realtime_v1_realtime_proto_rawDesc = "" +
 	"\frole_revoked\x18A \x01(\v2$.chatto.realtime.v1.RoleRevokedEventH\x00R\vroleRevoked\x12k\n" +
 	"\x18role_permissions_changed\x18B \x01(\v2/.chatto.realtime.v1.RolePermissionsChangedEventH\x00R\x16rolePermissionsChanged\x12q\n" +
 	"\x1aviewer_permissions_changed\x18C \x01(\v21.chatto.realtime.v1.ViewerPermissionsChangedEventH\x00R\x18viewerPermissionsChanged\x12\x87\x01\n" +
-	"\"viewer_presence_preference_changed\x18D \x01(\v28.chatto.realtime.v1.ViewerPresencePreferenceChangedEventH\x00R\x1fviewerPresencePreferenceChangedB\a\n" +
+	"\"viewer_presence_preference_changed\x18D \x01(\v28.chatto.realtime.v1.ViewerPresencePreferenceChangedEventH\x00R\x1fviewerPresencePreferenceChanged\x12h\n" +
+	"\x17room_invitation_created\x18E \x01(\v2..chatto.realtime.v1.RoomInvitationCreatedEventH\x00R\x15roomInvitationCreated\x12k\n" +
+	"\x18room_invitation_accepted\x18F \x01(\v2/.chatto.realtime.v1.RoomInvitationAcceptedEventH\x00R\x16roomInvitationAccepted\x12k\n" +
+	"\x18room_invitation_declined\x18G \x01(\v2/.chatto.realtime.v1.RoomInvitationDeclinedEventH\x00R\x16roomInvitationDeclined\x12\\\n" +
+	"\x13room_notice_changed\x18H \x01(\v2*.chatto.realtime.v1.RoomNoticeChangedEventH\x00R\x11roomNoticeChanged\x12\x84\x01\n" +
+	"!user_account_deactivation_changed\x18I \x01(\v27.chatto.realtime.v1.UserAccountDeactivationChangedEventH\x00R\x1euserAccountDeactivationChanged\x12\x9a\x01\n" +
+	")room_membership_events_visibility_changed\x18J \x01(\v2>.chatto.realtime.v1.RoomMembershipEventsVisibilityChangedEventH\x00R%roomMembershipEventsVisibilityChanged\x12\\\n" +
+	"\x13room_format_changed\x18K \x01(\v2*.chatto.realtime.v1.RoomFormatChangedEventH\x00R\x11roomFormatChangedB\a\n" +
 	"\x05eventB\v\n" +
 	"\t_actor_idB\t\n" +
 	"\a_cursorJ\x04\b#\x10.R\x12room_group_createdR\x12room_group_updatedR\x12room_group_deletedR\x13room_added_to_groupR\x17room_removed_from_groupR\x18rooms_in_group_reorderedR\x1bsidebar_link_added_to_groupR\x14sidebar_link_updatedR\x1fsidebar_link_removed_from_groupR\x1fsidebar_group_entries_reorderedR\x15room_groups_reordered\";\n" +
@@ -1671,8 +1800,8 @@ const file_chatto_realtime_v1_realtime_proto_rawDesc = "" +
 	",REALTIME_CLOSE_CODE_SESSION_RENEWAL_REQUIRED\x10\x05\x12'\n" +
 	"#REALTIME_CLOSE_CODE_RESYNC_REQUIRED\x10\x06\x12*\n" +
 	"&REALTIME_CLOSE_CODE_SESSION_TERMINATED\x10\a\x12/\n" +
-	"+REALTIME_CLOSE_CODE_PRIVILEGED_MODE_EXPIRED\x10\bB\xcc\x01\n" +
-	"\x16com.chatto.realtime.v1B\rRealtimeProtoP\x01Z9hmans.de/chatto/internal/pb/chatto/realtime/v1;realtimev1\xa2\x02\x03CRX\xaa\x02\x12Chatto.Realtime.V1\xca\x02\x12Chatto\\Realtime\\V1\xe2\x02\x1eChatto\\Realtime\\V1\\GPBMetadata\xea\x02\x14Chatto::Realtime::V1b\x06proto3"
+	"+REALTIME_CLOSE_CODE_PRIVILEGED_MODE_EXPIRED\x10\bB\xdd\x01\n" +
+	"\x16com.chatto.realtime.v1B\rRealtimeProtoP\x01ZJgithub.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1;realtimev1\xa2\x02\x03CRX\xaa\x02\x12Chatto.Realtime.V1\xca\x02\x12Chatto\\Realtime\\V1\xe2\x02\x1eChatto\\Realtime\\V1\\GPBMetadata\xea\x02\x14Chatto::Realtime::V1b\x06proto3"
 
 var (
 	file_chatto_realtime_v1_realtime_proto_rawDescOnce sync.Once
@@ -1689,71 +1818,78 @@ func file_chatto_realtime_v1_realtime_proto_rawDescGZIP() []byte {
 var file_chatto_realtime_v1_realtime_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
 var file_chatto_realtime_v1_realtime_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_chatto_realtime_v1_realtime_proto_goTypes = []any{
-	(RealtimeInitialState)(0),                    // 0: chatto.realtime.v1.RealtimeInitialState
-	(RealtimeRecovery)(0),                        // 1: chatto.realtime.v1.RealtimeRecovery
-	(RealtimeCloseCode)(0),                       // 2: chatto.realtime.v1.RealtimeCloseCode
-	(*RealtimeSubscribe)(nil),                    // 3: chatto.realtime.v1.RealtimeSubscribe
-	(*RealtimeServerFrame)(nil),                  // 4: chatto.realtime.v1.RealtimeServerFrame
-	(*RealtimeSnapshot)(nil),                     // 5: chatto.realtime.v1.RealtimeSnapshot
-	(*RealtimeCaughtUp)(nil),                     // 6: chatto.realtime.v1.RealtimeCaughtUp
-	(*RealtimeEvent)(nil),                        // 7: chatto.realtime.v1.RealtimeEvent
-	(*RealtimeHeartbeat)(nil),                    // 8: chatto.realtime.v1.RealtimeHeartbeat
-	(*RealtimeClose)(nil),                        // 9: chatto.realtime.v1.RealtimeClose
-	(*v1.ServerPublicProfile)(nil),               // 10: chatto.api.v1.ServerPublicProfile
-	(*v1.RoomWithViewerState)(nil),               // 11: chatto.api.v1.RoomWithViewerState
-	(*v1.RoomGroup)(nil),                         // 12: chatto.api.v1.RoomGroup
-	(*v1.DirectoryMember)(nil),                   // 13: chatto.api.v1.DirectoryMember
-	(*v1.ActiveCall)(nil),                        // 14: chatto.api.v1.ActiveCall
-	(*timestamppb.Timestamp)(nil),                // 15: google.protobuf.Timestamp
-	(*RoomCreatedEvent)(nil),                     // 16: chatto.realtime.v1.RoomCreatedEvent
-	(*RoomUpdatedEvent)(nil),                     // 17: chatto.realtime.v1.RoomUpdatedEvent
-	(*RoomDeletedEvent)(nil),                     // 18: chatto.realtime.v1.RoomDeletedEvent
-	(*RoomArchivedEvent)(nil),                    // 19: chatto.realtime.v1.RoomArchivedEvent
-	(*RoomUnarchivedEvent)(nil),                  // 20: chatto.realtime.v1.RoomUnarchivedEvent
-	(*RoomUniversalChangedEvent)(nil),            // 21: chatto.realtime.v1.RoomUniversalChangedEvent
-	(*RoomSlowModeChangedEvent)(nil),             // 22: chatto.realtime.v1.RoomSlowModeChangedEvent
-	(*RoomThreadingModeChangedEvent)(nil),        // 23: chatto.realtime.v1.RoomThreadingModeChangedEvent
-	(*UserJoinedRoomEvent)(nil),                  // 24: chatto.realtime.v1.UserJoinedRoomEvent
-	(*UserLeftRoomEvent)(nil),                    // 25: chatto.realtime.v1.UserLeftRoomEvent
-	(*VoiceCallParticipantJoinedEvent)(nil),      // 26: chatto.realtime.v1.VoiceCallParticipantJoinedEvent
-	(*VoiceCallParticipantLeftEvent)(nil),        // 27: chatto.realtime.v1.VoiceCallParticipantLeftEvent
-	(*VoiceCallStartedEvent)(nil),                // 28: chatto.realtime.v1.VoiceCallStartedEvent
-	(*VoiceCallEndedEvent)(nil),                  // 29: chatto.realtime.v1.VoiceCallEndedEvent
-	(*MessagePostedEvent)(nil),                   // 30: chatto.realtime.v1.MessagePostedEvent
-	(*MessageEditedEvent)(nil),                   // 31: chatto.realtime.v1.MessageEditedEvent
-	(*MessageRetractedEvent)(nil),                // 32: chatto.realtime.v1.MessageRetractedEvent
-	(*MessagePinnedEvent)(nil),                   // 33: chatto.realtime.v1.MessagePinnedEvent
-	(*MessageUnpinnedEvent)(nil),                 // 34: chatto.realtime.v1.MessageUnpinnedEvent
-	(*ThreadCreatedEvent)(nil),                   // 35: chatto.realtime.v1.ThreadCreatedEvent
-	(*AssetProcessingStartedEvent)(nil),          // 36: chatto.realtime.v1.AssetProcessingStartedEvent
-	(*AssetProcessingSucceededEvent)(nil),        // 37: chatto.realtime.v1.AssetProcessingSucceededEvent
-	(*AssetProcessingFailedEvent)(nil),           // 38: chatto.realtime.v1.AssetProcessingFailedEvent
-	(*AssetDeletedEvent)(nil),                    // 39: chatto.realtime.v1.AssetDeletedEvent
-	(*ServerMotdChangedEvent)(nil),               // 40: chatto.realtime.v1.ServerMotdChangedEvent
-	(*UserAccountCreatedEvent)(nil),              // 41: chatto.realtime.v1.UserAccountCreatedEvent
-	(*UserProfileChangedEvent)(nil),              // 42: chatto.realtime.v1.UserProfileChangedEvent
-	(*UserAccountDeletedEvent)(nil),              // 43: chatto.realtime.v1.UserAccountDeletedEvent
-	(*ReactionAddedEvent)(nil),                   // 44: chatto.realtime.v1.ReactionAddedEvent
-	(*ReactionRemovedEvent)(nil),                 // 45: chatto.realtime.v1.ReactionRemovedEvent
-	(*ViewerPreferencesChangedEvent)(nil),        // 46: chatto.realtime.v1.ViewerPreferencesChangedEvent
-	(*ThreadViewerStateChangedEvent)(nil),        // 47: chatto.realtime.v1.ThreadViewerStateChangedEvent
-	(*ServerProfileChangedEvent)(nil),            // 48: chatto.realtime.v1.ServerProfileChangedEvent
-	(*UserTypingEvent)(nil),                      // 49: chatto.realtime.v1.UserTypingEvent
-	(*PresenceChangedEvent)(nil),                 // 50: chatto.realtime.v1.PresenceChangedEvent
-	(*NotificationOccurrencesChangedEvent)(nil),  // 51: chatto.realtime.v1.NotificationOccurrencesChangedEvent
-	(*NotificationUnreadStateChangedEvent)(nil),  // 52: chatto.realtime.v1.NotificationUnreadStateChangedEvent
-	(*RoomReadStateChangedEvent)(nil),            // 53: chatto.realtime.v1.RoomReadStateChangedEvent
-	(*RoomLayoutChangedEvent)(nil),               // 54: chatto.realtime.v1.RoomLayoutChangedEvent
-	(*RoleCreatedEvent)(nil),                     // 55: chatto.realtime.v1.RoleCreatedEvent
-	(*RoleUpdatedEvent)(nil),                     // 56: chatto.realtime.v1.RoleUpdatedEvent
-	(*RoleDeletedEvent)(nil),                     // 57: chatto.realtime.v1.RoleDeletedEvent
-	(*RolesReorderedEvent)(nil),                  // 58: chatto.realtime.v1.RolesReorderedEvent
-	(*RoleAssignedEvent)(nil),                    // 59: chatto.realtime.v1.RoleAssignedEvent
-	(*RoleRevokedEvent)(nil),                     // 60: chatto.realtime.v1.RoleRevokedEvent
-	(*RolePermissionsChangedEvent)(nil),          // 61: chatto.realtime.v1.RolePermissionsChangedEvent
-	(*ViewerPermissionsChangedEvent)(nil),        // 62: chatto.realtime.v1.ViewerPermissionsChangedEvent
-	(*ViewerPresencePreferenceChangedEvent)(nil), // 63: chatto.realtime.v1.ViewerPresencePreferenceChangedEvent
-	(*durationpb.Duration)(nil),                  // 64: google.protobuf.Duration
+	(RealtimeInitialState)(0),                          // 0: chatto.realtime.v1.RealtimeInitialState
+	(RealtimeRecovery)(0),                              // 1: chatto.realtime.v1.RealtimeRecovery
+	(RealtimeCloseCode)(0),                             // 2: chatto.realtime.v1.RealtimeCloseCode
+	(*RealtimeSubscribe)(nil),                          // 3: chatto.realtime.v1.RealtimeSubscribe
+	(*RealtimeServerFrame)(nil),                        // 4: chatto.realtime.v1.RealtimeServerFrame
+	(*RealtimeSnapshot)(nil),                           // 5: chatto.realtime.v1.RealtimeSnapshot
+	(*RealtimeCaughtUp)(nil),                           // 6: chatto.realtime.v1.RealtimeCaughtUp
+	(*RealtimeEvent)(nil),                              // 7: chatto.realtime.v1.RealtimeEvent
+	(*RealtimeHeartbeat)(nil),                          // 8: chatto.realtime.v1.RealtimeHeartbeat
+	(*RealtimeClose)(nil),                              // 9: chatto.realtime.v1.RealtimeClose
+	(*v1.ServerPublicProfile)(nil),                     // 10: chatto.api.v1.ServerPublicProfile
+	(*v1.RoomWithViewerState)(nil),                     // 11: chatto.api.v1.RoomWithViewerState
+	(*v1.RoomGroup)(nil),                               // 12: chatto.api.v1.RoomGroup
+	(*v1.DirectoryMember)(nil),                         // 13: chatto.api.v1.DirectoryMember
+	(*v1.ActiveCall)(nil),                              // 14: chatto.api.v1.ActiveCall
+	(*timestamppb.Timestamp)(nil),                      // 15: google.protobuf.Timestamp
+	(*RoomCreatedEvent)(nil),                           // 16: chatto.realtime.v1.RoomCreatedEvent
+	(*RoomUpdatedEvent)(nil),                           // 17: chatto.realtime.v1.RoomUpdatedEvent
+	(*RoomDeletedEvent)(nil),                           // 18: chatto.realtime.v1.RoomDeletedEvent
+	(*RoomArchivedEvent)(nil),                          // 19: chatto.realtime.v1.RoomArchivedEvent
+	(*RoomUnarchivedEvent)(nil),                        // 20: chatto.realtime.v1.RoomUnarchivedEvent
+	(*RoomUniversalChangedEvent)(nil),                  // 21: chatto.realtime.v1.RoomUniversalChangedEvent
+	(*RoomSlowModeChangedEvent)(nil),                   // 22: chatto.realtime.v1.RoomSlowModeChangedEvent
+	(*RoomThreadingModeChangedEvent)(nil),              // 23: chatto.realtime.v1.RoomThreadingModeChangedEvent
+	(*UserJoinedRoomEvent)(nil),                        // 24: chatto.realtime.v1.UserJoinedRoomEvent
+	(*UserLeftRoomEvent)(nil),                          // 25: chatto.realtime.v1.UserLeftRoomEvent
+	(*VoiceCallParticipantJoinedEvent)(nil),            // 26: chatto.realtime.v1.VoiceCallParticipantJoinedEvent
+	(*VoiceCallParticipantLeftEvent)(nil),              // 27: chatto.realtime.v1.VoiceCallParticipantLeftEvent
+	(*VoiceCallStartedEvent)(nil),                      // 28: chatto.realtime.v1.VoiceCallStartedEvent
+	(*VoiceCallEndedEvent)(nil),                        // 29: chatto.realtime.v1.VoiceCallEndedEvent
+	(*MessagePostedEvent)(nil),                         // 30: chatto.realtime.v1.MessagePostedEvent
+	(*MessageEditedEvent)(nil),                         // 31: chatto.realtime.v1.MessageEditedEvent
+	(*MessageRetractedEvent)(nil),                      // 32: chatto.realtime.v1.MessageRetractedEvent
+	(*MessagePinnedEvent)(nil),                         // 33: chatto.realtime.v1.MessagePinnedEvent
+	(*MessageUnpinnedEvent)(nil),                       // 34: chatto.realtime.v1.MessageUnpinnedEvent
+	(*ThreadCreatedEvent)(nil),                         // 35: chatto.realtime.v1.ThreadCreatedEvent
+	(*AssetProcessingStartedEvent)(nil),                // 36: chatto.realtime.v1.AssetProcessingStartedEvent
+	(*AssetProcessingSucceededEvent)(nil),              // 37: chatto.realtime.v1.AssetProcessingSucceededEvent
+	(*AssetProcessingFailedEvent)(nil),                 // 38: chatto.realtime.v1.AssetProcessingFailedEvent
+	(*AssetDeletedEvent)(nil),                          // 39: chatto.realtime.v1.AssetDeletedEvent
+	(*ServerMotdChangedEvent)(nil),                     // 40: chatto.realtime.v1.ServerMotdChangedEvent
+	(*UserAccountCreatedEvent)(nil),                    // 41: chatto.realtime.v1.UserAccountCreatedEvent
+	(*UserProfileChangedEvent)(nil),                    // 42: chatto.realtime.v1.UserProfileChangedEvent
+	(*UserAccountDeletedEvent)(nil),                    // 43: chatto.realtime.v1.UserAccountDeletedEvent
+	(*ReactionAddedEvent)(nil),                         // 44: chatto.realtime.v1.ReactionAddedEvent
+	(*ReactionRemovedEvent)(nil),                       // 45: chatto.realtime.v1.ReactionRemovedEvent
+	(*ViewerPreferencesChangedEvent)(nil),              // 46: chatto.realtime.v1.ViewerPreferencesChangedEvent
+	(*ThreadViewerStateChangedEvent)(nil),              // 47: chatto.realtime.v1.ThreadViewerStateChangedEvent
+	(*ServerProfileChangedEvent)(nil),                  // 48: chatto.realtime.v1.ServerProfileChangedEvent
+	(*UserTypingEvent)(nil),                            // 49: chatto.realtime.v1.UserTypingEvent
+	(*PresenceChangedEvent)(nil),                       // 50: chatto.realtime.v1.PresenceChangedEvent
+	(*NotificationOccurrencesChangedEvent)(nil),        // 51: chatto.realtime.v1.NotificationOccurrencesChangedEvent
+	(*NotificationUnreadStateChangedEvent)(nil),        // 52: chatto.realtime.v1.NotificationUnreadStateChangedEvent
+	(*RoomReadStateChangedEvent)(nil),                  // 53: chatto.realtime.v1.RoomReadStateChangedEvent
+	(*RoomLayoutChangedEvent)(nil),                     // 54: chatto.realtime.v1.RoomLayoutChangedEvent
+	(*RoleCreatedEvent)(nil),                           // 55: chatto.realtime.v1.RoleCreatedEvent
+	(*RoleUpdatedEvent)(nil),                           // 56: chatto.realtime.v1.RoleUpdatedEvent
+	(*RoleDeletedEvent)(nil),                           // 57: chatto.realtime.v1.RoleDeletedEvent
+	(*RolesReorderedEvent)(nil),                        // 58: chatto.realtime.v1.RolesReorderedEvent
+	(*RoleAssignedEvent)(nil),                          // 59: chatto.realtime.v1.RoleAssignedEvent
+	(*RoleRevokedEvent)(nil),                           // 60: chatto.realtime.v1.RoleRevokedEvent
+	(*RolePermissionsChangedEvent)(nil),                // 61: chatto.realtime.v1.RolePermissionsChangedEvent
+	(*ViewerPermissionsChangedEvent)(nil),              // 62: chatto.realtime.v1.ViewerPermissionsChangedEvent
+	(*ViewerPresencePreferenceChangedEvent)(nil),       // 63: chatto.realtime.v1.ViewerPresencePreferenceChangedEvent
+	(*RoomInvitationCreatedEvent)(nil),                 // 64: chatto.realtime.v1.RoomInvitationCreatedEvent
+	(*RoomInvitationAcceptedEvent)(nil),                // 65: chatto.realtime.v1.RoomInvitationAcceptedEvent
+	(*RoomInvitationDeclinedEvent)(nil),                // 66: chatto.realtime.v1.RoomInvitationDeclinedEvent
+	(*RoomNoticeChangedEvent)(nil),                     // 67: chatto.realtime.v1.RoomNoticeChangedEvent
+	(*UserAccountDeactivationChangedEvent)(nil),        // 68: chatto.realtime.v1.UserAccountDeactivationChangedEvent
+	(*RoomMembershipEventsVisibilityChangedEvent)(nil), // 69: chatto.realtime.v1.RoomMembershipEventsVisibilityChangedEvent
+	(*RoomFormatChangedEvent)(nil),                     // 70: chatto.realtime.v1.RoomFormatChangedEvent
+	(*durationpb.Duration)(nil),                        // 71: google.protobuf.Duration
 }
 var file_chatto_realtime_v1_realtime_proto_depIdxs = []int32{
 	0,  // 0: chatto.realtime.v1.RealtimeSubscribe.initial_state:type_name -> chatto.realtime.v1.RealtimeInitialState
@@ -1817,13 +1953,20 @@ var file_chatto_realtime_v1_realtime_proto_depIdxs = []int32{
 	61, // 58: chatto.realtime.v1.RealtimeEvent.role_permissions_changed:type_name -> chatto.realtime.v1.RolePermissionsChangedEvent
 	62, // 59: chatto.realtime.v1.RealtimeEvent.viewer_permissions_changed:type_name -> chatto.realtime.v1.ViewerPermissionsChangedEvent
 	63, // 60: chatto.realtime.v1.RealtimeEvent.viewer_presence_preference_changed:type_name -> chatto.realtime.v1.ViewerPresencePreferenceChangedEvent
-	2,  // 61: chatto.realtime.v1.RealtimeClose.code:type_name -> chatto.realtime.v1.RealtimeCloseCode
-	64, // 62: chatto.realtime.v1.RealtimeClose.retry_after:type_name -> google.protobuf.Duration
-	63, // [63:63] is the sub-list for method output_type
-	63, // [63:63] is the sub-list for method input_type
-	63, // [63:63] is the sub-list for extension type_name
-	63, // [63:63] is the sub-list for extension extendee
-	0,  // [0:63] is the sub-list for field type_name
+	64, // 61: chatto.realtime.v1.RealtimeEvent.room_invitation_created:type_name -> chatto.realtime.v1.RoomInvitationCreatedEvent
+	65, // 62: chatto.realtime.v1.RealtimeEvent.room_invitation_accepted:type_name -> chatto.realtime.v1.RoomInvitationAcceptedEvent
+	66, // 63: chatto.realtime.v1.RealtimeEvent.room_invitation_declined:type_name -> chatto.realtime.v1.RoomInvitationDeclinedEvent
+	67, // 64: chatto.realtime.v1.RealtimeEvent.room_notice_changed:type_name -> chatto.realtime.v1.RoomNoticeChangedEvent
+	68, // 65: chatto.realtime.v1.RealtimeEvent.user_account_deactivation_changed:type_name -> chatto.realtime.v1.UserAccountDeactivationChangedEvent
+	69, // 66: chatto.realtime.v1.RealtimeEvent.room_membership_events_visibility_changed:type_name -> chatto.realtime.v1.RoomMembershipEventsVisibilityChangedEvent
+	70, // 67: chatto.realtime.v1.RealtimeEvent.room_format_changed:type_name -> chatto.realtime.v1.RoomFormatChangedEvent
+	2,  // 68: chatto.realtime.v1.RealtimeClose.code:type_name -> chatto.realtime.v1.RealtimeCloseCode
+	71, // 69: chatto.realtime.v1.RealtimeClose.retry_after:type_name -> google.protobuf.Duration
+	70, // [70:70] is the sub-list for method output_type
+	70, // [70:70] is the sub-list for method input_type
+	70, // [70:70] is the sub-list for extension type_name
+	70, // [70:70] is the sub-list for extension extendee
+	0,  // [0:70] is the sub-list for field type_name
 }
 
 func init() { file_chatto_realtime_v1_realtime_proto_init() }
@@ -1889,6 +2032,13 @@ func file_chatto_realtime_v1_realtime_proto_init() {
 		(*RealtimeEvent_RolePermissionsChanged)(nil),
 		(*RealtimeEvent_ViewerPermissionsChanged)(nil),
 		(*RealtimeEvent_ViewerPresencePreferenceChanged)(nil),
+		(*RealtimeEvent_RoomInvitationCreated)(nil),
+		(*RealtimeEvent_RoomInvitationAccepted)(nil),
+		(*RealtimeEvent_RoomInvitationDeclined)(nil),
+		(*RealtimeEvent_RoomNoticeChanged)(nil),
+		(*RealtimeEvent_UserAccountDeactivationChanged)(nil),
+		(*RealtimeEvent_RoomMembershipEventsVisibilityChanged)(nil),
+		(*RealtimeEvent_RoomFormatChanged)(nil),
 	}
 	file_chatto_realtime_v1_realtime_proto_msgTypes[5].OneofWrappers = []any{}
 	type x struct{}

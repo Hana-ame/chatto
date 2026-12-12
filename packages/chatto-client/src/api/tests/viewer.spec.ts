@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PresenceStatus as APIPresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
 import { ViewerService } from '@chatto/api-types/api/v1/viewer_connect';
 import { TimeFormat } from '@chatto/api-types/api/v1/viewer_pb';
+import { PasswordChangeAvailability, AccountDeletionAvailability } from '../actionAvailability.js';
 
 import {
   createPrivilegedModeAPI,
@@ -12,7 +13,12 @@ import {
   getViewerStateViaConnect
 } from '../viewer.js';
 import type { ConnectAPIConfig } from '../connect.js';
-import { fakeServer, mockService, receivedContext } from '../../testing/fakeServer.js';
+import {
+  fakeServer,
+  mockService,
+  receivedRequest,
+  receivedContext
+} from '../../testing/fakeServer.js';
 
 const mocks = mockService(ViewerService);
 
@@ -21,6 +27,24 @@ function config(extra: Partial<ConnectAPIConfig> = {}) {
 }
 
 describe('getCurrentUserViaConnect', () => {
+  it.each([undefined, 0, 1, 99])(
+    'preserves optional action enum value %s across transport and mapping',
+    async (value) => {
+      mocks.getViewer.mockReturnValue({
+        user: {
+          profile: { id: 'U1', login: 'alice' },
+          actions: {
+            changePassword: value as PasswordChangeAvailability | undefined,
+            deleteAccount: value as AccountDeletionAvailability | undefined
+          }
+        }
+      });
+      const user = await getCurrentUserViaConnect(config());
+      expect(user.actions?.changePassword).toBe(value);
+      expect(user.actions?.deleteAccount).toBe(value);
+    }
+  );
+
   beforeEach(() => {
     vi.resetAllMocks();
   });
@@ -119,6 +143,7 @@ describe('getCurrentUserViaConnect', () => {
         },
         hasVerifiedEmail: true
       },
+      privilegedMode: { available: true, roleSelection: { availableRoles: ['moderator'] } },
       capabilities: {
         grants: [
           { capability: 'admin.view', granted: true },
@@ -131,13 +156,14 @@ describe('getCurrentUserViaConnect', () => {
           { capability: 'admin.view-system', granted: true },
           { capability: 'admin.view-audit', granted: true },
           { capability: 'user.manage-permissions', granted: true },
-          { capability: 'user.invite', granted: true }
+          { capability: 'user.manage-invites', granted: true }
         ]
       }
     });
 
     const viewer = await getViewerStateViaConnect(config());
 
+    expect(viewer.privilegedMode.availableRoles).toEqual(['moderator']);
     expect(viewer).toEqual(
       expect.objectContaining({
         canViewAdmin: true,
@@ -183,7 +209,7 @@ describe('getCurrentUserViaConnect', () => {
     };
     const viewerPermissions = { permissions: [{ permission: 'invite.create', granted: true }] };
     const refreshedViewer = { privilegedMode: inactive, capabilities: inactiveCapabilities };
-    mocks.activatePrivilegedMode.mockReturnValue({
+    mocks.activatePrivilegedRoles.mockReturnValue({
       privilegedMode: active,
       capabilities: activeCapabilities,
       viewerPermissions
@@ -196,7 +222,7 @@ describe('getCurrentUserViaConnect', () => {
     mocks.getViewer.mockReturnValue(refreshedViewer);
     const api = createPrivilegedModeAPI(config());
 
-    await expect(api.activate()).resolves.toMatchObject({
+    await expect(api.activate(['moderator'])).resolves.toMatchObject({
       privilegedMode: active,
       capabilities: activeCapabilities,
       viewerPermissions
@@ -207,9 +233,46 @@ describe('getCurrentUserViaConnect', () => {
       viewerPermissions
     });
     await expect(api.refresh()).resolves.toMatchObject(refreshedViewer);
-    expect(mocks.activatePrivilegedMode).toHaveBeenCalledOnce();
+    expect(receivedRequest(mocks.activatePrivilegedRoles)?.roleNames).toEqual(['moderator']);
     expect(mocks.deactivatePrivilegedMode).toHaveBeenCalledOnce();
     expect(mocks.getViewer).toHaveBeenCalledOnce();
+  });
+
+  it('rejects explicit selections when an older replica lacks the selective RPC', async () => {
+    mocks.activatePrivilegedRoles.mockImplementation(() => {
+      throw new ConnectError('unknown method', Code.Unimplemented);
+    });
+    mocks.activatePrivilegedMode.mockReturnValue({
+      privilegedMode: { active: true },
+      capabilities: {},
+      viewerPermissions: {}
+    });
+    const api = createPrivilegedModeAPI(config());
+    await expect(api.activate(['moderator'])).rejects.toMatchObject({ code: Code.Unimplemented });
+    expect(mocks.activatePrivilegedMode).not.toHaveBeenCalled();
+    await expect(api.activate([])).rejects.toMatchObject({ code: Code.Unimplemented });
+    expect(mocks.activatePrivilegedMode).not.toHaveBeenCalled();
+  });
+
+  it('preserves other errors for empty selections', async () => {
+    mocks.activatePrivilegedRoles.mockImplementation(() => {
+      throw new ConnectError('denied', Code.PermissionDenied);
+    });
+    await expect(createPrivilegedModeAPI(config()).activate([])).rejects.toMatchObject({
+      code: Code.PermissionDenied
+    });
+    expect(mocks.activatePrivilegedMode).not.toHaveBeenCalled();
+  });
+
+  it('keeps legacy all-role activation when callers omit the argument', async () => {
+    mocks.activatePrivilegedMode.mockReturnValue({
+      privilegedMode: { active: true },
+      capabilities: {},
+      viewerPermissions: {}
+    });
+    await createPrivilegedModeAPI(config()).activate();
+    expect(mocks.activatePrivilegedMode).toHaveBeenCalledOnce();
+    expect(mocks.activatePrivilegedRoles).not.toHaveBeenCalled();
   });
 
   it('rejects privileged-mode answers without state or permissions', async () => {

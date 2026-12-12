@@ -5,7 +5,9 @@
 
 import { TimelineSync, type LocalMessageMutation } from './timelineSync.js';
 import { createMessageResourcesAPI } from '../api/messageResources.js';
+import { createRoomTimelineAPI } from '../api/roomTimeline.js';
 import { affectsViewerPermissions } from './permissionEvents.js';
+import { Code, isConnectCode } from '../api/connect.js';
 import { runResetHandlers } from './resetHandlers.js';
 import {
   StoreEvents,
@@ -21,7 +23,11 @@ import {
   serverPermissionsFromViewer,
   type ServerPermissions
 } from './permissions.js';
-import { NotificationStore } from './notifications.js';
+import {
+  NOTIFICATION_LIVE_SAFETY_READ_MS,
+  NOTIFICATION_RECENT_READ_MS,
+  NotificationStore
+} from './notifications.js';
 import { ServerPresence } from './presence.js';
 import { RoomListView } from './rooms.js';
 import { createNotificationAPI } from '../api/notifications.js';
@@ -40,22 +46,40 @@ import type { ServerSession } from './sessions.js';
 import { ReactiveMap, ReactiveSet, batch, computed, signal } from '../reactivity/index.js';
 import { ServerProjectionStore } from './projection.js';
 import { clearUserStores, getUserStore } from './users.js';
+import {
+  USER_DIRECTORY_LOAD_LIMIT,
+  USER_DIRECTORY_PAGE_SIZE,
+  UserDirectoryLoad,
+  type UserDirectoryOutcome,
+  type UserDirectoryPage
+} from './userDirectory.js';
 import type { RoomMember } from '../room/members.js';
-import { RoomStores, type RoomStoreAccess } from './roomStores.js';
+import { RoomStores, type KeepRecent, type RoomStoreAccess } from './roomStores.js';
 import { RoomWithViewerState } from '@chatto/api-types/api/v1/room_directory_pb';
 import { GetViewerResponse } from '@chatto/api-types/api/v1/viewer_pb';
 import type { RealtimeEvent } from '@chatto/api-types/realtime/v1/realtime_pb';
 import { RoomKind } from '../api/roomDirectory.js';
 import { mapDirectoryMember } from '../api/memberDirectory.js';
+import { DirectoryMember } from '@chatto/api-types/api/v1/member_directory_pb';
+import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
+import type {
+  UserDirectorySession,
+  UserDirectoryStorage,
+  UserDirectoryWrite
+} from '../storage/userDirectoryStorage.js';
 import {
   createPrivilegedModeAPI,
+  viewerAuthorizationFromAPI,
   viewerResponseToState,
   type PrivilegedModeAPI
 } from '../api/viewer.js';
 import { directMessageParticipant } from './rooms.js';
 import { mapNotificationOccurrencePage } from '../api/notifications.js';
 import { RealtimeProjectionSyncState } from './realtimeSync.js';
-import { PrivilegedModeState } from '@chatto/api-types/api/v1/viewer_pb';
+import {
+  PrivilegedModeState,
+  PrivilegedPermissionPreview_Basis
+} from '@chatto/api-types/api/v1/viewer_pb';
 import { MentionRolesStore } from './mentionRoles.js';
 import { TimelineEventKind } from '../timeline/timelineEvents.js';
 
@@ -88,6 +112,14 @@ function viewerAuthorizationLost(
 export interface ServerStoreContext {
   /** The client's realtime transports. */
   readonly realtime: EventBusManager;
+  /** The number of recently used rooms and threads to keep; see {@link KeepRecent}. */
+  readonly keepRecent?: KeepRecent;
+  /** Whether the host needs the public feature catalog. Default: false. */
+  readonly discoverFeatures?: boolean;
+  /** Whether each live server loads its complete user directory. Default: false. */
+  readonly loadUserDirectory?: boolean;
+  /** Device storage for the user directory copy, or none for memory only. */
+  readonly userDirectoryStorage?: UserDirectoryStorage | null;
 }
 
 export class ServerStateStore {
@@ -140,6 +172,7 @@ export class ServerStateStore {
   #privacyCleanupFailed = false;
   /** Set by {@link dispose}; the store then reads no session. */
   #disposed = false;
+  #invitationExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #realtime: EventBusManager;
   /** Stable canonical reducer installed before a projection transport starts. */
   readonly realtimeProjectionHandler: ProjectionHandler = (update) => {
@@ -221,10 +254,16 @@ export class ServerStateStore {
 
   /**
    * Report that the viewer's session ended; the registry calls it. Clears the
-   * server's user profiles and notifies {@link onSessionEnded} listeners.
+   * server's user profiles and the room member stores that resolve IDs through
+   * them, and notifies {@link onSessionEnded} listeners.
    */
   endSession(): void {
     clearUserStores(this.serverId);
+    this.forgetUserDirectory();
+    // The reconnect after reauthentication can keep the view, so no projection
+    // reset clears these stores. Cached member IDs whose profiles are gone
+    // would otherwise hide every mention suggestion until a reload.
+    for (const members of this.#rooms.all('members')) members.resetProjectionState();
     if (!this.#events.sessionEnded.emit().complete) this.#privacyCleanupFailed = true;
   }
 
@@ -250,6 +289,27 @@ export class ServerStateStore {
     return this.#permissionsComputed.get();
   }
 
+  readonly #privilegedPermissionPreview = computed(() => {
+    const mode = this.projection.viewer?.privilegedMode;
+    const preview = mode?.roleSelection?.permissionPreview;
+    if (!this.permissions.loaded || !mode?.available || !preview) return undefined;
+    const expectedBasis = mode.active
+      ? PrivilegedPermissionPreview_Basis.NO_PROTECTED_ROLES_ACTIVE
+      : PrivilegedPermissionPreview_Basis.ALL_PROTECTED_ROLES_ACTIVE;
+    if (preview.basis !== expectedBasis) return undefined;
+    return {
+      active: mode.active,
+      permissions: serverPermissionsFromViewer(
+        viewerAuthorizationFromAPI(preview.grants, preview.viewerPermissions)
+      )
+    };
+  });
+  /** Server decisions for Settings discovery. The preview describes all protected roles while inactive, or ordinary access while active. */
+  get privilegedPermissionPreview():
+    { active: boolean; permissions: ServerPermissions } | undefined {
+    return this.#privilegedPermissionPreview.get();
+  }
+
   /**
    * Live reference to the registered server. Reads pick up `updateServer`
    * mutations (e.g. token refresh, name change) because the registry keeps
@@ -260,6 +320,62 @@ export class ServerStateStore {
   readonly #serverConnection: ServerConnection;
   /** Observed presence of this server's users. Every presence reader uses it. */
   readonly presence = new ServerPresence();
+  /**
+   * The load of the complete user directory into `projection.users`. It runs
+   * only when the host enables `loadUserDirectory`, and only while this
+   * server is live. Without it, `projection.users` has only the users that
+   * other reads supplied.
+   */
+  readonly userDirectory: UserDirectoryLoad;
+  readonly #loadUserDirectory: boolean;
+  /**
+   * Whether a completed directory load supplied the users in
+   * `projection.users`. Then most of these users are not on screen, and a
+   * catch-up does not read them again. False again when the users are cleared.
+   */
+  #directorySuppliedUsers = false;
+  /** The users that were known when the current directory load started. */
+  #knownBeforeDirectoryLoad = new Set<string>();
+  /** The users that the current directory load returned. */
+  readonly #directoryLoadUserIds = new Set<string>();
+  /**
+   * Known users that the last directory load did not return, and whose state
+   * no read by ID confirmed yet. Each catch-up reads them until one succeeds.
+   */
+  readonly #unconfirmedDirectoryUserIds = new Set<string>();
+  /**
+   * The sync cursor that belongs to the users in memory, after a complete
+   * directory sync. With it, the next load asks only for the users that
+   * changed. It is null when the users are cleared, and on a server without
+   * the sync read.
+   */
+  #userSyncCursor: string | null = null;
+  /** The cursor of the last published page of the load in progress. */
+  #pendingUserSyncCursor: string | null = null;
+  /** The server has no sync read, so the load uses offset pages. */
+  #userSyncUnsupported = false;
+  /** The server has no presence read. */
+  #presenceReadUnsupported = false;
+  /**
+   * Whether the load in progress lists every user. Such a load can find
+   * deleted accounts only by what it does not return, so it needs the check
+   * in {@link settleUserDirectoryLoad}. A load of changes names them.
+   */
+  #directoryLoadListsAllUsers = true;
+  readonly #userDirectoryStorage: UserDirectoryStorage | null;
+  /** Exclusive access to the device copy during the load that restored it. */
+  #userDirectorySession: UserDirectorySession | null = null;
+  /** The writes of the load in progress to the device copy, in page order. */
+  #userDirectoryWrites: Promise<void> = Promise.resolve();
+  /** Number of the newest complete presence read. See `refreshPresence`. */
+  #presenceReadSerial = 0;
+  /**
+   * The users of a complete listing in progress, as the device copy stores
+   * them. The load writes them in one change when the listing ends.
+   */
+  #userDirectoryListing: Map<string, Uint8Array> | null = null;
+  /** Sessions with a failed write, or of a stopped load. They get no later write. */
+  readonly #failedUserDirectorySessions = new WeakSet<UserDirectorySession>();
   readonly #rooms: RoomStores;
   /**
    * The room-scoped stores: timelines, file lists, pins, members, and room
@@ -275,6 +391,8 @@ export class ServerStateStore {
   }
 
   readonly #privilegedModeAPI: PrivilegedModeAPI;
+  /** Serialize mutation responses while allowing authorization recovery to overlap. */
+  #privilegedModeChanges: Promise<void> = Promise.resolve();
   readonly #realtimeResources: RealtimeResourceAPI;
   #realtimeProjectionGeneration = 0;
   #realtimeSnapshotPending = false;
@@ -294,7 +412,7 @@ export class ServerStateStore {
   readonly #resourceRefreshes = new ReactiveMap<RealtimeResourceFamily, Promise<boolean>>();
   readonly #pendingResourceRefreshes = new ReactiveMap<
     RealtimeResourceFamily,
-    { minimumCursor?: string; generation: number }
+    { minimumCursor?: string; generation: number; roomIds?: Set<string> }
   >();
   #currentEventMinimumCursor: string | undefined;
   #userRefresh: Promise<void> | null = null;
@@ -326,6 +444,24 @@ export class ServerStateStore {
 
     const notificationAPI = serverConnection.getAPI(createNotificationAPI);
     this.#realtimeResources = serverConnection.getAPI(createRealtimeResourceAPI);
+    this.#loadUserDirectory = context.loadUserDirectory ?? false;
+    this.#userDirectoryStorage = context.userDirectoryStorage ?? null;
+    this.userDirectory = new UserDirectoryLoad(
+      async (next, signal) => {
+        if (this.#userSyncUnsupported) return this.readUserDirectoryOffsetPage(next, signal);
+        try {
+          return await this.readUserDirectorySyncPage(next, signal);
+        } catch (error) {
+          // An older server has no sync read. It can fail only on the first
+          // page: later pages follow a page that the sync read answered.
+          if (next !== null || !isConnectCode(error, Code.Unimplemented)) throw error;
+          this.#userSyncUnsupported = true;
+          this.closeUserDirectorySession();
+          return this.readUserDirectoryOffsetPage(null, signal);
+        }
+      },
+      (outcome) => this.settleUserDirectoryLoad(outcome)
+    );
     const roleAPI = serverConnection.getAPI(createRoleAPI);
     this.#privilegedModeAPI = serverConnection.getAPI(createPrivilegedModeAPI);
     this.currentUser = new CurrentUserState(
@@ -338,7 +474,9 @@ export class ServerStateStore {
     this.serverInfo = new ServerInfoState(
       registration.url,
       publicServerInfoLoader,
-      () => this.projection.serverState
+      () => this.projection.serverState,
+      originServer,
+      context.discoverFeatures
     );
     this.notifications = new NotificationStore(notificationAPI);
     this.roomList = new RoomListView(this.projection, this.realtimeSync);
@@ -349,16 +487,35 @@ export class ServerStateStore {
       presence: this.presence,
       realtimeViewerId: () => this.realtimeViewerId(),
       viewerId: () => this.viewerId,
+      canResolveMentions: (roomId) =>
+        !this.#realtimeSnapshotPending &&
+        !this.checkingPermissions &&
+        Boolean(this.projection.rooms.get(roomId)?.viewerState?.isMember),
+      canDisplayMentions: (roomId) =>
+        !this.checkingPermissions &&
+        Boolean(this.projection.rooms.get(roomId)?.viewerState?.isMember),
       projectedMemberIds: (roomId) => {
         // Only a DM projection lists every member of its room.
         const room = this.projection.rooms.get(roomId);
         return room?.room?.kind === RoomKind.DM ? room.memberUserIds : null;
-      }
+      },
+      keepRecent: context.keepRecent
     });
+    const threadTimelineAPI = serverConnection.getAPI(createRoomTimelineAPI);
     this.#timelines = new TimelineSync({
       rooms: this.#rooms,
       readMessages: (roomId, ids, cursor) =>
         serverConnection.getAPI(createMessageResourcesAPI).read(roomId, ids, cursor),
+      readThreadRoot: async (roomId, rootId, minimumCursor) => {
+        const page = await threadTimelineAPI.getThreadEventsAround({
+          roomId,
+          threadRootEventId: rootId,
+          eventId: rootId,
+          limit: 1,
+          minimumCursor
+        });
+        return page.events.find((event) => event.id === rootId) ?? null;
+      },
       generation: () => this.#realtimeProjectionGeneration,
       eventCursor: () => this.#currentEventMinimumCursor,
       track: (read, generation) => this.trackProjectionReconciliation(read, generation),
@@ -369,11 +526,38 @@ export class ServerStateStore {
     });
   }
 
-  /** Change privilege activation and reconcile effective viewer permissions in place. */
-  async setPrivilegedMode(active: boolean): Promise<void> {
+  /** Change privilege activation and reconcile effective viewer permissions in
+   * place. Pass the selected protected role names when activating. Omit them
+   * to use the server's legacy activation behavior. Mutations run in call order; deactivation can proceed while an earlier
+   * projection refresh is pending. Each caller waits for recovery for up to
+   * 30 seconds. A recovery timeout keeps sync stale but does not undo a committed
+   * mutation or report that the mutation failed. */
+  async setPrivilegedMode(active: boolean, roleNames?: string[]): Promise<void> {
+    const selected = roleNames?.slice();
+    const change = this.#privilegedModeChanges.then(() =>
+      this.changePrivilegedMode(active, selected)
+    );
+    // The caller receives this change's error. A failed change must not block
+    // a later deactivation or retry in the queue.
+    this.#privilegedModeChanges = change.then(
+      () => undefined,
+      () => undefined
+    );
+    const { projectionRefreshed } = await change;
+    await projectionRefreshed;
+  }
+
+  private async changePrivilegedMode(
+    active: boolean,
+    roleNames?: string[]
+  ): Promise<{
+    projectionRefreshed: Promise<boolean>;
+  }> {
+    if (this.#disposed) throw new Error('privileged-mode update has no active server store');
     const update = active
-      ? await this.#privilegedModeAPI.activate()
+      ? await this.#privilegedModeAPI.activate(roleNames)
       : await this.#privilegedModeAPI.deactivate();
+    if (this.#disposed) throw new Error('privileged-mode update has no active server store');
     const viewer = this.projection.viewer?.clone();
     if (!viewer) throw new Error('privileged-mode update has no viewer projection');
     viewer.privilegedMode = update.privilegedMode;
@@ -384,8 +568,10 @@ export class ServerStateStore {
     const projectionRefreshed = this.realtimeSync.waitForAuthorizationRefresh(
       authorizationRefreshGeneration
     );
-    this.#serverConnection.forceReconnect('privileged mode changed');
-    await projectionRefreshed;
+    this.#serverConnection.forceReconnect('privileged mode changed', {
+      authorizationRefreshGeneration
+    });
+    return { projectionRefreshed };
   }
 
   /** Reflect local expiry immediately; the reconnect obtains authoritative
@@ -394,6 +580,7 @@ export class ServerStateStore {
     this.applyPrivilegedModeState(
       new PrivilegedModeState({
         available: this.projection.viewer?.privilegedMode?.available ?? false,
+        roleSelection: this.projection.viewer?.privilegedMode?.roleSelection,
         active: false
       })
     );
@@ -430,23 +617,47 @@ export class ServerStateStore {
     this.#emitAuthorityChanged({ lost: viewerAuthorizationLost(previousViewer, response) });
   }
 
-  /** Reject work whose resource boundary was superseded by a newer reset. */
-  private requireCurrentRealtimeProjection(generation: number): void {
+  /** Reject work from an older resource boundary or, for catch-up reads, an
+   * older transport. Event-driven reads can belong to successive transports. */
+  private requireCurrentRealtimeProjection(generation: number, transportGeneration?: number): void {
     if (generation !== this.#realtimeProjectionGeneration) {
       throw new Error('realtime projection read was superseded by a newer reset');
+    }
+    if (
+      transportGeneration !== undefined &&
+      transportGeneration !== this.realtimeSync.transportGeneration
+    ) {
+      throw new Error('realtime catch-up was superseded by a newer transport');
     }
   }
 
   /** Complete auxiliary reads and event reconciliation through `cursor`.
-   * Room groups must also be read: their viewer permissions can change when
-   * privileged mode changes without a durable room-layout event. */
-  async completeRealtimeCatchUp(cursor: string): Promise<void> {
+   * The optional authorization generation reuses a privilege mutation's viewer
+   * response on confirmed resume. Snapshot fallback always reads full state.
+   * Room-group permissions can change without a durable room-layout event.
+   * The catch-up of an inactive server's poll (`inactivePoll`) does not read
+   * users again after a resumed stream.
+   *
+   * Every full catch-up also reads the public server profile. A server upgrade
+   * restarts the server but emits no event, so a resumed stream alone would
+   * keep the old version and its compatibility warning until a reload. */
+  async completeRealtimeCatchUp(
+    cursor: string,
+    authorizationRefreshGeneration?: number,
+    inactivePoll = false
+  ): Promise<void> {
     if (this.#privacyCleanupFailed) throw new Error('Private data cleanup did not complete');
+    if (authorizationRefreshGeneration !== undefined && !this.#realtimeSnapshotPending) {
+      await this.completePrivilegedModeRefresh(cursor, authorizationRefreshGeneration);
+      return;
+    }
     const generation = this.#realtimeProjectionGeneration;
+    const transportGeneration = this.realtimeSync.transportGeneration;
     this.#catchUpResourceReads++;
     const batches = await Promise.all(
       (
         [
+          'server',
           'serverState',
           'viewer',
           'rooms',
@@ -457,36 +668,382 @@ export class ServerStateStore {
     ).finally(() => {
       this.#catchUpResourceReads--;
     });
-    this.requireCurrentRealtimeProjection(generation);
+    this.requireCurrentRealtimeProjection(generation, transportGeneration);
     batch(() => {
       for (const resource of batches.flat()) {
         this.publishProjectionUpdate(new RealtimeProjectionUpdate({ resource }));
       }
     });
 
-    // Presence and other user current values are not durable replay events.
-    // Refresh every user that the retained projection still references after
-    // the authoritative room read has been applied.
-    const userIds = new Set(this.projection.users.keys());
-    for (const store of this.#rooms.all('members')) {
-      for (const member of store.members) userIds.add(member.id);
+    // Read every user that the projection references again, because replay
+    // does not carry presence. Replay carries all other profile changes. The
+    // poll of an inactive server skips this read after a resumed stream, so its
+    // presence becomes stale until the server becomes active and catches up in
+    // full. After a snapshot, the read also detects deleted accounts.
+    //
+    // After a complete directory load, the known users are the whole server.
+    // The read then has only the users whose presence is on screen: the
+    // members of loaded member lists, DM participants, and the viewer. The
+    // presence of the other users stays as it was until their next presence
+    // event. After a snapshot, the directory load that follows this catch-up
+    // detects the deleted accounts among them.
+    if (!inactivePoll || this.#realtimeSnapshotPending) {
+      const userIds = new Set(
+        this.#directorySuppliedUsers
+          ? this.#unconfirmedDirectoryUserIds
+          : this.projection.users.keys()
+      );
+      for (const store of this.#rooms.all('members')) {
+        for (const member of store.members) userIds.add(member.id);
+      }
+      const viewerId = this.realtimeViewerId();
+      if (viewerId) userIds.add(viewerId);
+      for (const room of this.projection.rooms.values()) {
+        for (const userId of room.memberUserIds) userIds.add(userId);
+      }
+      // The snapshot user family is partial. Only this requested batch can
+      // confirm an omitted cached account, and a newer write wins the race.
+      const requestedCachedUsers = this.knownUsers(userIds);
+      const presenceReadVersion = this.presence.version;
+      const userResources = await this.#realtimeResources.readUsers(userIds, cursor);
+      this.requireCurrentRealtimeProjection(generation, transportGeneration);
+      this.applyKnownUserRead(requestedCachedUsers, userResources, presenceReadVersion);
+      for (const id of userIds) this.#unconfirmedDirectoryUserIds.delete(id);
     }
+
+    if (this.#realtimeSnapshotPending) {
+      await Promise.all(
+        this.#rooms
+          .timelines()
+          .map((store) =>
+            store.hydrateRealtimeProjection(
+              cursor,
+              () =>
+                generation === this.#realtimeProjectionGeneration &&
+                transportGeneration === this.realtimeSync.transportGeneration,
+              true
+            )
+          )
+      );
+      this.requireCurrentRealtimeProjection(generation, transportGeneration);
+      // Recheck retained membership before declaring an existing view current.
+      // On cold entry, navigation can already have created member stores. Their
+      // full scans must not delay the room's first message read. refresh owns
+      // read errors and reset/disposal discards results from an obsolete scan.
+      const memberRefreshes = this.accessibleMemberStores().map((store) =>
+        store.refresh({ minimumCursor: cursor })
+      );
+      if (this.realtimeSync.hasDisplayableView) await Promise.all(memberRefreshes);
+      this.requireCurrentRealtimeProjection(generation, transportGeneration);
+      for (const members of this.#rooms.all('members')) members.refreshMentions(cursor);
+      this.#realtimeSnapshotPending = false;
+      this.loadPendingRoomMembers();
+    }
+    await this.waitForRealtimeReconciliation(transportGeneration);
+    this.requireCurrentRealtimeProjection(generation, transportGeneration);
+    // The directory load does not delay catch-up. A polled server does not
+    // load it: its users are not shown, and its presence is not current.
+    if (this.#loadUserDirectory && !inactivePoll) {
+      this.refreshPresence();
+      if (this.userDirectory.start()) {
+        this.#knownBeforeDirectoryLoad = new Set(this.projection.users.keys());
+        this.#directoryLoadUserIds.clear();
+      }
+    }
+  }
+
+  /**
+   * Read the presence of every user who is not offline. Replay does not carry
+   * presence, so each full catch-up of a live server reads it again. The read
+   * does not delay catch-up. An older server has no such read; then presence
+   * comes from user rows and events only.
+   */
+  private refreshPresence(): void {
+    if (this.#presenceReadUnsupported) return;
+    const generation = this.#realtimeProjectionGeneration;
+    const readVersion = this.presence.version;
+    // Only the newest read applies. An older read that ends later has older
+    // presence, and no version fence can tell the two apart.
+    const serial = ++this.#presenceReadSerial;
+    this.#realtimeResources
+      .readPresences()
+      .then((statuses) => {
+        if (generation !== this.#realtimeProjectionGeneration) return;
+        if (serial !== this.#presenceReadSerial) return;
+        this.presence.applyComplete(
+          statuses.filter(([userId]) => !this.#deletedRealtimeUserIds.has(userId)),
+          readVersion
+        );
+      })
+      .catch((error: unknown) => {
+        if (isConnectCode(error, Code.Unimplemented)) {
+          this.#presenceReadUnsupported = true;
+          return;
+        }
+        if (generation !== this.#realtimeProjectionGeneration) return;
+        console.error(`[server:${this.serverId}] presence read failed`, error);
+      });
+  }
+
+  /**
+   * Read one offset page of the complete directory, for a server without the
+   * sync read. `next` is the offset as a string.
+   */
+  private async readUserDirectoryOffsetPage(
+    next: string | null,
+    signal: AbortSignal
+  ): Promise<UserDirectoryPage> {
+    const offset = next === null ? 0 : Number(next);
+    const generation = this.#realtimeProjectionGeneration;
+    const presenceReadVersion = this.presence.version;
+    const profileRevision = this.projection.users.revision;
+    const page = await this.#realtimeResources.readUserDirectoryPage(
+      offset,
+      USER_DIRECTORY_PAGE_SIZE,
+      signal
+    );
+    // The server omits accounts without a readable profile, so a page can be
+    // empty before the end. The offset then cannot advance, and the directory
+    // is not complete.
+    if (page.hasMore && page.count === 0) {
+      throw new Error('user directory page is empty before the end');
+    }
+    return {
+      tooLarge: page.totalCount > USER_DIRECTORY_LOAD_LIMIT,
+      hasMore: page.hasMore,
+      next: String(offset + page.count),
+      publish: () => {
+        this.requireCurrentRealtimeProjection(generation);
+        this.#directoryLoadListsAllUsers = true;
+        this.publishUserDirectoryRows(page.update, profileRevision, presenceReadVersion);
+      }
+    };
+  }
+
+  /**
+   * Read one part of a directory sync. The first page of a load uses the
+   * cursor of the users in memory. Without one, it restores the device copy
+   * and uses that cursor. Without a copy, the sync lists every user.
+   */
+  private async readUserDirectorySyncPage(
+    next: string | null,
+    signal: AbortSignal
+  ): Promise<UserDirectoryPage> {
+    const generation = this.#realtimeProjectionGeneration;
+    const first = next === null;
+    let cursor = next ?? this.#userSyncCursor ?? '';
+    if (first) {
+      this.#pendingUserSyncCursor = null;
+      if (!cursor) cursor = (await this.restoreUserDirectoryCopy(generation, signal)) ?? '';
+    }
+    const presenceReadVersion = this.presence.version;
+    const profileRevision = this.projection.users.revision;
+    const page = await this.#realtimeResources.readUserSyncPage(
+      cursor,
+      USER_DIRECTORY_PAGE_SIZE,
+      signal
+    );
+    return {
+      // A sync has no size limit: after the first load, it brings only changes.
+      tooLarge: false,
+      hasMore: page.hasMore,
+      next: page.nextCursor,
+      publish: () => {
+        this.requireCurrentRealtimeProjection(generation);
+        if (first) {
+          // A sync without a usable cursor lists every user. A sync of
+          // changes names the deleted accounts, so it needs no check of the
+          // users that it does not return.
+          this.#directoryLoadListsAllUsers = !cursor || page.reset;
+          if (!this.#directoryLoadListsAllUsers) this.#knownBeforeDirectoryLoad = new Set();
+        }
+        this.publishUserDirectoryRows(page.update, profileRevision, presenceReadVersion);
+        for (const userId of page.deletedUserIds) this.removeDeletedUser(userId);
+        this.#pendingUserSyncCursor = page.nextCursor;
+        const upserts = storedUserDirectoryRows(page.update);
+        if (!this.#directoryLoadListsAllUsers) {
+          this.writeUserDirectoryCopy({
+            clear: false,
+            upserts,
+            deletes: page.deletedUserIds,
+            cursor: page.nextCursor
+          });
+          return;
+        }
+        // A complete listing replaces the copy in one write, at its end. The
+        // cursor of a part of a listing continues that listing only. A copy
+        // with such a cursor and a part of the users cannot be completed
+        // after a page load, so the copy keeps its earlier state until then.
+        if (!this.#userDirectorySession) return;
+        if (first) this.#userDirectoryListing = new Map();
+        for (const [userId, bytes] of upserts) this.#userDirectoryListing?.set(userId, bytes);
+        for (const userId of page.deletedUserIds) this.#userDirectoryListing?.delete(userId);
+      }
+    };
+  }
+
+  /** Publish the live users of one directory page and record that the load returned them. */
+  private publishUserDirectoryRows(
+    update: RealtimeResourceUpdate,
+    profileRevision: number,
+    presenceReadVersion: number
+  ): void {
+    if (update.resource.case !== 'users') return;
+    for (const member of update.resource.value.users) {
+      if (member.user?.id) this.#directoryLoadUserIds.add(member.user.id);
+    }
+    // A page has no realtime cursor. A profile that changed after the request
+    // started is newer than the page, so the page must not replace it.
+    this.publishProjectionUpdate(
+      new RealtimeProjectionUpdate({
+        resource: this.withoutChangedUsers(update, profileRevision)
+      }),
+      presenceReadVersion
+    );
+  }
+
+  /** Apply the deletion of an account, from a realtime event or a directory sync. */
+  private removeDeletedUser(userId: string): void {
+    this.#deletedRealtimeUserIds.add(userId);
+    this.#pendingUserRefreshIds.delete(userId);
+    this.projection.removeUser(userId);
+    this.scrubRemovedUser(userId);
+  }
+
+  /**
+   * Put the device copy of the directory into memory and return its sync
+   * cursor, or null when there is no usable copy. The session stays open
+   * until the load ends, so that no other tab changes the copy between this
+   * read and the writes of the load.
+   *
+   * The copy is as old as its cursor. The sync that follows brings each
+   * change since then, also the deletions. Until that sync ends, a stored
+   * user can be out of date. A stored user never replaces a profile that
+   * memory already has, and it carries no presence.
+   */
+  private async restoreUserDirectoryCopy(
+    generation: number,
+    signal: AbortSignal
+  ): Promise<string | null> {
     const viewerId = this.realtimeViewerId();
-    if (viewerId) userIds.add(viewerId);
-    for (const room of this.projection.rooms.values()) {
-      for (const userId of room.memberUserIds) userIds.add(userId);
+    if (!this.#userDirectoryStorage || !viewerId) return null;
+    try {
+      const session = await this.#userDirectoryStorage.open(
+        { serverId: this.serverId, viewerId },
+        signal
+      );
+      if (signal.aborted || generation !== this.#realtimeProjectionGeneration) {
+        session.close();
+        return null;
+      }
+      this.#userDirectorySession = session;
+      this.#userDirectoryWrites = Promise.resolve();
+      const stored = await session.load();
+      if (!stored || signal.aborted || generation !== this.#realtimeProjectionGeneration) {
+        return null;
+      }
+      const users = stored.users.flatMap((bytes) => {
+        try {
+          const member = DirectoryMember.fromBinary(bytes);
+          const id = member.user?.id;
+          return id && !this.projection.users.has(id) && !this.projection.users.isDeleted(id)
+            ? [member]
+            : [];
+        } catch {
+          // An unreadable row is not a user. The sync does not bring it back,
+          // so on-demand reads supply that user.
+          return [];
+        }
+      });
+      this.publishProjectionUpdate(
+        new RealtimeProjectionUpdate({
+          resource: new RealtimeResourceUpdate({
+            resource: { case: 'users', value: { users } },
+            replace: false
+          })
+        })
+      );
+      // If the server does not accept the cursor, the sync lists every user,
+      // and the check after it must cover the restored users too.
+      for (const member of users) this.#knownBeforeDirectoryLoad.add(member.user!.id);
+      return stored.cursor;
+    } catch (error) {
+      if (!signal.aborted) {
+        console.error(`[server:${this.serverId}] user directory copy was not read`, error);
+      }
+      this.closeUserDirectorySession();
+      return null;
     }
-    // The snapshot user family is partial. Only this requested batch can
-    // confirm an omitted cached account, and a newer write wins the race.
-    const requestedCachedUsers = new Map(
+  }
+
+  /** Queue one change to the device copy. A failed write ends the use of the copy for this load. */
+  private writeUserDirectoryCopy(change: UserDirectoryWrite): void {
+    const session = this.#userDirectorySession;
+    if (!session) return;
+    // Each queued write runs, also after the load ended: the session closes
+    // only after the queue. A failed write stops the later writes of this
+    // session, because a copy must not miss a page that its cursor covers.
+    this.#userDirectoryWrites = this.#userDirectoryWrites.then(async () => {
+      if (this.#failedUserDirectorySessions.has(session)) return;
+      try {
+        await session.write(change);
+      } catch (error) {
+        this.#failedUserDirectorySessions.add(session);
+        console.error(`[server:${this.serverId}] user directory copy was not written`, error);
+      }
+    });
+  }
+
+  /**
+   * Release the device copy after its queued writes. With `discardWrites`,
+   * the queued writes that did not start are dropped: a load that was stopped
+   * must not write after its stop, for example after a sign-out that deletes
+   * the copy. The copy then has an earlier cursor and stays consistent.
+   */
+  private closeUserDirectorySession(discardWrites = false): void {
+    const session = this.#userDirectorySession;
+    if (!session) return;
+    this.#userDirectorySession = null;
+    this.#userDirectoryListing = null;
+    if (discardWrites) this.#failedUserDirectorySessions.add(session);
+    void this.#userDirectoryWrites.finally(() => session.close());
+  }
+
+  /** Stop the directory load and forget what it supplied, after the users are cleared. */
+  private forgetUserDirectory(): void {
+    this.userDirectory.reset();
+    this.closeUserDirectorySession(true);
+    this.#directorySuppliedUsers = false;
+    this.#unconfirmedDirectoryUserIds.clear();
+    this.#userSyncCursor = null;
+    this.#pendingUserSyncCursor = null;
+  }
+
+  /** The stored profiles of the given users, to compare after a read of these users. */
+  private knownUsers(userIds: Iterable<string>): Map<string, DirectoryMember> {
+    return new Map(
       [...userIds].flatMap((id) => {
         const member = this.projection.users.get(id);
         return member ? [[id, member] as const] : [];
       })
     );
-    const presenceReadVersion = this.presence.version;
-    const userResources = await this.#realtimeResources.readUsers(userIds, cursor);
-    this.requireCurrentRealtimeProjection(generation);
+  }
+
+  /**
+   * Apply a read of known users and remove those that the server did not
+   * return. Only an ID that the read requested can confirm an account
+   * removal, and a write that arrived during the read takes precedence.
+   * `requested` is the result of {@link knownUsers} from before the read.
+   * Give `profileRevision`, the revision of the user store from before the
+   * read, for a read without a realtime cursor: such a read can return data
+   * that is older than a profile that changed during the read.
+   */
+  private applyKnownUserRead(
+    requested: Map<string, DirectoryMember>,
+    userResources: RealtimeResourceUpdate[],
+    presenceReadVersion: number,
+    profileRevision?: number
+  ): void {
     const returnedUserIds = new Set(
       userResources.flatMap((resource) =>
         resource.resource.case === 'users'
@@ -499,51 +1056,158 @@ export class ServerStateStore {
     batch(() => {
       for (const resource of userResources) {
         this.publishProjectionUpdate(
-          new RealtimeProjectionUpdate({ resource }),
+          new RealtimeProjectionUpdate({
+            resource:
+              profileRevision === undefined
+                ? resource
+                : this.withoutChangedUsers(resource, profileRevision)
+          }),
           presenceReadVersion
         );
       }
-      for (const [userId, member] of requestedCachedUsers) {
+      for (const [userId, member] of requested) {
         if (returnedUserIds.has(userId) || this.projection.users.get(userId) !== member) continue;
         this.#deletedRealtimeUserIds.add(userId);
         this.projection.removeUser(userId);
         this.scrubRemovedUser(userId);
       }
     });
-
-    if (this.#realtimeSnapshotPending) {
-      await Promise.all(
-        this.#rooms
-          .timelines()
-          .map((store) =>
-            store.hydrateRealtimeProjection(
-              cursor,
-              () => generation === this.#realtimeProjectionGeneration,
-              true
-            )
-          )
-      );
-      this.requireCurrentRealtimeProjection(generation);
-      // Retained channel membership can have been read before this snapshot.
-      // Recheck it at the snapshot cursor before declaring the view current.
-      await Promise.all(
-        this.#rooms.all('members').map((store) => store.refresh({ minimumCursor: cursor }))
-      );
-      this.requireCurrentRealtimeProjection(generation);
-      this.#realtimeSnapshotPending = false;
-    }
-    await this.waitForRealtimeReconciliation();
-    this.requireCurrentRealtimeProjection(generation);
   }
 
-  /** Wait for queued event reads without starting catch-up resource reads. */
-  async waitForRealtimeReconciliation(): Promise<void> {
+  /**
+   * A copy of a partial user resource without the profiles that changed after
+   * the user store had `profileRevision`. Other resources are returned as is.
+   */
+  private withoutChangedUsers(
+    resource: RealtimeResourceUpdate,
+    profileRevision: number
+  ): RealtimeResourceUpdate {
+    if (resource.resource.case !== 'users') return resource;
+    return new RealtimeResourceUpdate({
+      resource: {
+        case: 'users',
+        value: {
+          users: resource.resource.value.users.filter(
+            (member) =>
+              member.user?.id &&
+              !this.projection.users.changedSince(member.user.id, profileRevision)
+          )
+        }
+      },
+      replace: false
+    });
+  }
+
+  /**
+   * Handle the end of a directory load. A user that was known before the load
+   * and that the load did not return is deleted, or a concurrent change moved
+   * it across a page boundary. Read these users by ID to find out which. If
+   * the read fails, the next catch-up reads them again.
+   *
+   * A complete load without such a change has no such user and makes no
+   * request. A load that did not complete checks the known users only when an
+   * earlier load supplied them: a catch-up has not read those users again.
+   */
+  private settleUserDirectoryLoad(outcome: UserDirectoryOutcome): void {
+    const listing = this.#userDirectoryListing;
+    this.#userDirectoryListing = null;
+    if (outcome === 'complete' && this.#pendingUserSyncCursor) {
+      this.#userSyncCursor = this.#pendingUserSyncCursor;
+      if (listing) {
+        this.writeUserDirectoryCopy({
+          clear: true,
+          upserts: [...listing],
+          deletes: [],
+          cursor: this.#pendingUserSyncCursor
+        });
+      }
+    }
+    this.closeUserDirectorySession();
+    this.#pendingUserSyncCursor = null;
+    const suppliedBefore = this.#directorySuppliedUsers;
+    this.#directorySuppliedUsers = outcome === 'complete';
+    const unconfirmed = new Set(
+      (outcome === 'complete' && this.#directoryLoadListsAllUsers) ||
+        (outcome !== 'complete' && suppliedBefore)
+        ? [...this.#knownBeforeDirectoryLoad].filter(
+            (id) => !this.#directoryLoadUserIds.has(id) && this.projection.users.has(id)
+          )
+        : []
+    );
+    this.#knownBeforeDirectoryLoad = new Set();
+    this.#directoryLoadUserIds.clear();
+    if (unconfirmed.size === 0) return;
+    for (const id of unconfirmed) this.#unconfirmedDirectoryUserIds.add(id);
+    const generation = this.#realtimeProjectionGeneration;
+    const requested = this.knownUsers(unconfirmed);
+    const presenceReadVersion = this.presence.version;
+    const profileRevision = this.projection.users.revision;
+    this.#realtimeResources
+      .readUsers(unconfirmed)
+      .then((userResources) => {
+        this.requireCurrentRealtimeProjection(generation);
+        this.applyKnownUserRead(requested, userResources, presenceReadVersion, profileRevision);
+        for (const id of unconfirmed) this.#unconfirmedDirectoryUserIds.delete(id);
+      })
+      .catch((error) => {
+        if (generation !== this.#realtimeProjectionGeneration) return;
+        console.error(`[server:${this.serverId}] user directory check failed`, error);
+      });
+  }
+
+  /** Reuse the mutation's viewer permissions and refresh only access-dependent
+   * state. Durable replay and queued event reads update existing user profiles. */
+  private async completePrivilegedModeRefresh(
+    cursor: string,
+    authorizationRefreshGeneration: number
+  ): Promise<void> {
+    const generation = this.#realtimeProjectionGeneration;
+    const transportGeneration = this.realtimeSync.transportGeneration;
+    const requireCurrent = () => {
+      this.requireCurrentRealtimeProjection(generation, transportGeneration);
+      if (
+        authorizationRefreshGeneration !== this.realtimeSync.pendingAuthorizationRefreshGeneration
+      ) {
+        throw new Error('privileged-mode refresh was superseded by a newer authorization change');
+      }
+    };
+    requireCurrent();
+    this.#catchUpResourceReads++;
+    const batches = await Promise.all(
+      (['rooms', 'roomGroups'] as const).map((family) =>
+        this.#realtimeResources.read(family, cursor)
+      )
+    ).finally(() => {
+      this.#catchUpResourceReads--;
+    });
+    requireCurrent();
+    batch(() => {
+      for (const resource of batches.flat()) {
+        this.publishProjectionUpdate(new RealtimeProjectionUpdate({ resource, cursor }));
+      }
+    });
+    await this.hydrateProjectedDMUsers(cursor, generation, requireCurrent);
+    await this.waitForRealtimeReconciliation(transportGeneration);
+    requireCurrent();
+  }
+
+  /**
+   * Wait for queued event reads without starting catch-up resource reads.
+   * Only the current transport may consume a failure. Catch-up callers keep
+   * the generation from before their auxiliary reads, since a reconnect can
+   * replace their transport during those reads. An obsolete waiter returns
+   * without granting its transport permission to advance the cursor.
+   */
+  async waitForRealtimeReconciliation(
+    transportGeneration = this.realtimeSync.transportGeneration
+  ): Promise<void> {
     const generation = this.#realtimeProjectionGeneration;
     while (
       this.#resourceRefreshes.size > 0 ||
       this.#userRefresh ||
       this.#projectionReconciliations.size > 0
     ) {
+      if (transportGeneration !== this.realtimeSync.transportGeneration) return;
       await Promise.all([
         ...this.#resourceRefreshes.values(),
         ...(this.#userRefresh ? [this.#userRefresh] : []),
@@ -552,11 +1216,21 @@ export class ServerStateStore {
       ]);
       this.requireCurrentRealtimeProjection(generation);
     }
+    if (transportGeneration !== this.realtimeSync.transportGeneration) return;
     if (this.#reconciliationError) {
       const error = this.#reconciliationError;
       this.#reconciliationError = null;
       throw error;
     }
+  }
+
+  /**
+   * Reconcile a call notification with active calls. The creation hint and
+   * call-start event use different deliveries and can arrive in either order.
+   */
+  async refreshNotificationCalls(): Promise<boolean> {
+    this.refreshRealtimeResource('activeCalls');
+    return this.waitForRealtimeResourceRefresh('activeCalls');
   }
 
   /** Wait for this family's queued reads without consuming cursor-owner errors.
@@ -575,6 +1249,27 @@ export class ServerStateStore {
   }
 
   /**
+   * Recover notification changes whose cursorless hint did not arrive. Hosts
+   * call this every `NOTIFICATION_RECONCILIATION_INTERVAL_MS`.
+   *
+   * While the live socket is caught up with current authority, live hints
+   * keep the notification list current. Then the call reads only when no
+   * notification read succeeded for {@link NOTIFICATION_LIVE_SAFETY_READ_MS}.
+   * In every other state, including a dormant server, the call reads unless a
+   * read succeeded in the last {@link NOTIFICATION_RECENT_READ_MS}. A dormant
+   * server gets no hints, and its inactive polls run one server at a time, so
+   * a slow poll of another server can delay them.
+   * Failed reads and resets never postpone a read.
+   */
+  reconcileNotifications(): Promise<void> {
+    const live =
+      this.#serverConnection.status === 'connected' && this.realtimeSync.phase === 'ready';
+    return this.notifications.reconcile(
+      live ? NOTIFICATION_LIVE_SAFETY_READ_MS : NOTIFICATION_RECENT_READ_MS
+    );
+  }
+
+  /**
    * Make a command's room destination readable before mounting the room UI.
    * A successful command can precede its realtime event. Refresh missing rooms
    * through the canonical pipeline, which also hydrates DM users and fences resets.
@@ -589,6 +1284,15 @@ export class ServerStateStore {
     if (!refreshed) throw new Error('Could not load the conversation');
     const room = this.projection.rooms.get(roomId)?.room;
     if (!room || room.archived) throw new Error('Conversation is unavailable');
+  }
+
+  /** Read a message from existing timelines without creating stores or making requests. */
+  knownMessage(roomId: string, messageId: string) {
+    for (const timeline of this.#rooms.timelines(roomId)) {
+      const event = timeline.getEventById(messageId);
+      if (event) return event;
+    }
+    return undefined;
   }
 
   /** Return known follow state from a loaded canonical room timeline. */
@@ -634,9 +1338,18 @@ export class ServerStateStore {
     );
   }
 
-  /** Load the latest room window at a route boundary when retained data needs it. */
+  /**
+   * Load the latest room window at a route boundary when retained data needs
+   * it. A room without a timeline needs nothing: a new timeline reads the
+   * latest window.
+   */
   restoreProjectedRoomWindow(roomId: string): void {
-    void this.#rooms.messages(roomId).restoreLatestWindow();
+    void this.#rooms.loaded(roomId)?.messages?.restoreLatestWindow();
+  }
+
+  /** Cancel a room's pending historical jump without creating a timeline or fetching messages. */
+  cancelProjectedRoomJump(roomId: string): void {
+    this.#rooms.loaded(roomId)?.messages?.cancelPendingHistoricalJump();
   }
 
   private updateRoomMembership(roomId: string, userId: string, joined: boolean): void {
@@ -648,18 +1361,68 @@ export class ServerStateStore {
     );
   }
 
+  /** Request a directory for a consumer; recovery can complete the load later. */
+  loadRoomMembers(roomId: string): void {
+    const members = this.#rooms.members(roomId);
+    members.ensureLoaded({
+      defer:
+        this.#realtimeSnapshotPending ||
+        this.checkingPermissions ||
+        !this.projection.rooms.get(roomId)?.viewerState?.isMember
+    });
+  }
+
+  /** Consumers can request a directory while recovery awaits its earlier reads. */
+  private loadPendingRoomMembers(): void {
+    if (this.#realtimeSnapshotPending || this.checkingPermissions) return;
+    for (const members of this.#rooms.all('members')) members.resumeMentions();
+    for (const members of this.accessibleMemberStores()) members.ensureLoaded();
+  }
+
+  /** Only requested directories need refreshes; a request does not grant room access. */
+  private accessibleMemberStores() {
+    return this.#rooms
+      .entries()
+      .flatMap(([roomId, { members }]) =>
+        members &&
+        members.hasRequestedList &&
+        this.projection.rooms.get(roomId)?.viewerState?.isMember
+          ? [members]
+          : []
+      );
+  }
+
+  /** Recovery owns its refresh; ordinary membership changes refresh the cached list. */
+  private invalidateRoomMembership(roomId: string): void {
+    const members = this.#rooms.loaded(roomId)?.members;
+    if (!members) return;
+    members.resetProjectionState(this.#currentEventMinimumCursor);
+    members.resumeMentions();
+    if (!members.hasRequestedList) return;
+    if (this.#realtimeSnapshotPending || this.checkingPermissions) return;
+    if (!this.projection.rooms.get(roomId)?.viewerState?.isMember) return;
+    this.trackProjectionReconciliation(
+      members.refresh({ minimumCursor: this.#currentEventMinimumCursor }),
+      this.#realtimeProjectionGeneration
+    );
+  }
+
   /** Universal membership depends on server authorization, not only join facts. */
   private invalidateUniversalMembership(): void {
     for (const [id, room] of this.projection.rooms) {
-      if (room.room?.universal) this.#rooms.loaded(id)?.members?.resetProjectionState();
+      if (room.room?.universal) this.invalidateRoomMembership(id);
     }
   }
 
   /** Scrub every plaintext timeline mirror for a room at an authorization boundary. */
-  private clearRoomAccess(roomId: string, forgetStores = false): void {
+  private clearRoomAccess(roomId: string, forgetStores = false, invitationId?: string): void {
+    this.#rooms.loaded(roomId)?.notice?.reset(true);
     this.#rooms.loaded(roomId)?.members?.resetProjectionState();
     this.projection.removeRoomCalls(roomId);
-    this.notifications.clearRoom(roomId);
+    if (this.notifications.clearRoom(roomId, invitationId)) {
+      // Its creation hint may have arrived before the invitation directory row.
+      this.refreshRealtimeResource('notifications');
+    }
     this.clearRoomMessageAccess(roomId, forgetStores);
     this.#emitRoomAccessLost({ roomId, messagesOnly: false, removed: forgetStores });
   }
@@ -680,8 +1443,12 @@ export class ServerStateStore {
     this.#rooms.clearMessageAccess(roomId, forgetStores);
   }
 
-  /** Reacquire only mounted stores that were previously scrubbed for access loss. */
+  /** Reacquire cached members and mounted resources after access returns. */
   private restoreRoomAccess(roomId: string): void {
+    const members = this.#rooms.loaded(roomId)?.members;
+    members?.resumeMentions();
+    if (members?.hasRequestedList) this.loadRoomMembers(roomId);
+    this.#rooms.loaded(roomId)?.notice?.restoreAccess();
     this.notifications.restoreRoom(roomId);
     this.#rooms.restoreAccess(roomId);
     this.#events.roomAccessRestored.emit(roomId);
@@ -721,6 +1488,17 @@ export class ServerStateStore {
       }
       const generation = ++this.#realtimeProjectionGeneration;
       this.#realtimeSnapshotPending = true;
+      // A reset can remove users, so a completed load is no longer complete.
+      // The next full catch-up starts it again. A reset that keeps the view
+      // keeps the users and their sync cursor, so that load asks for changes.
+      this.userDirectory.reset();
+      this.closeUserDirectorySession(true);
+      this.#pendingUserSyncCursor = null;
+      if (update.privacyReset) {
+        this.#directorySuppliedUsers = false;
+        this.#unconfirmedDirectoryUserIds.clear();
+        this.#userSyncCursor = null;
+      }
       if (!update.retainView) this.#deletedRealtimeUserIds.clear();
       this.#reconciliationError = null;
       this.#pendingResourceRefreshes.clear();
@@ -743,7 +1521,17 @@ export class ServerStateStore {
     }
 
     if (update.resource?.case === 'rooms') {
-      this.reconcileRoomPermissions(update.resource.value.rooms, update.cursor ?? undefined);
+      for (const id of update.removedRoomIds) {
+        if (!this.projection.rooms.has(id) && !this.#rooms.loaded(id)) continue;
+        this.projection.removeRoom(id);
+        this.scrubRemovedRoom(id);
+        previousRoomIds.delete(id);
+      }
+      this.reconcileRoomPermissions(
+        update.resource.value.rooms,
+        update.cursor ?? undefined,
+        update.replaceResource
+      );
     }
     this.projection.apply(update);
     const resource = update.resource;
@@ -776,8 +1564,10 @@ export class ServerStateStore {
           break;
         }
         case 'rooms':
+          this.scheduleInvitationExpiry();
           for (const [roomId, room] of this.projection.rooms) {
-            if (room.viewerState?.isMember === false) this.clearRoomAccess(roomId);
+            if (room.viewerState?.isMember === false)
+              this.clearRoomAccess(roomId, false, room.viewerState.invitation?.id);
             else if (room.viewerState?.isMember === true) this.restoreRoomAccess(roomId);
           }
           for (const roomId of previousRoomIds) {
@@ -822,6 +1612,11 @@ export class ServerStateStore {
     const check = ++this.#permissionCheckGeneration;
     const generation = this.#realtimeProjectionGeneration;
     this.checkingPermissions = true;
+    // Mention-only caches have no directory to reauthorize, but their searches
+    // and in-flight responses must still cross this permission boundary.
+    for (const members of this.#rooms.all('members')) {
+      if (!members.hasRequestedList) members.resetProjectionState();
+    }
     const current = () =>
       check === this.#permissionCheckGeneration &&
       generation === this.#realtimeProjectionGeneration;
@@ -879,7 +1674,7 @@ export class ServerStateStore {
       if (!current()) return;
       this.invalidateUniversalMembership();
       await Promise.all(
-        this.#rooms.all('members').map((store) => store.refresh({ reauthorize: true }))
+        this.accessibleMemberStores().map((store) => store.refresh({ reauthorize: true }))
       );
       // Each cache must complete its own check before a partial failure is
       // reported to the cursor owner for retry.
@@ -892,20 +1687,29 @@ export class ServerStateStore {
         if (current()) this.#reconciliationError ??= error;
       })
       .finally(() => {
-        if (current()) this.checkingPermissions = false;
+        if (current()) {
+          this.checkingPermissions = false;
+          this.loadPendingRoomMembers();
+        }
         this.#projectionReconciliations.delete(refresh);
       });
     this.#projectionReconciliations.add(refresh);
   }
 
   /** Read and posting changes require fresh message content and reply capabilities. */
-  private reconcileRoomPermissions(rooms: RoomWithViewerState[], cursor?: string): void {
+  private reconcileRoomPermissions(
+    rooms: RoomWithViewerState[],
+    cursor?: string,
+    replace = true
+  ): void {
     const nextRooms = new Map(rooms.map((room) => [room.room?.id, room]));
-    const ids = new Set([...this.#rooms.roomIds(), ...this.projection.rooms.keys()]);
+    const ids = replace
+      ? new Set([...this.#rooms.roomIds(), ...this.projection.rooms.keys()])
+      : new Set(rooms.flatMap((room) => (room.room?.id ? [room.room.id] : [])));
     for (const roomId of ids) {
       const next = nextRooms.get(roomId);
       if (!next?.viewerState?.isMember) {
-        this.clearRoomAccess(roomId);
+        this.clearRoomAccess(roomId, false, next?.viewerState?.invitation?.id);
         continue;
       }
       const previous = this.projection.rooms.get(roomId);
@@ -929,7 +1733,20 @@ export class ServerStateStore {
       );
       // Snapshot catch-up owns the first full-access timeline read.
       if (!previous && canReadAllMessages && this.#realtimeSnapshotPending) continue;
-      if (previous && messageAccess(previous) === messageAccess(next)) continue;
+      if (previous && messageAccess(previous) === messageAccess(next)) {
+        const bypassesSlowMode = (room: RoomWithViewerState) =>
+          room.viewerState?.permissions.some(
+            (grant) =>
+              grant.granted &&
+              (grant.permission === 'room.manage' || grant.permission === 'message.manage')
+          ) ?? false;
+        if (bypassesSlowMode(previous) !== bypassesSlowMode(next)) {
+          // Losing an exemption activates the last successful post in each
+          // thread. Refresh deadlines without clearing readable messages.
+          this.#timelines.refreshWindows(roomId, null, false, cursor);
+        }
+        continue;
+      }
       // Rebuild only affected plaintext stores. Their owners and surrounding
       // page stay mounted, and their request generations fence old responses.
       this.clearRoomMessageAccess(roomId);
@@ -946,6 +1763,36 @@ export class ServerStateStore {
         );
       }
     }
+  }
+
+  /** Refresh invitation visibility at its deadline, including while the room is idle. */
+  private scheduleInvitationExpiry(): void {
+    clearTimeout(this.#invitationExpiryTimer);
+    this.#invitationExpiryTimer = undefined;
+    if (this.#disposed) return;
+    let deadline = Infinity;
+    for (const room of this.projection.rooms.values()) {
+      const expiry = room.viewerState?.invitation?.expiresAt?.toDate().getTime();
+      if (expiry !== undefined) deadline = Math.min(deadline, expiry);
+    }
+    if (!Number.isFinite(deadline)) return;
+    const generation = this.#realtimeProjectionGeneration;
+    this.#invitationExpiryTimer = setTimeout(
+      () => {
+        this.#invitationExpiryTimer = undefined;
+        if (this.#disposed || generation !== this.#realtimeProjectionGeneration) return;
+        for (const [roomId, room] of this.projection.rooms) {
+          const expiry = room.viewerState?.invitation?.expiresAt?.toDate().getTime();
+          if (!room.viewerState?.isMember && expiry !== undefined && expiry <= Date.now()) {
+            this.notifications.clearRoom(roomId);
+          }
+        }
+        // Expiry can change directory and layout visibility without an event.
+        this.refreshRealtimeResource('rooms');
+        this.refreshRealtimeResource('roomGroups');
+      },
+      Math.min(2_147_483_647, Math.max(1000, deadline - Date.now() + 50))
+    );
   }
 
   /** Fail closed at the failed resource, without discarding unrelated state. */
@@ -972,12 +1819,24 @@ export class ServerStateStore {
         break;
     }
   }
+  /**
+   * Discard every copy of a deleted account's data. The server does not close
+   * the connection for an account deletion, so this is the only purge: profile
+   * data, and the messages, files, and pins that the account posted.
+   */
   private scrubRemovedUser(userId: string): void {
     this.projection.users.delete(userId);
     for (const [roomId, { members }] of this.#rooms.entries())
       if (members) this.updateRoomMembership(roomId, userId, false);
     this.notifications.scrubUser(userId);
+    // Each timeline makes the account's messages tombstones at once.
     for (const store of this.#rooms.timelines()) store.scrubUserReferences(userId);
+    // File and pin lists have no author IDs. Clear them; an open panel loads again.
+    for (const store of this.#rooms.all('files')) store.reset({ rehydrateRetained: true });
+    for (const store of this.#rooms.all('pins')) store.reset({ rehydrateRetained: true });
+    // Read the loaded timelines again for the server's state: it omits a
+    // deleted message that has no replies and keeps others as tombstones.
+    this.#timelines.refreshWindows('', null);
     if (!this.#events.userDeleted.emit(userId).complete) this.#privacyCleanupFailed = true;
   }
 
@@ -985,14 +1844,27 @@ export class ServerStateStore {
     this.clearRoomAccess(roomId, true);
   }
 
-  private refreshRealtimeResource(family: RealtimeResourceFamily, minimumCursor?: string): void {
+  /** Full reads and targeted room reads share one queue, so responses cannot race.
+   * A full read supersedes pending room IDs; later hints queue a follow-up read.
+   */
+  private refreshRealtimeResource(
+    family: RealtimeResourceFamily,
+    minimumCursor?: string,
+    roomIds?: Set<string>
+  ): void {
     minimumCursor ??= this.#currentEventMinimumCursor;
     const generation = this.#realtimeProjectionGeneration;
     const pending = this.#pendingResourceRefreshes.get(family);
     this.#pendingResourceRefreshes.set(family, {
       minimumCursor:
         minimumCursor ?? (pending?.generation === generation ? pending.minimumCursor : undefined),
-      generation
+      generation,
+      roomIds:
+        pending?.generation === generation
+          ? pending.roomIds && roomIds
+            ? new Set([...pending.roomIds, ...roomIds])
+            : undefined
+          : roomIds
     });
     if (this.#resourceRefreshes.has(family)) return;
     // Collect adjacent event frames before reading. Once a read starts, later
@@ -1000,9 +1872,13 @@ export class ServerStateStore {
     const refresh = new Promise<void>((resolve) => setTimeout(resolve, 10))
       .then(() => {
         this.requireCurrentRealtimeProjection(generation);
-        minimumCursor = this.#pendingResourceRefreshes.get(family)?.minimumCursor;
+        const queued = this.#pendingResourceRefreshes.get(family);
+        minimumCursor = queued?.minimumCursor;
+        roomIds = queued?.roomIds;
         this.#pendingResourceRefreshes.delete(family);
-        return this.#realtimeResources.read(family, minimumCursor);
+        return roomIds
+          ? this.#realtimeResources.readRooms(roomIds, minimumCursor)
+          : this.#realtimeResources.read(family, minimumCursor);
       })
       .then(async (resources) => {
         this.requireCurrentRealtimeProjection(generation);
@@ -1028,21 +1904,27 @@ export class ServerStateStore {
         if (!pending) return;
         this.#pendingResourceRefreshes.delete(family);
         if (pending.generation !== this.#realtimeProjectionGeneration) return;
-        this.refreshRealtimeResource(family, pending.minimumCursor);
+        this.refreshRealtimeResource(family, pending.minimumCursor, pending.roomIds);
       });
     this.#resourceRefreshes.set(family, refresh);
   }
 
+  private refreshRealtimeRooms(roomId: string): void {
+    if (roomId) this.refreshRealtimeResource('rooms', undefined, new Set([roomId]));
+  }
+
   private async hydrateProjectedDMUsers(
     minimumCursor?: string,
-    generation = this.#realtimeProjectionGeneration
+    generation = this.#realtimeProjectionGeneration,
+    requireCurrent = () => this.requireCurrentRealtimeProjection(generation)
   ): Promise<void> {
-    this.requireCurrentRealtimeProjection(generation);
+    requireCurrent();
     const userIds = [...this.projection.rooms.values()].flatMap((room) => room.memberUserIds);
     const missingIds = userIds.filter((userId) => !this.projection.users.has(userId));
+    if (missingIds.length === 0) return;
     const presenceReadVersion = this.presence.version;
     const resources = await this.#realtimeResources.readUsers(missingIds, minimumCursor);
-    this.requireCurrentRealtimeProjection(generation);
+    requireCurrent();
     batch(() => {
       for (const resource of resources) {
         this.publishProjectionUpdate(
@@ -1169,26 +2051,29 @@ export class ServerStateStore {
       case 'rolePermissionsChanged':
         this.invalidateUniversalMembership();
         return;
-      case 'userAccountDeleted': {
-        const userId = payload.value.userId;
-        this.#deletedRealtimeUserIds.add(userId);
-        this.#pendingUserRefreshIds.delete(userId);
-        this.projection.removeUser(userId);
-        this.scrubRemovedUser(userId);
+      case 'userAccountDeleted':
+        this.removeDeletedUser(payload.value.userId);
         return;
-      }
+      case 'userAccountDeactivationChanged':
+        this.projection.users.setDeactivated(payload.value.userId, payload.value.deactivated);
+        return;
       case 'roomDeleted':
         this.projection.removeRoom(payload.value.roomId);
         this.scrubRemovedRoom(payload.value.roomId);
-        this.refreshRealtimeResource('rooms');
+        // A queued read reconciles any older response still in flight.
+        this.refreshRealtimeRooms(roomId);
         this.refreshRealtimeResource('roomGroups');
         return;
       case 'userLeftRoom':
         if (roomId && event.actorId) this.updateRoomMembership(roomId, event.actorId, false);
         if (event.actorId === this.realtimeViewerId() && roomId) this.clearRoomAccess(roomId);
         this.#timelines.refreshWindows(roomId, event.id || null);
-        this.refreshRealtimeResource('rooms');
-        this.refreshRealtimeResource('roomGroups');
+        // Leaving can retain a visible directory entry with new viewer state.
+        this.refreshRealtimeRooms(roomId);
+        if (event.actorId === this.realtimeViewerId()) this.refreshRealtimeResource('roomGroups');
+        return;
+      case 'roomNoticeChanged':
+        this.#rooms.loaded(payload.value.roomId)?.notice?.invalidate(event.cursor);
         return;
       case 'messagePosted':
       case 'messageEdited':
@@ -1217,9 +2102,9 @@ export class ServerStateStore {
         }
         if (payload.case === 'messagePosted') {
           // Posts do not establish viewer attention. Its user-scoped hints arrive
-          // after the server applies Badge decisions and the poster's read state.
+          // after the server applies Badge decisions. Views report reads separately.
           // Known DM activity is already applied by the room projection.
-          if (!this.projection.rooms.has(roomId)) this.refreshRealtimeResource('rooms');
+          if (!this.projection.rooms.has(roomId)) this.refreshRealtimeRooms(roomId);
         }
         return;
       }
@@ -1253,9 +2138,12 @@ export class ServerStateStore {
           this.roomAttentionMayChange(payload.value.roomId) ||
           (this.projection.rooms.get(payload.value.roomId)?.room?.slowModeSeconds ?? 0) > 0
         ) {
-          this.refreshRealtimeResource('rooms');
+          this.refreshRealtimeRooms(roomId);
         }
         return;
+      case 'roomInvitationCreated':
+      case 'roomInvitationAccepted':
+      case 'roomInvitationDeclined':
       case 'roomCreated':
       case 'roomUpdated':
       case 'roomArchived':
@@ -1263,21 +2151,50 @@ export class ServerStateStore {
       case 'roomUniversalChanged':
       case 'roomSlowModeChanged':
       case 'roomThreadingModeChanged':
+      case 'roomMembershipEventsVisibilityChanged':
+      case 'roomFormatChanged':
       case 'userJoinedRoom':
-        if (payload.case === 'roomUniversalChanged' && roomId)
-          this.#rooms.loaded(roomId)?.members?.resetProjectionState();
+        if (payload.case === 'roomUniversalChanged' && roomId) {
+          this.invalidateRoomMembership(roomId);
+          // Effective membership can expose a call that started before access.
+          this.refreshRealtimeResource('activeCalls');
+        }
         if (payload.case === 'userJoinedRoom') {
           if (roomId && event.actorId) {
             this.updateRoomMembership(roomId, event.actorId, true);
             this.refreshRealtimeUsers([event.actorId]);
+            if (event.actorId === this.realtimeViewerId()) {
+              this.refreshRealtimeResource('activeCalls');
+            }
           }
           this.#timelines.refreshWindows(roomId, event.id || null);
         }
         if (payload.case === 'roomThreadingModeChanged') {
           this.#timelines.refreshWindows(roomId, event.id || null);
         }
-        this.refreshRealtimeResource('rooms');
-        this.refreshRealtimeResource('roomGroups');
+        if (payload.case === 'roomSlowModeChanged') {
+          // A settings event is not an anchor in any thread timeline.
+          this.#timelines.refreshWindows(roomId, null);
+        }
+        if (payload.case === 'roomCreated' || payload.case === 'roomUniversalChanged') {
+          // Membership and initial layout discovery still use a complete snapshot.
+          this.refreshRealtimeResource('rooms');
+        } else this.refreshRealtimeRooms(roomId);
+        if (
+          [
+            'roomCreated',
+            'roomUniversalChanged',
+            'roomArchived',
+            'roomUnarchived',
+            'roomInvitationCreated',
+            'roomInvitationAccepted',
+            'roomInvitationDeclined'
+          ].includes(payload.case) ||
+          (payload.case === 'userJoinedRoom' && event.actorId === this.realtimeViewerId())
+        ) {
+          // These events can change which entries are visible in the layout.
+          this.refreshRealtimeResource('roomGroups');
+        }
         return;
       case 'roomLayoutChanged':
         this.refreshRealtimeResource('roomGroups');
@@ -1298,12 +2215,12 @@ export class ServerStateStore {
         return;
       case 'viewerPreferencesChanged':
         this.refreshRealtimeResource('viewer');
+        // Viewer preferences can affect every room.
         this.refreshRealtimeResource('rooms');
         if (this.accountId) this.refreshRealtimeUsers([this.accountId]);
         return;
       case 'roomReadStateChanged':
-        if (this.roomAttentionMayChange(payload.value.roomId))
-          this.refreshRealtimeResource('rooms');
+        if (this.roomAttentionMayChange(payload.value.roomId)) this.refreshRealtimeRooms(roomId);
         return;
       case 'threadCreated':
         this.#timelines.reconcile(roomId, payload.value.threadRootEventId);
@@ -1355,6 +2272,9 @@ export class ServerStateStore {
 
   /** Clear every mirror whose authority was invalidated by a reset frame. */
   private resetProjectionMirrors(): boolean {
+    this.#directorySuppliedUsers = false;
+    this.#unconfirmedDirectoryUserIds.clear();
+    this.#userSyncCursor = null;
     const complete = runResetHandlers([
       () => this.projection.users.clear(),
       () => this.presence.clear(),
@@ -1431,9 +2351,11 @@ export class ServerStateStore {
     // does not stop the privacy cleanup below.
     this.#events.dispose.emit();
     this.#disposed = true;
+    clearTimeout(this.#invitationExpiryTimer);
     this.#realtime.getBus(this.serverId)?.clearReducer(this.realtimeProjectionHandler);
     this.currentUser.reset();
     this.#timelines.reset();
+    this.forgetUserDirectory();
     this.projection.users.clear();
     // In-flight destination and realtime reads must not revive a retired store.
     this.#realtimeProjectionGeneration++;
@@ -1446,4 +2368,21 @@ export class ServerStateStore {
     this.realtimeSync.reset();
     this.#events.clear();
   }
+}
+
+/**
+ * The rows of a user resource in the form of the device copy: user ID and
+ * serialized row. A stored row has no presence, because presence is not
+ * current when the copy is read again.
+ */
+function storedUserDirectoryRows(
+  update: RealtimeResourceUpdate
+): Array<readonly [string, Uint8Array]> {
+  if (update.resource.case !== 'users') return [];
+  return update.resource.value.users.flatMap((member) => {
+    if (!member.user?.id) return [];
+    const stored = member.clone();
+    stored.user!.presenceStatus = PresenceStatus.UNSPECIFIED;
+    return [[member.user.id, stored.toBinary()] as const];
+  });
 }

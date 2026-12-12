@@ -10,8 +10,15 @@ export type RoomData = {
     name: string;
     type: RoomKind;
     description?: string | null;
+    /** Creation provenance, when reported by the server. */
+    createdAt?: string | null;
     isUniversal: boolean;
+    /** True when access requires explicit membership. */
+    isPrivate?: boolean;
+    /** Channel room format reported by the server. */
+    format?: import('@chatto/client/api/rooms').RoomFormat;
     slowModeSeconds: number;
+    threadSlowModeSeconds?: number;
     threadingMode: RoomThreadingMode;
     archived?: boolean;
   };
@@ -24,6 +31,10 @@ export type RoomData = {
   canReact: boolean;
   canManageOthersMessage: boolean;
   canEchoMessage: boolean;
+  canPinMessages: boolean;
+  canManageNotice?: boolean;
+  canInvite?: boolean;
+  canShareHistory?: boolean;
   canManageRoom: boolean;
   canBanRoomMembers: boolean;
   slowModeNextPostAt: string | null;
@@ -69,9 +80,13 @@ export function useRoomData(getProps: () => { roomId: string }) {
         id: room.id,
         name: room.name,
         description: room.description ?? undefined,
+        createdAt: room.createdAt,
         type: roomKindOrChannel(room.kind ?? RoomKind.CHANNEL),
         isUniversal: room.isUniversal,
+        isPrivate: room.isPrivate,
+        format: room.format,
         slowModeSeconds: room.slowModeSeconds,
+        threadSlowModeSeconds: room.threadSlowModeSeconds,
         threadingMode: room.threadingMode,
         archived: room.archived
       },
@@ -84,6 +99,10 @@ export function useRoomData(getProps: () => { roomId: string }) {
       canReact: room.canReact,
       canManageOthersMessage: room.canManageOthersMessage,
       canEchoMessage: room.canEchoMessage,
+      canPinMessages: room.canPinMessages,
+      canManageNotice: room.canManageNotice,
+      canInvite: room.canInvite,
+      canShareHistory: room.canShareHistory,
       canManageRoom: room.canManageRoom,
       canBanRoomMembers: room.canBanRoomMembers,
       slowModeNextPostAt: room.slowModeNextPostAt

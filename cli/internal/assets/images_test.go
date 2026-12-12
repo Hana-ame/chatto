@@ -33,8 +33,8 @@ func createPNGHeader(width, height uint32) []byte {
 
 func TestImageProcessingRejectsOversizedDecodedDimensions(t *testing.T) {
 	data := createPNGHeader(MaxDecodedImageDimension+1, 1)
-	if _, err := ProcessAttachmentImage(bytes.NewReader(data)); err == nil {
-		t.Fatal("ProcessAttachmentImage accepted oversized decoded dimensions")
+	if _, err := InspectImage(bytes.NewReader(data)); err == nil {
+		t.Fatal("InspectImage accepted oversized decoded dimensions")
 	}
 	if _, err := TransformImage(data, 100, 100, FitContain); err == nil {
 		t.Fatal("TransformImage accepted oversized decoded dimensions")
@@ -135,7 +135,7 @@ func createStaticGIF(width, height int) []byte {
 func TestProcessAvatarImage_ValidPNG(t *testing.T) {
 	input := createTestImageReader(100, 100)
 
-	result, err := ProcessAvatarImage(input)
+	result, err := ProcessAvatarImageWithConfig(input, DefaultConfig())
 	if err != nil {
 		t.Fatalf("ProcessAvatarImage() error = %v", err)
 	}
@@ -161,10 +161,10 @@ func TestProcessAvatarImage_ValidPNG(t *testing.T) {
 }
 
 func TestProcessAvatarImage_ResizesLargeImage(t *testing.T) {
-	// Create an image larger than MaxAvatarDim
-	input := createTestImageReader(512, 512)
+	// Create an image larger than MaxAvatarStoreDim
+	input := createTestImageReader(1024, 1024)
 
-	result, err := ProcessAvatarImage(input)
+	result, err := ProcessAvatarImageWithConfig(input, DefaultConfig())
 	if err != nil {
 		t.Fatalf("ProcessAvatarImage() error = %v", err)
 	}
@@ -179,17 +179,17 @@ func TestProcessAvatarImage_ResizesLargeImage(t *testing.T) {
 	}
 
 	bounds := decoded.Bounds()
-	if bounds.Dx() > MaxAvatarDim || bounds.Dy() > MaxAvatarDim {
-		t.Errorf("Image not resized: got %dx%d, max should be %d",
-			bounds.Dx(), bounds.Dy(), MaxAvatarDim)
+	if bounds.Dx() != MaxAvatarStoreDim || bounds.Dy() != MaxAvatarStoreDim {
+		t.Errorf("Image not resized: got %dx%d, want %d",
+			bounds.Dx(), bounds.Dy(), MaxAvatarStoreDim)
 	}
 }
 
 func TestProcessAvatarImage_PreservesSmallImage(t *testing.T) {
-	// Create an image smaller than MaxAvatarDim
+	// Create an image smaller than MaxAvatarStoreDim
 	input := createTestImageReader(64, 64)
 
-	result, err := ProcessAvatarImage(input)
+	result, err := ProcessAvatarImageWithConfig(input, DefaultConfig())
 	if err != nil {
 		t.Fatalf("ProcessAvatarImage() error = %v", err)
 	}
@@ -209,9 +209,9 @@ func TestProcessAvatarImage_PreservesSmallImage(t *testing.T) {
 
 func TestProcessAvatarImage_PreservesAspectRatio(t *testing.T) {
 	// Create a wide image (2:1 aspect ratio)
-	input := createTestImageReader(800, 400)
+	input := createTestImageReader(1600, 800)
 
-	result, err := ProcessAvatarImage(input)
+	result, err := ProcessAvatarImageWithConfig(input, DefaultConfig())
 	if err != nil {
 		t.Fatalf("ProcessAvatarImage() error = %v", err)
 	}
@@ -226,10 +226,10 @@ func TestProcessAvatarImage_PreservesAspectRatio(t *testing.T) {
 	width := bounds.Dx()
 	height := bounds.Dy()
 
-	// Should be resized to fit within 256x256 while maintaining 2:1 ratio
-	// Expected: 256x128
-	if width != 256 || height != 128 {
-		t.Errorf("Aspect ratio not preserved: got %dx%d, expected 256x128",
+	// Should be resized to fit within 512x512 while maintaining 2:1 ratio
+	// Expected: 512x256
+	if width != 512 || height != 256 {
+		t.Errorf("Aspect ratio not preserved: got %dx%d, expected 512x256",
 			width, height)
 	}
 }
@@ -238,7 +238,7 @@ func TestProcessAvatarImage_InvalidInput(t *testing.T) {
 	// Pass invalid data
 	input := strings.NewReader("not an image")
 
-	_, err := ProcessAvatarImage(input)
+	_, err := ProcessAvatarImageWithConfig(input, DefaultConfig())
 	if err == nil {
 		t.Error("ProcessAvatarImage() should error on invalid input")
 	}
@@ -247,7 +247,7 @@ func TestProcessAvatarImage_InvalidInput(t *testing.T) {
 func TestProcessAvatarImage_EmptyInput(t *testing.T) {
 	input := strings.NewReader("")
 
-	_, err := ProcessAvatarImage(input)
+	_, err := ProcessAvatarImageWithConfig(input, DefaultConfig())
 	if err == nil {
 		t.Error("ProcessAvatarImage() should error on empty input")
 	}
@@ -351,6 +351,16 @@ func TestTransformImage_FitContain(t *testing.T) {
 					tt.expectedWidth, tt.expectedHeight, gotWidth, gotHeight)
 			}
 		})
+	}
+}
+
+func TestTransformImageAcceptsFilesAboveDefaultUploadSize(t *testing.T) {
+	// Operators can raise the upload limit above the default. The encoded size
+	// must not stop display derivatives for such stored images.
+	data := append(createTestImage(400, 200), make([]byte, DefaultMaxUploadSize)...)
+
+	if _, err := TransformImage(data, 200, 200, FitContain); err != nil {
+		t.Fatalf("TransformImage() error = %v", err)
 	}
 }
 
@@ -1060,19 +1070,135 @@ func TestTransformImage_ExifOrientation(t *testing.T) {
 	}
 }
 
-func TestProcessAttachmentImage_ExifOrientation(t *testing.T) {
-	// Test that ProcessAttachmentImage reports corrected dimensions
-	data := testJPEGWithOrientation6
-
-	result, err := ProcessAttachmentImageWithConfig(bytes.NewReader(data), DefaultConfig())
+func TestInspectImage_ExifOrientation(t *testing.T) {
+	info, err := InspectImage(bytes.NewReader(testJPEGWithOrientation6))
 	if err != nil {
-		t.Fatalf("ProcessAttachmentImageWithConfig failed: %v", err)
+		t.Fatalf("InspectImage failed: %v", err)
 	}
 
 	// With orientation correction, dimensions should be 50x70 (not 70x50)
-	if result.Width != 50 || result.Height != 70 {
-		t.Errorf("EXIF orientation not applied to dimensions: got %dx%d, expected 50x70",
-			result.Width, result.Height)
+	if info.Width != 50 || info.Height != 70 || info.Format != "jpeg" {
+		t.Errorf("got %dx%d %q, expected 50x70 jpeg", info.Width, info.Height, info.Format)
+	}
+}
+
+func TestInspectImageReadsOnlyHeaders(t *testing.T) {
+	// The PNG has a valid header but no pixel data, so a full decode fails.
+	data := createPNGHeader(6000, 6000)
+	info, err := InspectImage(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("InspectImage failed: %v", err)
+	}
+	if info.Width != 6000 || info.Height != 6000 || info.Format != "png" || info.Frames != 0 {
+		t.Fatalf("got %+v, expected a 6000x6000 png", info)
+	}
+}
+
+func TestInspectImageCountsGIFFrames(t *testing.T) {
+	tests := []struct {
+		name   string
+		frames int
+	}{
+		{"static", 1},
+		{"animated", 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info, err := InspectImage(bytes.NewReader(createAnimatedGIF(4, 3, tt.frames)))
+			if err != nil {
+				t.Fatalf("InspectImage failed: %v", err)
+			}
+			if info.Format != "gif" || info.Frames != tt.frames || info.Width != 4 || info.Height != 3 {
+				t.Fatalf("got %+v, expected a 4x3 gif with %d frames", info, tt.frames)
+			}
+		})
+	}
+}
+
+func TestInspectImageRejectsTruncatedGIF(t *testing.T) {
+	data := createAnimatedGIF(4, 3, 2)
+	if _, err := InspectImage(bytes.NewReader(data[:len(data)-1])); err == nil {
+		t.Fatal("InspectImage accepted a GIF without a trailer")
+	}
+}
+
+func TestInspectImageForVideoAcceptsGIFAboveImageLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		width  int
+		height int
+		frames int
+	}{
+		{name: "frame count", width: 2, height: 2, frames: MaxAnimatedImageFrames + 1},
+		{name: "cumulative pixels", width: 1024, height: 1024, frames: 96},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := createAnimatedGIF(tt.width, tt.height, tt.frames)
+			info, err := InspectImageForVideo(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("InspectImageForVideo: %v", err)
+			}
+			if info.Format != "gif" || info.Frames != tt.frames || info.Width != tt.width || info.Height != tt.height {
+				t.Fatalf("got %+v, want a %dx%d GIF with %d frames", info, tt.width, tt.height, tt.frames)
+			}
+			if _, err := InspectImage(bytes.NewReader(data)); err == nil {
+				t.Fatal("InspectImage accepted an animation above the image limits")
+			}
+			if _, err := TransformImage(data, 2, 2, FitContain); err == nil {
+				t.Fatal("TransformImage accepted an animation above the image limits")
+			}
+		})
+	}
+}
+
+func TestInspectImageForVideoRejectsUnsafeGIFHeaders(t *testing.T) {
+	// Header inspection does not decode pixels. Use small encoded frames and
+	// change their size fields to exercise rejection without large allocations.
+	data := createAnimatedGIF(2, 2, MaxAnimatedImageFrames+1)
+	frameOffset := 13
+	if data[10]&0x80 != 0 {
+		frameOffset += 3 * (1 << ((data[10] & 0x07) + 1))
+	}
+	for data[frameOffset] == 0x21 {
+		frameOffset += 2
+		for data[frameOffset] != 0 {
+			frameOffset += 1 + int(data[frameOffset])
+		}
+		frameOffset++
+	}
+	if data[frameOffset] != 0x2c {
+		t.Fatal("test GIF does not have an image descriptor")
+	}
+	for _, tt := range []struct {
+		name string
+		edit func([]byte) []byte
+	}{
+		{name: "truncated", edit: func(data []byte) []byte { return data[:len(data)-1] }},
+		{name: "canvas dimension", edit: func(data []byte) []byte {
+			binary.LittleEndian.PutUint16(data[6:8], MaxDecodedImageDimension+1)
+			return data
+		}},
+		{name: "canvas pixels", edit: func(data []byte) []byte {
+			binary.LittleEndian.PutUint16(data[6:8], 10_000)
+			binary.LittleEndian.PutUint16(data[8:10], 10_000)
+			return data
+		}},
+		{name: "frame dimension", edit: func(data []byte) []byte {
+			binary.LittleEndian.PutUint16(data[frameOffset+5:frameOffset+7], MaxDecodedImageDimension+1)
+			return data
+		}},
+		{name: "frame pixels", edit: func(data []byte) []byte {
+			binary.LittleEndian.PutUint16(data[frameOffset+5:frameOffset+7], 10_000)
+			binary.LittleEndian.PutUint16(data[frameOffset+7:frameOffset+9], 10_000)
+			return data
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := tt.edit(bytes.Clone(data))
+			if _, err := InspectImageForVideo(bytes.NewReader(input)); err == nil {
+				t.Fatal("InspectImageForVideo accepted unsafe GIF headers")
+			}
+		})
 	}
 }
 
@@ -1299,8 +1425,8 @@ func TestCompositeGIFFrames_NilDisposal(t *testing.T) {
 	}
 
 	// Fill frames
-	for x := 0; x < 10; x++ {
-		for y := 0; y < 10; y++ {
+	for x := range 10 {
+		for y := range 10 {
 			g.Image[0].SetColorIndex(x, y, 1) // red
 			g.Image[1].SetColorIndex(x, y, 2) // green
 		}

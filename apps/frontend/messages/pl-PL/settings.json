@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Eksperymenty",
+      "title": "Funkcje eksperymentalne",
+      "new_message_header": "Nowy nagłówek wiadomości"
+    },
+    "desktop": {
+      "title": "Aktualizacje",
+      "subtitle": "Aktualizacje tej instalacji",
+      "updates": "Aktualizacje aplikacji",
+      "unavailable": "Automatyczne aktualizacje nie są dostępne w tej instalacji.",
+      "version": "Zainstalowana wersja: {version}",
+      "ready_link": "Aktualizacja gotowa",
+      "restart_warning": "Ponowne uruchomienie kończy aktywne rozmowy i udostępnianie ekranu.",
+      "restart": "Uruchom ponownie, aby zaktualizować",
+      "check": "Sprawdź aktualizacje",
+      "preferences": "Ustawienia aktualizacji",
+      "automatic": "Sprawdzaj i pobieraj automatycznie",
+      "channel": "Kanał wydań",
+      "stable": "Stabilny",
+      "beta": "Beta",
+      "channel_help": "Automatyczne stabilne aktualizacje są udostępniane przez 36 godzin. Ręczne sprawdzanie i Beta pomijają to opóźnienie. Zmiana na Stabilny nigdy nie instaluje starszej wersji.",
+      "privacy": "Aktualizacje łączą się z GitHub, który otrzymuje twój adres IP i żądania aktualizacji. Chatto nie wysyła danych kont ani połączonych serwerów.",
+      "status": {
+        "idle": "Gotowość do sprawdzenia aktualizacji.",
+        "checking": "Sprawdzanie aktualizacji…",
+        "downloading": "Pobieranie aktualizacji…",
+        "ready": "Gotowość do ponownego uruchomienia.",
+        "current": "W tym kanale nie ma nowszej aktualizacji.",
+        "error": "Operacja aktualizacji nie powiodła się. Spróbuj ponownie.",
+        "changed": "Dostępna wersja uległa zmianie. Sprawdź ponownie.",
+        "installing": "Przygotowywanie ponownego uruchomienia…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Zarządzaj hasłem, adresami e-mail i metodami logowania.",
+        "profile": "Zaktualizuj nazwę, awatar i dane profilu.",
+        "time": "Wybierz sposób wyświetlania dat i godzin przez ten serwer",
+        "notifications": "Skonfiguruj sposób otrzymywania powiadomień",
+        "language": "Wybierz język i sformułowania regionalne dla tej przeglądarki.",
+        "bots": "Twórz konta API i dokładnie kontroluj ich możliwości",
+        "general": "Tożsamość serwera, marka i wiadomości",
+        "neighbors": "Promuj zaprzyjaźnione serwery Chatto w swoim publicznym katalogu",
+        "members": "Przeglądaj i zarządzaj członkami serwera i ich rolami",
+        "registration": "Określ, jak nowe konta dołączają do tego serwera.",
+        "invitations": "Twórz kody zaproszeń i zarządzaj nimi.",
+        "rooms": "Twórz, edytuj, organizuj i archiwizuj pokoje",
+        "moderation": "Sprawdź aktywne zawieszenia dostępu do pokoi",
+        "roles": "Zarządzaj rolami i ich członkami.",
+        "permissions": "Zarządzaj domyślnymi rolami na całym serwerze",
+        "security": "Ograniczenia rejestracji i ochrona konta",
+        "appearance": "Dostosuj aplikację za pomocą kolorów, motywów i opcji wyświetlania.",
+        "composer": "Wybierz edytor i sposób wysyłania wiadomości.",
+        "voice": "Skonfiguruj mikrofon, głośniki i ustawienia połączeń.",
+        "system": "Sprawdź stan serwera, pamięć i zadania w tle.",
+        "event_log": "Przeglądaj zdarzenia serwera i analizuj zmiany.",
+        "jobs": "Przeglądaj zadania w tle i ponawiaj nieudane zadania."
+      },
+      "title": "Przegląd",
+      "shield_active": "Tryb uprzywilejowany aktywny",
+      "shield_notice": "Aby użyć dodatkowych uprawnień na tym serwerze, włącz tryb uprzywilejowany przyciskiem tarczy obok swojego imienia."
+    },
     "nav": {
       "title": "Ustawienia",
       "back_to_server": "Powrót do serwera",
@@ -31,7 +93,7 @@
         "drop_title": "Upuść obraz",
         "drop_subtitle": "Prześlij jako swój awatar",
         "alt": "Twój awatar",
-        "description": "Prześlij awatar. Rozmiar obrazów zostanie zmniejszony do 256 x 256 pikseli.",
+        "description": "Prześlij awatar. Rozmiar obrazów zostanie zmniejszony do 512 x 512 pikseli.",
         "uploading": "Przesyłanie...",
         "upload": "Prześlij awatar",
         "change": "Zmień awatar",
@@ -118,10 +180,10 @@
       "conflict": "Ten profil zmienił się podczas edycji. Odśwież stronę, a następnie ponownie zapisz zmiany.",
       "save_button": "Zapisz zmiany",
       "bio": {
-        "label": "Bio",
+        "label": "Informacje",
         "description": "Do {max} znaków, widoczne w Twoim profilu.",
         "placeholder": "Napisz coś krótko o sobie",
-        "too_long": "Bio może mieć najwyżej {max} znaków."
+        "too_long": "Tekst może mieć najwyżej {max} znaków."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Ciemno",
           "description": "Użyj ciemnego interfejsu w tej przeglądarce"
+        }
+      },
+      "animations": {
+        "title": "Animacje",
+        "automatic": {
+          "label": "Automatycznie",
+          "description": "Używaj systemowego ustawienia ograniczenia ruchu"
+        },
+        "enabled": {
+          "label": "Włączone",
+          "description": "Zawsze pokazuj animacje"
+        },
+        "disabled": {
+          "label": "Wyłączone",
+          "description": "Pokazuj zmiany bez animacji"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Powiadomienia push",
         "not_supported": "Powiadomienia push nie są obsługiwane w tej przeglądarce.",
+        "server_unconfigured": "Powiadomienia push nie są dostępne na tym serwerze. Administrator serwera ich nie skonfigurował.",
         "ios_home_screen_title": "Dodaj Chatto do swojego ekranu głównego",
         "ios_home_screen_description": "W obsługiwanych wersjach iOS/iPadOS dodaj Chatto do ekranu głównego i otwórz go za pomocą ikony aplikacji, aby włączyć powiadomienia push.",
         "blocked_title": "Powiadomienia push zablokowane",
@@ -283,13 +361,6 @@
         "label": "Powiadomienia push na tym urządzeniu",
         "description": "{device} · Dotyczy wszystkich serwerów na tym urządzeniu.",
         "setup_failed": "Nie udało się skonfigurować powiadomień push: {reason}"
-      },
-      "push_prompt": {
-        "title": "Włącz powiadomienia push",
-        "message": "Otrzymuj powiadomienia o wiadomościach prywatnych, wzmiankach i odpowiedziach, nawet gdy Chatto jest zamknięte.",
-        "enable": "Włącz",
-        "enabled": "Powiadomienia push włączone",
-        "not_now": "Nie teraz"
       },
       "sound": {
         "title": "Dźwięk powiadomienia",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Dziedzicz",
           "off": "Wyłączone",
-          "badge": "Znacznik",
+          "badge": "Kropka nieprzeczytanej treści",
           "badge_hint": "Dodaje tylko neutralną kropkę nieprzeczytanej treści. Nie tworzy powiadomienia, nie odtwarza dźwięku ani nie wysyła powiadomienia push.",
-          "notification": "Powiadomienie",
+          "notification": "Powiadomienie w aplikacji",
           "push_notification": "Powiadomienie push"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Obserwowane wątki",
           "reaction": "Reakcje na Twoje wiadomości",
           "activity": "Aktywność",
+          "direct_call": "Połączenia bezpośrednie",
+          "room_call": "Połączenia w pokojach",
           "room_invitation": "Zaproszenia do pokoi"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Wiadomości z @here, gdy Twój status obecności nie jest ustawiony na offline.",
           "all": "Wiadomości z @all w pokoju, do którego należysz.",
           "followed_thread": "Nowe odpowiedzi w obserwowanych przez Ciebie wątkach.",
-          "reaction": "Reakcje dodane do Twoich wiadomości przez innych członków."
+          "reaction": "Reakcje dodane do Twoich wiadomości przez innych członków.",
+          "direct_call": "Połączenia rozpoczęte w rozmowie prywatnej.",
+          "room_call": "Połączenia rozpoczęte w pokoju kanału.",
+          "room_invitation": "Zaproszenia do dołączenia do pokoi."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Hasło",
         "add_description": "Dodaj hasło, aby móc zalogować się bezpośrednio i odłączyć ostatniego dostawcę SSO.",
         "change_description": "Zmień hasło używane do bezpośredniego logowania.",
+        "sso_managed": "Nie możesz dodać ani zmienić hasła, ponieważ ten serwer korzysta z logowania jednokrotnego (SSO). Zarządzaj danymi logowania u swojego dostawcy tożsamości.",
         "current_label": "Aktualne hasło",
         "current_required": "Wpisz swoje aktualne hasło.",
         "add_button": "Dodaj hasło",
@@ -442,6 +519,9 @@
         "already_set": "To konto ma już hasło."
       },
       "sso": {
+        "username_unavailable": "Nie można przypisać nazwy użytkownika od dostawcy logowania. Skontaktuj się z operatorem serwera.",
+        "username_managed": "Twoją nazwą użytkownika zarządza dostawca logowania i nie można jej tutaj zmienić.",
+        "unlink_disabled": "Operator serwera nie zezwala na odłączenie tego dostawcy.",
         "popup_blocked": "Zezwól na wyskakujące okna w tej witrynie i spróbuj ponownie połączyć konto.",
         "account_mismatch": "Zaloguj się na właściwe konto na tym serwerze, a następnie rozpocznij łączenie ponownie w pierwotnym oknie.",
         "provider_unavailable": "Ten dostawca logowania nie jest już dostępny.",
@@ -453,7 +533,19 @@
         "not_linked": "Brak połączenia",
         "link_button": "Link",
         "link_failed": "Nie udało się połączyć dostawcy logowania",
+        "linked_close": "{provider} jest teraz połączony. Możesz zamknąć to okno.",
+        "link_confirm_body": "Po połączeniu możesz logować się do Chatto przez {provider}.",
+        "close_window": "Zamknij okno",
         "fresh_auth_required": "Zaloguj się ponownie przed połączeniem z innym dostawcą.",
+        "sso_fresh_auth_required": "Ze względów bezpieczeństwa zaloguj się ponownie, zanim zmienisz metody logowania. Wyloguj się, zaloguj przez dostawcę logowania i spróbuj ponownie.",
+        "reverification_failed": "Chatto nie może potwierdzić logowania. Spróbuj ponownie.",
+        "reverification_mismatch": "Zalogowano się tożsamością należącą do innego konta. Użyj tożsamości połączonej z tym kontem.",
+        "reverify_modal": {
+          "title": "Potwierdź, że to ty",
+          "link_body": "Aby połączyć {provider}, Chatto musi najpierw potwierdzić, że to ty. Zaloguj się ponownie przez dostawcę, który jest już połączony z tym kontem. Następnie Chatto przejdzie do {provider}.",
+          "disconnect_body": "Aby odłączyć {provider}, Chatto musi najpierw potwierdzić, że to ty. Zaloguj się ponownie przez dostawcę, który jest już połączony z tym kontem. Następnie możesz potwierdzić odłączenie.",
+          "action": "Zaloguj się ponownie przez {provider}"
+        },
         "provider_unconfigured": "Dostawca nie jest już skonfigurowany",
         "disconnect_button": "Rozłącz",
         "disconnecting": "Rozłączam...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Nie można odłączyć dostawcy",
-          "body": "{provider} to jedyna metoda logowania. Najpierw dodaj hasło lub połącz innego dostawcę."
+          "body": "Przed odłączeniem dostawcy {provider} skonfiguruj inną metodę logowania obsługiwaną przez ten serwer."
         },
         "fresh_auth_modal": {
-          "title": "Potwierdź hasło",
-          "body": "Wprowadź swoje aktualne hasło przed połączeniem {provider}.",
-          "action": "Kontynuuj"
+          "title": "Połączyć z {provider}?",
+          "body": "Po połączeniu możesz logować się do Chatto przez {provider}. Aby kontynuować, wpisz swoje obecne hasło do Chatto.",
+          "password": "Hasło do Chatto"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Potwierdź hasło",
@@ -499,6 +591,8 @@
       "subtitle": "Twórz konta API i dokładnie kontroluj ich możliwości",
       "singular": "bot",
       "list_title": "Konta botów",
+      "deactivated": "Nieaktywny",
+      "deactivated_notice": "Ten bot jest nieaktywny. Serwer odrzuca jego klucze API i przychodzące webhooki, dopóki administrator go ponownie nie aktywuje.",
       "loading": "Ładowanie botów...",
       "empty_title": "Nie ma jeszcze botów",
       "empty_body": "Utwórz bota, gdy integracja wymaga własnej tożsamości i uprawnień.",

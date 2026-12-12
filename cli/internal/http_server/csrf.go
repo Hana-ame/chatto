@@ -7,7 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,7 +56,12 @@ func (s *HTTPServer) csrfMiddleware() gin.HandlerFunc {
 		if isSafeHTTPMethod(c.Request.Method) &&
 			s.hasCookieCredential(c) &&
 			c.Request.URL.Path != serverDiscoveryConnectPath &&
+			c.Request.URL.Path != serverFeaturesConnectPath &&
+			c.Request.URL.Path != serverDiscoveryWellKnownPath &&
 			!isImmutableFrontendAsset(c.Request.URL.Path) &&
+			// 【本地改动 2026-12-13 合并上游】保留 fork 的 /assets/* 跳过，
+			// 与上游新增的 serverFeaturesConnectPath / serverDiscoveryWellKnownPath
+			// 两条跳过取并集。
 			!isCacheableAssetPath(c.Request.URL.Path) {
 			if err := s.ensureCSRFToken(c); err != nil {
 				if errors.Is(err, errAuthenticationServiceUnavailable) {
@@ -119,7 +124,6 @@ func isCSRFExemptUnsafePath(path string) bool {
 	switch path {
 	case "/auth/login",
 		"/auth/browser/login",
-		"/auth/browser/session/migrate",
 		"/auth/browser/revoke-bearer-session",
 		"/auth/register",
 		"/auth/register/verify-code",

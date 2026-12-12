@@ -4,10 +4,17 @@ Header, gallery controls and download stay outside the preview on all screens.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import {
+    provideImageControls,
+    provideImageZoomControls,
+    type ImageZoomController
+  } from './imageControlsContext';
+  import ImageZoomControls from './ImageZoomControls.svelte';
   import { toInlineEndDelta } from '$lib/i18n/direction';
   import { m } from '$lib/i18n/messages';
   import { getLocale } from '$lib/i18n/runtime';
 
+  import AttachmentDownload from '$lib/attachments/AttachmentDownload.svelte';
   import Dialog from './Dialog.svelte';
 
   let {
@@ -21,6 +28,7 @@ Header, gallery controls and download stay outside the preview on all screens.
     size = null,
     sizeLoading = false,
     downloadUrl,
+    resolveDownloadUrl,
     imageViewer = false,
 
     busy = false,
@@ -41,6 +49,8 @@ Header, gallery controls and download stay outside the preview on all screens.
     size?: number | null;
     sizeLoading?: boolean;
     downloadUrl: string | null;
+    /** Resolve a fresh original-file URL after an explicit download request. */
+    resolveDownloadUrl?: () => Promise<string | null>;
     /** Use the image-first stage and optional details panel. */
     imageViewer?: boolean;
 
@@ -55,6 +65,16 @@ Header, gallery controls and download stay outside the preview on all screens.
   const descriptionId = $props.id();
   const detailsId = `${descriptionId}-details`;
   let detailsOpen = $state(false);
+  let imageControls: HTMLDivElement | undefined = $state();
+  provideImageControls(() => imageControls);
+  let zoomControls = $state.raw<ImageZoomController>();
+  provideImageZoomControls((controls) => {
+    zoomControls = controls;
+    return () => {
+      // A departing stage must not unregister a newer stage.
+      if (zoomControls === controls) zoomControls = undefined;
+    };
+  });
 
   function handleKeydown(event: KeyboardEvent) {
     if (count < 2 || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey)
@@ -114,7 +134,7 @@ Header, gallery controls and download stay outside the preview on all screens.
       {/if}
       <div class="flex min-h-0 flex-1 flex-col gap-3 lg:flex-row">
         <div
-          class="flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden rounded-lg bg-black"
+          class="flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden rounded-lg bg-background"
         >
           {@render children()}
         </div>
@@ -174,8 +194,11 @@ Header, gallery controls and download stay outside the preview on all screens.
               ></span>
             </button>
           </nav>
-        {:else}<span></span>{/if}
-        <div class="flex items-center gap-3">
+        {/if}
+        <div bind:this={imageControls} class="flex items-center" data-image-controls>
+          <ImageZoomControls controls={zoomControls} />
+        </div>
+        <div class="ms-auto flex items-center gap-3">
           <button
             type="button"
             class="btn-secondary"
@@ -186,18 +209,14 @@ Header, gallery controls and download stay outside the preview on all screens.
             <span class="iconify icon-[uil--info-circle]" aria-hidden="true"></span>
             {m('ui.image_modal.details')}
           </button>
-          <a
-            href={downloadUrl ?? '#'}
-            download={filename}
-            target="_blank"
-            rel="external noopener noreferrer"
-            onclick={ondownload}
-            aria-disabled={busy}
-            class="btn-secondary shrink-0"
-          >
-            <span class="iconify icon-[uil--download-alt]" aria-hidden="true"></span>
-            {m('room.attachment.html_viewer.download')}
-          </a>
+          {#key index}<AttachmentDownload
+              {filename}
+              {contentType}
+              {downloadUrl}
+              {resolveDownloadUrl}
+              {ondownload}
+              {busy}
+            />{/key}
         </div>
       </div>
     </div>
@@ -282,18 +301,14 @@ Header, gallery controls and download stay outside the preview on all screens.
                 </button>
               </nav>
             {/if}
-            <a
-              href={downloadUrl ?? '#'}
-              download={filename}
-              target="_blank"
-              rel="external noopener noreferrer"
-              onclick={ondownload}
-              aria-disabled={busy}
-              class="btn-secondary shrink-0"
-            >
-              <span class="iconify icon-[uil--download-alt]" aria-hidden="true"></span>
-              {m('room.attachment.html_viewer.download')}
-            </a>
+            {#key index}<AttachmentDownload
+                {filename}
+                {contentType}
+                {downloadUrl}
+                {resolveDownloadUrl}
+                {ondownload}
+                {busy}
+              />{/key}
           </div>
         </div>
       </div>

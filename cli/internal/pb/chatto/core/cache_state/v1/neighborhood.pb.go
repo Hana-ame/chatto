@@ -210,14 +210,17 @@ func (x *NeighborhoodServerRecord) GetBanner() *NeighborhoodImage {
 	return nil
 }
 
-// NeighborhoodImage identifies one re-encoded public profile image in the
-// NEIGHBORHOOD_IMAGES object store.
+// NeighborhoodImage identifies one public profile image that the remote
+// image cache can serve.
 type NeighborhoodImage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Remote URL that supplied the image. Discovery reuses the stored copy
-	// while this URL is unchanged.
+	// Absolute remote URL of the image. Discovery resolves a relative URL
+	// against the server origin; records from older versions can still hold
+	// the relative URL, so readers resolve it again.
 	SourceUrl string `protobuf:"bytes,1,opt,name=source_url,json=sourceUrl,proto3" json:"source_url,omitempty"`
-	// Content-addressed object name in NEIGHBORHOOD_IMAGES.
+	// Legacy content hash of a copy under neighborhood_image.{object_name} in
+	// ASSET_CACHE. Current versions leave it empty and do not read it; older
+	// versions in a rolling upgrade still write it.
 	ObjectName    string `protobuf:"bytes,2,opt,name=object_name,json=objectName,proto3" json:"object_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -292,8 +295,8 @@ const file_chatto_core_cache_state_v1_neighborhood_proto_rawDesc = "" +
 	"\n" +
 	"source_url\x18\x01 \x01(\tR\tsourceUrl\x12\x1f\n" +
 	"\vobject_name\x18\x02 \x01(\tR\n" +
-	"objectNameB\xff\x01\n" +
-	"\x1ecom.chatto.core.cache_state.v1B\x11NeighborhoodProtoP\x01ZChmans.de/chatto/internal/pb/chatto/core/cache_state/v1;cachestatev1\xa2\x02\x03CCC\xaa\x02\x19Chatto.Core.CacheState.V1\xca\x02\x19Chatto\\Core\\CacheState\\V1\xe2\x02%Chatto\\Core\\CacheState\\V1\\GPBMetadata\xea\x02\x1cChatto::Core::CacheState::V1b\x06proto3"
+	"objectNameB\x90\x02\n" +
+	"\x1ecom.chatto.core.cache_state.v1B\x11NeighborhoodProtoP\x01ZTgithub.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1;cachestatev1\xa2\x02\x03CCC\xaa\x02\x19Chatto.Core.CacheState.V1\xca\x02\x19Chatto\\Core\\CacheState\\V1\xe2\x02%Chatto\\Core\\CacheState\\V1\\GPBMetadata\xea\x02\x1cChatto::Core::CacheState::V1b\x06proto3"
 
 var (
 	file_chatto_core_cache_state_v1_neighborhood_proto_rawDescOnce sync.Once

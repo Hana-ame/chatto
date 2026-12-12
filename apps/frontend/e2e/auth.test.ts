@@ -1,7 +1,14 @@
 import { test, expect } from './setup';
 import { browserAuthenticationHeaders } from './fixtures/csrf';
 import { createAndLoginTestUser } from './fixtures/testUser';
-import { connectPost } from './fixtures/connectHelpers';
+import {
+  connectPost,
+  getRoomIdByNameViaConnect,
+  postMessageViaConnect,
+  postThreadReplyViaConnect
+} from './fixtures/connectHelpers';
+import { withBootstrapAdminRequest } from './fixtures/adminRequest';
+import { AuthPage } from './pages';
 import * as routes from './routes';
 
 interface E2EViewerResponse {
@@ -11,52 +18,55 @@ interface E2EViewerResponse {
 }
 
 test.describe('Return URL after login', () => {
-  test('redirects to original URL after email login', async ({ page, authPage }) => {
-    const timestamp = Date.now();
-    const testLogin = `returnurl${timestamp}`;
-    const testPassword = 'testpassword123';
+  test('opens the linked message after password login', async ({
+    page,
+    authPage,
+    context,
+    roomPage
+  }) => {
+    const user = await createAndLoginTestUser(page);
+    const roomId = await getRoomIdByNameViaConnect(page, 'general');
+    const body = 'The message from the guest link';
+    const rootId = await postMessageViaConnect(page, roomId, 'Thread with a shared reply');
+    const messageId = await postThreadReplyViaConnect(page, roomId, body, rootId);
+    await context.clearCookies();
 
-    // Create a user first
-    await authPage.createUserViaApi(testLogin, testPassword);
-
-    // Try to access a protected route directly (unauthenticated)
-    await page.goto(routes.settings);
-
-    // The [serverId] layout detects no auth and redirects to /login,
-    // saving the returnUrl in sessionStorage
-    await page.waitForURL('/login');
-
-    // sessionStorage should have the return URL stored
-    const returnUrl = await page.evaluate(() => sessionStorage.getItem('returnUrl'));
-    expect(returnUrl).toBe(routes.settings);
-
-    // Now login via the form
-    await authPage.gotoLogin();
-    await authPage.fillLoginForm(testLogin, testPassword);
+    const target = routes.messageLink(roomId, messageId);
+    await page.goto(target);
+    await expect(page).toHaveURL((url) => url.searchParams.get('redirect') === target);
+    await page.reload();
+    await authPage.fillLoginForm(user.login, user.password);
     await authPage.signInButton.click();
 
-    // Should be redirected to the original URL, not /chat
-    await page.waitForURL(routes.settings);
+    await expect(page).toHaveURL(routes.thread(roomId, rootId));
+    await expect(roomPage.threadPane.getByText(body, { exact: true })).toBeVisible();
   });
 
-  test('redirects to original URL after registration', async ({ page, authPage }) => {
-    const timestamp = Date.now();
-    const testLogin = `returnurlreg${timestamp}`;
-    const testEmail = `returnurlreg${timestamp}@example.com`;
-    const testPassword = 'testpassword123';
+  test('opens the linked room after registration', async ({ page, authPage, serverURL }) => {
+    const roomId = await withBootstrapAdminRequest(serverURL, (request) =>
+      getRoomIdByNameViaConnect(request, 'general')
+    );
+    const target = routes.room(roomId) + '?view=a%26b#details';
+    await page.goto(target);
+    await authPage.createAccountLink.click();
+    await expect(page).toHaveURL(
+      (url) => url.pathname === '/register' && url.searchParams.get('redirect') === target
+    );
+    await page.goBack();
+    await expect(authPage.signInHeading).toBeVisible();
+    await page.goForward();
+    await expect(authPage.emailInput).toBeVisible();
 
-    // Try to access a protected route directly (unauthenticated)
-    await page.goto(routes.serverAdminGeneral);
-
-    // The [serverId] layout detects no auth and redirects to /login,
-    // saving the returnUrl in sessionStorage
-    await page.waitForURL('/login');
-
-    // Register via the email → code → account-details flow
-    await authPage.register(testLogin, testEmail, testPassword);
-
-    // Should be redirected to the original URL, not /chat
-    await page.waitForURL(routes.serverAdminGeneral);
+    // A fresh tab has no queued return path from the guest's original visit.
+    const signupTab = await page.context().newPage();
+    await signupTab.goto(page.url());
+    const login = `returnurlreg${Date.now()}`;
+    await new AuthPage(signupTab).completeRegistration(
+      login,
+      `${login}@example.com`,
+      'testpassword123'
+    );
+    await expect(signupTab).toHaveURL(target);
   });
 
   test('redirects to original URL after OAuth login', async ({ page, authPage }) => {
@@ -171,7 +181,7 @@ test.describe('Authentication', () => {
     await authPage.createUserViaApi(testLogin, testPassword);
     await authPage.login(testLogin, testPassword);
     await page.waitForURL((url) => url.pathname.startsWith('/chat'));
-    await expect(page.getByTitle('Sign out')).toBeVisible();
+    await authPage.expectLoggedIn();
 
     const originAuthState = await page.evaluate(() => {
       const instances = JSON.parse(localStorage.getItem('chatto:instances') || '[]');
@@ -197,10 +207,9 @@ test.describe('Authentication', () => {
     await page.reload();
     await page.waitForURL((url) => url.pathname.startsWith('/chat'));
     await expect(page.getByRole('heading', { name: 'Sign In' })).not.toBeVisible();
-    await expect(page.getByTitle('Sign out')).toBeVisible();
+    await authPage.expectLoggedIn();
 
-    await page.getByTitle('Sign out').click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Current Server' }).click();
+    await authPage.logoutViaUI();
     await page.waitForURL(routes.login);
     await expect(page.getByRole('heading', { name: 'Sign In' })).toBeVisible();
   });
@@ -312,7 +321,7 @@ test.describe('Authentication', () => {
       await authPage.completeUsernameInput.focus();
 
       // Should show validation error
-      await authPage.expectError(/at least 8 characters/i);
+      await authPage.expectError(/password is too short/i);
     });
 
     test('shows validation error for password mismatch', async ({ authPage }) => {
@@ -451,8 +460,8 @@ test.describe('Authentication', () => {
     });
   });
 
-  test.describe('Logout Confirmation', () => {
-    test('shows confirmation modal when clicking logout', async ({ authPage }) => {
+  test.describe('Server gutter sign-out', () => {
+    test('offers sign-out in the server menu, not the header', async ({ page, authPage }) => {
       const timestamp = Date.now();
       const testLogin = `logoutconfirm${timestamp}`;
       const testPassword = 'testpassword123';
@@ -462,17 +471,14 @@ test.describe('Authentication', () => {
       await authPage.login(testLogin, testPassword);
       await authPage.expectLoggedIn();
 
-      // Click sign out button - should show confirmation modal
-      await authPage.logoutButton.click();
-      await expect(authPage.logoutDialog).toBeVisible();
-      await expect(authPage.logoutDialog.getByText('disconnect every server')).toBeVisible();
-      await expect(
-        authPage.logoutDialog.getByRole('button', { name: 'Current Server' })
-      ).toBeVisible();
-      await expect(authPage.confirmLogoutButton).toBeVisible();
+      await expect(page.getByRole('banner').getByRole('button', { name: 'Sign out' })).toHaveCount(
+        0
+      );
+      await authPage.openLogoutMenu();
+      await expect(authPage.logoutButton).toBeVisible();
     });
 
-    test('can cancel logout and stay logged in', async ({ authPage }) => {
+    test('can dismiss the server menu and stay logged in', async ({ authPage }) => {
       const timestamp = Date.now();
       const testLogin = `logoutcancel${timestamp}`;
       const testPassword = 'testpassword123';
@@ -489,7 +495,7 @@ test.describe('Authentication', () => {
       await authPage.expectLoggedIn();
     });
 
-    test('can confirm logout and be redirected to sign in', async ({ authPage }) => {
+    test('can sign out and be redirected to sign in', async ({ authPage }) => {
       const timestamp = Date.now();
       const testLogin = `logoutconfirmyes${timestamp}`;
       const testPassword = 'testpassword123';
@@ -508,18 +514,24 @@ test.describe('Authentication', () => {
   });
 
   test.describe('Navigation Links', () => {
-    test('registration page has link to login', async ({ authPage }) => {
+    test('registration page has link to login', async ({ authPage, page }) => {
       await authPage.gotoRegister();
 
-      await expect(authPage.signInLink).toBeVisible();
-      await expect(authPage.signInLink).toHaveAttribute('href', routes.login);
+      await expect(page.getByRole('link', { name: 'Already a member? Sign in' })).toBeVisible();
+      await expect(page.getByRole('link', { name: 'Already a member? Sign in' })).toHaveAttribute(
+        'href',
+        routes.login
+      );
     });
 
     test('login page has link to registration', async ({ authPage }) => {
       await authPage.gotoLogin();
 
       await expect(authPage.createAccountLink).toBeVisible();
-      await expect(authPage.createAccountLink).toHaveAttribute('href', routes.register);
+      await expect(authPage.createAccountLink).toHaveAttribute(
+        'href',
+        routes.register + '?method=email'
+      );
     });
   });
 

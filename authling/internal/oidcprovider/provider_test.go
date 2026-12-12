@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/config"
 	liboidc "github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
-	"hmans.de/authling/internal/config"
 )
 
 func TestAccessTokenCryptoAcceptsLegacyTokensAndUsesStableKey(t *testing.T) {
@@ -322,6 +322,13 @@ func TestValidateCIMDEnforcesPublicCodeClientProfile(t *testing.T) {
 	if _, err := validateCIMD(identifier.String(), identifier, valid, false); err != nil {
 		t.Fatalf("valid CIMD: %v", err)
 	}
+	// RFC 8252 section 7.3: a native or locally running client may receive the
+	// response on a loopback HTTP listener, also from a non-loopback issuer.
+	loopback := valid
+	loopback.RedirectURIs = []string{"http://127.0.0.1/callback", "http://localhost:5173/callback", "http://[::1]/callback"}
+	if _, err := validateCIMD(identifier.String(), identifier, loopback, false); err != nil {
+		t.Fatalf("CIMD with loopback HTTP redirects: %v", err)
+	}
 
 	tests := []struct {
 		name   string
@@ -331,8 +338,10 @@ func TestValidateCIMDEnforcesPublicCodeClientProfile(t *testing.T) {
 		{"client secret", func(d *cimdDocument) { d.TokenEndpointAuthMethod = "client_secret_basic" }},
 		{"redirect fragment", func(d *cimdDocument) { d.RedirectURIs = []string{"https://client.example/callback#stolen"} }},
 		{"redirect downgrade", func(d *cimdDocument) { d.RedirectURIs = []string{"http://client.example/callback"} }},
+		{"loopback-looking redirect downgrade", func(d *cimdDocument) { d.RedirectURIs = []string{"http://localhost.example/callback"} }},
 		{"implicit grant", func(d *cimdDocument) { d.GrantTypes = []string{"implicit"} }},
 		{"foreign client URI", func(d *cimdDocument) { d.ClientURI = "https://attacker.example/" }},
+		{"client URI downgrade", func(d *cimdDocument) { d.ClientURI = "http://client.example/" }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -347,7 +356,7 @@ func TestValidateCIMDEnforcesPublicCodeClientProfile(t *testing.T) {
 }
 
 func TestCIMDRejectsSpecialUseNetworksAndUnsafeIdentifiers(t *testing.T) {
-	for _, raw := range []string{"http://client.example/client.json", "https://client.example/", "https://client.example/../metadata", "https://client.example/%2e./metadata", "https://client.example/meta%2fdata", "https://user@client.example/metadata", "https://client.example/metadata?variant=1"} {
+	for _, raw := range []string{"http://client.example/client.json", "http://localhost/", "http://8.8.8.8/client.json", "http://localhost.example/client.json", "https://client.example/", "https://client.example/../metadata", "https://client.example/%2e./metadata", "https://client.example/meta%2fdata", "https://user@client.example/metadata", "https://client.example/metadata?variant=1"} {
 		if _, err := validateClientIdentifierURL(raw); err == nil {
 			t.Fatalf("unsafe client identifier %q was accepted", raw)
 		}
@@ -479,6 +488,9 @@ func TestFreshnessParameterValidation(t *testing.T) {
 		{"max_age=18446744073709551616", false}, {"max_age=1&max_age=2", false},
 		{"prompt=login", true}, {"prompt=login+consent", true}, {"prompt=consent+login", true},
 		{"prompt=login+login", false}, {"prompt=none+login", false}, {"prompt=select_account", false},
+		{"prompt=create", true}, {"prompt=create+login", false}, {"prompt=consent+create", false},
+		{"prompt=create+none", false}, {"prompt=create+create", false},
+		{"login_hint=a%40example.com", true}, {"login_hint=a%40example.com&login_hint=b%40example.com", false},
 	} {
 		t.Run(tt.query, func(t *testing.T) {
 			err := validateAuthorizeRequest(httptest.NewRequest(http.MethodGet, valid+"&"+tt.query, nil), true)
@@ -486,6 +498,50 @@ func TestFreshnessParameterValidation(t *testing.T) {
 				t.Fatalf("validation = %v, want allowed %v", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestNormalizeLoginHintKeepsOnlyEmailLikeValues(t *testing.T) {
+	for raw, want := range map[string]string{
+		"person@example.com":                 "person@example.com",
+		"  person@example.com ":              "person@example.com",
+		"":                                   "",
+		"person":                             "",
+		"@example.com":                       "",
+		"person@":                            "",
+		"a@b@example.com":                    "",
+		"person @example.com":                "",
+		"person@exa\nmple.com":               "",
+		"person\u00a0@example.com":           "",
+		"person\u200b@example.com":           "",
+		"person\xff@example.com":             "",
+		"pérson@exämple.com":                 "pérson@exämple.com",
+		"person\x00@example.com":             "",
+		strings.Repeat("a", 251) + "@b.c":    "",
+		strings.Repeat("a", 240) + "@b.test": strings.Repeat("a", 240) + "@b.test",
+	} {
+		if got := normalizeLoginHint(raw); got != want {
+			t.Errorf("normalizeLoginHint(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestFirstPartyRequiresConfiguredClient(t *testing.T) {
+	cfg := config.Config{OIDC: config.OIDCConfig{Clients: []config.OIDCClientConfig{
+		{ID: "console", RedirectURIs: []string{"https://console.example/callback"}, FirstParty: true},
+		{ID: "other", RedirectURIs: []string{"https://other.example/callback"}},
+	}}}
+	service := &Service{storage: &Storage{clients: NewResolver(cfg, nil)}}
+	if !service.firstParty("console") {
+		t.Fatal("configured first-party client was not first-party")
+	}
+	for _, clientID := range []string{"other", "https://console.example/client.json", ""} {
+		if service.firstParty(clientID) {
+			t.Fatalf("client %q was first-party", clientID)
+		}
+	}
+	if (&Service{}).firstParty("console") {
+		t.Fatal("service without clients reported a first-party client")
 	}
 }
 

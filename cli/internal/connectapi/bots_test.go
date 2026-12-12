@@ -4,11 +4,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
@@ -16,6 +17,7 @@ func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
 	service := &botService{api: env.api}
 	ctx := withCaller(env.ctx, env.viewer)
 
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	created, err := service.CreateBot(ctx, connect.NewRequest(&apiv1.CreateBotRequest{Login: "connect-helper", DisplayName: "Connect Bot"}))
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -106,9 +108,9 @@ func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
 	}
 	updated, err := env.users.UpdateUserProfile(withCaller(env.ctx, botCore), connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      botCore.GetId(),
-		Login:       stringPtr("updated-connect-helper"),
-		DisplayName: stringPtr("Updated Connect Bot"),
-		Bio:         stringPtr("**Build helper**"),
+		Login:       new("updated-connect-helper"),
+		DisplayName: new("Updated Connect Bot"),
+		Bio:         new("**Build helper**"),
 	}))
 	if err != nil {
 		t.Fatalf("bot UpdateUserProfile: %v", err)
@@ -118,7 +120,7 @@ func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
 	}
 	ownerUpdated, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId: bot.GetUser().GetId(),
-		Bio:    stringPtr("Maintained by its owner."),
+		Bio:    new("Maintained by its owner."),
 	}))
 	if err != nil {
 		t.Fatalf("owner UpdateUserProfile bot: %v", err)
@@ -130,7 +132,7 @@ func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
 	// applies to the owner, and bot reads expose it.
 	if _, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId: bot.GetUser().GetId(),
-		Login:  stringPtr("owner-renamed-helper"),
+		Login:  new("owner-renamed-helper"),
 	})); errorCode(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("owner rename during bot cooldown code = %v, want failed precondition", errorCode(err))
 	}
@@ -144,7 +146,7 @@ func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
 	}
 	if _, err := env.users.UpdateUserProfile(withCaller(env.ctx, recipient), connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId: bot.GetUser().GetId(),
-		Bio:    stringPtr("Not my bot."),
+		Bio:    new("Not my bot."),
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("stranger UpdateUserProfile bot code = %v, want permission denied", errorCode(err))
 	}
@@ -198,15 +200,15 @@ func TestBotServiceLifecycleAndCanonicalPermissionMatrix(t *testing.T) {
 	if apiCapabilityGranted(viewer.Msg.GetCapabilities().GetGrants(), viewerCapabilityAdminView) {
 		t.Fatal("bot unexpectedly granted admin.view capability")
 	}
-	if apiCapabilityGranted(viewer.Msg.GetCapabilities().GetGrants(), viewerCapabilityDMStart) {
-		t.Fatal("bot unexpectedly granted dm.start capability")
+	if !apiCapabilityGranted(viewer.Msg.GetCapabilities().GetGrants(), viewerCapabilityDMStart) {
+		t.Fatal("bot with message.post missing dm.start capability")
 	}
 
-	if _, err := service.ListBots(withCaller(env.ctx, botCore), connect.NewRequest(&apiv1.ListBotsRequest{})); errorCode(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("bot caller ListBots code = %v, want failed precondition", errorCode(err))
-	}
-	if _, err := service.CreateBotIncomingWebhook(withCaller(env.ctx, botCore), connect.NewRequest(&apiv1.CreateBotIncomingWebhookRequest{BotUserId: bot.GetUser().GetId(), Name: "Denied"})); errorCode(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("bot caller CreateBotIncomingWebhook code = %v, want failed precondition", errorCode(err))
+	listed, err = service.ListBots(withCaller(env.ctx, botCore), connect.NewRequest(&apiv1.ListBotsRequest{}))
+	require.NoError(t, err)
+	require.Empty(t, listed.Msg.GetBots(), "an ungranted bot owns no bots and cannot list other bots")
+	if _, err := service.CreateBotIncomingWebhook(withCaller(env.ctx, botCore), connect.NewRequest(&apiv1.CreateBotIncomingWebhookRequest{BotUserId: bot.GetUser().GetId(), Name: "Denied"})); errorCode(err) != connect.CodePermissionDenied {
+		t.Fatalf("ungranted bot caller CreateBotIncomingWebhook code = %v, want permission denied", errorCode(err))
 	}
 
 	deleted, err := service.DeleteBot(ctx, connect.NewRequest(&apiv1.DeleteBotRequest{BotUserId: bot.GetUser().GetId()}))
@@ -220,6 +222,7 @@ func TestBotServiceRejectsInvalidLoginAndOwnerCeiling(t *testing.T) {
 	service := &botService{api: env.api}
 	ctx := withCaller(env.ctx, env.viewer)
 
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	if _, err := service.CreateBot(ctx, connect.NewRequest(&apiv1.CreateBotRequest{Login: "invalid!", DisplayName: "Invalid"})); errorCode(err) != connect.CodeInvalidArgument {
 		t.Fatalf("CreateBot invalid login code = %v", errorCode(err))
 	}
@@ -240,6 +243,7 @@ func TestBotServiceRejectsInvalidLoginAndOwnerCeiling(t *testing.T) {
 func TestBotOwnerMembershipThroughRoomAPI(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	ctx := withCaller(env.ctx, env.viewer)
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	bot, err := env.core.CreateBot(env.ctx, env.viewer.Id, "room_api_bot", "Room API Bot")
 	require.NoError(t, err)
 	room, err := env.core.CreateRoom(env.ctx, core.SystemActorID, core.KindChannel, "", "bot-room-api", "")
@@ -249,10 +253,8 @@ func TestBotOwnerMembershipThroughRoomAPI(t *testing.T) {
 	_, err = env.rooms.GetMember(ctx, connect.NewRequest(&apiv1.GetMemberRequest{RoomId: room.Id, UserId: env.viewer.Id}))
 	require.Equal(t, connect.CodePermissionDenied, errorCode(err), "bot ownership must not authorize human lookups")
 	add := connect.NewRequest(&apiv1.AddMemberRequest{RoomId: room.Id, UserId: bot.User.Id})
-	_, err = env.rooms.AddMember(ctx, add)
-	require.Equal(t, connect.CodePermissionDenied, errorCode(err))
-	require.NoError(t, env.core.SetUserPermissionState(env.ctx, env.viewer.Id, bot.User.Id,
-		core.PermissionTargetScope{Kind: core.MatrixScopeRoom, ID: room.Id}, core.PermRoomJoin, core.PermissionStateAllow))
+	_, err = env.rooms.JoinRoom(withCaller(env.ctx, bot.User), connect.NewRequest(&apiv1.JoinRoomRequest{RoomId: room.Id}))
+	require.Equal(t, connect.CodePermissionDenied, errorCode(err), "bot cannot join itself without a grant")
 	added, err := env.rooms.AddMember(ctx, add)
 	require.NoError(t, err)
 	require.NotNil(t, added.Msg.Member)
@@ -282,6 +284,7 @@ func TestBotServiceOutboundWebhookPatchPresence(t *testing.T) {
 	_, err = service.UpdateBotOutboundWebhook(ctx, connect.NewRequest(request))
 	requireConnectCode(t, err, connect.CodeInvalidArgument)
 
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	bot, err := service.CreateBot(ctx, connect.NewRequest(&apiv1.CreateBotRequest{Login: "patch_bot", DisplayName: "Patch Bot"}))
 	require.NoError(t, err)
 	created, err := service.CreateBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.CreateBotOutboundWebhookRequest{
@@ -305,4 +308,63 @@ func TestBotServiceOutboundWebhookPatchPresence(t *testing.T) {
 	require.False(t, updated.Msg.GetWebhook().GetHasAuthorization())
 	require.False(t, updated.Msg.GetWebhook().GetEnabled())
 	require.Equal(t, "https://example.com/webhook", updated.Msg.GetWebhook().GetUrl())
+}
+
+// Webhook administration belongs to the API contract, independent of any receiver.
+func TestBotServiceOutboundWebhookLifecycle(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	service := &botService{api: env.api}
+	ctx := withCaller(env.ctx, env.viewer)
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
+	bot, err := service.CreateBot(ctx, connect.NewRequest(&apiv1.CreateBotRequest{Login: "webhook_bot", DisplayName: "Webhook Bot"}))
+	require.NoError(t, err)
+	botID := bot.Msg.GetBot().GetUser().GetId()
+	created, err := service.CreateBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.CreateBotOutboundWebhookRequest{
+		BotUserId: botID, Name: "Active", Url: "https://example.com/active", Enabled: true,
+	}))
+	require.NoError(t, err)
+	paused, err := service.CreateBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.CreateBotOutboundWebhookRequest{
+		BotUserId: botID, Name: "Paused", Url: "https://example.com/paused", Enabled: false,
+	}))
+	require.NoError(t, err)
+	activeID := created.Msg.GetWebhook().GetId()
+	pausedID := paused.Msg.GetWebhook().GetId()
+	require.NotEmpty(t, activeID)
+	require.NotEmpty(t, pausedID)
+	require.NotEqual(t, activeID, pausedID)
+	require.NotEmpty(t, created.Msg.GetSigningSecret())
+	require.NotEmpty(t, paused.Msg.GetSigningSecret())
+	require.NotEqual(t, created.Msg.GetSigningSecret(), paused.Msg.GetSigningSecret())
+	require.False(t, paused.Msg.GetWebhook().GetEnabled())
+
+	listed, err := service.ListBotOutboundWebhooks(ctx, connect.NewRequest(&apiv1.ListBotOutboundWebhooksRequest{BotUserId: botID}))
+	require.NoError(t, err)
+	ids := make([]string, 0, len(listed.Msg.GetWebhooks()))
+	for _, webhook := range listed.Msg.GetWebhooks() {
+		ids = append(ids, webhook.GetId())
+	}
+	require.ElementsMatch(t, []string{activeID, pausedID}, ids)
+
+	for _, enabled := range []bool{false, true} {
+		updated, err := service.UpdateBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.UpdateBotOutboundWebhookRequest{
+			BotUserId: botID, WebhookId: activeID, Enabled: &enabled,
+		}))
+		require.NoError(t, err)
+		require.Equal(t, enabled, updated.Msg.GetWebhook().GetEnabled())
+		encoded, err := protojson.Marshal(updated.Msg)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), "signingSecret")
+		fetched, err := service.GetBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.GetBotOutboundWebhookRequest{BotUserId: botID, WebhookId: activeID}))
+		require.NoError(t, err)
+		require.Equal(t, enabled, fetched.Msg.GetWebhook().GetEnabled())
+	}
+
+	_, err = service.RevokeBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.RevokeBotOutboundWebhookRequest{BotUserId: botID, WebhookId: pausedID}))
+	require.NoError(t, err)
+	listed, err = service.ListBotOutboundWebhooks(ctx, connect.NewRequest(&apiv1.ListBotOutboundWebhooksRequest{BotUserId: botID}))
+	require.NoError(t, err)
+	require.Len(t, listed.Msg.GetWebhooks(), 1)
+	require.Equal(t, activeID, listed.Msg.GetWebhooks()[0].GetId())
+	_, err = service.GetBotOutboundWebhook(ctx, connect.NewRequest(&apiv1.GetBotOutboundWebhookRequest{BotUserId: botID, WebhookId: pausedID}))
+	requireConnectCode(t, err, connect.CodeNotFound)
 }

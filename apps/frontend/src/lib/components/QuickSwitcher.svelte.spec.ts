@@ -1,3 +1,4 @@
+import '../../app.css';
 import { RoomKind } from '@chatto/api-types/api/v1/rooms_pb';
 import { DirectoryMember } from '@chatto/api-types/api/v1/member_directory_pb';
 import { RoomWithViewerState } from '@chatto/api-types/api/v1/room_directory_pb';
@@ -53,7 +54,7 @@ const mocks = vi.hoisted(() => ({
     serverInfo: {
       name: 'Workspace Server',
       iconUrl: null,
-      isSupportedVersion: true
+      canConnect: true
     },
     permissions: {
       canStartDMs: true
@@ -76,8 +77,7 @@ const mocks = vi.hoisted(() => ({
       isInitialLoading: false
     },
     messageSearch: {
-      available: true,
-      ensureStatus: vi.fn(),
+      availability: { available: true, ensureStatus: vi.fn() },
       privacyRevision: 0,
       subscribePrivacyInvalidation: vi.fn(
         (listener: (matches: (result: { id: string }) => boolean, force: boolean) => void) => {
@@ -146,6 +146,8 @@ vi.mock('$lib/state/userProfiles.svelte', () => ({
   getLiveBio: () => null,
   getLiveTimezone: () => null,
   getLiveAvatarUrl: (_userId: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_userId: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
   getLiveCustomStatus: (_userId: string, fallback: unknown) => fallback
 }));
 
@@ -337,12 +339,12 @@ beforeEach(() => {
   mocks.listRoomMembers.mockClear();
   mocks.listUsers.mockClear();
   mocks.searchMessages.mockReset();
-  mocks.store.messageSearch.ensureStatus.mockReset();
-  mocks.store.messageSearch.available = true;
+  mocks.store.messageSearch.availability.ensureStatus.mockReset();
+  mocks.store.messageSearch.availability.available = true;
   mocks.store.messageSearch.privacyRevision = 0;
   mocks.store.messageSearch.subscribePrivacyInvalidation.mockClear();
   mocks.privacyListeners = [];
-  mocks.store.serverInfo.isSupportedVersion = true;
+  mocks.store.serverInfo.canConnect = true;
   mocks.servers.splice(1);
   mocks.query.mockClear();
 });
@@ -360,6 +362,14 @@ afterAll(() => {
 });
 
 describe('QuickSwitcher', () => {
+  it('focuses the search input with text large enough to avoid iOS focus zoom', async () => {
+    const { container } = await renderOpenSwitcher();
+    const search = input(container);
+
+    await expect.element(search).toHaveFocus();
+    expect(Number.parseFloat(getComputedStyle(search).fontSize)).toBeGreaterThanOrEqual(16);
+  });
+
   it('opens with server, destination, room, and DM results from mocked data', async () => {
     const { container } = await renderOpenSwitcher();
 
@@ -431,6 +441,25 @@ describe('QuickSwitcher', () => {
       expect(mocks.goto).toHaveBeenCalledWith('/chat/-/overview');
     });
     expect(mocks.recents.record).toHaveBeenCalledWith('/chat/-/overview');
+  });
+
+  it('hides new-DM candidates while deactivated and restores them without reopening', async () => {
+    const profiles = mocks.store.projection.users;
+    profiles.set(
+      'inactive-target',
+      new DirectoryMember({
+        user: { id: 'inactive-target', login: 'statusperson', displayName: 'Status Person' }
+      })
+    );
+    const { container } = await renderOpenSwitcher();
+    setSearch(container, 'statusperson');
+    expect(resultButtons(container)).toHaveLength(1);
+    profiles.setDeactivated('inactive-target', true);
+    flushSync();
+    expect(resultButtons(container)).toHaveLength(0);
+    profiles.setDeactivated('inactive-target', false);
+    flushSync();
+    expect(resultButtons(container)).toHaveLength(1);
   });
 
   it('finds existing conversations locally and opens the room without starting a DM', async () => {
@@ -604,7 +633,7 @@ describe('QuickSwitcher', () => {
     expect(container.textContent).toContain('Cedar Person');
     expect(mocks.listUsers).not.toHaveBeenCalled();
     resultButtons(container)[0].click();
-    await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/-/dm/known'));
+    await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/-/user/known'));
   });
 
   it('finds a bot loaded only by the room directory and opens its DM', async () => {
@@ -629,7 +658,7 @@ describe('QuickSwitcher', () => {
     expect(container.textContent).toContain('BOT');
     expect(mocks.listUsers).not.toHaveBeenCalled();
     resultButtons(container)[0].click();
-    await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/-/dm/test-bot'));
+    await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/-/user/test-bot'));
   });
 
   it('updates cached profiles and respects removal markers and session cleanup', async () => {
@@ -801,7 +830,7 @@ describe('QuickSwitcher', () => {
     setSearch(container, 'cedar');
     expect(resultButtons(container)).toHaveLength(2);
     resultButtons(container)[1].click();
-    await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/second/dm/known'));
+    await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/second/user/known'));
   });
 
   it('matches bot conversations by login and marks their names', async () => {

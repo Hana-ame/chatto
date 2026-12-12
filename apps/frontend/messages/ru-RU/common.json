@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "Исходник",
+    "code_render": "Просмотр",
+    "code_render_failed": "Предпросмотр недоступен. Исходник по-прежнему доступен.",
+    "keyboard_shortcuts": {
+      "description": "Выберите клавиши для частых действий",
+      "system": "Системные сочетания клавиш",
+      "push_to_talk": "Нажать, чтобы говорить",
+      "toggle_mute": "Выключить или включить микрофон",
+      "record": "Нажмите {modifier} или {alternative} вместе с клавишей",
+      "unavailable": "Сочетание недоступно. Выберите другое.",
+      "reset": "Сбросить",
+      "title": "Сочетания клавиш",
+      "app": "Приложение",
+      "undo": "Отменить",
+      "redo": "Повторить",
+      "new_line": "Новая строка",
+      "edit_last": "Изменить последнее сообщение (пустой черновик)",
+      "complete": "Дополнить упоминание или эмодзи"
+    },
+    "action_unavailable": "Это действие сейчас недоступно.",
+    "edit": "Изменить",
+    "copy_failed": "Не удалось скопировать в буфер обмена. Выделите текст и скопируйте его вручную.",
     "cancel": "Отмена",
     "close_sidebar": "Закрыть боковую панель",
     "or": "или",
@@ -21,13 +43,14 @@
     "password_placeholder": "Ваш пароль",
     "email_placeholder": "you@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "Минимум 8 символов",
+    "password_bytes_placeholder": "Выберите пароль",
     "password_confirm_placeholder": "Введите пароль еще раз",
     "validation": {
       "email": "Пожалуйста, введите действительный адрес электронной почты",
-      "password_min": "Должно быть не менее 8 символов.",
+      "password_min_bytes": "Пароль слишком короткий",
+      "password_max": "Пароль слишком длинный",
       "username_min": "Должно быть минимум 2 символа",
-      "username_max": "Должно быть не более 32 символов.",
+      "username_max": "Должно быть не более {max} символов.",
       "username_charset": "Только буквы, цифры, точки, тире, подчеркивания.",
       "username_end_alphanumeric": "Должен заканчиваться буквой или цифрой",
       "username_no_consecutive_periods": "Никакие последовательные периоды не допускаются",
@@ -53,6 +76,11 @@
     "saved": "Спасено!",
     "rooms": "Номера",
     "copy_to_clipboard": "Скопировать в буфер обмена",
-    "copied_to_clipboard": "Скопировано в буфер обмена"
+    "copied_to_clipboard": "Скопировано в буфер обмена",
+    "user_search_placeholder": "Поиск по логину или отображаемому имени...",
+    "no_users": "Пользователи не найдены",
+    "user_id": "Идентификатор пользователя",
+    "reason": "Причина",
+    "message_of_the_day": "Сообщение дня"
   }
 }

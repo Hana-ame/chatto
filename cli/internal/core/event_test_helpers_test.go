@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
 )
 
 type testEventHarness struct {
@@ -51,19 +52,35 @@ func testEventPublisher(t *testing.T) *evtstream.Publisher {
 	return newTestEventHarness(t).publisher
 }
 
-func (h *testEventHarness) projector(proj evtstream.Projection) *events.Projector {
-	return evtstream.NewProjector(h.js, h.stream, proj, testCoreLogger())
+// testProjector returns the projector of a production projection handle for proj.
+func testProjector[T any, P evtstream.ProjectionPointer[T]](h *testEventHarness, proj P) *events.Projector {
+	return testProjectionHandle(h, proj).Projector()
 }
 
 func testProjectionHandle[T any, P evtstream.ProjectionPointer[T]](
 	h *testEventHarness,
 	projection P,
 ) events.ProjectionHandle[P] {
-	return evtstream.NewProjectionHandle(h.js, h.stream, projection, testCoreLogger())
+	return mustProjector(evtstream.NewProjectionHandle(h.js, h.stream, projection, events.ProjectorOptions{}))
 }
 
+// detachedJetStream and detachedStream satisfy projector construction for
+// handles whose projector never runs.
+type detachedJetStream struct{ jetstream.JetStream }
+
+type detachedStream struct{ jetstream.Stream }
+
 func detachedTestProjectionHandle[T any, P evtstream.ProjectionPointer[T]](projection P) events.ProjectionHandle[P] {
-	return evtstream.NewProjectionHandle(nil, nil, projection, testCoreLogger())
+	return mustProjector(evtstream.NewProjectionHandle(detachedJetStream{}, detachedStream{}, projection, events.ProjectorOptions{}))
+}
+
+// mustProjector returns value or panics with err. Tests use it for projector
+// constructors that must succeed.
+func mustProjector[T any](value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
 }
 
 func optionalTestProjectionHandle[T any, P evtstream.ProjectionPointer[T]](
@@ -80,11 +97,7 @@ func optionalTestProjectionHandle[T any, P evtstream.ProjectionPointer[T]](
 	if projector == nil {
 		return detachedTestProjectionHandle(projection)
 	}
-	handle, err := evtstream.BindProjectionHandle(projection, projector)
-	if err != nil {
-		t.Fatalf("BindProjectionHandle: %v", err)
-	}
-	return handle
+	return evtstream.BindProjectionHandle(projection, projector)
 }
 
 func newTestRoomModel(
@@ -174,4 +187,15 @@ func startTestProjector(t *testing.T, projector *events.Projector) {
 
 func testCoreLogger() *log.Logger {
 	return log.New(io.Discard)
+}
+
+// appendEventuallyAndWait publishes event on its aggregate subject and waits
+// until projector applies it.
+func appendEventuallyAndWait(ctx context.Context, pub *evtstream.Publisher, projector *events.Projector, aggregate evtstream.Aggregate, event *evtv1.Event) (uint64, error) {
+	subject := aggregate.SubjectFor(event)
+	sequence, err := pub.AppendEventually(ctx, subject, event)
+	if err != nil {
+		return 0, err
+	}
+	return sequence, projector.WaitFor(ctx, events.SubjectPosition(subject, sequence))
 }

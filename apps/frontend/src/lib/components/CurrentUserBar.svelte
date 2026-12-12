@@ -6,41 +6,24 @@ sidebar. Shows the avatar with presence and the live display name. Right-click
 or touch long-press opens the profile menu; avatar clicks open presence settings.
 -->
 <script lang="ts">
-  import {
-    UserCard,
-    FadeScale,
-    PillButtonGroup,
-    ContextMenu,
-    ConfirmDialog,
-    Dialog,
-    MenuItem,
-    MenuSection
-  } from '$lib/ui';
+  import { UserCard, ContextMenu, Dialog, MenuItem, MenuSection } from '$lib/ui';
   import { serverUi } from '$lib/state/server/serverUi';
   import ConnectionQualityHint from './voice/ConnectionQualityHint.svelte';
-  import { RoomKind } from '@chatto/api-types/api/v1/rooms_pb';
   import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
-  import { resolve } from '$app/paths';
-  import { goto } from '$app/navigation';
-  import { serverIdToSegment } from '$lib/navigation';
   import { m } from '$lib/i18n/messages';
+  import { presenceStatusLabel } from '$lib/components/users/presence';
   import { deleteCustomStatus } from '@chatto/client/api/userStatus';
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { getLiveCustomStatus, getLiveDisplayName } from '$lib/state/userProfiles.svelte';
   import type { CustomUserStatus } from '@chatto/client/api/userSummary';
   import { setPresenceStatus } from '$lib/state/server/presenceTracking';
   import { presencePreferences } from '$lib/state/server/presencePreference';
-  import { buildDirectMessagePresentation } from '@chatto/client/timeline/users';
-  import { directMessageLabels } from '$lib/render/directMessageLabels';
 
-  import { getAppUiState, getRoomSidebarPresentation } from '$lib/state/appUi.svelte';
   import { Button } from '$lib/ui/form';
-  import Deadline from '$lib/lifecycle/Deadline.svelte';
+  import { useShieldMode } from '$lib/state/server/shieldMode';
   import { toast } from '$lib/ui/toast';
   import UserAvatar from './UserAvatar.svelte';
   import UserCustomStatusBadge from './UserCustomStatusBadge.svelte';
-  import ScreenShareControlButton from './voice/ScreenShareControlButton.svelte';
-  import VoiceCallControlButton from './voice/VoiceCallControlButton.svelte';
   import UserMenu from './users/UserMenu.svelte';
   import { UserMenuState } from './users/UserMenuState.svelte';
 
@@ -64,9 +47,7 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
   }
 
   const serverScope = useServerScope();
-  const appUi = getAppUiState();
   const activeServerId = serverScope.serverId;
-  const serverSegment = $derived(serverIdToSegment(activeServerId));
   const activeStore = serverScope.store;
   const activeServerUser = $derived(activeStore.viewerUser);
   const presenceScope = $derived(
@@ -76,7 +57,6 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
     presenceScope ? presencePreferences.get(presenceScope) : null
   );
   const voiceCallState = $derived(serverUi(activeStore).voiceCall);
-  const navigation = $derived(serverUi(activeStore).navigation);
 
   const displayName = $derived(
     activeServerUser
@@ -94,30 +74,6 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
       ? getLiveCustomStatus(activeServerUser.id, activeServerUser.customStatus)
       : null
   );
-  const activeCallRoomId = $derived(
-    voiceCallState?.connected && voiceCallState.roomId ? voiceCallState.roomId : null
-  );
-  const activeCallRoom = $derived(
-    activeCallRoomId
-      ? (navigation?.rooms.find((room) => room.id === activeCallRoomId) ?? null)
-      : null
-  );
-  const activeCallRoomName = $derived.by(() => {
-    const room = activeCallRoom;
-    if (!room) return m('common.current_call');
-    if (room.type === RoomKind.DM) {
-      return buildDirectMessagePresentation(
-        room.members,
-        activeStore.projectionViewerId,
-        directMessageLabels(),
-        getLiveDisplayName
-      ).label;
-    }
-    return `# ${room.name}`;
-  });
-  const compactCallButtonClass = 'pill-button';
-  const compactCallActiveButtonClass = 'pill-button-success';
-  const compactCallDangerButtonClass = 'pill-button-danger';
   const presenceModes: PresenceStatus[] = [
     PresenceStatus.ONLINE,
     PresenceStatus.AWAY,
@@ -137,12 +93,8 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
   let statusMenuAnchor = $state<{ top: number; bottom: number; left: number } | null>(null);
   let customStatusDialogVisible = $state(false);
   let clearingCustomStatus = $state(false);
-  let privilegedModeDialogVisible = $state(false);
-  let privilegedModeLoading = $state(false);
+  const shieldMode = useShieldMode();
   const privilegedMode = $derived(activeStore.projection.viewer?.privilegedMode);
-  const privilegedModeDeadline = $derived(
-    privilegedMode?.active ? (privilegedMode.expiresAt?.toDate().getTime() ?? null) : null
-  );
 
   function customStatusAPIConfig() {
     return { ...serverScope.connection.apiConfig, serverId: activeServerId };
@@ -162,19 +114,6 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
         return m('settings.profile.presence.do_not_disturb');
       case PresenceStatus.OFFLINE:
         return m('settings.profile.presence.invisible');
-      default:
-        return m('settings.profile.presence.online');
-    }
-  }
-
-  function presenceStatusLabel(status: PresenceStatus): string {
-    switch (status) {
-      case PresenceStatus.AWAY:
-        return m('settings.profile.presence.away');
-      case PresenceStatus.DO_NOT_DISTURB:
-        return m('settings.profile.presence.do_not_disturb');
-      case PresenceStatus.OFFLINE:
-        return m('settings.profile.presence.offline');
       default:
         return m('settings.profile.presence.online');
     }
@@ -242,94 +181,10 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
     const store = activeStore;
     store.currentUser.update(store.accountId, () => ({ customStatus: status }));
   }
-
-  function openActiveCallRoom(): void {
-    const roomId = activeCallRoomId;
-    if (!roomId) return;
-
-    appUi.requestRoomSidebarPanel(activeServerId, roomId, 'call', getRoomSidebarPresentation());
-    goto(
-      resolve('/chat/[serverId]/[roomId]', {
-        serverId: serverSegment,
-        roomId
-      })
-    );
-  }
-
-  async function setPrivilegedMode(active: boolean): Promise<void> {
-    if (privilegedModeLoading) return;
-    privilegedModeLoading = true;
-    try {
-      await activeStore.setPrivilegedMode(active);
-      privilegedModeDialogVisible = false;
-    } catch {
-      toast.error(m('common.error.generic'));
-    } finally {
-      privilegedModeLoading = false;
-    }
-  }
 </script>
-
-{#if privilegedModeDeadline !== null}
-  <Deadline at={privilegedModeDeadline} onreached={() => void activeStore.expirePrivilegedMode()} />
-{/if}
 
 {#if activeServerUser}
   <div class="flex shrink-0 flex-col gap-1 p-2">
-    {#if activeCallRoomId && voiceCallState}
-      <FadeScale>
-        <PillButtonGroup compact label={m('room.sidebar.call')} testId="current-user-call-card">
-          <VoiceCallControlButton
-            class={compactCallButtonClass}
-            label={m('voice.open_call_room', { room: activeCallRoomName })}
-            testId="current-user-call-link"
-            icon="icon-[uil--phone]"
-            iconClass="text-action"
-            onclick={openActiveCallRoom}
-          />
-          <VoiceCallControlButton
-            class={voiceCallState.isMuted ? compactCallButtonClass : compactCallActiveButtonClass}
-            label={m('voice.mute')}
-            pressed={voiceCallState.isMuted}
-            testId="current-user-call-mute"
-            icon={voiceCallState.isMuted
-              ? 'icon-[uil--microphone-slash]'
-              : 'icon-[uil--microphone]'}
-            onclick={() => voiceCallState.toggleMute()}
-            pending={voiceCallState.isMicrophonePending}
-            disabled={!voiceCallState.canUseVoice && voiceCallState.isMuted}
-          />
-          <VoiceCallControlButton
-            class={voiceCallState.isCameraEnabled
-              ? compactCallActiveButtonClass
-              : compactCallButtonClass}
-            label={voiceCallState.isCameraEnabled
-              ? m('voice.turn_off_camera')
-              : m('voice.turn_on_camera')}
-            testId="current-user-call-camera"
-            icon={voiceCallState.isCameraEnabled ? 'icon-[uil--video]' : 'icon-[uil--video-slash]'}
-            onclick={() => voiceCallState.toggleCamera()}
-            pending={voiceCallState.isCameraPending}
-            disabled={!voiceCallState.canUseCamera && !voiceCallState.isCameraEnabled}
-          />
-          <ScreenShareControlButton
-            {voiceCallState}
-            class={voiceCallState.isScreenShareEnabled
-              ? compactCallActiveButtonClass
-              : compactCallButtonClass}
-            testId="current-user-call-screen-share"
-          />
-          <VoiceCallControlButton
-            class={compactCallDangerButtonClass}
-            label={m('voice.leave')}
-            testId="current-user-call-leave"
-            icon="icon-[uil--phone-slash]"
-            onclick={() => voiceCallState.leave()}
-          />
-        </PillButtonGroup>
-      </FadeScale>
-    {/if}
-
     <div {@attach profileMenuTrigger}>
       <UserCard
         variant="card"
@@ -344,7 +199,6 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
           <button
             type="button"
             title={m('settings.profile.presence.button', { status: presenceLabel })}
-            aria-label={m('settings.profile.presence.button', { status: presenceLabel })}
             class="flex h-10 shrink-0 cursor-pointer items-center rounded-full"
             data-testid="current-user-presence-menu"
             onclick={openStatusMenu}
@@ -361,7 +215,7 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
               quality={voiceCallState.participants.find((p) => p.isLocal)?.connectionQuality}
             />
           {/if}
-          {#if privilegedMode?.available}
+          {#if privilegedMode?.active || privilegedMode?.available}
             <button
               type="button"
               class={['user-card-toggle', privilegedMode.active && 'user-card-toggle-active']}
@@ -372,11 +226,9 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
                 ? m('chat.privileged_mode.disable')
                 : m('chat.privileged_mode.enable')}
               data-testid="privileged-mode-toggle"
-              disabled={privilegedModeLoading}
+              disabled={shieldMode.loading}
               onclick={() =>
-                privilegedMode.active
-                  ? void setPrivilegedMode(false)
-                  : (privilegedModeDialogVisible = true)}
+                privilegedMode.active ? void shieldMode.deactivate() : shieldMode.open()}
             >
               <span
                 class={[
@@ -393,20 +245,7 @@ or touch long-press opens the profile menu; avatar clicks open presence settings
   </div>
 {/if}
 
-<ConfirmDialog
-  bind:visible={privilegedModeDialogVisible}
-  title={m('chat.privileged_mode.enable')}
-  tone="warning"
-  actionLabel={m('chat.privileged_mode.enable')}
-  actionIcon="iconify icon-[uil--shield-check]"
-  loading={privilegedModeLoading}
-  onconfirm={() => void setPrivilegedMode(true)}
-  onclose={() => (privilegedModeDialogVisible = false)}
->
-  {m('chat.privileged_mode.confirmation')}
-</ConfirmDialog>
-
-<UserMenu state={profileMenu} user={activeServerUser} viewerSettings={activeServerUser?.settings} />
+<UserMenu state={profileMenu} user={activeServerUser} />
 
 {#if statusMenuAnchor && activeServerUser}
   <ContextMenu

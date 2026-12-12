@@ -11,10 +11,12 @@
     defaultAction = false,
     loadingText,
     href,
+    download,
     opensInNewTab = false,
     form,
     onclick,
     label,
+    describedBy,
     title,
     children
   }: {
@@ -32,8 +34,8 @@
       | 'danger'
       | 'danger-secondary'
       | 'danger-ghost';
-    /** `icon` is a square 40 px control for a single icon; pass `label` as its accessible name. */
-    size?: 'sm' | 'md' | 'lg' | 'icon';
+    /** `compact` fits a 24 px header line; `xs` and `sm` have a 32 px minimum height. `icon` is a square 40 px control; pass `label` as its accessible name. */
+    size?: 'compact' | 'xs' | 'sm' | 'md' | 'lg' | 'icon';
     loading?: boolean;
     disabled?: boolean;
     fullWidth?: boolean;
@@ -42,6 +44,8 @@
     loadingText?: string;
     /** When provided, renders as an <a> link instead of a <button> */
     href?: string;
+    /** Suggest this filename when the link downloads a file. */
+    download?: string;
     /** Opens an href in a separate browsing context without opener access. */
     opensInNewTab?: boolean;
     /** ID of the form this button submits when rendered outside that form. */
@@ -49,6 +53,8 @@
     onclick?: (e: MouseEvent) => void;
     /** Accessible name for icon-only buttons. */
     label?: string;
+    /** IDs of elements that describe this action. */
+    describedBy?: string;
     /** Optional native hover hint. */
     title?: string;
     children: Snippet;
@@ -66,6 +72,8 @@
   };
 
   const sizeClasses = {
+    compact: 'btn-compact',
+    xs: 'btn-xs',
     sm: 'btn-sm',
     md: '',
     lg: 'btn-lg',
@@ -102,12 +110,18 @@
   <!-- eslint-disable svelte/no-navigation-without-resolve -- href is a prop; callers pass resolved app paths or external URLs -->
   <a
     {href}
+    {download}
     target={opensInNewTab ? '_blank' : undefined}
-    rel={opensInNewTab ? 'noopener noreferrer' : undefined}
+    rel={download !== undefined
+      ? 'external noopener noreferrer'
+      : opensInNewTab
+        ? 'noopener noreferrer'
+        : undefined}
     onclick={handleClick}
     aria-busy={loading || undefined}
     aria-disabled={disabled || loading || undefined}
     aria-label={label}
+    aria-describedby={describedBy}
     {title}
     data-dialog-default={defaultAction || undefined}
     tabindex={disabled || loading ? -1 : undefined}
@@ -133,6 +147,7 @@
     disabled={disabled || loading}
     aria-busy={loading || undefined}
     aria-label={label}
+    aria-describedby={describedBy}
     {title}
     data-dialog-default={defaultAction || undefined}
     class={[

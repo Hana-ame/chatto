@@ -6,23 +6,35 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
 	"time"
+
+	"github.com/charmbracelet/log"
+
+	"github.com/chattocorp/chatto/cli/internal/logbridge"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/streamidentity"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/streamidentity"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
-	StreamName           = "NOTIFICATIONS"
+	// FanoutDedupeWindow bounds source/recipient suppression at the broker.
+	// It is independent of the alert deadline and can be tuned without a schema change.
+	FanoutDedupeWindow = time.Minute
+
+	StreamName           = natsresources.Notifications
 	SignalledSubject     = "notifications.signalled"
 	ReadSubject          = "notifications.read"
 	RemovedSubject       = "notifications.removed"
 	AlertResolvedSubject = "notifications.alert_resolved"
 
+	// IdentityMetadataKey stores the NOTIFICATIONS stream incarnation. It is
+	// independent of the EVT identity. Notification projection snapshots bind
+	// to this identity and to the NOTIFICATIONS sequence.
 	IdentityMetadataKey = "chatto.notifications.incarnation"
 )
 
@@ -52,24 +64,24 @@ var (
 )
 
 // Publisher validates and protobuf-encodes notification events while the
-// shared event log owns OCC, de-duplication, and JetStream publication.
+// shared event log owns de-duplication and JetStream publication. Lifecycle
+// facts publish without an OCC guard.
 type Publisher struct {
 	log            *events.EncodedEventLog
 	retentionGrace time.Duration
 	now            func() time.Time
 }
 
-func NewPublisher(js jetstream.JetStream, stream jetstream.Stream, retentionGrace time.Duration, logger events.Logger) *Publisher {
+func NewPublisher(js jetstream.JetStream, stream jetstream.Stream, retentionGrace time.Duration, logger *log.Logger) *Publisher {
 	return &Publisher{
-		log:            events.NewEncodedEventLog(js, stream, logger),
+		log:            events.NewEncodedEventLog(js, stream, logbridge.Slog(logger)),
 		retentionGrace: retentionGrace,
 		now:            time.Now,
 	}
 }
 
-// AppendEventually publishes an immutable lifecycle event. Retrying after a
-// bounded-subject OCC conflict is safe because event IDs and state transitions
-// are idempotent.
+// AppendEventually publishes an immutable lifecycle event. A retry is safe
+// because event IDs and state transitions are idempotent.
 func (p *Publisher) AppendEventually(ctx context.Context, event *notificationv1.NotificationEvent) (events.StreamPosition, error) {
 	results, err := p.AppendBatchEventuallyResults(ctx, []*notificationv1.NotificationEvent{event})
 	if err != nil {
@@ -119,59 +131,79 @@ func (p *Publisher) AppendBatchEventuallyResults(ctx context.Context, notificati
 		if err != nil {
 			return nil, fmt.Errorf("marshal notification event %d: %w", i, err)
 		}
+		id := event.GetId()
+		if signal := event.GetSignalled(); signal != nil {
+			if signal.GetSourceEventId() == "" {
+				return nil, fmt.Errorf("%w: source_event_id is required", ErrInvalidEvent)
+			}
+			// JetStream suppresses other reasons for this source and recipient.
+			// Old binaries use reason-specific IDs and bypass this guard.
+			id = fmt.Sprintf("notification-source:%q:%q", event.GetRecipientId(), signal.GetSourceEventId())
+		}
 		prepared = append(prepared, preparedEvent{
-			id:             event.GetId(),
+			id:             id,
 			data:           data,
 			physicalExpiry: event.GetExpiresAt().AsTime().UTC().Add(p.retentionGrace),
 		})
 	}
-	for _, event := range prepared {
-		if !p.now().UTC().Before(event.physicalExpiry) {
-			return nil, ErrExpiredEvent
+	result, err := p.publishPrepared(ctx, subject, prepared)
+	// A competing replica may still be committing the same stable ID. Only
+	// an acknowledgement supplies the sequence needed by the projection.
+	const duplicateInProcess jetstream.ErrorCode = 10158
+	for delay := 5 * time.Millisecond; delay <= 320*time.Millisecond; delay *= 2 {
+		var apiErr *jetstream.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode != duplicateInProcess {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		result, err = p.publishPrepared(ctx, subject, prepared)
+	}
+	if errors.Is(err, events.ErrDuplicateBatchMessageID) && len(notificationEvents) > 1 {
+		return appendNotificationEventsIndividually(notificationEvents, func(event *notificationv1.NotificationEvent) (AppendResult, error) {
+			single, appendErr := p.AppendBatchEventuallyResults(ctx, []*notificationv1.NotificationEvent{event})
+			if appendErr != nil {
+				return AppendResult{}, appendErr
+			}
+			return single[0], nil
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	results := make([]AppendResult, len(result.Sequences))
+	for i, sequence := range result.Sequences {
+		results[i] = AppendResult{
+			Position:  events.SubjectPosition(subject, sequence),
+			Committed: result.Committed,
 		}
 	}
-	for {
-		result, err := p.log.ExecuteMutation(ctx, events.AtSubject(subject), func(context.Context, events.MutationAttempt) ([]events.EncodedMutationEntry, error) {
-			now := p.now().UTC()
-			entries := make([]events.EncodedMutationEntry, 0, len(prepared))
-			for _, event := range prepared {
-				ttl := event.physicalExpiry.Sub(now)
-				if ttl <= 0 {
-					return nil, ErrExpiredEvent
-				}
-				entries = append(entries, events.EncodedMutationEntry{
-					Subject: subject,
-					Record:  events.EncodedRecord{ID: event.id, Data: event.data, TTL: ttl},
-				})
+	return results, nil
+}
+
+// publishPrepared computes the remaining TTL at each publication attempt.
+func (p *Publisher) publishPrepared(ctx context.Context, subject string, prepared []preparedEvent) (events.MutationResult, error) {
+	// Lifecycle facts are complete before the write, and their permission does
+	// not depend on stream state, so they need no OCC guard. A guard on the
+	// shared lifecycle subject would serialize every recipient's writes.
+	return p.log.ExecuteMutation(ctx, events.Unguarded(), func(context.Context, events.MutationAttempt) ([]events.EncodedMutationEntry, error) {
+		now := p.now().UTC()
+		entries := make([]events.EncodedMutationEntry, 0, len(prepared))
+		for _, event := range prepared {
+			ttl := event.physicalExpiry.Sub(now)
+			if ttl <= 0 {
+				return nil, ErrExpiredEvent
 			}
-			return entries, nil
-		})
-		if err == nil {
-			results := make([]AppendResult, len(result.Sequences))
-			for i, sequence := range result.Sequences {
-				results[i] = AppendResult{
-					Position:  events.SubjectPosition(subject, sequence),
-					Committed: result.Committed,
-				}
-			}
-			return results, nil
-		}
-		if errors.Is(err, events.ErrDuplicateBatchMessageID) && len(notificationEvents) > 1 {
-			return appendNotificationEventsIndividually(notificationEvents, func(event *notificationv1.NotificationEvent) (AppendResult, error) {
-				single, appendErr := p.AppendBatchEventuallyResults(ctx, []*notificationv1.NotificationEvent{event})
-				if appendErr != nil {
-					return AppendResult{}, appendErr
-				}
-				return single[0], nil
+			entries = append(entries, events.EncodedMutationEntry{
+				Subject: subject,
+				Record:  events.EncodedRecord{ID: event.id, Data: event.data, TTL: ttl},
 			})
 		}
-		if !errors.Is(err, events.ErrConflict) {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
+		return entries, nil
+	})
 }
 
 func appendNotificationEventsIndividually(
@@ -216,9 +248,9 @@ func NewProjectionHandle[T any, P ProjectionPointer[T]](
 	js jetstream.JetStream,
 	stream jetstream.Stream,
 	projection P,
-	logger events.Logger,
-) events.ProjectionHandle[P] {
-	return events.NewDecodedProjectionHandle(js, stream, projection, decodeEvent, logger)
+	opts events.ProjectorOptions,
+) (events.ProjectionHandle[P], error) {
+	return events.NewDecodedProjectionHandle(js, stream, projection, decodeEvent, opts)
 }
 
 func decodeEvent(data []byte) (events.DecodedEvent[*notificationv1.NotificationEvent], error) {

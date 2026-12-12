@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/cache_state/v1"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -18,9 +17,11 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/config"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	cachestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 const readTimeout = 5 * time.Second
@@ -43,7 +44,7 @@ type Server struct {
 
 	js       jetstream.JetStream
 	evt      jetstream.Stream
-	memoryKV *events.KeyValue
+	memoryKV *jetstreamutil.KeyValue
 	stats    *evtStats
 	s3       *s3Scanner
 
@@ -138,15 +139,15 @@ func (s *Server) initResources(ctx context.Context) error {
 			return fmt.Errorf("create JetStream context: %w", err)
 		}
 	}
-	evt, err := js.Stream(ctx, "EVT")
+	evt, err := js.Stream(ctx, natsresources.EVT)
 	if err != nil {
 		return fmt.Errorf("open EVT stream: %w", err)
 	}
-	memoryBucket, err := js.KeyValue(ctx, "MEMORY_CACHE")
+	memoryBucket, err := js.KeyValue(ctx, natsresources.MemoryCache)
 	if err != nil {
 		return fmt.Errorf("open MEMORY_CACHE KV bucket: %w", err)
 	}
-	memoryKV, err := events.NewKeyValue(js, memoryBucket)
+	memoryKV, err := jetstreamutil.NewKeyValue(js, memoryBucket)
 	if err != nil {
 		return err
 	}

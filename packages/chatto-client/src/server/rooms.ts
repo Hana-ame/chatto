@@ -1,5 +1,6 @@
 import { computed } from '../reactivity/index.js';
 import { RoomKind } from '../api/roomDirectory.js';
+import type { RoomFormat } from '../api/rooms.js';
 import { roomKindOrChannel } from '../api/enumDefaults.js';
 import { mapDirectoryRoom, mapRoomGroup } from '../api/roomDirectory.js';
 import { deletedDirectMessageParticipant, type UserAvatarUserView } from '../timeline/users.js';
@@ -12,18 +13,36 @@ type ProjectionReadiness = {
 
 /** A room of the projection with the viewer's membership and permissions. */
 export type RoomListItem = {
+  /** Pending invitation; membership and content permissions remain independent. */
+  viewerInvitation?: import('../api/roomDirectory.js').ViewerRoomInvitation;
+  /** Whether this member can invite human accounts. */
+  viewerCanInvite?: boolean;
+  /** Whether the viewer can share all earlier conversations in a private room. */
+  viewerCanShareHistory?: boolean;
   id: string;
   name: string;
   description?: string | null;
   type: RoomKind;
   isUniversal: boolean;
+  /** True when access requires explicit membership. */
+  isPrivate?: boolean;
+  /** Channel room format reported by the server. */
+  format?: RoomFormat;
   /** Displayed membership. The connection verifies the session before allowing commands. */
   viewerIsMember: boolean | null;
   viewerCanReadMessages?: boolean | null;
   viewerCanJoinRoom: boolean;
+  /** Whether current authority permits joining again without an invitation. */
+  viewerCanRejoin?: boolean;
   viewerCanManageRoom: boolean;
   /** For a direct message: whether it has messages. Null for other rooms. */
   hasMessageHistory?: boolean | null;
+  /** When the room was created, as an ISO 8601 timestamp; null when unknown. */
+  createdAt?: string | null;
+  /** Latest ordinary DM post, including replies; null when unavailable. */
+  lastMessageAt?: string | null;
+  /** Latest ordinary DM root post; null when unavailable. */
+  lastRootMessageAt?: string | null;
   /** DM participants, with a deleted placeholder for each deleted account. */
   members: UserAvatarUserView[];
 };
@@ -100,11 +119,20 @@ export class RoomListView {
           description: room.description,
           type: roomKindOrChannel(room.kind),
           isUniversal: room.isUniversal,
+          isPrivate: room.isPrivate,
+          format: room.format,
           viewerIsMember: room.isMember,
           viewerCanReadMessages: room.canReadMessages,
           viewerCanJoinRoom: room.canJoinRoom,
+          viewerCanRejoin: room.canRejoin,
+          viewerInvitation: room.invitation,
+          viewerCanInvite: room.canInvite,
+          viewerCanShareHistory: room.canShareHistory,
           viewerCanManageRoom: room.canManageRoom,
           hasMessageHistory: room.kind === RoomKind.DM ? (entry.hasMessageHistory ?? null) : null,
+          createdAt: room.createdAt,
+          lastMessageAt: room.lastMessageAt,
+          lastRootMessageAt: room.lastRootMessageAt,
           members
         }
       ];

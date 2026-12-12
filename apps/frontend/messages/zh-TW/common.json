@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "原始碼",
+    "code_render": "呈現",
+    "code_render_failed": "無法預覽。原始碼仍可使用。",
+    "keyboard_shortcuts": {
+      "description": "選擇常用操作的按鍵",
+      "system": "全系統快捷鍵",
+      "push_to_talk": "按住說話",
+      "toggle_mute": "將麥克風靜音或解除靜音",
+      "record": "按住 {modifier} 或 {alternative}，再按一個鍵",
+      "unavailable": "無法使用此快捷鍵。請選擇其他組合。",
+      "reset": "重設",
+      "title": "鍵盤快捷鍵",
+      "app": "應用程式",
+      "undo": "復原",
+      "redo": "重做",
+      "new_line": "換行",
+      "edit_last": "編輯最後一則訊息（草稿為空時）",
+      "complete": "完成提及或表情符號"
+    },
+    "action_unavailable": "此操作目前無法使用。",
+    "edit": "編輯",
+    "copy_failed": "無法複製到剪貼簿。請選取文字並手動複製。",
     "cancel": "取消",
     "close_sidebar": "關閉側邊欄",
     "or": "或",
@@ -21,13 +43,14 @@
     "password_placeholder": "你的密碼",
     "email_placeholder": "you@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "至少 8 個字元",
+    "password_bytes_placeholder": "設定密碼",
     "password_confirm_placeholder": "再次輸入密碼",
     "validation": {
       "email": "請輸入有效的電子郵件地址",
-      "password_min": "至少須有 8 個字元",
+      "password_min_bytes": "密碼太短",
+      "password_max": "密碼太長",
       "username_min": "至少須有 2 個字元",
-      "username_max": "最多只能有 32 個字元",
+      "username_max": "最多只能有 {max} 個字元",
       "username_charset": "只能使用英文字母、數字、句點、連字號及底線",
       "username_end_alphanumeric": "結尾須為英文字母或數字",
       "username_no_consecutive_periods": "不可使用連續句點",
@@ -53,6 +76,11 @@
     "saved": "已儲存！",
     "rooms": "聊天室",
     "copy_to_clipboard": "複製到剪貼簿",
-    "copied_to_clipboard": "已複製到剪貼簿"
+    "copied_to_clipboard": "已複製到剪貼簿",
+    "user_search_placeholder": "依登入名稱或顯示名稱搜尋...",
+    "no_users": "找不到使用者",
+    "user_id": "使用者 ID",
+    "reason": "原因",
+    "message_of_the_day": "每日訊息"
   }
 }

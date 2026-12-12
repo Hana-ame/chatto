@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sidebarSwipe } from './useSidebarSwipe.svelte';
+import { sidebarSwipe, threadDismissSwipe } from './useSidebarSwipe.svelte';
 import { sidebarNav } from '$lib/state/globals.svelte';
 
 function resetSidebar() {
@@ -20,14 +20,15 @@ function makeGestureHost() {
   return { host, child };
 }
 
-function pointer(type: string, x: number, y = 24) {
+function pointer(type: string, x: number, pointerType: string) {
   return new PointerEvent(type, {
     bubbles: true,
     cancelable: true,
     composed: true,
     pointerId: 1,
+    pointerType,
     clientX: x,
-    clientY: y
+    clientY: 24
   });
 }
 
@@ -70,8 +71,8 @@ describe('sidebarSwipe', () => {
     child.addEventListener('click', onClick);
     const action = sidebarSwipe(host);
 
-    child.dispatchEvent(pointer('pointerdown', 4));
-    window.dispatchEvent(pointer('pointerup', 4));
+    child.dispatchEvent(touch('touchstart', 4));
+    window.dispatchEvent(touch('touchend', 4));
     child.click();
 
     expect(onClick).toHaveBeenCalledOnce();
@@ -80,14 +81,133 @@ describe('sidebarSwipe', () => {
     action.destroy();
   });
 
+  it.each(['mouse', 'pen'])('ignores %s drags with an open or closed drawer', (pointerType) => {
+    const { host, child } = makeGestureHost();
+    const action = sidebarSwipe(host);
+
+    for (const open of [false, true]) {
+      sidebarNav.isOpen = open;
+      const start = open ? 320 : 0;
+      const end = open ? 0 : 320;
+      child.dispatchEvent(pointer('pointerdown', start, pointerType));
+      window.dispatchEvent(pointer('pointermove', end, pointerType));
+
+      expect(sidebarNav.dragOffset).toBeNull();
+      expect(host.setPointerCapture).not.toHaveBeenCalled();
+
+      window.dispatchEvent(pointer('pointerup', end, pointerType));
+      expect(sidebarNav.isOpen).toBe(open);
+      expect(sidebarNav.dragOffset).toBeNull();
+    }
+
+    action.destroy();
+  });
+
+  it('ignores touch drags in the wide layout', () => {
+    sidebarNav.setMobile(false);
+    const { host, child } = makeGestureHost();
+    const action = sidebarSwipe(host);
+
+    child.dispatchEvent(touch('touchstart', 320));
+    const move = touch('touchmove', 0);
+    window.dispatchEvent(move);
+    expect(sidebarNav.dragOffset).toBeNull();
+    expect(move.defaultPrevented).toBe(false);
+    window.dispatchEvent(touch('touchend', 0));
+    expect(sidebarNav.isOpen).toBe(true);
+
+    action.destroy();
+  });
+
   it('opens the mobile sidebar from a rightward drag on app content', () => {
     const { host, child } = makeGestureHost();
     const action = sidebarSwipe(host);
 
-    child.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    child.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
 
+    expect(sidebarNav.isOpen).toBe(true);
+
+    action.destroy();
+  });
+
+  it.each(['ltr', 'rtl'])(
+    'keeps the thread open after cancelled, short, and vertical drags in %s',
+    (direction) => {
+      document.documentElement.dir = direction;
+      const { host, child } = makeGestureHost();
+      Object.defineProperty(child, 'clientWidth', { value: 375 });
+      host.setAttribute('data-mobile-swipe-host', '');
+      const close = vi.fn();
+      const detach = threadDismissSwipe(child, close);
+      const sidebar = sidebarSwipe(host);
+      const sign = direction === 'rtl' ? -1 : 1;
+      const start = 200;
+      const move = (delta: number, y = 24) =>
+        window.dispatchEvent(touch('touchmove', start + delta * sign, y));
+      const begin = () => child.dispatchEvent(touch('touchstart', start));
+      begin();
+      move(120);
+      expect(child.style.translate).toBe(`${120 * sign}px`);
+      window.dispatchEvent(touch('touchcancel', start + 120 * sign));
+      expect(child.style.translate).toBe('');
+      begin();
+      move(15);
+      window.dispatchEvent(touch('touchend', start + 15 * sign));
+      begin();
+      move(40, 190);
+      window.dispatchEvent(touch('touchend', start + 40 * sign, 190));
+      expect(close).not.toHaveBeenCalled();
+      begin();
+      move(200);
+      window.dispatchEvent(touch('touchend', start + 200 * sign));
+      expect(close).toHaveBeenCalledOnce();
+      expect(sidebarNav.isOpen).toBe(false);
+      expect(sidebarNav.dragOffset).toBeNull();
+      detach?.();
+      sidebar.destroy();
+    }
+  );
+
+  it.each(['ltr', 'rtl'])('leaves viewport-edge swipes to the browser in %s', (direction) => {
+    document.documentElement.dir = direction;
+    const { host, child } = makeGestureHost();
+    const action = sidebarSwipe(host);
+
+    for (const open of [false, true]) {
+      for (const startX of [0, 24, window.innerWidth - 24, window.innerWidth - 1]) {
+        sidebarNav.isOpen = open;
+        const endX = startX < window.innerWidth / 2 ? startX + 210 : startX - 210;
+        const start = touch('touchstart', startX);
+        child.dispatchEvent(start);
+        const move = touch('touchmove', endX);
+        window.dispatchEvent(move);
+
+        expect(sidebarNav.dragOffset).toBeNull();
+        expect(start.defaultPrevented).toBe(false);
+        expect(move.defaultPrevented).toBe(false);
+
+        window.dispatchEvent(touch('touchend', endX));
+        expect(sidebarNav.isOpen).toBe(open);
+      }
+    }
+
+    action.destroy();
+  });
+
+  it.each(['ltr', 'rtl'])('opens from just inside the edge exclusion in %s', (direction) => {
+    document.documentElement.dir = direction;
+    const { host, child } = makeGestureHost();
+    const action = sidebarSwipe(host);
+    const startX = direction === 'ltr' ? 25 : window.innerWidth - 25;
+    const endX = startX + (direction === 'ltr' ? 210 : -210);
+
+    child.dispatchEvent(touch('touchstart', startX));
+    const move = touch('touchmove', endX);
+    window.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(true);
+    window.dispatchEvent(touch('touchend', endX));
     expect(sidebarNav.isOpen).toBe(true);
 
     action.destroy();
@@ -104,9 +224,9 @@ describe('sidebarSwipe', () => {
     host.append(scroller);
     const action = sidebarSwipe(host);
 
-    child.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    child.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
 
     expect(sidebarNav.isOpen).toBe(false);
     expect(sidebarNav.dragOffset).toBeNull();
@@ -114,16 +234,16 @@ describe('sidebarSwipe', () => {
     action.destroy();
   });
 
-  it('ignores rightward pointer drags that start on native form controls', () => {
+  it('ignores rightward touch drags that start on native form controls', () => {
     const { host } = makeGestureHost();
     const range = document.createElement('input');
     range.type = 'range';
     host.append(range);
     const action = sidebarSwipe(host);
 
-    range.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    range.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
 
     expect(sidebarNav.isOpen).toBe(false);
     expect(sidebarNav.dragOffset).toBeNull();
@@ -164,12 +284,12 @@ describe('sidebarSwipe', () => {
     host.append(dialog, popover);
     const action = sidebarSwipe(host);
 
-    dialogControl.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
-    popoverControl.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    dialogControl.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
+    popoverControl.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
 
     expect(sidebarNav.isOpen).toBe(false);
     expect(sidebarNav.dragOffset).toBeNull();
@@ -187,9 +307,9 @@ describe('sidebarSwipe', () => {
     host.append(modal);
     const action = sidebarSwipe(host);
 
-    control.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    control.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
 
     expect(sidebarNav.isOpen).toBe(false);
     expect(sidebarNav.dragOffset).toBeNull();
@@ -209,9 +329,9 @@ describe('sidebarSwipe', () => {
     });
     const action = sidebarSwipe(host);
 
-    control.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    control.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
 
     expect(sidebarNav.isOpen).toBe(false);
     expect(sidebarNav.dragOffset).toBeNull();
@@ -240,14 +360,14 @@ describe('sidebarSwipe', () => {
     const { host, child } = makeGestureHost();
     const action = sidebarSwipe(host);
 
-    child.dispatchEvent(pointer('pointerdown', 310));
-    window.dispatchEvent(pointer('pointermove', 100));
-    window.dispatchEvent(pointer('pointerup', 100));
+    child.dispatchEvent(touch('touchstart', 310));
+    window.dispatchEvent(touch('touchmove', 100));
+    window.dispatchEvent(touch('touchend', 100));
     expect(sidebarNav.isOpen).toBe(true);
 
-    child.dispatchEvent(pointer('pointerdown', 100));
-    window.dispatchEvent(pointer('pointermove', 310));
-    window.dispatchEvent(pointer('pointerup', 310));
+    child.dispatchEvent(touch('touchstart', 100));
+    window.dispatchEvent(touch('touchmove', 310));
+    window.dispatchEvent(touch('touchend', 310));
     expect(sidebarNav.isOpen).toBe(false);
 
     action.destroy();

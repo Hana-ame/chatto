@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/projectionsnapshot"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 	"github.com/nats-io/jsm.go"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/jetstreamutil"
-	"hmans.de/chatto/internal/projectionsnapshot"
-	"hmans.de/chatto/internal/testutil"
 )
 
 const backupTestSnapshotSecret = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -65,7 +65,7 @@ type backupTestSnapshotPointers struct{ kv jetstream.KeyValue }
 
 func (p backupTestSnapshotPointers) GetPointer(ctx context.Context, key string) ([]byte, uint64, error) {
 	entry, err := p.kv.Get(ctx, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, 0, projectionsnapshot.ErrPointerNotFound
 	}
 	if err != nil {
@@ -82,7 +82,7 @@ func (p backupTestSnapshotPointers) CreatePointer(ctx context.Context, key strin
 }
 func (p backupTestSnapshotPointers) UpdatePointer(ctx context.Context, key string, value []byte, expected uint64) (uint64, error) {
 	revision, err := p.kv.Update(ctx, key, value, expected)
-	if jetstreamutil.IsSequenceConflict(err) || errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+	if jetstreamutil.IsSequenceConflict(err) || errors.Is(err, jetstream.ErrKeyNotFound) {
 		return 0, projectionsnapshot.ErrPointerConflict
 	}
 	return revision, err
@@ -391,8 +391,8 @@ func TestCreateAndExtractTarGz(t *testing.T) {
 
 	// Extract archive
 	extractDir := t.TempDir()
-	if err := extractTarGz(archivePath, extractDir); err != nil {
-		t.Fatal("extractTarGz failed:", err)
+	if err := readTarGz(openTestArchive(t, archivePath), extractDir); err != nil {
+		t.Fatal("readTarGz failed:", err)
 	}
 
 	// The archive should contain a directory named after the source
@@ -620,7 +620,7 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 
 	// Extract archive
 	extractDir := t.TempDir()
-	if err := extractTarGz(archivePath, extractDir); err != nil {
+	if err := readTarGz(openTestArchive(t, archivePath), extractDir); err != nil {
 		t.Fatal("Failed to extract archive:", err)
 	}
 
@@ -811,8 +811,8 @@ func TestEncryptedTarGzRoundTrip(t *testing.T) {
 
 	// Extract with correct passphrase
 	extractDir := t.TempDir()
-	if err := extractEncryptedTarGz(archivePath, extractDir, passphrase); err != nil {
-		t.Fatal("extractEncryptedTarGz failed:", err)
+	if err := extractEncryptedTarGzReader(openTestArchive(t, archivePath), extractDir, passphrase); err != nil {
+		t.Fatal("extractEncryptedTarGzReader failed:", err)
 	}
 
 	baseName := filepath.Base(srcDir)
@@ -836,7 +836,7 @@ func TestEncryptedTarGzRoundTrip(t *testing.T) {
 
 	// Extract with wrong passphrase should fail
 	failDir := t.TempDir()
-	if err := extractEncryptedTarGz(archivePath, failDir, "wrong-passphrase"); err == nil {
+	if err := extractEncryptedTarGzReader(openTestArchive(t, archivePath), failDir, "wrong-passphrase"); err == nil {
 		t.Error("Expected extraction to fail with wrong passphrase")
 	}
 }
@@ -863,15 +863,28 @@ func TestIsAgeEncrypted(t *testing.T) {
 	}{
 		{"age encrypted file", encFile, true},
 		{"plain tar.gz file", plainFile, false},
-		{"nonexistent file", filepath.Join(tmpDir, "nope"), false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, _ := isAgeEncrypted(tt.path)
+			got, err := isAgeEncryptedReader(openTestArchive(t, tt.path))
+			if err != nil {
+				t.Fatalf("isAgeEncryptedReader(%q): %v", tt.path, err)
+			}
 			if got != tt.want {
-				t.Errorf("isAgeEncrypted(%q) = %v, want %v", tt.path, got, tt.want)
+				t.Errorf("isAgeEncryptedReader(%q) = %v, want %v", tt.path, got, tt.want)
 			}
 		})
 	}
+}
+
+// openTestArchive opens an archive as restore does and closes it when the test ends.
+func openTestArchive(t *testing.T, path string) *os.File {
+	t.Helper()
+	file, err := openRestoreArchive(path)
+	if err != nil {
+		t.Fatal("openRestoreArchive failed:", err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return file
 }

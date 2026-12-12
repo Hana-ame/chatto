@@ -129,6 +129,33 @@ func applyAuthProviderEnvField(provider *AuthProviderConfig, name, field, value 
 			return fmt.Errorf("%s must be a boolean: %w", name, err)
 		}
 		provider.RequestEmail = &requestEmail
+	case "ALLOWED_GROUPS":
+		// An empty value, for example from an unset deployment template value,
+		// would remove the restriction and allow every provider user.
+		groups := splitCommaSeparatedEnv(value)
+		if len(groups) == 0 {
+			return fmt.Errorf("%s must list at least one value", name)
+		}
+		provider.AllowedGroups = groups
+	case "GROUPS_CLAIM":
+		provider.GroupsClaim = value
+	case "USERNAME_CLAIM":
+		provider.UsernameClaim = value
+	case "MANAGE_USERNAMES", "UPDATE_USERNAMES", "ALLOW_UNLINKING":
+		flag, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("%s must be a boolean: %w", name, err)
+		}
+		switch field {
+		case "MANAGE_USERNAMES":
+			provider.ManageUsernames = flag
+		case "UPDATE_USERNAMES":
+			provider.UpdateUsernames = flag
+		case "ALLOW_UNLINKING":
+			provider.AllowUnlinking = &flag
+		}
+	case "GROUP_ROLES":
+		provider.GroupRoles = value
 	case "AUTO_PROVISION":
 		autoProvision, err := strconv.ParseBool(value)
 		if err != nil {
@@ -136,18 +163,6 @@ func applyAuthProviderEnvField(provider *AuthProviderConfig, name, field, value 
 		}
 		provider.AutoProvision = &autoProvision
 	default:
-		const providerOptionsPrefix = "PROVIDER_OPTIONS_"
-		if strings.HasPrefix(field, providerOptionsPrefix) {
-			optionName := strings.ToLower(strings.TrimPrefix(field, providerOptionsPrefix))
-			if optionName == "" {
-				return fmt.Errorf("%s must include a provider option name", name)
-			}
-			if provider.ProviderOptions == nil {
-				provider.ProviderOptions = make(map[string]string)
-			}
-			provider.ProviderOptions[optionName] = value
-			return nil
-		}
 		return fmt.Errorf("%s uses unknown auth provider field %q", name, field)
 	}
 	return nil

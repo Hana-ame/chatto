@@ -5,18 +5,13 @@ import (
 	"fmt"
 	"time"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // ============================================================================
 // User Settings Operations
 // ============================================================================
-
-// userPreferencesKey returns the KV key for a user's server-level preferences.
-func userPreferencesKey(userID string) string {
-	return fmt.Sprintf("user_preferences.%s", userID)
-}
 
 // UserSettingsInput represents a partial update to user settings.
 // Pointer fields: nil = don't change, non-nil = set to this value.

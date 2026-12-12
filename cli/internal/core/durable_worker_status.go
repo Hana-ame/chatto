@@ -1,8 +1,11 @@
 package core
 
-import "hmans.de/chatto/internal/notificationstream"
+import (
+	"slices"
 
-const assetProcessingConsumerName = "chatto-asset-processing-v1"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	"github.com/chattocorp/chatto/cli/internal/notificationstream"
+)
 
 // DurableWorkerHealth is broker-derived health for a known durable queue.
 type DurableWorkerHealth int
@@ -35,16 +38,38 @@ type durableWorkerDiagnosticSpec struct {
 	required     bool
 }
 
-func durableWorkerAdminStatuses(stats *JetStreamStats, videoUploadsEnabled bool) []DurableWorkerAdminStatus {
+// durableWorkerDiagnosticSpecs lists every durable consumer that Chatto
+// creates. Add each new durable consumer here so operators can see its health.
+// Media jobs need a worker only while video uploads are enabled; the worker
+// can run in this server or in a standalone media process.
+func durableWorkerDiagnosticSpecs(videoUploadsEnabled bool) []durableWorkerDiagnosticSpec {
 	specs := []durableWorkerDiagnosticSpec{
-		{key: "asset_cleanup", streamName: "EVT", consumerName: assetCleanupConsumerName, required: true},
-		{key: "call_key_cleanup", streamName: "EVT", consumerName: callKeyCleanupConsumerName, required: true},
-		{key: "user_key_shredding", streamName: "EVT", consumerName: userKeyShreddingConsumerName, required: true},
-		{key: "user_push_subscription_cleanup", streamName: "EVT", consumerName: pushSubscriptionCleanupConsumerName, required: true},
-		{key: "notification_materializer", streamName: "EVT", consumerName: notificationWorkerConsumerName, required: true},
+		{key: "effect_handoff", streamName: natsresources.EVT, consumerName: effectHandoffConsumerName, required: true},
+		{key: "notification_materializer", streamName: natsresources.EVT, consumerName: notificationWorkerConsumerName, required: true},
+		{key: "configured_did_owners", streamName: natsresources.EVT, consumerName: configuredDIDConsumerName, required: true},
+		{key: "notification_role_protection", streamName: natsresources.EVT, consumerName: roleProtectionConsumerName, required: true},
+		{key: "notification_calls", streamName: natsresources.EVT, consumerName: callNotificationConsumerName, required: true},
+		{key: "notification_invitations", streamName: natsresources.EVT, consumerName: invitationNotificationConsumerName, required: true},
 		{key: "notification_alert_delivery", streamName: notificationstream.StreamName, consumerName: notificationAlertConsumerName, required: true},
-		{key: "asset_processing", streamName: "EVT", consumerName: assetProcessingConsumerName, required: videoUploadsEnabled},
+		{key: "bot_webhook_source", streamName: natsresources.EVT, consumerName: botWebhookSourceConsumer, required: true},
 	}
+	for _, pool := range jobPools() {
+		specs = append(specs, durableWorkerDiagnosticSpec{key: pool.key, streamName: natsresources.Jobs, consumerName: pool.consumer, required: !isMediaJobPool(pool) || videoUploadsEnabled})
+	}
+	return specs
+}
+
+// isMediaJobPool reports whether pool runs ffmpeg work, which needs a worker
+// only while video uploads are enabled.
+func isMediaJobPool(pool jobPool) bool {
+	return slices.Equal(pool.types, []string{JobTypeMedia}) || slices.Equal(pool.types, []string{JobTypeLinkPreviewMedia})
+}
+
+// jobWorkerKey is the diagnostic key of the JOBS consumer of one job type.
+func jobWorkerKey(kind string) string { return kind + "_jobs" }
+
+func durableWorkerAdminStatuses(stats *JetStreamStats, videoUploadsEnabled bool) []DurableWorkerAdminStatus {
+	specs := durableWorkerDiagnosticSpecs(videoUploadsEnabled)
 	type consumerCoordinate struct{ stream, name string }
 	consumers := make(map[consumerCoordinate]ConsumerStats)
 	if stats != nil {
@@ -70,6 +95,7 @@ func durableWorkerAdminStatuses(stats *JetStreamStats, videoUploadsEnabled bool)
 		health := DurableWorkerHealthInactive
 		switch {
 		case !spec.required:
+			// An optional consumer without a worker is expected, not stalled.
 		case consumer.Waiting > 0 && hasUnacknowledgedWork:
 			health = DurableWorkerHealthWorking
 		case consumer.Waiting > 0:

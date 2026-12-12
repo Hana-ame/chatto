@@ -2,11 +2,59 @@ package core
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
+
+func TestRoomCreationMetadataSurvivesUpdatesAndSnapshots(t *testing.T) {
+	p := NewRoomDirectoryProjection()
+	event := roomCreatedEvent("room", "General", "", evtv1.RoomKind_ROOM_KIND_CHANNEL)
+	event.CreatedAt = timestamppb.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	wantSeconds := event.CreatedAt.Seconds
+	require.NoError(t, p.Apply(event, 1))
+	event.CreatedAt.Seconds++ // The projection must own its timestamp.
+	require.NoError(t, p.Apply(roomUpdatedEvent("room", "Renamed", "Updated"), 2))
+	room, ok := p.Catalog.Get("room")
+	require.True(t, ok)
+	require.Equal(t, wantSeconds, room.GetCreatedAt().GetSeconds())
+	room.CreatedAt.Seconds++ // Reads must not mutate the projection either.
+	snapshot, err := p.Snapshot()
+	require.NoError(t, err)
+	restored := NewRoomDirectoryProjection()
+	require.NoError(t, restored.Restore(snapshot))
+	room, ok = restored.Catalog.Get("room")
+	require.True(t, ok)
+	require.Equal(t, wantSeconds, room.GetCreatedAt().GetSeconds())
+	require.Equal(t, "Renamed", room.GetName())
+}
+
+func TestRoomFormatReplayAndSnapshot(t *testing.T) {
+	p := NewRoomDirectoryProjection()
+	legacy := roomCreatedEvent("legacy", "Legacy", "", evtv1.RoomKind_ROOM_KIND_CHANNEL)
+	call := roomCreatedEvent("call", "Call", "", evtv1.RoomKind_ROOM_KIND_CHANNEL)
+	call.GetRoomCreated().Format = evtv1.RoomFormat_ROOM_FORMAT_CALL
+	require.NoError(t, p.Apply(legacy, 1))
+	require.NoError(t, p.Apply(call, 2))
+
+	room, _ := p.Catalog.Get("legacy")
+	require.Equal(t, evtv1.RoomFormat_ROOM_FORMAT_CHAT, room.Format)
+	room, _ = p.Catalog.Get("call")
+	require.Equal(t, evtv1.RoomFormat_ROOM_FORMAT_CALL, room.Format)
+
+	require.NoError(t, p.Apply(&evtv1.Event{Event: &evtv1.Event_RoomFormatChanged{
+		RoomFormatChanged: &evtv1.RoomFormatChangedEvent{RoomId: "legacy", Format: evtv1.RoomFormat_ROOM_FORMAT_CALL},
+	}}, 3))
+	snapshot, err := p.Snapshot()
+	require.NoError(t, err)
+	restored := NewRoomDirectoryProjection()
+	require.NoError(t, restored.Restore(snapshot))
+	room, _ = restored.Catalog.Get("legacy")
+	require.Equal(t, evtv1.RoomFormat_ROOM_FORMAT_CALL, room.Format)
+}
 
 func roomCreatedEvent(roomID, name, description string, kind evtv1.RoomKind) *evtv1.Event {
 	return &evtv1.Event{
@@ -129,8 +177,16 @@ func TestRoomCatalogProjection_CreateUpdateArchiveDelete(t *testing.T) {
 	require.NoError(t, p.Apply(roomSlowModeChangedEvent("R1", 30), 7))
 	got, _ = p.Get("R1")
 	require.Equal(t, uint32(30), got.SlowModeSeconds)
+	require.Nil(t, got.ThreadSlowModeSeconds)
+	require.Equal(t, uint32(30), EffectiveThreadSlowModeSeconds(got), "legacy interval applies to both scopes")
+	independent := roomSlowModeChangedEvent("R1", 30)
+	independent.GetRoomSlowModeChanged().ThreadSlowModeSeconds = new(uint32(0))
+	require.NoError(t, p.Apply(independent, 8))
+	got, _ = p.Get("R1")
+	require.NotNil(t, got.ThreadSlowModeSeconds)
+	require.Zero(t, EffectiveThreadSlowModeSeconds(got), "explicit Off must not inherit the root interval")
 
-	require.NoError(t, p.Apply(roomDeletedEvent("R1"), 8))
+	require.NoError(t, p.Apply(roomDeletedEvent("R1"), 9))
 	_, ok = p.Get("R1")
 	require.False(t, ok)
 	require.Equal(t, 0, p.Count())

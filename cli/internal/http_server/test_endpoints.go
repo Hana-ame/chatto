@@ -7,10 +7,10 @@ import (
 	"net/url"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/email"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/email"
 )
 
 // createMailer creates a mock mailer when test endpoints are enabled.
@@ -34,6 +34,7 @@ func createMailer(_ config.EmailConfig, _ config.SMTPConfig) (*email.MockSender,
 //   - POST /auth/test/seed-performance - Create a large encrypted performance fixture
 //   - POST /auth/test/seed - Create reproducible users, rooms, messages, and thread replies
 //   - POST /auth/test/create-session - Sign in as an existing human test account
+//   - POST /auth/test/privileged-mode-deadline - Shorten active cookie-session elevation for expiry tests
 //   - POST /auth/test/create-registration-code - Create a registration code without email delivery
 //   - POST /auth/test/oauth-callback - Simulate OAuth callback
 //   - POST /auth/test/external-identity-flow - Create a pending external identity confirmation flow
@@ -48,6 +49,7 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 
 	registerPerformanceFixtureEndpoint(auth, s)
 	registerSeedEndpoint(auth, s)
+	registerPrivilegedModeDeadlineEndpoint(auth, s)
 
 	auth.GET("test/last-email", func(c *gin.Context) {
 		msg := s.mockMailer.LastMessage()
@@ -103,7 +105,7 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 		}
 		displayName := req.DisplayName
 		if displayName == "" {
-			displayName = req.Login
+			displayName = core.LoginDisplayName(req.Login)
 		}
 		user, err := s.core.CreateUser(c.Request.Context(), "system", req.Login, displayName, req.Password)
 		if err != nil {
@@ -133,14 +135,14 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		if !isValidLogin(req.Login) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Login must be 2-32 characters, using only letters, numbers, dots, dashes, or underscores (no consecutive or trailing periods)"})
+		if err := validateRegistrationLogin(req.Login, s.core.LoginLengthLimit()); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 
 		displayName := req.DisplayName
 		if displayName == "" {
-			displayName = req.Login
+			displayName = core.LoginDisplayName(req.Login)
 		}
 
 		ctx := c.Request.Context()
@@ -256,10 +258,10 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 		existingUser, err := s.core.GetUserByVerifiedEmail(ctx, req.Email)
 		if err != nil {
 			// User does not exist, create a new one
-			login := deriveLoginFromEmail(req.Email)
+			login := deriveLoginFromEmail(req.Email, s.core.LoginLengthLimit())
 			displayName := req.DisplayName
 			if displayName == "" {
-				displayName = login
+				displayName = core.LoginDisplayName(login)
 			}
 			newUser, err := s.core.CreateUser(ctx, "system", login, displayName, "")
 			if err != nil {
@@ -326,17 +328,19 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 	// without depending on a live OAuth/OIDC provider.
 	auth.POST("test/external-identity-flow", func(c *gin.Context) {
 		var req struct {
-			Kind            string `json:"kind" binding:"required"`
-			ProviderID      string `json:"providerId" binding:"required"`
-			ProviderType    string `json:"providerType" binding:"required"`
-			ProviderLabel   string `json:"providerLabel"`
-			Issuer          string `json:"issuer"`
-			Subject         string `json:"subject" binding:"required"`
-			VerifiedEmail   string `json:"verifiedEmail"`
-			LoginHint       string `json:"loginHint"`
-			DisplayNameHint string `json:"displayNameHint"`
-			BoundUserID     string `json:"boundUserId"`
-			RedirectPath    string `json:"redirectPath"`
+			Kind             string `json:"kind" binding:"required"`
+			ProviderID       string `json:"providerId" binding:"required"`
+			ProviderType     string `json:"providerType" binding:"required"`
+			ProviderLabel    string `json:"providerLabel"`
+			Issuer           string `json:"issuer"`
+			Subject          string `json:"subject" binding:"required"`
+			VerifiedEmail    string `json:"verifiedEmail"`
+			LoginHint        string `json:"loginHint"`
+			ProviderUsername string `json:"providerUsername"`
+			DisplayNameHint  string `json:"displayNameHint"`
+			AvatarURL        string `json:"avatarUrl"`
+			BoundUserID      string `json:"boundUserId"`
+			RedirectPath     string `json:"redirectPath"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -347,15 +351,17 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 		}
 
 		flow := core.PendingExternalIdentityFlow{
-			ProviderID:      req.ProviderID,
-			ProviderType:    req.ProviderType,
-			ProviderLabel:   req.ProviderLabel,
-			Issuer:          req.Issuer,
-			Subject:         req.Subject,
-			VerifiedEmail:   req.VerifiedEmail,
-			LoginHint:       req.LoginHint,
-			DisplayNameHint: req.DisplayNameHint,
-			RedirectPath:    req.RedirectPath,
+			ProviderID:       req.ProviderID,
+			ProviderType:     req.ProviderType,
+			ProviderLabel:    req.ProviderLabel,
+			Issuer:           req.Issuer,
+			Subject:          req.Subject,
+			VerifiedEmail:    req.VerifiedEmail,
+			LoginHint:        req.LoginHint,
+			ProviderUsername: req.ProviderUsername,
+			DisplayNameHint:  req.DisplayNameHint,
+			AvatarURL:        req.AvatarURL,
+			RedirectPath:     req.RedirectPath,
 		}
 
 		var (
@@ -439,6 +445,8 @@ func registerTestEndpoints(auth *gin.RouterGroup, s *HTTPServer) {
 		}
 		q := u.Query()
 		q.Set("code", code)
+		// Match the real authorization response: clients refuse one without an issuer.
+		q.Set("iss", configuredWebserverOrigin(s.config.Webserver.URL))
 		if req.State != "" {
 			q.Set("state", req.State)
 		}

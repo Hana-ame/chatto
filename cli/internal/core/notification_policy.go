@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // NotificationPolicyScopeKind identifies one supported notification-policy
@@ -77,7 +78,10 @@ func notificationDeliveryModesEmpty(modes *evtv1.NotificationDeliveryModes) bool
 	return empty
 }
 
-func validNotificationMode(mode evtv1.NotificationDeliveryMode) bool {
+func validNotificationMode(field protoreflect.Name, mode evtv1.NotificationDeliveryMode) bool {
+	if mode == evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNREAD_BADGE && (field == "direct_calls" || field == "room_calls") {
+		return false
+	}
 	switch mode {
 	case evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_OFF,
 		evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION,
@@ -116,7 +120,7 @@ func validateNotificationDeliveryModes(modes *evtv1.NotificationDeliveryModes) e
 	}
 	var validationErr error
 	modes.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
-		if field.Kind() != protoreflect.EnumKind || !validNotificationMode(evtv1.NotificationDeliveryMode(value.Enum())) {
+		if field.Kind() != protoreflect.EnumKind || !validNotificationMode(field.Name(), evtv1.NotificationDeliveryMode(value.Enum())) {
 			validationErr = invalidArgument(fmt.Sprintf("invalid notification delivery mode for %s", field.Name()))
 			return false
 		}
@@ -148,7 +152,7 @@ func applyNotificationDeliveryModesPatch(current, patch *evtv1.NotificationDeliv
 		}
 		if patchMessage.Has(field) {
 			mode := evtv1.NotificationDeliveryMode(patchMessage.Get(field).Enum())
-			if !validNotificationMode(mode) {
+			if !validNotificationMode(field.Name(), mode) {
 				return nil, invalidArgument(fmt.Sprintf("invalid notification delivery mode for %s", path))
 			}
 			resultMessage.Set(field, patchMessage.Get(field))
@@ -225,6 +229,9 @@ func effectiveNotificationDeliveryModesAtScope(server, group, room *evtv1.Notifi
 		FollowedThreads: resolvedNotificationMode(room.FollowedThreads, group.FollowedThreads, server.FollowedThreads, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION).Enum(),
 		FollowedRooms:   resolvedNotificationMode(room.FollowedRooms, group.FollowedRooms, server.FollowedRooms, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_OFF).Enum(),
 		Reactions:       resolvedNotificationMode(room.Reactions, group.Reactions, server.Reactions, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION).Enum(),
+		DirectCalls:     resolvedNotificationMode(room.DirectCalls, group.DirectCalls, server.DirectCalls, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_PUSH_NOTIFICATION).Enum(),
+		RoomCalls:       resolvedNotificationMode(room.RoomCalls, group.RoomCalls, server.RoomCalls, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_OFF).Enum(),
+		RoomInvitations: resolvedNotificationMode(room.RoomInvitations, group.RoomInvitations, server.RoomInvitations, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_PUSH_NOTIFICATION).Enum(),
 		RoomMessages:    resolvedNotificationMode(room.RoomMessages, group.RoomMessages, server.RoomMessages, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNREAD_BADGE).Enum(),
 	}
 }
@@ -233,7 +240,7 @@ func effectiveNotificationDeliveryModes(server, room *evtv1.NotificationDelivery
 	return effectiveNotificationDeliveryModesAtScope(server, nil, room)
 }
 
-func notificationModeForSignal(modes *evtv1.NotificationDeliveryModes, signal *notificationv1.NotificationSignal) evtv1.NotificationDeliveryMode {
+func notificationModeForSignal(modes *evtv1.NotificationDeliveryModes, roomKind RoomKind, signal *notificationv1.NotificationSignal) evtv1.NotificationDeliveryMode {
 	if modes == nil || signal == nil {
 		return evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED
 	}
@@ -258,6 +265,13 @@ func notificationModeForSignal(modes *evtv1.NotificationDeliveryModes, signal *n
 		return modes.GetReactions()
 	case *notificationv1.NotificationSignal_RoomMessageReceived:
 		return modes.GetRoomMessages()
+	case *notificationv1.NotificationSignal_IncomingCall:
+		if roomKind == KindDM {
+			return modes.GetDirectCalls()
+		}
+		return modes.GetRoomCalls()
+	case *notificationv1.NotificationSignal_RoomInvitationReceived:
+		return modes.GetRoomInvitations()
 	default:
 		return evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED
 	}
@@ -266,12 +280,20 @@ func notificationModeForSignal(modes *evtv1.NotificationDeliveryModes, signal *n
 // GetEffectiveNotificationModeForSignal resolves room, current room-group,
 // server, and product-default policy for the rich signal variant.
 func (c *ChattoCore) GetEffectiveNotificationModeForSignal(userID, roomID string, signal *notificationv1.NotificationSignal) evtv1.NotificationDeliveryMode {
+	var kind RoomKind
+	if signal.GetIncomingCall() != nil {
+		room, ok := c.roomModel.room(roomID)
+		if !ok {
+			return evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_OFF
+		}
+		kind = KindOfRoom(room)
+	}
 	groupID := c.roomModel.roomGroupForRoom(roomID)
 	return notificationModeForSignal(effectiveNotificationDeliveryModesAtScope(
 		c.configModel.notificationServerModes(userID),
 		c.configModel.notificationRoomGroupModes(userID, groupID),
 		c.configModel.notificationRoomModes(userID, roomID),
-	), signal)
+	), kind, signal)
 }
 
 // waitForCurrentNotificationPolicy makes policy reads observe every fact
@@ -540,10 +562,9 @@ func (s *NotificationPolicyModel) checkRoomGroupAccess(ctx context.Context, grou
 	return nil
 }
 
-// checkRoomAccess waits for the projections that define current effective room
-// membership, then confirms that the authenticated user is a member. Policy
-// changes use request-time membership semantics because they affect only that
-// user's preferences.
+// checkRoomAccess waits for current room and invitation projections, then
+// requires membership or a pending invitation for the authenticated user.
+// Request-time access is sufficient because changes affect only their preferences.
 func (s *NotificationPolicyModel) checkRoomAccess(ctx context.Context, actorID, roomID string) error {
 	roomPosition, err := s.core.EventPublisher.LastSubjectPosition(ctx, evtstream.RoomAggregate(roomID).AllEventsFilter())
 	if err != nil {
@@ -572,6 +593,15 @@ func (s *NotificationPolicyModel) checkRoomAccess(ctx context.Context, actorID, 
 	}
 	if err := s.core.userModel.waitForUsers(ctx, userPosition); err != nil {
 		return fmt.Errorf("wait for notification policy user boundary: %w", err)
+	}
+	if err := s.core.roomInvitations.projection.Projector().WaitFor(ctx, roomPosition); err != nil {
+		return err
+	}
+	if _, pending := s.core.roomInvitations.projection.Projection().pending(roomID, actorID, time.Now()); pending {
+		if _, err := s.core.GetUser(ctx, actorID); err != nil {
+			return err
+		}
+		return nil
 	}
 	if err := s.requireRoomMember(ctx, actorID, roomID); err != nil {
 		return err

@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Concept openen in…",
+      "title": "Delen met Chatto",
+      "unavailable": "Deze inhoud is niet beschikbaar. Deel deze opnieuw vanuit de andere app.",
+      "no_rooms": "Geen kamers beschikbaar. Meld je aan bij een server met een kamer waarin je berichten kunt plaatsen."
+    },
     "privileged_mode": {
       "enable": "Bevoorrechte modus inschakelen",
       "disable": "Bevoorrechte modus uitschakelen",
+      "select_roles": "Kies de rollen die je 15 minuten wilt activeren.",
       "confirmation": "Hiermee schakel je gedurende 15 minuten de extra machtigingen in die je op deze server hebt gekregen."
     },
     "notifications": {
+      "all_notifications": "Alle meldingen",
+      "all_types": "Alle typen",
+      "filter_status": "Status",
+      "filter_type": "Type",
+      "reactions": "Reacties",
+      "replies": "Antwoorden",
+      "mentions": "Vermeldingen",
+      "next_unread_source": "Ga naar de volgende ongelezen bron",
+      "no_unread": "Geen ongelezen meldingen",
       "title": "Meldingen",
       "subtitle": "Dit is wat er nieuw is",
-      "list_title": "Recente activiteit",
       "clear_read": "Gelezen wissen",
       "empty_title": "Geen meldingen",
       "empty_body": "Jullie zijn helemaal in beslag genomen!",
@@ -19,24 +34,43 @@
       "unread": "Ongelezen",
       "activity": "Nieuwe activiteit",
       "summary": {
-        "direct_message": "{actor} heeft je een direct bericht gestuurd.",
-        "reaction": "{actor} heeft met ‘{emoji}’ op je bericht in {channel} gereageerd.",
-        "reaction_group": "{actor} en anderen hebben met ‘{emoji}’ op je bericht in {channel} gereageerd.",
-        "reply": "{actor} heeft op je bericht geantwoord.",
-        "mention": "{actor} heeft je genoemd.",
-        "followed_thread": "{actor} heeft geantwoord in een gesprek dat je volgt.",
-        "new_message": "{actor} heeft een nieuw bericht geplaatst.",
-        "activity": "{actor} heeft je een melding gestuurd."
+        "direct_message": "{actor} heeft je een direct bericht gestuurd",
+        "reaction": "{actor} heeft met {emoji} op je bericht gereageerd",
+        "reaction_group": "{actor} en anderen hebben met {emoji} op je bericht gereageerd",
+        "reply": "{actor} heeft op je bericht geantwoord",
+        "mention": "{actor} heeft je genoemd",
+        "followed_thread": "{actor} heeft geantwoord in een gesprek dat je volgt",
+        "new_message": "{actor} heeft een nieuw bericht geplaatst",
+        "activity": "{actor} heeft je een melding gestuurd",
+        "incoming_call": "{actor} is een oproep gestart",
+        "room_invitation": "{actor} heeft je uitgenodigd voor een ruimte"
       }
     },
-    "sign_out": {
-      "title": "Uitloggen",
-      "current_server": "Huidige server",
-      "all_servers": "Alle servers",
-      "description": "Meld u alleen af bij de geselecteerde server, of ontkoppel elke server van deze client."
-    },
     "overview": {
-      "title": "Overzicht"
+      "title": "Overzicht",
+      "welcome_title": "Welkom",
+      "happening_now": "Nu bezig",
+      "call_participants_count": {
+        "one": "{count} persoon in het gesprek",
+        "other": "{count} personen in het gesprek"
+      },
+      "catch_up": "Bijlezen",
+      "catch_up_unread": "Ongelezen berichten",
+      "neighbors": "Buren",
+      "open_neighbor": "{server} openen",
+      "view_neighbor": "{server} zoeken in de servergids",
+      "setup": {
+        "title": "Rond de inrichting van je server af",
+        "missing": "Nog niet ingesteld: {items}.",
+        "edit_profile": "Serverprofiel bewerken",
+        "hide": "Herinnering voor inrichting verbergen",
+        "items": {
+          "logo": "logo",
+          "banner": "banner",
+          "description": "beschrijving",
+          "welcome_message": "welkomstbericht"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Terug naar de server",
@@ -44,22 +78,50 @@
       "administration": "Serverbeheer"
     },
     "user_menu": {
+      "edit_profile": "Profiel bewerken",
       "profile": "Gebruikersprofiel",
-      "send_message": "Bericht verzenden",
+      "send_message": "Gesprek openen",
       "view_profile": "Profiel bekijken",
       "profile_requires_direct_message": "Een direct bericht is nodig om dit profiel te bekijken.",
       "manage_bot": "Bot beheren",
       "view_in_admin": "Bekijken in serverbeheer",
       "copy_user_id": "Gebruikers-ID kopiëren"
     },
+    "server_info": {
+      "title": "Serverinformatie",
+      "details": "Servergegevens"
+    },
+    "compatibility": {
+      "older_frontend": "Je app ondersteunt niet alle functies op deze server",
+      "frontend_upgrade": "Je gebruikt appversie {version}. Werk je app bij of vraag de beheerder van de server die je app levert om deze bij te werken. Toegang tot functies hangt ook af van serverinstellingen en je rechten.",
+      "frontend_requires": "Vereist appversie {version} of nieuwer",
+      "title": "Compatibiliteit",
+      "view": "Compatibiliteit bekijken",
+      "limited": "Oudere serverversie",
+      "supported": "Geen bekende compatibiliteitsproblemen",
+      "affected": "Betrokken functies",
+      "requires": "Vereist {version} of nieuwer",
+      "thread_views_title": "Threadweergaven worden beperkt ondersteund",
+      "thread_views_description": "Gevolgde threads en threads die je hebt gestart, worden op deze server mogelijk niet afzonderlijk weergegeven.",
+      "independent_slow_mode_title": "Onafhankelijke langzame modus is niet beschikbaar",
+      "independent_slow_mode_description": "Deze server gebruikt één gedeelde wachttijd voor kanaalberichten en antwoorden in threads.",
+      "upgrade": "Vraag de serverbeheerder om te upgraden naar {version} of nieuwer voor volledige ondersteuning.",
+      "background_jobs_title": "Achtergrondtaken zijn niet beschikbaar",
+      "background_jobs_description": "Deze server kan achtergrondtaken niet tonen of opnieuw proberen in de serverinstellingen.",
+      "shield_role_selection_title": "Rolselectie in de bevoorrechte modus",
+      "shield_role_selection_description": "Deze server activeert alle beschikbare rechten tegelijk."
+    },
     "server_gutter": {
+      "move_up": "Omhoog verplaatsen",
+      "move_down": "Omlaag verplaatsen",
       "add_server": "Server toevoegen",
-      "log_in": "Aanmelden bij deze server",
-      "sign_out": "Afmelden bij deze server",
+      "log_in": "Aanmelden bij server",
+      "sign_out": "Afmelden bij server",
       "version": "Versie {version}",
       "unreachable": "Server onbereikbaar",
       "connection_unavailable": "Verbinding niet beschikbaar",
-      "compatibility_server_too_old": "Deze server moet worden bijgewerkt naar Chatto 0.5 of nieuwer voordat deze app verbinding kan maken.",
+      "protocol_unsupported": "Deze server ondersteunt het realtimeprotocol van deze app niet.",
+      "compatibility_server_too_old": "Deze server moet worden bijgewerkt naar Chatto {version} of nieuwer voordat deze app verbinding kan maken.",
       "compatibility_unknown": "Deze app kan de compatibiliteit niet bepalen aan de hand van de serverversie.",
       "go_to_notifications_count": {
         "one": "Ga naar {count} melding",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} melding",
         "other": "{count} meldingen"
-      }
+      },
+      "sign_out_this_device": "Dit apparaat",
+      "sign_out_all_devices": "Alle apparaten en apps",
+      "sign_out_this_prompt": "Alleen deze sessie eindigt. Je andere apparaten en apps blijven ingelogd.",
+      "sign_out_failed": "Je kon niet worden afgemeld bij deze server. Probeer het opnieuw.",
+      "sign_out_all_auth_required": "Meld je opnieuw aan om andere apparaten en apps af te melden.",
+      "sign_out_all_prompt": "Je wordt uitgelogd van deze server op dit apparaat en alle andere apparaten en apps."
     },
     "server_unavailable": {
       "too_old_title": "Serverupgrade vereist",
@@ -88,9 +156,16 @@
       "body": "Meld je aan om berichten op deze server te lezen en te versturen."
     },
     "threads": {
-      "title": "Mijn discussies",
-      "subtitle": "Discussies die je volgt",
-      "list_title": "Gevolgde discussies",
+      "sort_label": "Threads sorteren",
+      "sort_activity": "Activiteit",
+      "sort_created": "Leeftijd",
+      "tab_started": "Van mij",
+      "tab_followed": "Gevolgd",
+      "tab_label": "Threadweergave",
+      "empty_mine_title": "Geen door jou gestarte threads",
+      "empty_mine_body": "Threads die je start en volgt, verschijnen hier.",
+      "title": "Discussies",
+      "subtitle": "Nieuwe activiteit in je discussies",
       "filter_label": "Discussies filteren",
       "filter_all": "Allemaal",
       "filter_unread": "Ongelezen",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Geverifieerde identiteiten",
       "title": "Profiel",
       "fallback_title": "Profiel",
       "not_found": "Gebruiker niet gevonden",
       "bot": "Bot",
-      "local_time": "{time} lokale tijd ({zone})",
+      "local_time": "{time} lokale tijd",
       "permissions": {
         "title": "Wat hij kan doen",
         "empty": "Er zijn geen actieve machtigingen zichtbaar voor jou.",
@@ -138,7 +214,40 @@
         "manage_messages": "Berichten beheren"
       },
       "owned_by": "Eigenaar",
-      "open_card": "Profielkaart van {name} openen"
+      "time_offset": {
+        "ahead": "{offset} voor op jou",
+        "behind": "{offset} achter op jou",
+        "same": "Dezelfde tijd als jij"
+      },
+      "member_since": "Lid sinds {date}",
+      "roles": "Rollen",
+      "details": "Details",
+      "actions": "Acties"
+    },
+    "management_nav": {
+      "general": "Algemeen",
+      "neighbors": "Buren",
+      "members": "Leden",
+      "rooms": "Kamers",
+      "moderation": "Moderatie",
+      "roles": "Rollen",
+      "permissions": "Rechten",
+      "security": "Beveiliging",
+      "event_log": "Gebeurtenislogboek",
+      "system": "Systeem",
+      "back_to_server": "Terug naar de server",
+      "invites": "Uitnodigingen",
+      "registration": "Registratie",
+      "jobs": "Taken"
+    },
+    "owner_welcome": {
+      "title": "Je server is klaar",
+      "intro": "Je bent de eigenaar van deze server. Om je account te beschermen, blijven je eigenaarsrechten bij normaal gebruik uitgeschakeld.",
+      "shield_active": "De bevoorrechte modus is de komende 15 minuten actief, dus je kunt je server nu instellen. Schakel hem later opnieuw in met de schildknop naast je naam.",
+      "shield_inactive": "Activeer de bevoorrechte modus met de schildknop naast je naam om je server in te stellen. Hij blijft 15 minuten actief.",
+      "shield_failed": "De bevoorrechte modus kon niet worden geactiveerd.",
+      "next_steps": "Volgende stappen",
+      "continue_setup": "Doorgaan met instellen"
     }
   }
 }

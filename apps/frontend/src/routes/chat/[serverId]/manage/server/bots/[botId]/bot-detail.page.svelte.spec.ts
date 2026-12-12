@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
     bio: 'Initial bot bio',
     timezone: null,
     ownerUserId: 'owner-user-id',
+    deactivated: false,
     createdAt: null,
     lastLoginChange: null as Date | null,
     apiKeys: [
@@ -68,7 +69,9 @@ const api = {
   revokeBotIncomingWebhook: vi.fn(),
   updateUserProfile: vi.fn(),
   uploadAvatar: vi.fn(),
-  deleteAvatar: vi.fn()
+  deleteAvatar: vi.fn(),
+  getMember: vi.fn(),
+  setUserDeactivated: vi.fn()
 };
 let server: TestServerScope;
 let routeBotId = $state('bot-user-id');
@@ -189,6 +192,71 @@ describe('Bot detail page', () => {
     setReactiveLocale('en-GB');
   });
 
+  it('tells when the bot is deactivated', async () => {
+    api.getBot.mockResolvedValue({ ...mocks.bot, deactivated: true });
+    const rendered = renderSection('overview');
+    await expect
+      .element(rendered.getByText('This bot is deactivated.', { exact: false }))
+      .toBeVisible();
+  });
+
+  it('shows no deactivation notice for an active bot', async () => {
+    const rendered = renderSection('overview');
+    await expect.element(rendered.getByText('Helper Bot').first()).toBeVisible();
+    expect(rendered.container.textContent).not.toContain('This bot is deactivated.');
+  });
+
+  it('lets an account manager deactivate and reactivate the bot', async () => {
+    server.permissions.canAdminViewUsers = true;
+    server.permissions.canAdminManageAccounts = true;
+    api.getMember.mockResolvedValue({
+      member: { id: 'bot-user-id', viewerCanChangeDeactivation: true }
+    });
+    api.setUserDeactivated.mockImplementation(() => {
+      // The server now reports the new state on every read.
+      api.getBot.mockResolvedValue({ ...mocks.bot, deactivated: true });
+      return Promise.resolve({
+        id: 'bot-user-id',
+        deactivated: true,
+        viewerCanChangeDeactivation: true
+      });
+    });
+    const rendered = renderSection('overview');
+    await rendered.getByRole('button', { name: 'Deactivate Account', exact: true }).click();
+    expect(api.setUserDeactivated).not.toHaveBeenCalled();
+    const dialog = rendered.getByRole('dialog');
+    await expect.element(dialog).toHaveTextContent('incoming webhooks will stop working');
+    await dialog.getByRole('button', { name: 'Deactivate Account', exact: true }).click();
+    await vi.waitFor(() =>
+      expect(api.setUserDeactivated).toHaveBeenCalledWith('bot-user-id', true)
+    );
+    await expect
+      .element(rendered.getByRole('button', { name: 'Reactivate Account', exact: true }))
+      .toBeVisible();
+    await expect
+      .element(rendered.getByText('This bot is deactivated.', { exact: false }))
+      .toBeVisible();
+  });
+
+  it('hides deactivation when the server does not authorize it', async () => {
+    server.permissions.canAdminViewUsers = true;
+    server.permissions.canAdminManageAccounts = true;
+    api.getMember.mockResolvedValue({
+      member: { id: 'bot-user-id', viewerCanChangeDeactivation: false }
+    });
+    const rendered = renderSection('overview');
+    await vi.waitFor(() => expect(api.getMember).toHaveBeenCalled());
+    await expect.element(rendered.getByText('Helper Bot').first()).toBeVisible();
+    expect(rendered.container.textContent).not.toContain('Deactivate Account');
+  });
+
+  it('does not read the admin member without account-management permissions', async () => {
+    const rendered = renderSection('overview');
+    await expect.element(rendered.getByText('Helper Bot').first()).toBeVisible();
+    expect(api.getMember).not.toHaveBeenCalled();
+    expect(rendered.container.textContent).not.toContain('Deactivate Account');
+  });
+
   it('shows outbound webhook settings', async () => {
     const { container } = renderSection('integrations');
     await settle();
@@ -270,7 +338,7 @@ describe('Bot detail page', () => {
     );
     await vi.waitFor(() => {
       const cached = queryClient.getQueryData<{ displayName: string; bio: string | null }>(
-        settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-user-id')
+        settingsQueryKeys.bot(server.scope, 'bot-user-id')
       );
       expect(cached?.displayName).toBe('Renamed Bot');
       expect(cached?.bio).toBe('Initial bot bio');
@@ -301,10 +369,10 @@ describe('Bot detail page', () => {
       'renamed_bot'
     );
     // A realtime refresh delivers another manager's display-name change.
-    queryClient.setQueryData(
-      settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-user-id'),
-      { ...mocks.bot, displayName: 'Renamed Elsewhere' }
-    );
+    queryClient.setQueryData(settingsQueryKeys.bot(server.scope, 'bot-user-id'), {
+      ...mocks.bot,
+      displayName: 'Renamed Elsewhere'
+    });
     flushSync();
     await vi.waitFor(() => expect(container.textContent).toContain('Renamed Elsewhere'));
     buttonByText(container, 'Save changes').click();
@@ -388,7 +456,7 @@ describe('Bot detail page', () => {
 
     await vi.waitFor(() => {
       const cached = queryClient.getQueryData<{ lastLoginChange: Date | null }>(
-        settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-user-id')
+        settingsQueryKeys.bot(server.scope, 'bot-user-id')
       );
       expect(cached?.lastLoginChange).toBeInstanceOf(Date);
     });
@@ -403,10 +471,10 @@ describe('Bot detail page', () => {
       'late_rename'
     );
     // Another manager's rename arrives while this form is open.
-    queryClient.setQueryData(
-      settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-user-id'),
-      { ...mocks.bot, lastLoginChange: new Date() }
-    );
+    queryClient.setQueryData(settingsQueryKeys.bot(server.scope, 'bot-user-id'), {
+      ...mocks.bot,
+      lastLoginChange: new Date()
+    });
     flushSync();
     await vi.waitFor(() =>
       expect(container.querySelector('[data-testid="bot-profile-login-cooldown"]')).not.toBeNull()
@@ -482,7 +550,7 @@ describe('Bot detail page', () => {
     await vi.waitFor(() => expect(api.uploadAvatar).toHaveBeenCalledWith('bot-user-id', file));
     await vi.waitFor(() => {
       const cached = queryClient.getQueryData<{ avatarUrl: string | null }>(
-        settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-user-id')
+        settingsQueryKeys.bot(server.scope, 'bot-user-id')
       );
       expect(cached?.avatarUrl).toBe('/bot-avatar.webp');
     });
@@ -524,7 +592,7 @@ describe('Bot detail page', () => {
     flushSync();
     expect(container.querySelector('dialog[open]')).not.toBeNull();
 
-    queryClient.setQueryData(settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-b'), {
+    queryClient.setQueryData(settingsQueryKeys.bot(server.scope, 'bot-b'), {
       ...mocks.bot,
       id: 'bot-b'
     });
@@ -584,7 +652,7 @@ describe('Bot detail page', () => {
     await vi.waitFor(() => expect(api.getBot).toHaveBeenCalledTimes(2));
 
     const cached = queryClient.getQueryData<typeof hydrated>(
-      settingsQueryKeys.bot('server-1', server.scope.connection, 'bot-user-id')
+      settingsQueryKeys.bot(server.scope, 'bot-user-id')
     );
     expect(cached?.incomingWebhooks[0]).toMatchObject({
       id: 'existing-webhook',

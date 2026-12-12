@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
-
-	"hmans.de/chatto/internal/jetstreamutil"
 )
 
 // ============================================================================
@@ -76,15 +74,6 @@ const (
 	registrationOTPScope                 = "registration"
 	registrationCompletionTokenKeyPrefix = "registration_completion."
 )
-
-// registrationCodeKey returns the HMAC-derived KV key for one registration code.
-func (c *ChattoCore) registrationCodeKey(email, code string) string {
-	return c.emailOTPCodeKey(registrationOTPScope, normalizeRegistrationEmail(email), code)
-}
-
-func (c *ChattoCore) registrationCodeChallengeKey(email string) string {
-	return c.emailOTPChallengeKey(registrationOTPScope, normalizeRegistrationEmail(email))
-}
 
 // registrationTokenKey returns the HMAC-derived KV key for a registration completion token.
 func (c *ChattoCore) registrationTokenKey(token string) string {
@@ -197,14 +186,6 @@ func (c *ChattoCore) VerifyRegistrationCode(ctx context.Context, email, code str
 // delivered, so failed email sends do not consume resend throttle slots.
 func (c *ChattoCore) CancelRegistrationCode(ctx context.Context, email, code string) error {
 	return c.cancelEmailOTP(ctx, registrationOTPScope, normalizeRegistrationEmail(email), code, c.registrationCodeTTL())
-}
-
-func isRuntimeStateRevisionConflict(err error) bool {
-	return jetstreamutil.IsSequenceConflict(err)
-}
-
-func isRuntimeStateKeyAbsent(err error) bool {
-	return errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted)
 }
 
 // ============================================================================

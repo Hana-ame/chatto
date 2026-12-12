@@ -22,14 +22,23 @@ url = "http://localhost:$((CONDUCTOR_PORT + 9))"
 
 [scripts]
 setup = "mise setup"
-archive = "exec tools/stop-workspace-dev.sh"
 run_mode = "concurrent"
 
 [scripts.run.dev]
 command = "exec mise dev"
 available_in = [ "local" ]
 default = true
+icon = "play"
+
+[scripts.run.dev_full]
+command = "exec mise dev-full"
+available_in = [ "local" ]
 icon = "network"
+
+[scripts.run.dev_authling]
+command = "exec mise dev-stack-authling"
+available_in = [ "local" ]
+icon = "shield"
 
 [scripts.run.frontend]
 command = "exec mise dev-frontend"

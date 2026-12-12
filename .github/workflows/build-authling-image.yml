@@ -1,131 +1,205 @@
 name: build Authling image
 
+# Build and check the Authling image for linux/amd64 and linux/arm64, each on
+# a runner of its own architecture. The two callers are:
+# - ci.yml, for each change that selects the Authling jobs. The `tag` job
+#   waits for this build. A push to main also publishes the commit image and
+#   moves `dev`.
+# - publish-releases.yml, for each Authling version that Sweet tags. The
+#   release image moves `latest` only for the highest stable version.
+#
+# To publish a release tag again, run ci.yml manually with the tag; see
+# docs/RELEASING.md.
 on:
-  pull_request:
-    paths:
-      - 'authling/**'
-      - 'pkg/**'
-      - 'go.work*'
-      - 'cli/go.mod'
-      - 'cli/go.sum'
-      - 'LICENSE'
-      - 'NOTICE'
-      - '.github/workflows/build-authling-image.yml'
-  push:
-    branches: [main]
-    tags: ['authling/v*']
-    # GitHub does not apply path filters to tag pushes.
-    paths:
-      - 'authling/**'
-      - 'pkg/**'
-      - 'go.work*'
-      - 'cli/go.mod'
-      - 'cli/go.sum'
-      - 'LICENSE'
-      - 'NOTICE'
-      - '.github/workflows/build-authling-image.yml'
-  workflow_dispatch:
-
-concurrency:
-  group: authling-image-${{ github.ref }}
-  cancel-in-progress: false
+  workflow_call:
+    inputs:
+      release_tag:
+        description: 'Authling release tag to build and publish, such as authling/v0.3.0. Empty builds the commit of the calling run.'
+        required: false
+        default: ''
+        type: string
+      highest:
+        description: 'Sweet tag entry: the version is the highest stable Authling version. Only then the image moves `latest`.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  image:
+  metadata:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
-      packages: write
+      packages: read
+    outputs:
+      sha: ${{ steps.metadata.outputs.sha }}
+      version: ${{ steps.metadata.outputs.version }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      stream_tag: ${{ steps.metadata.outputs.stream_tag }}
+      publish: ${{ steps.metadata.outputs.publish }}
+      published: ${{ steps.metadata.outputs.published }}
     steps:
       - uses: actions/checkout@v6
-      - name: Resolve image metadata
-        id: metadata
-        shell: python
-        run: |
-          import json
-          import os
-          import pathlib
-          import re
-          import subprocess
-
-          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          source = pathlib.Path("authling/version.go").read_text()
-          version = re.search(r'const Version = "([^"]+)"', source).group(1)
-          ref = os.environ["GITHUB_REF"]
-          tag = sha
-          if ref.startswith("refs/tags/"):
-              prefix = "refs/tags/authling/v"
-              if not ref.startswith(prefix):
-                  raise SystemExit("Only authling/v release tags are supported")
-              tag = ref[len(prefix):]
-              # Docker tags cannot contain SemVer build metadata (+suffix).
-              number = r"(?:0|[1-9][0-9]*)"
-              identifier = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-              semver = rf"{number}\.{number}\.{number}(?:-{identifier}(?:\.{identifier})*)?"
-              if not re.fullmatch(semver, tag) or len(tag) > 128:
-                  raise SystemExit("Release version is not a supported SemVer image tag")
-              manifest = json.loads(pathlib.Path(".release-please-manifest.json").read_text())
-              if tag != version or tag != manifest["authling"]:
-                  raise SystemExit("Release tag, version.go and release manifest must agree")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"sha={sha}\nversion={version}\ntag={tag}\n")
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        with:
+          ref: ${{ inputs.release_tag }}
+          persist-credentials: false
+      # The scripts come from this run, also for an older release tag.
+      - name: Check out the publication scripts
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: .context/release-tools
+          persist-credentials: false
+          sparse-checkout: tools/release
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
+        if: inputs.release_tag != ''
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve image metadata
+        id: metadata
+        env:
+          # Untrusted input: the script validates it.
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          HIGHEST: ${{ inputs.highest }}
+        run: bash .context/release-tools/tools/release/authling-image-metadata.sh
+
+  # An already published release image stays unchanged, so it needs no build.
+  build:
+    needs: metadata
+    if: needs.metadata.outputs.published != 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    # Each matrix job sets only the output of its own architecture.
+    outputs:
+      digest-amd64: ${{ steps.digest.outputs.amd64 }}
+      digest-arm64: ${{ steps.digest.outputs.arm64 }}
+    env:
+      IMAGE_LABELS: |
+        org.opencontainers.image.source=https://github.com/chattocorp/chatto
+        org.opencontainers.image.revision=${{ needs.metadata.outputs.sha }}
+        org.opencontainers.image.version=${{ needs.metadata.outputs.version }}
+        org.opencontainers.image.licenses=AGPL-3.0-or-later
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag }}
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Start BuildKit from the mirror before its registry configuration applies.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          # Try the public mirror first to reduce Docker Hub rate limits.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Build image for verification
         uses: docker/build-push-action@v6
         with:
           context: .
           file: authling/Dockerfile
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           load: true
           tags: authling:check
-          cache-from: type=gha,scope=authling-amd64
-          cache-to: type=gha,mode=max,scope=authling-amd64
-          labels: |
-            org.opencontainers.image.source=https://github.com/chattocorp/chatto
-            org.opencontainers.image.revision=${{ steps.metadata.outputs.sha }}
-            org.opencontainers.image.version=${{ steps.metadata.outputs.version }}
-            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          cache-from: type=gha,scope=authling-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=authling-${{ matrix.arch }}
+          labels: ${{ env.IMAGE_LABELS }}
       - name: Check executable
         env:
-          VERSION: ${{ steps.metadata.outputs.version }}
+          VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           actual="$(docker run --rm --network none --read-only authling:check version)"
           test "$actual" = "authling version ${VERSION}"
-      - name: Publish verified image
-        # 【本地改动 2026-10-04】fork 跳过「推送到 chattocorp GHCR」：目标是
-        # ghcr.io/chattocorp/authling，需要上游 org 的 GHCR 写权限，fork 的
-        # GITHUB_TOKEN 没有（2026-10-04 实测必红：
-        #   denied: permission_denied: The requested installation does not exist）。
-        # 该 workflow 此前从未在 push main 上跑过——pull_request 的 paths 过滤不含
-        # NOTICE/docs 之类，本次 push 改了 cli/NOTICE（删 heic2any 那行）才首次触发。
-        # 与 build-docs-image.yml（24719ce64）、ci.yml publish-main-image
-        # （432444410）同一处理：只禁用推送，保留上方构建 + 版本自检作为冒烟测试。
-        # 用非常量条件而非 if: false——actionlint 的 [if-cond] 规则禁止常量条件
-        # （ci.yml 的 publish-main-image 同样用 github.ref 避这条，见 432444410）。
-        # 【恢复方式】fork 自建 authling 镜像时：把 IMAGE 换成 fork 的 GHCR 名，
-        # 并把本行改回 github.event_name != 'pull_request'。
-        if: github.repository == 'chattocorp/authling' && github.event_name != 'pull_request'
+      - name: Log in to GitHub Container Registry
+        # 【本地改动 2026-12-13 合并上游】fork 不推送到 ghcr.io/chattocorp/authling:
+        # 需要上游 org 的 GHCR 写权限,fork 的 GITHUB_TOKEN 没有(2026-10-04 实测
+        # denied: permission_denied: The requested installation does not exist)。
+        # 上游把推送从「Publish verified image」一步拆成了 build 里的 login/push/digest
+        # 三步,这里给三步都加上仓库判断,保留上方的构建 + 版本自检作为冒烟测试。
+        # 【恢复方式】fork 自建 authling 镜像时:把镜像名换成 fork 的 GHCR 名,并去掉
+        # 这里的 github.repository 判断。
+        if: needs.metadata.outputs.publish == 'true' && github.repository == 'chattocorp/chatto'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The builder has the checked build in its cache, so this pushes the
+      # same image. It gets no tag: the publish job tags the image index.
+      - name: Push checked image
+        id: push
+        if: needs.metadata.outputs.publish == 'true' && github.repository == 'chattocorp/chatto'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: authling/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/chattocorp/authling,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=authling-${{ matrix.arch }}
+          labels: ${{ env.IMAGE_LABELS }}
+      - name: Record image digest
+        id: digest
+        if: needs.metadata.outputs.publish == 'true' && github.repository == 'chattocorp/chatto'
         env:
-          IMAGE: ghcr.io/chattocorp/authling:${{ steps.metadata.outputs.tag }}
-        run: |
-          docker tag authling:check "$IMAGE"
-          docker push "$IMAGE"
-          digest_ref="$(docker image inspect "$IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' | awk '/^ghcr.io\/chattocorp\/authling@sha256:/ {print; exit}')"
-          test -n "$digest_ref"
-          {
-            echo "Published ${IMAGE} (linux/amd64)."
-            echo
-            echo "Deploy ${digest_ref} to staging, verify it, then promote that same digest to production."
-          } >> "$GITHUB_STEP_SUMMARY"
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: echo "${ARCH}=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [metadata, build]
+    # 【本地改动 2026-12-13 合并上游】fork 不发布 authling 镜像(见 build job 的注释)。
+    if: >-
+      ${{ !cancelled() && needs.metadata.outputs.publish == 'true'
+          && github.repository == 'chattocorp/chatto'
+          && (needs.build.result == 'success'
+              || (needs.build.result == 'skipped' && needs.metadata.outputs.published == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Release publications share a group because they all can move `latest`.
+    # A push to main uses a group of its own run: GitHub cancels a pending job
+    # when a newer job waits in its group, and a cancelled job in ci.yml stops
+    # the release tags. Thus two close pushes to main can set `dev` out of order
+    # until the next Authling change.
+    concurrency:
+      group: authling-image-${{ inputs.release_tag != '' && 'release' || github.run_id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out the publication scripts
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/release
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-platform image
+        env:
+          TAG: ${{ needs.metadata.outputs.tag }}
+          STREAM_TAG: ${{ needs.metadata.outputs.stream_tag }}
+          RELEASE: ${{ inputs.release_tag != '' }}
+          DIGEST_AMD64: ${{ needs.build.outputs.digest-amd64 }}
+          DIGEST_ARM64: ${{ needs.build.outputs.digest-arm64 }}
+        run: bash tools/release/publish-authling-image.sh

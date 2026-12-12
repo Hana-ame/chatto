@@ -4,19 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/core/subjects"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 const (
@@ -38,18 +38,33 @@ type myEventsDelivery struct {
 type myEventsPrincipal struct {
 	userID     string
 	privileged bool
+	roles      string
+	allRoles   bool
 }
 
 // myEventsPrincipalForContext derives the principal from the subscribing
 // request. Contexts without a human credential keep entitlement semantics.
 func myEventsPrincipalForContext(ctx context.Context, userID string) myEventsPrincipal {
-	return myEventsPrincipal{userID: userID, privileged: privilegedModeAllows(ctx, userID, time.Now())}
+	active := privilegedModeAllows(ctx, userID, time.Now())
+	var roles string
+	var allRoles bool
+	if active {
+		if credential, ok := authctx.CredentialForContext(ctx); ok {
+			roles = strings.Join(credential.PrivilegedRoles, ",")
+		} else {
+			allRoles = true
+		}
+	}
+	return myEventsPrincipal{userID: userID, privileged: active, roles: roles, allRoles: allRoles}
 }
 
 // authorizationContext evaluates decisions for the principal's sessions with
 // their privileged-mode state instead of the caller's credential.
 func (p myEventsPrincipal) authorizationContext(ctx context.Context) context.Context {
-	return withPrivilegedModeEvaluation(ctx, p.userID, p.privileged)
+	if p.allRoles {
+		return withRoleEntitlement(ctx, p.userID)
+	}
+	return withPrivilegedModeEvaluation(ctx, p.userID, p.privileged, strings.Split(p.roles, ",")...)
 }
 
 type myEventsSubscription struct {
@@ -92,8 +107,13 @@ type myEventsRegistration struct {
 type MyEventsHub struct {
 	model *MyEventsModel
 
-	mu          sync.Mutex
-	users       map[myEventsPrincipal]*myEventsUserState
+	mu    sync.Mutex
+	users map[myEventsPrincipal]*myEventsUserState
+	// roomMembers indexes users by the rooms in their memberRooms. Invariant
+	// under mu: principal p is in roomMembers[r] exactly when users[p] exists
+	// and r is in users[p].memberRooms. Change users and memberRooms only
+	// through the *Locked helpers below, so that the index stays exact.
+	roomMembers map[string]map[myEventsPrincipal]struct{}
 	subscribers map[uint64]*myEventsSubscription
 	nextID      uint64
 	ready       chan struct{}
@@ -112,6 +132,7 @@ func NewMyEventsHub(model *MyEventsModel) *MyEventsHub {
 	return &MyEventsHub{
 		model:         model,
 		users:         make(map[myEventsPrincipal]*myEventsUserState),
+		roomMembers:   make(map[string]map[myEventsPrincipal]struct{}),
 		subscribers:   make(map[uint64]*myEventsSubscription),
 		ready:         make(chan struct{}),
 		stateChanged:  make(chan struct{}),
@@ -119,47 +140,81 @@ func NewMyEventsHub(model *MyEventsModel) *MyEventsHub {
 	}
 }
 
-// Run subscribes to both internal live-delivery roots and processes their
+// myEventsIngressSubject matches both internal live-delivery roots:
+// live.sync.> (core pubsub) and live.evt.> (EVT republish). One subscription
+// keeps the arrival order of the two roots.
+const myEventsIngressSubject = "live.>"
+
+// myEventsIngressPendingBytes bounds the messages that the NATS client holds
+// for the hub while the hub processes earlier messages. One message post can
+// publish one live sync hint for each room member, so the queue must hold
+// bursts that are much larger than one room. Only a backlog over this limit
+// drops a message. A test can lower the limit to force a gap.
+var myEventsIngressPendingBytes = 64 << 20
+
+// Run subscribes to the internal live-delivery roots and processes their
 // messages in arrival order. It is started once by ChattoCore.Run.
+//
+// The subscription uses the NATS client's pending queue, not a Go channel
+// that NATS writes to without waiting: a full channel makes NATS drop the
+// message at once. The subscription callback waits for the hub instead, so a
+// burst waits in the pending queue. NATS drops a message only when the queue
+// exceeds myEventsIngressPendingBytes. A dropped message can be a durable
+// fact or a security control, such as session termination, so the hub then
+// closes every subscriber. Clients reconnect and catch up.
 func (h *MyEventsHub) Run(ctx context.Context) error {
-	msgChan := make(chan *nats.Msg, myEventsIngressBuffer)
-	h.model.core.logger.Debug("myEvents hub started")
 	defer func() {
 		h.quarantine("hub stopped")
 		h.model.core.logger.Debug("myEvents hub stopped")
 	}()
 
 	for {
-		liveSyncSub, err := h.model.core.nc.ChanSubscribe(subjects.LiveSyncAllEvents(), msgChan)
+		// Each generation has its own channel. A callback that returns after
+		// the generation ends cannot put a stale message into the next one.
+		msgChan := make(chan *nats.Msg, myEventsIngressBuffer)
+		stop := make(chan struct{})
+		ingressSub, err := h.model.core.nc.Subscribe(myEventsIngressSubject, func(msg *nats.Msg) {
+			select {
+			case msgChan <- msg:
+			case <-stop:
+			}
+		})
 		if err != nil {
-			return fmt.Errorf("myEvents hub: subscribe to live sync events: %w", err)
+			return fmt.Errorf("myEvents hub: subscribe to live events: %w", err)
 		}
-		liveEVTSub, err := h.model.core.nc.ChanSubscribe(evtstream.LiveSubjectRoot+">", msgChan)
-		if err != nil {
-			liveSyncSub.Unsubscribe()
-			return fmt.Errorf("myEvents hub: subscribe to live EVT events: %w", err)
+		// Listen before the first message can arrive. NATS clears the slow
+		// consumer status at the next successful enqueue, so a later listener
+		// can miss an early drop.
+		slowConsumerCh := ingressSub.StatusChanged(nats.SubscriptionSlowConsumer)
+		end := func() {
+			close(stop)
+			ingressSub.Unsubscribe()
+		}
+		if err := ingressSub.SetPendingLimits(-1, myEventsIngressPendingBytes); err != nil {
+			end()
+			return fmt.Errorf("myEvents hub: set ingress pending limits: %w", err)
 		}
 		if err := h.flushIngress(ctx); err != nil {
-			liveSyncSub.Unsubscribe()
-			liveEVTSub.Unsubscribe()
+			end()
 			return fmt.Errorf("myEvents hub: activate ingress: %w", err)
+		}
+		if dropped, _ := ingressSub.Dropped(); dropped > 0 {
+			// The subscription lost a message before the listener existed.
+			// Admission is still closed, so start again with a new one.
+			h.model.core.logger.Warn("Slow consumer on process-wide live subscription during activation", "dropped", dropped)
+			end()
+			continue
 		}
 		h.beginGeneration()
 		h.readyOnce.Do(func() { close(h.ready) })
 
-		reason, runErr := h.runGeneration(ctx, msgChan, liveSyncSub, liveEVTSub)
+		reason, runErr := h.runGeneration(ctx, msgChan, ingressSub, slowConsumerCh)
 		if runErr != nil {
-			liveSyncSub.Unsubscribe()
-			liveEVTSub.Unsubscribe()
+			end()
 			return runErr
 		}
 		h.quarantine(reason)
-		liveSyncSub.Unsubscribe()
-		liveEVTSub.Unsubscribe()
-		if err := h.flushIngress(ctx); err != nil {
-			return fmt.Errorf("myEvents hub: reset ingress: %w", err)
-		}
-		h.drainStaleIngress(msgChan)
+		end()
 	}
 }
 
@@ -172,33 +227,23 @@ func (h *MyEventsHub) flushIngress(ctx context.Context) error {
 func (h *MyEventsHub) runGeneration(
 	ctx context.Context,
 	msgChan <-chan *nats.Msg,
-	liveSyncSub, liveEVTSub *nats.Subscription,
+	ingressSub *nats.Subscription,
+	slowConsumerCh <-chan nats.SubStatus,
 ) (string, error) {
-	slowSyncConsumerCh := liveSyncSub.StatusChanged(nats.SubscriptionSlowConsumer)
-	slowEVTConsumerCh := liveEVTSub.StatusChanged(nats.SubscriptionSlowConsumer)
 	for {
 		select {
 		case <-ctx.Done():
 			return "hub stopped", ctx.Err()
-		case <-slowEVTConsumerCh:
-			dropped, _ := liveEVTSub.Dropped()
-			h.model.core.logger.Warn("Slow consumer on process-wide live EVT subscription", "dropped", dropped)
-			return "live EVT ingress discontinuity", nil
-		case <-slowSyncConsumerCh:
-			dropped, _ := liveSyncSub.Dropped()
-			h.model.core.logger.Warn("Slow consumer on process-wide live sync subscription", "dropped", dropped)
-			return "live sync ingress discontinuity", nil
+		case <-slowConsumerCh:
+			dropped, _ := ingressSub.Dropped()
+			h.model.core.logger.Warn("Slow consumer on process-wide live subscription", "dropped", dropped)
+			return "live ingress discontinuity", nil
 		case request := <-h.registrations:
 			// Preserve the old per-subscription live boundary: anything the
 			// process had already received before admission is not delivered to
-			// the new session. Snapshot the count so sustained traffic cannot
-			// starve registration.
-			queued := len(msgChan)
-			for range queued {
-				msg := <-msgChan
-				if msg != nil && h.handleMessage(ctx, msg) {
-					return "projection readiness discontinuity", nil
-				}
+			// the new session.
+			if reason, discontinuous, err := h.drainIngressBacklog(ctx, msgChan, ingressSub); discontinuous || err != nil {
+				return reason, err
 			}
 			h.handleRegistration(request)
 		case msg := <-msgChan:
@@ -210,6 +255,46 @@ func (h *MyEventsHub) runGeneration(
 			}
 		}
 	}
+}
+
+// drainIngressBacklog processes the messages that the process received
+// before the call, so that a new session does not get them. The messages are
+// in msgChan or in the NATS pending queue of sub. The count reads the pending
+// queue first and never counts too few. It can count too many: a message
+// that the callback moves into msgChan between the two reads, or the message
+// that the callback just forwarded, counts twice. The drain therefore stops
+// early when no received message remains. Messages that arrive during the
+// drain can also be processed before admission. This is safe because the
+// session captures its resume cutoff or snapshot after admission. The count
+// is fixed, so sustained traffic cannot starve registration.
+func (h *MyEventsHub) drainIngressBacklog(ctx context.Context, msgChan <-chan *nats.Msg, sub *nats.Subscription) (string, bool, error) {
+	pending := func() int {
+		n, _, err := sub.Pending()
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	remaining := pending() + len(msgChan)
+	for remaining > 0 {
+		// Read the pending queue first, for the same reason as above.
+		if pending() == 0 && len(msgChan) == 0 {
+			return "", false, nil
+		}
+		select {
+		case msg := <-msgChan:
+			remaining--
+			if msg != nil && h.handleMessage(ctx, msg) {
+				return "projection readiness discontinuity", true, nil
+			}
+		case <-ctx.Done():
+			return "hub stopped", true, ctx.Err()
+		case <-time.After(time.Millisecond):
+			// The pending count can include the message that the callback
+			// has forwarded but not yet returned from. Check again.
+		}
+	}
+	return "", false, nil
 }
 
 func (h *MyEventsHub) Subscribe(ctx context.Context, userID string) (*myEventsSubscription, error) {
@@ -354,7 +439,7 @@ func (h *MyEventsHub) handleRegistration(request *myEventsRegistration) {
 			roomSnapshotSeq: request.roomSnapshotSeq,
 			subscribers:     make(map[uint64]*myEventsSubscription),
 		}
-		h.users[request.principal] = state
+		h.addUserLocked(request.principal, state)
 	} else if request.visibleRooms != nil {
 		state.visibleRooms = request.visibleRooms
 	}
@@ -409,13 +494,29 @@ func (h *MyEventsHub) handlePubSub(ctx context.Context, msg *nats.Msg) bool {
 	bytes := int64(len(msg.Data))
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for principal, state := range h.users {
+	h.forEachPubSubCandidateLocked(delivery, func(principal myEventsPrincipal, state *myEventsUserState) {
 		authorized, ok := h.model.filterPreparedPubSubEvent(principal.authorizationContext(ctx), principal.userID, state.memberRooms, delivery)
 		if ok {
 			h.enqueueUserLocked(state, authorized, bytes)
 		}
-	}
+	})
 	return false
+}
+
+// forEachPubSubCandidateLocked visits the users that can receive a pubsub
+// event, as filterPreparedPubSubEvent decides. A room-scoped (typing) event
+// goes only to room members, so it visits only the members of the room. A
+// user-scoped event goes only to the sessions of the target user.
+func (h *MyEventsHub) forEachPubSubCandidateLocked(delivery pubSubDelivery, visit func(myEventsPrincipal, *myEventsUserState)) {
+	if delivery.roomID != "" {
+		h.forEachRoomMemberLocked(delivery.roomID, visit)
+		return
+	}
+	for principal, state := range h.users {
+		if principal.userID == delivery.targetUserID {
+			visit(principal, state)
+		}
+	}
 }
 
 // hasTypingAudience reports whether a local user other than the sender is a
@@ -423,14 +524,19 @@ func (h *MyEventsHub) handlePubSub(ctx context.Context, msg *nats.Msg) bool {
 func (h *MyEventsHub) hasTypingAudience(roomID, senderID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for principal, state := range h.users {
-		if _, ok := state.memberRooms[roomID]; ok && principal.userID != senderID {
+	for principal := range h.roomMembers[roomID] {
+		if principal.userID != senderID {
 			return true
 		}
 	}
 	return false
 }
 
+// handleLiveEVT authorizes and fans out one live EVT fact. It returns true, so
+// that every current subscriber reconnects, when the hub cannot prove that the
+// subscribers stay correct: an unknown aggregate, a key-shredding fact, or a
+// failed projection wait. Role and permission facts do not close connections;
+// the client decides when to rebuild its data.
 func (h *MyEventsHub) handleLiveEVT(ctx context.Context, msg *nats.Msg) bool {
 	evtSubject := evtstream.SubjectRoot + strings.TrimPrefix(msg.Subject, evtstream.LiveSubjectRoot)
 	isRBACSubject := strings.HasPrefix(evtSubject, strings.TrimSuffix(evtstream.RBACSubjectFilter(), ">"))
@@ -603,11 +709,15 @@ func (h *MyEventsHub) handleLiveEVT(ctx context.Context, msg *nats.Msg) bool {
 			return true
 		}
 	}
-	if event.GetUserKeyShreddingRequested() != nil || event.GetUserKeyShredded() != nil {
-		// One shredded author can invalidate plaintext in many room windows.
-		// Reconnect all clients so protocol 4 snapshots current tombstones.
-		return true
-	}
+	// A key-shredding request is delivered like other user facts. The public
+	// mapper reports it as an account deletion, and each client discards the
+	// content of that user. The hub does not close sessions for it: one account
+	// deletion must not make every client of the server synchronize again.
+	// Clients read their loaded timelines again after this event. The wait for
+	// the Users projection above covers that: the room timeline and threads are
+	// components of the same Server Content View projector, which applies one
+	// fact to all its components together. This replica thus returns the
+	// tombstones before the event leaves.
 	h.fanoutAll(NewEVTEventEnvelopeWithDeliverySeq(&event, seq), bytes)
 	return false
 }
@@ -636,6 +746,7 @@ func realtimeEVTRequiresSnapshot(subject, eventType string) bool {
 func isKnownNonSnapshotServerConfigEventType(eventType string) bool {
 	switch eventType {
 	case evtstream.EventServerBlockedUsernamesChanged,
+		evtstream.EventServerRegistrationAdmissionChanged,
 		evtstream.EventServerNeighborCreated,
 		evtstream.EventServerNeighborOriginChanged,
 		evtstream.EventServerNeighborTestimonialChanged,
@@ -705,23 +816,43 @@ func isKnownNonRealtimeEVTSubject(subject string) bool {
 type roomProjectionFanoutCandidate struct {
 	principal  myEventsPrincipal
 	state      *myEventsUserState
-	envelope   EventEnvelope
 	wasVisible bool
 	visible    bool
 	err        error
 }
 
 func (h *MyEventsHub) fanoutReadyRoomEvent(ctx context.Context, roomID string, event *evtv1.Event, seq uint64, bytes int64) {
+	// Every recipient gets the same envelope, so that per-event work on it,
+	// such as the realtime mapping, runs once for all users.
+	envelope := NewEVTEventEnvelopeWithDeliverySeq(event, seq)
 	h.mu.Lock()
 	if eventChangesRoomVisibility(event) {
 		h.visibilityVersion++
+	}
+	if !eventChangesRoomVisibility(event) && !isRoomDirectoryProjectionEvent(event) {
+		// Fast path. This event cannot change memberRooms, is not an
+		// invitation, and does not use the visibleRooms candidate path, so
+		// filterReadyEVTRoomSubjectEvent rejects every non-member. Visit only
+		// the members of the room.
+		h.forEachRoomMemberLocked(roomID, func(principal myEventsPrincipal, state *myEventsUserState) {
+			if seq <= state.roomSnapshotSeq {
+				return
+			}
+			if h.model.filterReadyEVTRoomSubjectEvent(principal.authorizationContext(context.Background()), principal.userID, state.memberRooms, roomID, event, seq) {
+				h.enqueueUserLocked(state, envelope, bytes)
+			}
+		})
+		h.mu.Unlock()
+		return
 	}
 	candidates := make([]roomProjectionFanoutCandidate, 0, len(h.users))
 	for principal, state := range h.users {
 		if seq <= state.roomSnapshotSeq {
 			continue
 		}
-		envelope, ok := h.model.filterReadyEVTRoomSubjectEvent(principal.authorizationContext(context.Background()), principal.userID, state.memberRooms, roomID, event, seq)
+		ok := h.model.filterReadyEVTRoomSubjectEvent(principal.authorizationContext(context.Background()), principal.userID, state.memberRooms, roomID, event, seq)
+		// The filter can add or remove roomID in state.memberRooms.
+		h.syncRoomMemberLocked(principal, state, roomID)
 		projectionVisibilityChange := eventChangesUserRoomVisibility(event, principal.userID)
 		if !isRoomDirectoryProjectionEvent(event) && !projectionVisibilityChange {
 			if ok {
@@ -735,7 +866,7 @@ func (h *MyEventsHub) fanoutReadyRoomEvent(ctx context.Context, roomID string, e
 		}
 		_, wasVisible := state.visibleRooms[roomID]
 		candidates = append(candidates, roomProjectionFanoutCandidate{
-			principal: principal, state: state, envelope: envelope, wasVisible: wasVisible,
+			principal: principal, state: state, wasVisible: wasVisible,
 		})
 	}
 	h.mu.Unlock()
@@ -745,7 +876,6 @@ func (h *MyEventsHub) fanoutReadyRoomEvent(ctx context.Context, roomID string, e
 	g, visibilityCtx := errgroup.WithContext(visibilityCtx)
 	g.SetLimit(myEventsVisibilityWorkers)
 	for i := range candidates {
-		i := i
 		g.Go(func() error {
 			principal := candidates[i].principal
 			candidates[i].visible, candidates[i].err = h.canSeeProjectionRoom(principal.authorizationContext(visibilityCtx), principal.userID, roomID, event)
@@ -778,10 +908,6 @@ func (h *MyEventsHub) fanoutReadyRoomEvent(ctx context.Context, roomID string, e
 			continue
 		}
 
-		envelope := candidate.envelope
-		if envelope == nil {
-			envelope = NewEVTEventEnvelopeWithDeliverySeq(event, seq)
-		}
 		for _, sub := range state.subscribers {
 			h.enqueueSubscriberLocked(sub, envelope, bytes)
 		}
@@ -803,18 +929,19 @@ func (h *MyEventsHub) canSeeProjectionRoom(ctx context.Context, userID, roomID s
 	if kind == KindDM {
 		return h.model.core.RoomMembershipExists(ctx, kind, userID, roomID)
 	}
-	return h.model.core.CanSeeRoom(ctx, userID, kind, roomID)
+	return h.model.core.roomDirectoryReads.canSeeRoom(ctx, userID, kind, roomID)
 }
 
 func (h *MyEventsHub) fanoutReadyAssetEvent(roomID string, event *evtv1.Event, seq uint64, bytes int64) {
+	envelope := NewEVTEventEnvelopeWithDeliverySeq(event, seq)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for principal, state := range h.users {
-		envelope, ok := h.model.filterReadyEVTAssetSubjectEvent(principal.authorizationContext(context.Background()), principal.userID, state.memberRooms, roomID, event, seq)
-		if ok {
+	// The asset filter rejects every non-member of roomID.
+	h.forEachRoomMemberLocked(roomID, func(principal myEventsPrincipal, state *myEventsUserState) {
+		if h.model.filterReadyEVTAssetSubjectEvent(principal.authorizationContext(context.Background()), principal.userID, state.memberRooms, roomID, event, seq) {
 			h.enqueueUserLocked(state, envelope, bytes)
 		}
-	}
+	})
 }
 
 func (h *MyEventsHub) fanoutAll(event EventEnvelope, bytes int64) {
@@ -863,7 +990,6 @@ func (h *MyEventsHub) refreshMemberRooms(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(myEventsVisibilityWorkers)
 	for i, principal := range principals {
-		i, principal := i, principal
 		g.Go(func() error {
 			rooms := make(map[string]struct{})
 			if err := h.model.populateMemberRoomsCache(principal.authorizationContext(gctx), principal.userID, rooms); err != nil {
@@ -880,7 +1006,7 @@ func (h *MyEventsHub) refreshMemberRooms(ctx context.Context) error {
 	h.mu.Lock()
 	for i, principal := range principals {
 		if state := h.users[principal]; state != nil {
-			state.memberRooms = refreshed[i]
+			h.setMemberRoomsLocked(principal, state, refreshed[i])
 		}
 	}
 	h.visibilityVersion++
@@ -949,7 +1075,7 @@ func (h *MyEventsHub) captureVisibleRooms(ctx context.Context, userID string) (m
 	return visibleRooms, nil
 }
 
-type roomVisibilitySeqs [9]uint64
+type roomVisibilitySeqs [12]uint64
 
 func (h *MyEventsHub) roomVisibilityTails(ctx context.Context) (roomVisibilitySeqs, uint64, error) {
 	filters := [...]string{
@@ -962,6 +1088,9 @@ func (h *MyEventsHub) roomVisibilityTails(ctx context.Context) (roomVisibilitySe
 		evtstream.RoomEventTypeFilter(evtstream.EventRoomMemberRemoved),
 		evtstream.RoomEventTypeFilter(evtstream.EventRoomMemberBanned),
 		evtstream.RoomEventTypeFilter(evtstream.EventRoomMemberUnbanned),
+		evtstream.RoomEventTypeFilter(evtstream.EventRoomInvitationCreated),
+		evtstream.RoomEventTypeFilter(evtstream.EventRoomInvitationAccepted),
+		evtstream.RoomEventTypeFilter(evtstream.EventRoomInvitationDeclined),
 	}
 	var seqs roomVisibilitySeqs
 	var tail uint64
@@ -1000,21 +1129,12 @@ func (h *MyEventsHub) quarantine(reason string) {
 	}
 	h.subscribers = make(map[uint64]*myEventsSubscription)
 	h.users = make(map[myEventsPrincipal]*myEventsUserState)
+	h.roomMembers = make(map[string]map[myEventsPrincipal]struct{})
 }
 
 func (h *MyEventsHub) signalStateChangedLocked() {
 	close(h.stateChanged)
 	h.stateChanged = make(chan struct{})
-}
-
-func (h *MyEventsHub) drainStaleIngress(msgChan <-chan *nats.Msg) {
-	for {
-		select {
-		case <-msgChan:
-		default:
-			return
-		}
-	}
 }
 
 func (h *MyEventsHub) removeSubscriberLocked(sub *myEventsSubscription) {
@@ -1025,11 +1145,76 @@ func (h *MyEventsHub) removeSubscriberLocked(sub *myEventsSubscription) {
 	if state := h.users[sub.principal]; state != nil {
 		delete(state.subscribers, sub.id)
 		if len(state.subscribers) == 0 {
-			delete(h.users, sub.principal)
+			h.removeUserLocked(sub.principal, state)
 		}
 	}
 	close(sub.done)
 	close(sub.ch)
+}
+
+// addUserLocked adds the state of a principal and indexes its memberRooms.
+func (h *MyEventsHub) addUserLocked(principal myEventsPrincipal, state *myEventsUserState) {
+	h.users[principal] = state
+	for roomID := range state.memberRooms {
+		h.indexRoomMemberLocked(principal, roomID)
+	}
+}
+
+// removeUserLocked removes the state of a principal and its index entries.
+func (h *MyEventsHub) removeUserLocked(principal myEventsPrincipal, state *myEventsUserState) {
+	delete(h.users, principal)
+	for roomID := range state.memberRooms {
+		h.unindexRoomMemberLocked(principal, roomID)
+	}
+}
+
+// setMemberRoomsLocked replaces the memberRooms of a registered principal.
+func (h *MyEventsHub) setMemberRoomsLocked(principal myEventsPrincipal, state *myEventsUserState, memberRooms map[string]struct{}) {
+	for roomID := range state.memberRooms {
+		h.unindexRoomMemberLocked(principal, roomID)
+	}
+	state.memberRooms = memberRooms
+	for roomID := range memberRooms {
+		h.indexRoomMemberLocked(principal, roomID)
+	}
+}
+
+// syncRoomMemberLocked updates the index for one room after code outside the
+// hub, such as filterReadyEVTRoomSubjectEvent, changed state.memberRooms.
+func (h *MyEventsHub) syncRoomMemberLocked(principal myEventsPrincipal, state *myEventsUserState, roomID string) {
+	if _, ok := state.memberRooms[roomID]; ok {
+		h.indexRoomMemberLocked(principal, roomID)
+	} else {
+		h.unindexRoomMemberLocked(principal, roomID)
+	}
+}
+
+func (h *MyEventsHub) indexRoomMemberLocked(principal myEventsPrincipal, roomID string) {
+	members := h.roomMembers[roomID]
+	if members == nil {
+		members = make(map[myEventsPrincipal]struct{})
+		h.roomMembers[roomID] = members
+	}
+	members[principal] = struct{}{}
+}
+
+func (h *MyEventsHub) unindexRoomMemberLocked(principal myEventsPrincipal, roomID string) {
+	members := h.roomMembers[roomID]
+	delete(members, principal)
+	if len(members) == 0 {
+		delete(h.roomMembers, roomID)
+	}
+}
+
+// forEachRoomMemberLocked visits the registered users whose memberRooms
+// contain roomID. visit can remove users, for example through a slow-consumer
+// disconnect; Go map iteration does not visit removed entries.
+func (h *MyEventsHub) forEachRoomMemberLocked(roomID string, visit func(myEventsPrincipal, *myEventsUserState)) {
+	for principal := range h.roomMembers[roomID] {
+		if state := h.users[principal]; state != nil {
+			visit(principal, state)
+		}
+	}
 }
 
 func liveEventType(subject string) string {
@@ -1044,7 +1229,7 @@ func eventChangesRoomVisibility(event *evtv1.Event) bool {
 		return false
 	}
 	switch event.Event.(type) {
-	case *evtv1.Event_RoomCreated,
+	case *evtv1.Event_RoomInvitationCreated, *evtv1.Event_RoomInvitationAccepted, *evtv1.Event_RoomInvitationDeclined, *evtv1.Event_RoomCreated,
 		*evtv1.Event_RoomDeleted,
 		*evtv1.Event_RoomArchived,
 		*evtv1.Event_RoomUnarchived,
@@ -1064,6 +1249,9 @@ func eventChangesRoomVisibility(event *evtv1.Event) bool {
 func eventChangesUserRoomVisibility(event *evtv1.Event, userID string) bool {
 	if event == nil {
 		return false
+	}
+	if _, recipient, ok := roomInvitationParticipants(event); ok {
+		return recipient == userID
 	}
 	switch payload := event.Event.(type) {
 	case *evtv1.Event_RoomCreated,
@@ -1099,7 +1287,9 @@ func isRoomDirectoryProjectionEvent(event *evtv1.Event) bool {
 		*evtv1.Event_RoomUnarchived,
 		*evtv1.Event_RoomUniversalChanged,
 		*evtv1.Event_RoomSlowModeChanged,
-		*evtv1.Event_RoomThreadingModeChanged:
+		*evtv1.Event_RoomThreadingModeChanged,
+		*evtv1.Event_RoomFormatChanged,
+		*evtv1.Event_RoomMembershipEventsVisibilityChanged:
 		return true
 	default:
 		return false

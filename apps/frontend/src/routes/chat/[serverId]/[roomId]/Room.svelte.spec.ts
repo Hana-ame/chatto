@@ -1,9 +1,16 @@
+import { page as browserPage } from 'vitest/browser';
+import '../../../../app.css';
 import type { MemberDirectoryAPI } from '@chatto/client/api/memberDirectory';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
-import { tick } from 'svelte';
-import { q } from '$lib/test-utils';
-import { RoomKind } from '@chatto/api-types/api/v1/rooms_pb';
+import { flushSync, tick } from 'svelte';
+import { q, testSnippet } from '$lib/test-utils';
+import FullscreenVideoOverlay from '$lib/components/chat/FullscreenVideoOverlay.svelte';
+import { fullscreenVideo } from '$lib/state/globals.svelte';
+import ContextMenu from '$lib/ui/ContextMenu.svelte';
+import { RoomKind, RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
+import { RoomWithViewerState } from '@chatto/api-types/api/v1/room_directory_pb';
+import { RoomNoticeStore } from '@chatto/client/room/notice';
 import { RoomThreadingMode } from '@chatto/client/util/roomThreading';
 import { RealtimeProjectionUpdate } from '@chatto/client/realtime/eventBus';
 import { MessagePostedEvent, UserJoinedRoomEvent } from '@chatto/api-types/realtime/v1/events_pb';
@@ -17,6 +24,8 @@ import { getToasts, toast } from '$lib/ui/toast';
 import { createTestServerScope, type TestServerScope } from '$lib/test-utils/serverScope.svelte';
 import { PendingHighlightStore } from '$lib/state/server/pendingHighlight';
 import { signal } from '@chatto/client/reactivity';
+import { Timestamp } from '@bufbuild/protobuf';
+import { ReadThroughTracker } from './timeline/readThroughTracker';
 
 const mocks = vi.hoisted(() => ({
   goto: vi.fn(),
@@ -42,21 +51,24 @@ const mocks = vi.hoisted(() => ({
   roomFilesRetain: vi.fn(),
   livekitUrl: null as string | null,
   roomKind: 1,
+  roomFormat: 0,
   dmParticipantIds: ['test-user', 'user-1'] as string[],
+  deletedPartner: false,
   threadingMode: 3,
   canReadMessages: true as boolean | null,
+  typingUserIds: [] as string[],
   canPostMessage: true,
   hasLimitedMessageAccess: false,
   canPostInThread: true,
   getAppUiState: vi.fn(),
   activeCallRoomIds: new Set<string>(),
   joinedCallRoomIds: new Set<string>(),
-  threadPaneModuleLoaded: vi.fn(),
   roomSidebarModuleLoaded: vi.fn(),
   markOccurrenceRead: vi.fn().mockResolvedValue(undefined),
   roomMessages: vi.fn(),
   roomMembers: vi.fn(),
   restoreProjectedRoomWindow: vi.fn(),
+  cancelProjectedRoomJump: vi.fn(),
   mentionRoles: {
     roles: [],
     refresh: vi.fn().mockResolvedValue(true)
@@ -72,6 +84,7 @@ vi.mock(
 vi.mock('$lib/client', async () => ({
   ...(await import('$lib/test-utils/clientMock')).clientMockDefaults,
   serverRegistry: {
+    servers: [],
     getStore: () => server.scope.store,
     originServer: { id: 'server-1', url: 'https://chat.example.test' },
     getServer: () => ({ id: 'server-1', url: 'https://chat.example.test' })
@@ -119,6 +132,7 @@ vi.mock('$lib/hooks', () => ({
         description: 'Room description',
         type: mocks.roomKind,
         isUniversal: false,
+        format: mocks.roomFormat,
         threadingMode: mocks.threadingMode
       },
       spaceName: 'Test Space',
@@ -148,9 +162,10 @@ vi.mock('$lib/hooks', () => ({
                 id: 'user-1',
                 login: 'userone',
                 displayName: 'User One',
+                deleted: mocks.deletedPartner,
                 presenceStatus: 1
               }
-            ],
+            ].filter((participant) => mocks.dmParticipantIds.includes(participant.id)),
             currentUserId: 'test-user'
           }
         : null,
@@ -171,7 +186,9 @@ vi.mock('$lib/hooks', () => ({
   // ConversationPane uses this only for thread timelines.
   useUnreadMarker: vi.fn(),
   createTypingIndicator: () => ({
-    userIds: [],
+    get userIds() {
+      return mocks.typingUserIds;
+    },
     sendTypingIndicator: vi.fn(),
     resetDebounce: mocks.resetTypingDebounce,
     removeTypingUser: vi.fn()
@@ -199,11 +216,16 @@ vi.mock('$lib/state/activeServer.svelte', () => ({
   getActiveServer: () => 'wrong-server'
 }));
 
-vi.mock('$lib/state/globals.svelte', () => ({
+vi.mock('$lib/state/globals.svelte', async (importActual) => ({
+  ...(await importActual<typeof import('$lib/state/globals.svelte')>()),
   appState: mocks.appState
 }));
 
 vi.mock('$lib/state/userProfiles.svelte', () => ({
+  getLiveAvatarUrl: (_userId: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_userId: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
+  getLiveCustomStatus: (_userId: string, fallback: unknown) => fallback,
   getLiveBotOwnerUserId: (_userId: string, fallback: string | null) => fallback,
   getLiveDisplayName: (_userId: string, fallback: string) => fallback
 }));
@@ -227,28 +249,36 @@ vi.mock('$lib/dom/dropZone.svelte', () => ({
 
 vi.mock('$lib/components/composer/MessageComposer.svelte', async () => {
   const { default: MessageComposerMock } =
-    await import('./RoomLocalEchoMessageComposerMock.svelte');
+    await import('./timeline/RoomLocalEchoMessageComposerMock.svelte');
   return { default: MessageComposerMock };
 });
 
-vi.mock('./EventList.svelte', async () => {
-  const { default: EventListContractMock } = await import('./EventListContractMock.svelte');
+vi.mock('./timeline/EventList.svelte', async () => {
+  const { default: EventListContractMock } =
+    await import('./timeline/EventListContractMock.svelte');
   return { default: EventListContractMock };
 });
 
-vi.mock('./ThreadPane.svelte', async () => {
-  mocks.threadPaneModuleLoaded();
-  const { default: ThreadPaneMock } = await import('./RoomThreadPaneMock.svelte');
+vi.mock('./thread/ThreadPane.svelte', async () => {
+  const { default: ThreadPaneMock } = await import('./thread/RoomThreadPaneMock.svelte');
   return { default: ThreadPaneMock };
 });
 
-vi.mock('./RoomSidebar.svelte', async () => {
+vi.mock('./sidebar/RoomSidebar.svelte', async () => {
   mocks.roomSidebarModuleLoaded();
-  const { default: RoomSidebarMock } = await import('./RoomLocalEchoRoomSidebarMock.svelte');
+  const { default: RoomSidebarMock } =
+    await import('./sidebar/RoomLocalEchoRoomSidebarMock.svelte');
   return { default: RoomSidebarMock };
 });
 
-vi.mock('./RoomSidebarToggle.svelte', async () => {
+vi.mock('./sidebar/RoomSidebarToggle.svelte', async () => {
+  const { default: EmptyMock } = await import('./RoomLocalEchoEmptyMock.svelte');
+  return { default: EmptyMock };
+});
+
+// The banner has its own browser tests; keep this room-layout fixture isolated
+// from its Markdown renderer and editor dependencies, like the other panels.
+vi.mock('./RoomNoticeBanner.svelte', async () => {
   const { default: EmptyMock } = await import('./RoomLocalEchoEmptyMock.svelte');
   return { default: EmptyMock };
 });
@@ -271,21 +301,6 @@ vi.mock('$lib/ui/PageTitle.svelte', async () => {
 vi.mock('$lib/ui/PaneHeader.svelte', async () => {
   const { default: PaneHeaderMock } = await import('./RoomPaneHeaderMock.svelte');
   return { default: PaneHeaderMock };
-});
-
-vi.mock('$lib/ui', async () => {
-  const { default: EmptyState } = await import('$lib/ui/EmptyState.svelte');
-  const { default: Hint } = await import('$lib/ui/Hint.svelte');
-  return {
-    LoadRetry: (await import('$lib/ui/LoadRetry.svelte')).default,
-    PaneHeader: (await import('$lib/ui/PaneHeader.svelte')).default,
-    PageTitle: (await import('$lib/ui/PageTitle.svelte')).default,
-    HeaderIconButton: (await import('$lib/ui/HeaderIconButton.svelte')).default,
-    LoadingFog: (await import('$lib/ui/LoadingFog.svelte')).default,
-    Pill: (await import('$lib/ui/Pill.svelte')).default,
-    EmptyState,
-    Hint
-  };
 });
 
 import Room from './Room.svelte';
@@ -380,6 +395,7 @@ async function waitForElement<T extends Element>(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.pageUrl = new URL('https://chat.example.test/chat/-/room-1');
   localStorage.clear();
   userPreferences.threadPanePresentation = 'overlay';
   sessionStorage.clear();
@@ -422,20 +438,25 @@ beforeEach(() => {
         }
       },
       messageSearch: {
-        statusLoading: false,
-        statusError: false,
-        statusLoaded: true,
-        status: { state: MessageSearchState.READY },
-        ensureStatus: vi.fn()
+        availability: {
+          showSearchControls: true,
+          statusLoading: false,
+          statusError: false,
+          statusLoaded: true,
+          status: { state: MessageSearchState.READY },
+          ensureStatus: vi.fn()
+        }
       },
       pendingHighlights: highlights,
       notifications: {
         markOccurrenceRead: mocks.markOccurrenceRead
       },
       activeCallRooms: {
+        getParticipants: () => [],
         has: vi.fn((roomId: string) => mocks.activeCallRoomIds.has(roomId))
       },
       voiceCall: {
+        permissionsFor: () => ({ join: true }),
         isInCall: vi.fn((roomId: string) => mocks.joinedCallRoomIds.has(roomId))
       },
       mentionRoles: mocks.mentionRoles,
@@ -446,10 +467,12 @@ beforeEach(() => {
         pins: () => ({ retain: () => () => {}, markSeen: () => {}, hasUnseen: false })
       },
       roomSearch: () => ({}),
-      restoreProjectedRoomWindow: mocks.restoreProjectedRoomWindow
+      restoreProjectedRoomWindow: mocks.restoreProjectedRoomWindow,
+      cancelProjectedRoomJump: mocks.cancelProjectedRoomJump
     }
   });
   mocks.roomKind = RoomKind.CHANNEL;
+  mocks.roomFormat = RoomFormat.CHAT;
   const membersByRoom: Record<string, RoomMembersStore> = Object.create(null);
   mocks.roomMembers.mockImplementation((roomId: string) => {
     let store = membersByRoom[roomId];
@@ -460,8 +483,10 @@ beforeEach(() => {
     return store;
   });
   mocks.dmParticipantIds = ['test-user', 'user-1'];
+  mocks.deletedPartner = false;
   mocks.threadingMode = RoomThreadingMode.ENABLED;
   mocks.canReadMessages = true;
+  mocks.typingUserIds = [];
   mocks.canPostMessage = true;
   mocks.hasLimitedMessageAccess = false;
   mocks.canPostInThread = true;
@@ -485,22 +510,46 @@ afterEach(async () => {
   // Default Members can start an import that outlives a membership-only assertion.
   // Finish it before the next test clears and checks the module-load spies.
   await vi.dynamicImportSettled();
+  fullscreenVideo.close();
   vi.restoreAllMocks();
 });
 
 describe('Room interaction bundles', () => {
-  it('loads channel membership through the canonical member directory', async () => {
+  it.each([
+    [RoomKind.DM, true, ['test-user', 'user-1'], true],
+    [RoomKind.DM, false, ['test-user', 'user-1'], false],
+    [RoomKind.CHANNEL, true, ['test-user', 'user-1'], false],
+    [RoomKind.DM, true, ['test-user'], false],
+    [RoomKind.DM, true, ['test-user', 'unresolved'], false]
+  ])(
+    'shows deleted-partner state only in a deleted-user DM (%s, %s)',
+    async (kind, deleted, participants, visible) => {
+      mocks.roomKind = kind;
+      mocks.deletedPartner = deleted;
+      mocks.dmParticipantIds = participants;
+      const view = render(Room, { props: { roomId: 'room-1' } });
+      await expect
+        .element(view.getByTestId('event-list-show-tombstones'))
+        .toHaveTextContent(String(visible));
+      const notice = view.getByText('The other user has been deleted.', { exact: true });
+      if (visible) await expect.element(notice).toBeVisible();
+      else await expect.element(notice).not.toBeInTheDocument();
+    }
+  );
+
+  it('leaves channel membership loading to navigation', async () => {
     const ensureLoaded = vi
       .spyOn(RoomMembersStore.prototype, 'ensureLoaded')
       .mockImplementation(() => {});
 
     render(Room, { props: { roomId: 'room-1' } });
 
-    await vi.waitFor(() => expect(ensureLoaded).toHaveBeenCalled());
+    await tick();
+    expect(ensureLoaded).not.toHaveBeenCalled();
   });
 
   it.each(['pending', 'failed'])(
-    'restarts a %s channel member load after a reset',
+    'leaves recovery of a %s member load to the client',
     async (state) => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       let reads = 0;
@@ -515,12 +564,16 @@ describe('Room interaction bundles', () => {
       const store = new RoomMembersStore('room-1', api as unknown as MemberDirectoryAPI);
       mocks.roomMembers.mockReturnValue(store);
 
+      store.ensureLoaded();
       render(Room, { props: { roomId: 'room-1' } });
       await vi.waitFor(() => expect(api.listRoomMembers).toHaveBeenCalledOnce());
       if (state === 'failed')
         await vi.waitFor(() => expect(store.loadError).toMatchObject({ message: 'offline' }));
 
       store.resetProjectionState();
+      await tick();
+      expect(api.listRoomMembers).toHaveBeenCalledOnce();
+      void store.refresh({ minimumCursor: 'recovered' });
       await vi.waitFor(() => expect(api.listRoomMembers).toHaveBeenCalledTimes(2));
     }
   );
@@ -545,24 +598,32 @@ describe('Room interaction bundles', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
-  it('restores projected windows through the store that mounted them', async () => {
+  it('restores rooms on entry and cancels on departure without loading the hidden room', async () => {
     const rendered = render(Room, { props: { roomId: 'room-1' } });
 
     await vi.waitFor(() => expect(mocks.restoreProjectedRoomWindow).toHaveBeenCalledOnce());
 
+    await rendered.rerender({ roomId: 'room-2' });
+    expect(mocks.restoreProjectedRoomWindow).toHaveBeenCalledTimes(2);
+    expect(mocks.restoreProjectedRoomWindow).toHaveBeenLastCalledWith('room-2');
+    expect(mocks.cancelProjectedRoomJump).toHaveBeenCalledExactlyOnceWith('room-1');
+
     rendered.unmount();
     expect(mocks.restoreProjectedRoomWindow).toHaveBeenCalledTimes(2);
-    expect(mocks.restoreProjectedRoomWindow).toHaveBeenLastCalledWith('room-1');
+    expect(mocks.cancelProjectedRoomJump).toHaveBeenLastCalledWith('room-2');
+
+    render(Room, { props: { roomId: 'room-1' } });
+    await vi.waitFor(() => expect(mocks.restoreProjectedRoomWindow).toHaveBeenCalledTimes(3));
   });
 
-  it('does not load thread or sidebar panes when the sidebar is explicitly closed', async () => {
+  it('does not mount a thread or load the closed sidebar on a room route', async () => {
     appUi.closeDesktopRoomSidebarPanel();
-    render(Room, { props: { roomId: 'room-1' } });
+    const { container } = render(Room, { props: { roomId: 'room-1' } });
 
     await tick();
     await Promise.resolve();
 
-    expect(mocks.threadPaneModuleLoaded).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="thread-pane-root-id"]')).toBeNull();
     expect(mocks.roomSidebarModuleLoaded).not.toHaveBeenCalled();
   });
 
@@ -577,6 +638,24 @@ describe('Room interaction bundles', () => {
     await expect.element(q(container, '[data-testid="room-event-ids"]')).not.toBeInTheDocument();
     await expect.element(q(container, '[data-testid="emit-returned-post"]')).toBeInTheDocument();
     expect(mocks.restoreProjectedRoomWindow).not.toHaveBeenCalled();
+  });
+
+  it('shows typing users on the composer only when the viewer can read messages', async () => {
+    mocks.typingUserIds = ['user-1'];
+
+    const readable = render(Room, { props: { roomId: 'room-1' } });
+    await expect
+      .element(q(readable.container, '[data-testid="typing-indicator"]'))
+      .toBeInTheDocument();
+    readable.unmount();
+
+    mocks.canReadMessages = false;
+    const unreadable = render(Room, { props: { roomId: 'room-1' } });
+    await expect
+      .element(unreadable.container)
+      .toHaveTextContent('You do not have permission to read messages in this room.');
+    expect(q(unreadable.container, '[data-testid="typing-indicator"]')).toBeNull();
+    expect(q(unreadable.container, '[role="status"][aria-live="polite"]')).toBeNull();
   });
 
   it('shows the limited-access timeline without a conversation start marker', async () => {
@@ -613,17 +692,23 @@ describe('Room interaction bundles', () => {
     await expect.element(q(container, '[data-testid="room-event-ids"]')).toBeInTheDocument();
   });
 
-  it('loads the thread pane when the thread route is active', async () => {
+  it('mounts a direct-entry thread without an intermediate chunk loading screen', async () => {
     appUi.closeDesktopRoomSidebarPanel();
     const { container } = render(Room, {
       props: { roomId: 'room-1', threadId: 'thread-root' }
     });
 
-    await vi.waitFor(() => expect(mocks.threadPaneModuleLoaded).toHaveBeenCalledOnce());
-    expect(
-      (await waitForElement(container, '[data-testid="thread-pane-root-id"]')).textContent
-    ).toBe('thread-root');
+    expect(q(container, '[data-testid="thread-pane-root-id"]')).toHaveTextContent('thread-root');
     expect(mocks.roomSidebarModuleLoaded).not.toHaveBeenCalled();
+  });
+
+  it('does not refresh the server role catalogue when returning to a room', async () => {
+    const first = render(Room, { props: { roomId: 'room-1' } });
+    await tick();
+    first.unmount();
+    render(Room, { props: { roomId: 'room-1' } });
+    await tick();
+    expect(mocks.mentionRoles.refresh).not.toHaveBeenCalled();
   });
 
   it('loads the room sidebar when a desktop panel is active', async () => {
@@ -777,7 +862,9 @@ describe('Room interaction bundles', () => {
       props: { roomId: 'room-1', threadId: 'thread-root' }
     });
 
-    await expect.element(q(container, '[data-testid="thread-pane"]')).toBeInTheDocument();
+    await expect
+      .element(q(container, '[data-testid="thread-pane-root-id"]'))
+      .toHaveTextContent('thread-root');
     await expect
       .element(q(container, '[data-testid="room-sidebar-desktop-pane"]'))
       .toBeInTheDocument();
@@ -895,48 +982,73 @@ describe('Room interaction bundles', () => {
 });
 
 describe('Room local message echo', () => {
-  it('anchors projected row replacements to the room timeline event ID', async () => {
-    render(Room, { props: { roomId: 'room-1' } });
-    await tick();
-
-    mocks.projectionEventHandler?.(
-      new RealtimeProjectionUpdate({
-        event: new PublicRealtimeEvent({
-          id: 'message-event-id',
-          actorId: 'system',
-          event: {
-            case: 'messagePosted',
-            value: new MessagePostedEvent({ roomId: 'room-1' })
-          }
-        })
-      })
+  it('retains notices without requesting the member directory while Members is closed', async () => {
+    const loadMembers = vi.fn();
+    const release = vi.fn();
+    server.scope.store.loadRoomMembers = loadMembers;
+    server.scope.store.projection.rooms.set(
+      'room-1',
+      new RoomWithViewerState({ viewerState: { isMember: true } })
     );
-
-    expect(mocks.markRoomAsRead).toHaveBeenCalledWith('room-1', 'message-event-id');
+    const notice = new RoomNoticeStore(server.scope.connection, 'room-1');
+    const retain = vi.spyOn(notice, 'retain').mockReturnValue(release);
+    server.scope.store.rooms.notice = () => notice;
+    appUi.closeDesktopRoomSidebarPanel();
+    const view = render(Room, { props: { roomId: 'room-1' } });
+    await tick();
+    expect(retain).toHaveBeenCalledOnce();
+    expect(loadMembers).not.toHaveBeenCalled();
+    await view.unmount();
+    expect(release).toHaveBeenCalledOnce();
   });
+  it.each(['system', 'test-user'])(
+    'marks a visible arrival by %s read through its event ID',
+    async (actorId) => {
+      render(Room, { props: { roomId: 'room-1' } });
+      await tick();
 
-  it('leaves a message unread when it arrives while the viewer reads older history', async () => {
-    const { container } = render(Room, { props: { roomId: 'room-1' } });
-    await tick();
-    (q(container, '[data-testid="report-history-position"]') as HTMLButtonElement).click();
-    await tick();
-
-    mocks.projectionEventHandler?.(
-      new RealtimeProjectionUpdate({
-        event: new PublicRealtimeEvent({
-          id: 'newer-event-id',
-          actorId: 'user-1',
-          event: {
-            case: 'messagePosted',
-            value: new MessagePostedEvent({ roomId: 'room-1' })
-          }
+      mocks.projectionEventHandler?.(
+        new RealtimeProjectionUpdate({
+          event: new PublicRealtimeEvent({
+            id: 'message-event-id',
+            actorId,
+            event: {
+              case: 'messagePosted',
+              value: new MessagePostedEvent({ roomId: 'room-1' })
+            }
+          })
         })
-      })
-    );
+      );
 
-    expect(mocks.markRoomAsRead).not.toHaveBeenCalled();
-    expect(mocks.markArrivalWhileAway).not.toHaveBeenCalled();
-  });
+      expect(mocks.markRoomAsRead).toHaveBeenCalledWith('room-1', 'message-event-id');
+    }
+  );
+
+  it.each(['user-1', 'test-user'])(
+    'leaves an arrival by %s unread while viewing older history',
+    async (actorId) => {
+      const { container } = render(Room, { props: { roomId: 'room-1' } });
+      await tick();
+      (q(container, '[data-testid="report-history-position"]') as HTMLButtonElement).click();
+      await tick();
+
+      mocks.projectionEventHandler?.(
+        new RealtimeProjectionUpdate({
+          event: new PublicRealtimeEvent({
+            id: 'newer-event-id',
+            actorId,
+            event: {
+              case: 'messagePosted',
+              value: new MessagePostedEvent({ roomId: 'room-1' })
+            }
+          })
+        })
+      );
+
+      expect(mocks.markRoomAsRead).not.toHaveBeenCalled();
+      expect(mocks.markArrivalWhileAway).not.toHaveBeenCalled();
+    }
+  );
 
   it('places the unread separator for a message that arrives while the viewer is away', async () => {
     mocks.appState.isPresent = false;
@@ -961,6 +1073,7 @@ describe('Room local message echo', () => {
   });
 
   it('does not place the unread separator for the viewer own message while away', async () => {
+    const noteArrival = vi.spyOn(ReadThroughTracker.prototype, 'noteUnreadArrival');
     mocks.appState.isPresent = false;
     render(Room, { props: { roomId: 'room-1' } });
     await tick();
@@ -970,6 +1083,7 @@ describe('Room local message echo', () => {
         event: new PublicRealtimeEvent({
           id: 'own-event-id',
           actorId: 'test-user',
+          createdAt: Timestamp.fromDate(new Date('2026-10-08T10:00:00Z')),
           event: {
             case: 'messagePosted',
             value: new MessagePostedEvent({ roomId: 'room-1' })
@@ -980,6 +1094,8 @@ describe('Room local message echo', () => {
 
     expect(mocks.markArrivalWhileAway).not.toHaveBeenCalled();
     expect(mocks.markRoomAsRead).not.toHaveBeenCalled();
+    expect(noteArrival).toHaveBeenCalledWith(Date.parse('2026-10-08T10:00:00Z'));
+    noteArrival.mockRestore();
   });
 
   it('does not place the room unread separator for a thread reply while away', async () => {
@@ -1112,6 +1228,48 @@ describe('Room local message echo', () => {
       expect(mocks.replaceState).toHaveBeenCalledOnce();
       expect(mocks.timeline.getRoomEventsAround).toHaveBeenCalledOnce();
     });
+  });
+
+  it('offers the latest thread only while the room timeline is current', async () => {
+    const thread = (id: string) => {
+      const event = roomMessageEvent(id);
+      return {
+        ...event,
+        createdAt: new Date().toISOString(),
+        event: { ...event.event, threadExists: true }
+      };
+    };
+    mocks.timeline.getRoomEvents.mockResolvedValue({
+      ...emptyTimelinePage(),
+      events: [thread('latest-thread')]
+    });
+    mocks.timeline.getRoomEventsAround.mockResolvedValue({
+      events: [thread('historical-thread')],
+      startCursor: 'tl:historical',
+      endCursor: 'tl:historical',
+      hasOlder: true,
+      hasNewer: true
+    });
+    const { container } = render(Room, { props: { roomId: 'room-1' } });
+    const messages = mocks.roomMessages('room-1') as MessagesStore;
+    await vi.waitFor(() => expect(messages.isCurrent).toBe(true));
+
+    const checkCandidate = () =>
+      (q(container, '[data-testid="check-thread-candidate"]') as HTMLButtonElement).click();
+    const candidate = () => q(container, '[data-testid="thread-candidate-id"]');
+    checkCandidate();
+    await expect.element(candidate()).toHaveTextContent('latest-thread');
+
+    await messages.jumpToMessage('historical-thread');
+    expect(messages.isCurrent).toBe(false);
+    expect(messages.rootEvents.at(-1)?.id).toBe('historical-thread');
+    checkCandidate();
+    await expect.element(candidate()).toHaveTextContent('');
+
+    await messages.jumpToLatest();
+    expect(messages.isCurrent).toBe(true);
+    checkCandidate();
+    await expect.element(candidate()).toHaveTextContent('latest-thread');
   });
 
   it('keeps root message-link highlights pending until the jump completes', async () => {
@@ -1287,6 +1445,7 @@ describe('Room local message echo', () => {
     await tick();
     expect(highlights.current).toBe(request);
     expect(mocks.restoreProjectedRoomWindow).not.toHaveBeenCalled();
+    expect(mocks.cancelProjectedRoomJump).not.toHaveBeenCalled();
     recoveringSnapshot.set(false);
     await vi.waitFor(() => expect(mocks.timeline.getRoomEventsAround).toHaveBeenCalledTimes(2));
     resolveFirst(page);
@@ -1572,13 +1731,13 @@ describe('Room local message echo', () => {
     );
   });
 
-  it('clears pending in-room reply state when the room changes', async () => {
+  it('restores each room draft reply target when the room changes', async () => {
     const rendered = render(Room, { props: { roomId: 'room-1' } });
     const { container } = rendered;
 
     await expect
       .element(q(container, '[data-testid="composer-in-reply-to"]'))
-      .toHaveTextContent('');
+      .toHaveTextContent(/^$/);
 
     (q(container, '[data-testid="start-composer-reply"]') as HTMLButtonElement).click();
     await expect
@@ -1589,7 +1748,13 @@ describe('Room local message echo', () => {
 
     await expect
       .element(q(container, '[data-testid="composer-in-reply-to"]'))
-      .toHaveTextContent('');
+      .toHaveTextContent(/^$/);
+
+    await rendered.rerender({ roomId: 'room-1' });
+
+    await expect
+      .element(q(container, '[data-testid="composer-in-reply-to"]'))
+      .toHaveTextContent('reply-target');
   });
 
   it('opens a pending call panel request as a mobile sidebar after navigation', async () => {
@@ -1607,7 +1772,7 @@ describe('Room local message echo', () => {
       .toHaveClass('end-0', 'border-s');
   });
 
-  it('keeps the mobile sidebar mounted during its close transition', async () => {
+  it('removes the mobile sidebar immediately when closed', async () => {
     mocks.livekitUrl = 'wss://livekit.example.test';
     stubMatchMedia(false);
     appUi.requestRoomSidebarPanel('server-1', 'room-1', 'call', 'mobile');
@@ -1619,7 +1784,7 @@ describe('Room local message echo', () => {
     appUi.closeMobileRoomSidebarPanel();
     await tick();
 
-    expect(pane.isConnected).toBe(true);
+    expect(pane.isConnected).toBe(false);
     await expect.element(pane).not.toBeInTheDocument();
   });
 
@@ -1663,28 +1828,171 @@ describe('Room local message echo', () => {
     });
   });
 
-  it('keeps the thread open when pressing the app sidebar surface', async () => {
+  it('releases Files when its panel closes and retains it again when reopened', async () => {
+    const release = vi.fn();
+    mocks.roomFilesRetain.mockReturnValue(release);
+    appUi.openDesktopRoomSidebarPanel('files');
+    const rendered = render(Room, { props: { roomId: 'room-1' } });
+    await vi.waitFor(() => expect(mocks.roomFilesRetain).toHaveBeenCalledOnce());
+    appUi.closeDesktopRoomSidebarPanel();
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    appUi.openDesktopRoomSidebarPanel('files');
+    await vi.waitFor(() => expect(mocks.roomFilesRetain).toHaveBeenCalledTimes(2));
+    rendered.unmount();
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['desktop', 'mobile'] as const)(
+    'reopens the loaded %s sidebar without mounting a loading placeholder',
+    async (presentation) => {
+      stubMatchMedia(presentation === 'desktop');
+      const open = () =>
+        presentation === 'desktop'
+          ? appUi.openDesktopRoomSidebarPanel('files')
+          : appUi.openMobileRoomSidebarPanel('files');
+      const close = () =>
+        presentation === 'desktop'
+          ? appUi.closeDesktopRoomSidebarPanel()
+          : appUi.closeMobileRoomSidebarPanel();
+      const selector = `[data-testid="room-sidebar-${presentation}-pane"]`;
+      open();
+      const { container } = render(Room, { props: { roomId: 'room-1' } });
+      await vi.waitFor(() =>
+        expect(container.querySelector('[data-testid="close-room-sidebar"]')).not.toBeNull()
+      );
+
+      flushSync(close);
+      expect(container.querySelector(selector)).toBeNull();
+      flushSync(open);
+
+      const pane = container.querySelector(selector);
+      expect(pane).not.toBeNull();
+      expect(pane?.querySelector('[data-loading-dots]')).toBeNull();
+      expect(pane?.querySelector('[data-testid="close-room-sidebar"]')).not.toBeNull();
+    }
+  );
+
+  it('closes the thread when pressing inside the app sidebar or server gutter', async () => {
     render(Room, { props: { roomId: 'room-1', threadId: 'thread-root' } });
     await tick();
     mocks.goto.mockClear();
 
     const appSidebar = document.createElement('div');
     appSidebar.dataset.appSidebar = 'true';
+    const control = document.createElement('button');
+    appSidebar.append(control);
     document.body.append(appSidebar);
 
     try {
-      appSidebar.dispatchEvent(
+      control.dispatchEvent(
         new PointerEvent('pointerdown', {
           bubbles: true,
           button: 0
         })
       );
 
-      expect(mocks.goto).not.toHaveBeenCalled();
+      expect(mocks.goto).toHaveBeenCalledWith('/chat/-/room-1');
     } finally {
       appSidebar.remove();
     }
   });
+
+  it('dismisses fullscreen video before closing the thread with Escape', async () => {
+    const { container } = render(Room, { props: { roomId: 'room-1', threadId: 'thread-root' } });
+    // Native fullscreen needs user activation. Exercise the full-window fallback.
+    vi.spyOn(HTMLElement.prototype, 'requestFullscreen').mockRejectedValue(
+      new Error('Unavailable')
+    );
+    render(FullscreenVideoOverlay);
+    fullscreenVideo.open('/test-video.mp4', null, 0);
+    await expect
+      .element(browserPage.getByRole('dialog', { name: 'Fullscreen video', exact: true }))
+      .toBeVisible();
+    mocks.goto.mockClear();
+
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    expect(mocks.goto).not.toHaveBeenCalled();
+    await expect
+      .element(browserPage.getByRole('dialog', { name: 'Fullscreen video', exact: true }))
+      .not.toBeInTheDocument();
+    expect(fullscreenVideo.isOpen).toBe(false);
+    expect(q(container, '[data-testid="thread-pane-root-id"]')).toHaveTextContent('thread-root');
+
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    expect(mocks.goto).toHaveBeenCalledWith('/chat/-/room-1');
+  });
+
+  it('dismisses the user menu with Escape before closing the thread', async () => {
+    render(Room, { props: { roomId: 'room-1', threadId: 'thread-root' } });
+    const onclose = vi.fn();
+    const menu = render(ContextMenu, {
+      position: { x: 20, y: 20 },
+      presentation: 'floating',
+      role: 'dialog',
+      ariaLabel: 'User profile',
+      onclose,
+      children: testSnippet('<button>View profile</button>')
+    });
+    await tick();
+    await new Promise(requestAnimationFrame);
+    mocks.goto.mockClear();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    expect(onclose).toHaveBeenCalledOnce();
+    expect(mocks.goto).not.toHaveBeenCalled();
+    await menu.unmount();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
+    expect(mocks.goto).toHaveBeenCalledWith('/chat/-/room-1');
+  });
+
+  it.each([
+    { surface: 'room', role: 'menu' },
+    { surface: 'sidebar', role: 'menu' },
+    { surface: 'room', role: 'dialog' },
+    { surface: 'sidebar', role: 'dialog' }
+  ])(
+    'dismisses only the context menu with role $role on the first $surface press',
+    async ({ surface, role }) => {
+      const { container } = render(Room, {
+        props: { roomId: 'room-1', threadId: 'thread-root' }
+      });
+      const onclose = vi.fn();
+      const menu = render(ContextMenu, {
+        position: { x: 20, y: 20 },
+        presentation: 'floating',
+        role,
+        onclose,
+        children: testSnippet('<button role="menuitem">Menu action</button>')
+      });
+      await tick();
+      await new Promise(requestAnimationFrame);
+      mocks.goto.mockClear();
+
+      const sidebar = document.createElement('div');
+      sidebar.dataset.appSidebar = 'true';
+      document.body.append(sidebar);
+      const target =
+        surface === 'sidebar' ? sidebar : q(container, '[data-testid="room-view-region"]')!;
+      try {
+        target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+        expect(onclose).toHaveBeenCalledOnce();
+        expect(mocks.goto).not.toHaveBeenCalled();
+
+        await menu.unmount();
+        target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+        expect(mocks.goto).toHaveBeenCalledWith('/chat/-/room-1');
+      } finally {
+        sidebar.remove();
+      }
+    }
+  );
 
   it('closes the thread when pressing the room view behind it', async () => {
     const { container } = render(Room, {
@@ -1719,6 +2027,10 @@ describe('Room local message echo', () => {
 
     mocks.goto.mockClear();
     roomRegion.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    expect(mocks.goto).not.toHaveBeenCalled();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    );
     expect(mocks.goto).not.toHaveBeenCalled();
   });
 
@@ -1763,6 +2075,89 @@ describe('Room local message echo', () => {
     expect(mocks.goto).not.toHaveBeenCalled();
   });
 
+  it('opens the wide stage of an empty Call room on a narrow screen', async () => {
+    stubMatchMedia(false);
+    mocks.roomFormat = RoomFormat.CALL;
+    mocks.livekitUrl = 'wss://livekit.example.test';
+    server.scope.store.projection.rooms.set(
+      'room-1',
+      new RoomWithViewerState({ viewerState: { isMember: true } })
+    );
+    const notice = new RoomNoticeStore(server.scope.connection, 'room-1');
+    vi.spyOn(notice, 'retain').mockReturnValue(() => {});
+    server.scope.store.rooms.notice = () => notice;
+
+    const { container } = render(Room, { props: { roomId: 'room-1' } });
+
+    expect(q(container, '[data-room-call-wide]')).not.toBeNull();
+    expect(q(container, '[data-testid="room-view-region"]')?.classList.contains('hidden')).toBe(
+      true
+    );
+    expect(
+      q(container, '[data-testid="room-sidebar-desktop-pane"]')?.classList.contains('flex-1')
+    ).toBe(true);
+  });
+
+  it('uses the normal minimize action to open the call sidebar in a Call room', async () => {
+    mocks.roomFormat = RoomFormat.CALL;
+    mocks.livekitUrl = 'wss://livekit.example.test';
+    mocks.activeCallRoomIds.add('room-1');
+    server.scope.store.projection.rooms.set(
+      'room-1',
+      new RoomWithViewerState({ viewerState: { isMember: true } })
+    );
+    const notice = new RoomNoticeStore(server.scope.connection, 'room-1');
+    vi.spyOn(notice, 'retain').mockReturnValue(() => {});
+    server.scope.store.rooms.notice = () => notice;
+
+    const { container } = render(Room, { props: { roomId: 'room-1' } });
+    const minimize = await waitForElement<HTMLButtonElement>(
+      container,
+      '[data-testid="toggle-maximized-call"]'
+    );
+    await expect.element(minimize).toHaveAttribute('data-maximized', 'true');
+    minimize.click();
+
+    expect(mocks.goto).toHaveBeenLastCalledWith('/chat/-/room-1?view=chat');
+    expect(appUi.desktopRoomSidebarPanel('members')).toBe('call');
+    expect(appUi.isRoomCallWideFor('server-1', 'room-1')).toBe(false);
+  });
+
+  it('keeps the explicit chat view of a Call room when opening and closing a thread', async () => {
+    mocks.roomFormat = RoomFormat.CALL;
+    mocks.livekitUrl = 'wss://livekit.example.test';
+    mocks.pageUrl.searchParams.set('view', 'chat');
+    server.scope.store.projection.rooms.set(
+      'room-1',
+      new RoomWithViewerState({ viewerState: { isMember: true } })
+    );
+    const notice = new RoomNoticeStore(server.scope.connection, 'room-1');
+    vi.spyOn(notice, 'retain').mockReturnValue(() => {});
+    server.scope.store.rooms.notice = () => notice;
+
+    const { container, rerender } = render(Room, { props: { roomId: 'room-1' } });
+
+    expect(q(container, '[data-room-call-wide]')).toBeNull();
+    expect(q(container, '[data-testid="room-view-region"]')?.classList.contains('hidden')).toBe(
+      false
+    );
+    expect(
+      q(container, '[role="img"][aria-label="Call"]')?.classList.contains('icon-[uil--phone]')
+    ).toBe(true);
+
+    await browserPage.getByRole('button', { name: 'Open thread', exact: true }).click();
+    expect(mocks.goto).toHaveBeenLastCalledWith('/chat/-/room-1/thread-root?view=chat');
+
+    mocks.pageUrl = new URL(mocks.goto.mock.lastCall![0], mocks.pageUrl);
+    await rerender({ threadId: 'thread-root' });
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(mocks.goto).toHaveBeenLastCalledWith('/chat/-/room-1?view=chat');
+
+    mocks.pageUrl = new URL(mocks.goto.mock.lastCall![0], mocks.pageUrl);
+    await rerender({ threadId: undefined });
+    expect(q(container, '[data-room-call-wide]')).toBeNull();
+  });
+
   it('lets a maximized desktop call sidebar fill the room route content area', async () => {
     mocks.livekitUrl = 'wss://livekit.example.test';
     mocks.activeCallRoomIds.add('room-1');
@@ -1778,15 +2173,57 @@ describe('Room local message echo', () => {
     );
 
     await expect.element(desktopSidebarPane).toBeInTheDocument();
-    expect(roomRegion.className).not.toContain('lg:hidden');
+    expect(roomRegion.classList.contains('hidden')).toBe(false);
     expect(desktopSidebarPane.className).toContain('shrink-0');
 
     maximizeButton.click();
 
     await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'true');
-    expect(roomRegion.className).toContain('lg:hidden');
+    await expect.element(desktopSidebarPane).toHaveAttribute('data-room-call-wide');
+    expect(roomRegion.classList.contains('hidden')).toBe(true);
     expect(desktopSidebarPane.className).toContain('flex-1');
     expect(desktopSidebarPane.className).not.toContain('shrink-0');
+  });
+
+  it('keeps a wide call visible across breakpoints without a second mobile pane', async () => {
+    const previousViewport = { width: window.innerWidth, height: window.innerHeight };
+    const setMatchMedia = stubMatchMedia(true);
+    mocks.livekitUrl = 'wss://livekit.example.test';
+    mocks.activeCallRoomIds.add('room-1');
+    appUi.openMobileRoomSidebarPanel('call');
+    appUi.requestRoomSidebarPanel('server-1', 'room-1', 'call', 'desktop');
+    const { container } = render(Room, { props: { roomId: 'room-1' } });
+    const maximizeButton = await waitForElement<HTMLButtonElement>(
+      container,
+      '[data-testid="toggle-maximized-call"]'
+    );
+    maximizeButton.click();
+    await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'true');
+
+    try {
+      for (const width of [1440, 1024, 1023, 800, 390, 1440]) {
+        await browserPage.viewport(width, 480);
+        setMatchMedia(width >= 1024);
+        await tick();
+        await expect.element(q(container, '[data-testid="room-view-region"]')).not.toBeVisible();
+        await expect
+          .element(q(container, '[data-testid="room-sidebar-desktop-pane"]'))
+          .toBeVisible();
+        await expect
+          .element(q(container, '[data-testid="room-sidebar-mobile-pane"]'))
+          .not.toBeInTheDocument();
+        await expect.element(maximizeButton).toBeVisible();
+      }
+
+      await browserPage.viewport(390, 480);
+      setMatchMedia(false);
+      maximizeButton.click();
+      await tick();
+      await expect.element(q(container, '[data-testid="room-sidebar-mobile-pane"]')).toBeVisible();
+      expect(appUi.mobileRoomSidebarPanel).toBe('call');
+    } finally {
+      await browserPage.viewport(previousViewport.width, previousViewport.height);
+    }
   });
 
   it('restores the room view when a maximized desktop call ends', async () => {
@@ -1807,14 +2244,14 @@ describe('Room local message echo', () => {
     maximizeButton.click();
 
     await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'true');
-    expect(roomRegion.className).toContain('lg:hidden');
+    expect(roomRegion.classList.contains('hidden')).toBe(true);
     expect(desktopSidebarPane.className).toContain('flex-1');
 
     mocks.activeCallRoomIds.clear();
     await rendered.rerender({ roomId: 'room-1' });
 
     await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'false');
-    expect(roomRegion.className).not.toContain('lg:hidden');
+    expect(roomRegion.classList.contains('hidden')).toBe(false);
     expect(desktopSidebarPane.className).toContain('shrink-0');
     expect(desktopSidebarPane.className).not.toContain('flex-1');
   });
@@ -1836,14 +2273,14 @@ describe('Room local message echo', () => {
     maximizeButton.click();
 
     await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'true');
-    expect(roomRegion.className).toContain('lg:hidden');
+    expect(roomRegion.classList.contains('hidden')).toBe(true);
     expect(desktopSidebarPane.className).toContain('flex-1');
 
     appUi.disableRoomCallWideFor('server-1', 'room-1');
     await tick();
 
     await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'false');
-    expect(roomRegion.className).not.toContain('lg:hidden');
+    expect(roomRegion.classList.contains('hidden')).toBe(false);
     expect(desktopSidebarPane.className).toContain('shrink-0');
     expect(desktopSidebarPane.className).not.toContain('flex-1');
   });
@@ -1870,7 +2307,7 @@ describe('Room local message echo', () => {
     await tick();
 
     await expect.element(maximizeButton).toHaveAttribute('data-maximized', 'true');
-    expect(roomRegion.className).toContain('lg:hidden');
+    expect(roomRegion.classList.contains('hidden')).toBe(true);
     expect(desktopSidebarPane.className).toContain('flex-1');
   });
 });

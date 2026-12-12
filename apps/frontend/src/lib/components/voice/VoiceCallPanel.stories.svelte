@@ -18,16 +18,34 @@
 </script>
 
 <Story name="Playable media controls" asChild>
+  <p class="mb-2">Right-click a video to open its user menu and picture-in-picture control.</p>
   <div
-    class="flex h-[720px] w-[1080px] overflow-hidden rounded-md border border-border bg-background"
+    class="flex h-[720px] w-[1080px] flex-col overflow-hidden rounded-md border border-border bg-background"
   >
     <VoiceCallPanelStoryHarness layout="stage" scenario="screen" playableMedia />
   </div>
 </Story>
 
 <Story name="Playable sidebar media controls" asChild>
+  <p class="mb-2">Right-click a camera or screen share to open its user menu.</p>
   <div
-    class="flex h-[720px] w-[360px] overflow-hidden rounded-md border border-border bg-background"
+    class="flex h-[720px] w-[360px] flex-col overflow-hidden rounded-md border border-border bg-background"
+  >
+    <VoiceCallPanelStoryHarness layout="sidebar" scenario="screen" playableMedia />
+  </div>
+</Story>
+
+<Story name="Narrow card overflow" asChild>
+  <div
+    class="flex h-[720px] w-[500px] flex-col overflow-hidden rounded-md border border-border bg-background"
+  >
+    <VoiceCallPanelStoryHarness layout="sidebar" scenario="screen" playableMedia />
+  </div>
+</Story>
+
+<Story name="Wide card controls" asChild>
+  <div
+    class="flex h-[720px] w-[360px] flex-col overflow-hidden rounded-md border border-border bg-background"
   >
     <VoiceCallPanelStoryHarness layout="sidebar" scenario="screen" playableMedia />
   </div>
@@ -63,7 +81,15 @@
   </div>
 </Story>
 
-<Story name="Stage voice fallback" asChild>
+<Story name="Stage active speaker" asChild>
+  <div
+    class="flex h-[720px] w-[1080px] overflow-hidden rounded-md border border-border bg-background"
+  >
+    <VoiceCallPanelStoryHarness layout="stage" scenario="camera" activeSpeaker="bob" />
+  </div>
+</Story>
+
+<Story name="Stage voice grid" asChild>
   <div
     class="flex h-[720px] w-[1080px] overflow-hidden rounded-md border border-border bg-background"
   >
@@ -93,7 +119,7 @@
   </div>
 </Story>
 
-<Story name="Screen share with equal voice columns" asChild>
+<Story name="Screen share with voice participants" asChild>
   <div
     class="flex h-[720px] w-[500px] overflow-hidden rounded-md border border-border bg-background"
   >
@@ -106,5 +132,28 @@
     class="flex h-[720px] w-[280px] overflow-hidden rounded-md border border-border bg-background"
   >
     <VoiceCallPanelStoryHarness layout="sidebar" scenario="voice" initiallyMuted />
+  </div>
+</Story>
+
+<Story name="Sidebar with many cameras" asChild>
+  <div
+    class="flex h-[600px] w-[360px] overflow-hidden rounded-md border border-border bg-background"
+  >
+    <VoiceCallPanelStoryHarness layout="sidebar" scenario="screen" extraParticipants={16} />
+  </div>
+</Story>
+
+<Story name="Sidebar speaker following" asChild>
+  <div
+    class="flex h-[600px] w-[280px] overflow-hidden rounded-md border border-border bg-background"
+  >
+    <VoiceCallPanelStoryHarness layout="sidebar" scenario="camera" activeSpeaker="bob" />
+  </div>
+</Story>
+
+<Story name="Fullscreen pane header" asChild>
+  <p class="mb-2">Open fullscreen from the pane header. Close it to return to the call pane.</p>
+  <div class="flex h-[720px] w-full overflow-hidden rounded-md border border-border bg-background">
+    <VoiceCallPanelStoryHarness withPaneHeader scenario="screen" />
   </div>
 </Story>

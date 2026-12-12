@@ -1,3 +1,4 @@
+import type { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
 import { RoomKind } from '@chatto/client/api/roomDirectory';
 import {
   notificationPolicyScopeKey,
@@ -13,12 +14,13 @@ export type NotificationPolicyColumn = {
   kind: 'server' | 'roomGroup' | 'room';
   roomKind: RoomKind | null;
   scope: NotificationPolicyScope;
+  roomFormat?: RoomFormat;
 };
 
 /**
- * Build the policy axes from the current member-visible navigation layout.
+ * Build the policy axes from the current joined and invited navigation layout.
  * A room match keeps its group for inheritance context, while a group match
- * keeps all of its current-member rooms.
+ * keeps all of its joined or invited rooms.
  */
 export function notificationPolicyColumns(
   serverLabel: string,
@@ -31,7 +33,7 @@ export function notificationPolicyColumns(
   ];
   const query = filter.trim().toLocaleLowerCase();
   const memberChannels = rooms.filter(
-    (room) => room.viewerIsMember && room.type === RoomKind.CHANNEL
+    (room) => (room.viewerIsMember || room.viewerInvitation) && room.type === RoomKind.CHANNEL
   );
   const memberDMs = rooms.filter((room) => room.viewerIsMember && room.type === RoomKind.DM);
   const roomsByID = new Map(memberChannels.map((room) => [room.id, room]));
@@ -50,13 +52,19 @@ export function notificationPolicyColumns(
 
     columns.push(column({ kind: 'roomGroup', id: group.id }, group.name, group.name));
     for (const room of groupMatches ? children : matchedChildren) {
-      columns.push(column({ kind: 'room', id: room.id }, room.name, `#${room.name}`, room.type));
+      columns.push({
+        ...column({ kind: 'room', id: room.id }, room.name, `#${room.name}`, room.type),
+        roomFormat: room.format
+      });
     }
   }
 
   for (const room of memberChannels) {
     if (groupedRoomIDs.has(room.id) || !matches(room.name, query)) continue;
-    columns.push(column({ kind: 'room', id: room.id }, room.name, `#${room.name}`, room.type));
+    columns.push({
+      ...column({ kind: 'room', id: room.id }, room.name, `#${room.name}`, room.type),
+      roomFormat: room.format
+    });
   }
   for (const room of memberDMs) {
     if (!matches(room.name, query)) continue;
@@ -95,10 +103,10 @@ export function notificationPolicyCellApplicable(
   field: NotificationPolicyField,
   column: NotificationPolicyColumn
 ): boolean {
-  if (field === 'directMessages') {
+  if (field === 'directMessages' || field === 'directCalls') {
     return column.kind === 'server' || column.roomKind === RoomKind.DM;
   }
-  if (field === 'roomMessages') {
+  if (field === 'roomMessages' || field === 'roomInvitations' || field === 'roomCalls') {
     return (
       column.kind === 'server' ||
       column.kind === 'roomGroup' ||

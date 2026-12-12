@@ -11,12 +11,13 @@ import (
 	"sort"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 // realtimeSnapshotUserHydrationConcurrency bounds the concurrent key-store and
@@ -42,7 +43,7 @@ type realtimeSnapshotUserCapture struct {
 }
 
 type realtimeSnapshotCallCapture struct {
-	room     *evtv1.Room
+	room     *readmodel.Room
 	snapshot core.CallRoomSnapshot
 }
 
@@ -57,6 +58,10 @@ type realtimeSnapshotCapture struct {
 
 // BuildRealtimeSnapshot creates one authorized resource snapshot at an exact
 // EVT boundary. It does not include the complete user directory.
+//
+// The content-view read captures only encrypted user content. Key resolution,
+// user assembly, and encoding run after the read releases the view, so slow
+// key storage or a KMS cannot stop event application to the view.
 func (a *API) BuildRealtimeSnapshot(ctx context.Context, userID string) (*RealtimeSnapshotResources, error) {
 	ctx = core.WithDEKRequestCache(ctx)
 	capture := &realtimeSnapshotCapture{}
@@ -80,7 +85,7 @@ func (a *API) BuildRealtimeSnapshot(ctx context.Context, userID string) (*Realti
 		apiRooms := make([]*apiv1.RoomWithViewerState, 0, len(rooms))
 		referencedUserIDs := map[string]struct{}{userID: {}}
 		for _, room := range rooms {
-			apiRoom, err := a.realtimeSnapshotRoom(readCtx, userID, room)
+			apiRoom, err := a.apiRoomWithViewerState(readCtx, userID, room)
 			if err != nil {
 				return fmt.Errorf("assemble room %q: %w", room.Room.GetId(), err)
 			}
@@ -155,25 +160,6 @@ func (a *API) BuildRealtimeSnapshot(ctx context.Context, userID string) (*Realti
 		Users:       &apiv1.BatchGetUsersResponse{Users: users},
 		ActiveCalls: &apiv1.ListActiveCallsResponse{Calls: materializeRealtimeSnapshotCalls(capture.activeCalls, apiUsers)},
 	}, nil
-}
-
-func (a *API) realtimeSnapshotRoom(ctx context.Context, userID string, room *core.DirectoryRoom) (*apiv1.RoomWithViewerState, error) {
-	result := apiRoomWithViewerState(room)
-	if room == nil || room.Room == nil || core.KindOfRoom(room.Room) != core.KindDM || !room.ViewerState.IsMember {
-		return result, nil
-	}
-	exists := false
-	if room.ViewerState.CanReadMessages {
-		_, _, historyExists, err := a.core.GetRoomLastEvent(ctx, core.KindDM, room.Room.GetId())
-		if err != nil {
-			return nil, err
-		}
-		exists = historyExists
-	}
-	result.HasMessageHistory = &exists
-	var err error
-	result.MemberUserIds, err = a.core.ListRoomMemberIDsForList(ctx, userID, room.Room.GetId())
-	return result, err
 }
 
 func (a *API) captureRealtimeSnapshotActiveCalls(ctx context.Context, userID string) ([]realtimeSnapshotCallCapture, error) {
@@ -271,6 +257,7 @@ func (a *API) realtimeSnapshotUser(ctx context.Context, content *core.HydratedUs
 		Login:          user.GetLogin(),
 		DisplayName:    user.GetDisplayName(),
 		Deleted:        user.GetDeleted(),
+		Deactivated:    user.GetDeactivated(),
 		PresenceStatus: apiv1.PresenceStatus_PRESENCE_STATUS_UNSPECIFIED,
 		CustomStatus:   coreCustomStatusToAPI(user.GetCustomStatus()),
 	}
@@ -285,14 +272,8 @@ func (a *API) realtimeSnapshotUser(ctx context.Context, content *core.HydratedUs
 		timezone := preferences.GetTimezone()
 		summary.Timezone = &timezone
 	}
-	if content.Avatar != nil {
-		assetKey := core.ServerAssetDeliveryKey(content.Avatar)
-		if assetKey == "" {
-			return nil, fmt.Errorf("unknown avatar asset type")
-		}
-		avatarURL := a.core.GetTransformedServerAssetURL(assetKey, 96, 96, "cover")
-		avatarURL = a.absolutizeServerURL(ctx, avatarURL)
-		summary.AvatarUrl = &avatarURL
+	if err := setAvatarURLsFromRecord(ctx, a, summary, content.Avatar, squareAvatar(listAvatarSize)); err != nil {
+		return nil, err
 	}
 	return summary, nil
 }

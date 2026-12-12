@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	"hmans.de/chatto/internal/testutil"
 )
 
 func TestRootDoesNotPrintUsageOnError(t *testing.T) {
@@ -160,7 +160,11 @@ type operatorCLITestEnv struct {
 	socketPath string
 }
 
-func newOperatorCLITestEnv(t *testing.T) *operatorCLITestEnv {
+func newOperatorCLITestEnv(t testing.TB) *operatorCLITestEnv {
+	return newOperatorCLITestEnvWithConfig(t, config.ChattoConfig{})
+}
+
+func newOperatorCLITestEnvWithConfig(t testing.TB, cfg config.ChattoConfig) *operatorCLITestEnv {
 	t.Helper()
 	resetOperatorGlobals(t)
 
@@ -169,6 +173,7 @@ func newOperatorCLITestEnv(t *testing.T) *operatorCLITestEnv {
 	t.Cleanup(cancel)
 
 	c, err := core.NewChattoCore(ctx, nc, config.CoreConfig{
+		Accounts:  cfg.Core.Accounts,
 		SecretKey: "test-core-secret",
 		Assets: config.AssetsConfig{
 			SigningSecret: "test-signing-secret",
@@ -186,7 +191,6 @@ func newOperatorCLITestEnv(t *testing.T) *operatorCLITestEnv {
 	}
 
 	socketPath := fmt.Sprintf("/tmp/chatto-operator-%d.sock", time.Now().UnixNano())
-	cfg := config.ChattoConfig{}
 	mux := http.NewServeMux()
 	api := connectapi.New(c, cfg, "test")
 	for _, handler := range api.OperatorHandlers() {
@@ -216,7 +220,7 @@ func newOperatorCLITestEnv(t *testing.T) *operatorCLITestEnv {
 	return env
 }
 
-func startOperatorCLITestCore(t *testing.T, c *core.ChattoCore) {
+func startOperatorCLITestCore(t testing.TB, c *core.ChattoCore) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -237,7 +241,7 @@ func startOperatorCLITestCore(t *testing.T, c *core.ChattoCore) {
 	}
 }
 
-func (env *operatorCLITestEnv) run(t *testing.T, args ...string) string {
+func (env *operatorCLITestEnv) run(t testing.TB, args ...string) string {
 	t.Helper()
 	out, err := env.execute(t, args...)
 	if err != nil {
@@ -246,7 +250,7 @@ func (env *operatorCLITestEnv) run(t *testing.T, args ...string) string {
 	return out
 }
 
-func (env *operatorCLITestEnv) execute(t *testing.T, args ...string) (string, error) {
+func (env *operatorCLITestEnv) execute(t testing.TB, args ...string) (string, error) {
 	t.Helper()
 	resetCommandFlags(rootCmd)
 	oldStdin := os.Stdin
@@ -302,7 +306,7 @@ func resetFlagSet(flags *pflag.FlagSet) {
 	})
 }
 
-func resetOperatorGlobals(t *testing.T) {
+func resetOperatorGlobals(t testing.TB) {
 	t.Helper()
 	oldConfigFile := operatorConfigFile
 	oldSocketPath := operatorSocketPath

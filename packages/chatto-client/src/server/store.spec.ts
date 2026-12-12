@@ -1,3 +1,12 @@
+import { RoomDirectoryService } from '@chatto/api-types/api/v1/room_directory_connect';
+import {
+  fakeServer,
+  mockService,
+  receivedContext,
+  receivedRequest
+} from '../testing/fakeServer.js';
+import { Code, ConnectError } from '@connectrpc/connect';
+import { Timestamp } from '@bufbuild/protobuf';
 import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
 import { resetUserStoresForTests } from './users.js';
 import { userProfileFixture } from '../testing/userProfile.js';
@@ -8,11 +17,17 @@ import type { AuthenticatedServerState } from '../api/serverState.js';
 import type { RoomFileItem } from '../api/attachments.js';
 import type { MemberDirectoryPage } from '../api/memberDirectory.js';
 import { createRoomTimelineAPI } from '../api/roomTimeline.js';
+import { MessagesStore } from '../room/messages/MessagesStore.js';
 import type { MessageResource } from '../api/messageResources.js';
-import { Message, MessageAttachment } from '@chatto/api-types/api/v1/message_types_pb';
+import {
+  Message,
+  MessageAttachment,
+  ThreadSummary
+} from '@chatto/api-types/api/v1/message_types_pb';
 import { messageToTimelineEvent } from '../api/roomTimeline.js';
 import { TimelineEventKind, type TimelineEventView } from '../timeline/timelineEvents.js';
 import { ServerPublicProfile } from '@chatto/api-types/api/v1/server_pb';
+import { MINIMUM_SUPPORTED_SERVER_VERSION } from './compatibility.js';
 import {
   GetMotdResponse,
   GetRuntimeConfigResponse,
@@ -38,6 +53,7 @@ import {
 import {
   GetViewerResponse,
   PrivilegedModeState,
+  PrivilegedPermissionPreview_Basis,
   ServerViewerPermissions,
   ViewerCapabilities,
   ViewerUser
@@ -56,15 +72,23 @@ import {
   UserLeftRoomEvent,
   MessagePostedEvent,
   MessageEditedEvent,
+  MessageRetractedEvent,
   ReactionAddedEvent,
   UserAccountDeletedEvent,
+  UserAccountDeactivationChangedEvent,
   UserProfileChangedEvent,
   PresenceChangedEvent,
   NotificationUnreadStateChangedEvent,
   NotificationOccurrencesChangedEvent,
   ThreadViewerStateChangedEvent
 } from '@chatto/api-types/realtime/v1/events_pb';
-import { RealtimeEvent } from '@chatto/api-types/realtime/v1/realtime_pb';
+import {
+  RealtimeEvent,
+  RealtimeServerFrame,
+  RealtimeCaughtUp,
+  RealtimeRecovery,
+  RealtimeSubscribe
+} from '@chatto/api-types/realtime/v1/realtime_pb';
 import type { RoomAccessLoss } from './storeEvents.js';
 import { effect, effectRoot } from '../reactivity/index.js';
 const { apiMocks, eventMocks } = vi.hoisted(() => ({
@@ -81,9 +105,39 @@ const { apiMocks, eventMocks } = vi.hoisted(() => ({
     readRealtimeResource: vi.fn<
       (family: RealtimeResourceFamily, cursor?: string) => Promise<RealtimeResourceUpdate[]>
     >(() => Promise.resolve([])),
+    readRealtimeRooms: vi.fn<
+      (ids: Iterable<string>, cursor?: string) => Promise<RealtimeResourceUpdate[]>
+    >(() => Promise.resolve([])),
     readRealtimeUsers: vi.fn<
       (userIds: Iterable<string>, cursor?: string) => Promise<RealtimeResourceUpdate[]>
     >(() => Promise.resolve([])),
+    readUserSyncPage: vi.fn<
+      (
+        cursor: string,
+        limit: number,
+        signal?: AbortSignal
+      ) => Promise<{
+        update: RealtimeResourceUpdate;
+        deletedUserIds: string[];
+        nextCursor: string;
+        hasMore: boolean;
+        reset: boolean;
+        totalCount: number;
+      }>
+    >(),
+    readPresences: vi.fn<(signal?: AbortSignal) => Promise<Array<[string, PresenceStatus]>>>(),
+    readUserDirectoryPage: vi.fn<
+      (
+        offset: number,
+        limit: number,
+        signal?: AbortSignal
+      ) => Promise<{
+        update: RealtimeResourceUpdate;
+        count: number;
+        totalCount: number;
+        hasMore: boolean;
+      }>
+    >(),
     listRooms: vi.fn(() => Promise.resolve([])),
     listRoomGroups: vi.fn(() => Promise.resolve([])),
     listRoomMembers: vi.fn((): Promise<MemberDirectoryPage> =>
@@ -266,7 +320,11 @@ vi.mock('../api/realtimeResources.js', async (importActual) => {
     ...actual,
     createRealtimeResourceAPI: vi.fn(() => ({
       read: apiMocks.readRealtimeResource,
-      readUsers: apiMocks.readRealtimeUsers
+      readRooms: apiMocks.readRealtimeRooms,
+      readUsers: apiMocks.readRealtimeUsers,
+      readUserDirectoryPage: apiMocks.readUserDirectoryPage,
+      readUserSyncPage: apiMocks.readUserSyncPage,
+      readPresences: apiMocks.readPresences
     }))
   };
 });
@@ -330,12 +388,18 @@ vi.mock('../api/attachments.js', async (importActual) => {
   };
 });
 
-import { ServerStateStore } from './store.js';
-import { EventBusManager, setRealtimeSocketFactoryForTests } from './realtimeTransport.js';
+import { ServerStateStore, type ServerStoreContext } from './store.js';
+import type { UserDirectoryStorage, UserDirectoryWrite } from '../storage/userDirectoryStorage.js';
+import {
+  EventBusManager,
+  setRealtimeSocketFactoryForTests,
+  setRealtimeReconnectRandomForTests
+} from './realtimeTransport.js';
 
 /** The realtime transports of the stores that {@link makeStore} creates. */
 const eventBusManager = new EventBusManager({ liveServers: 'selected' });
-import type { ServerConnection } from './serverConnection.js';
+import { ServerConnection, type ConnectionStatus } from './serverConnection.js';
+import { createNotificationAPI } from '../api/notifications.js';
 import type { RegisteredServer } from './registry.js';
 
 class FakeServerConnection {
@@ -354,8 +418,9 @@ class FakeServerConnection {
       renewBearerToken: this.renewBearerToken
     };
   }
+  status: ConnectionStatus = 'connecting';
   setRealtimeConnectionStatus = vi.fn();
-  registerRealtimeReconnect = vi.fn(() => () => {});
+  registerRealtimeReconnect = vi.fn<ServerConnection['registerRealtimeReconnect']>(() => () => {});
   handleAuthenticationRequired = vi.fn();
   forceReconnect = vi.fn();
   query = vi.fn();
@@ -422,10 +487,11 @@ function usersResource(users: User[], replace: boolean) {
 }
 
 function makeStore(
-  fake: FakeServerConnection,
+  fake: FakeServerConnection | ServerConnection,
   server: RegisteredServer = registered,
   publicServerInfoLoader = connectUnavailable(),
-  onAuthenticationRequired?: () => void
+  onAuthenticationRequired?: () => void,
+  context: Omit<ServerStoreContext, 'realtime'> = {}
 ): ServerStateStore {
   const store = new ServerStateStore(
     {
@@ -445,7 +511,7 @@ function makeStore(
     }),
     false,
     fake as unknown as ServerConnection,
-    { realtime: eventBusManager },
+    { ...context, realtime: eventBusManager },
     publicServerInfoLoader,
     onAuthenticationRequired
   );
@@ -510,10 +576,19 @@ beforeEach(() => {
     totalCount: 0,
     hasMore: false
   });
+  apiMocks.readRealtimeRooms.mockReset().mockResolvedValue([]);
   apiMocks.readRealtimeResource.mockReset();
   apiMocks.readRealtimeResource.mockResolvedValue([]);
   apiMocks.readRealtimeUsers.mockReset();
   apiMocks.readRealtimeUsers.mockResolvedValue([]);
+  apiMocks.readUserDirectoryPage.mockReset();
+  // By default the server is an older one without the sync and presence reads.
+  apiMocks.readUserSyncPage
+    .mockReset()
+    .mockRejectedValue(new ConnectError('unimplemented', Code.Unimplemented));
+  apiMocks.readPresences
+    .mockReset()
+    .mockRejectedValue(new ConnectError('unimplemented', Code.Unimplemented));
   apiMocks.listRoomAttachments.mockReset();
   apiMocks.listRoomAttachments.mockResolvedValue({ items: [], totalCount: 0, hasMore: false });
   apiMocks.refreshAssetUrls.mockReset();
@@ -624,6 +699,7 @@ afterEach(() => {
   }
   eventBusManager.stopBus(registered.id);
   setRealtimeSocketFactoryForTests(null);
+  setRealtimeReconnectRandomForTests(null);
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -639,6 +715,56 @@ describe('ServerStateStore disposal', () => {
     expect(() => store.dispose()).not.toThrow();
     expect(reset).toHaveBeenCalled();
     expect(logged).toHaveBeenCalled();
+  });
+});
+
+describe('ServerStateStore invitation expiry', () => {
+  it('refreshes room and group visibility when an idle invitation expires', async () => {
+    vi.useFakeTimers();
+    const store = makeStore(new FakeServerConnection([]));
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        resource: roomResource([
+          new RoomWithViewerState({
+            room: { id: 'invited' },
+            viewerState: {
+              isMember: false,
+              invitation: {
+                id: 'invitation',
+                expiresAt: Timestamp.fromDate(new Date(Date.now() + 5000))
+              }
+            }
+          })
+        ])
+      })
+    );
+    const notification = {
+      id: 'notification',
+      signalKind: 'roomInvitationReceived' as const,
+      invitationId: 'invitation',
+      room: { id: 'invited', name: 'Room' }
+    } as import('../api/notifications.js').NotificationOccurrenceItem;
+    expect(store.notifications.canDisplayOccurrence(notification)).toBe(true);
+    expect(
+      store.notifications.canDisplayOccurrence({
+        ...notification,
+        signalKind: 'roomMessageReceived'
+      })
+    ).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(apiMocks.readRealtimeResource.mock.calls.map(([family]) => family)).toContain(
+      'notifications'
+    );
+    apiMocks.readRealtimeResource.mockClear();
+    await vi.advanceTimersByTimeAsync(4899);
+    expect(apiMocks.readRealtimeResource).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(101);
+    expect(apiMocks.readRealtimeResource.mock.calls.map(([family]) => family)).toEqual([
+      'rooms',
+      'roomGroups'
+    ]);
+    expect(store.notifications.canDisplayOccurrence(notification)).toBe(false);
+    store.dispose();
   });
 });
 
@@ -670,6 +796,133 @@ describe('ServerStateStore catch-up', () => {
       stop();
       apiMocks.readRealtimeResource.mockReset().mockResolvedValue([]);
     }
+  });
+});
+
+describe('ServerStateStore notification reconciliation', () => {
+  const minute = 60_000;
+
+  /** A store whose last notification read just succeeded, and its list-read mock. */
+  function reconcilingStore(status: ConnectionStatus) {
+    vi.useFakeTimers();
+    const connection = new FakeServerConnection([]);
+    connection.status = status;
+    const store = makeStore(connection);
+    const listReads = vi.mocked(createNotificationAPI).mock.results.at(-1)!.value
+      .listNotificationOccurrences as ReturnType<typeof vi.fn>;
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        resource: new RealtimeResourceUpdate({
+          resource: { case: 'notifications', value: new ListNotificationOccurrencesResponse() }
+        })
+      })
+    );
+    return { connection, store, listReads };
+  }
+
+  /** Run the host's interval for `minutes` ticks. */
+  async function tick(store: ServerStateStore, minutes: number) {
+    for (let index = 0; index < minutes; index++) {
+      await vi.advanceTimersByTimeAsync(minute);
+      await store.reconcileNotifications();
+    }
+  }
+
+  it('does not read while the live socket is caught up, until the safety interval', async () => {
+    const { store, listReads } = reconcilingStore('connected');
+    store.realtimeSync.markCaughtUp('cursor');
+
+    await tick(store, 4);
+    expect(listReads).not.toHaveBeenCalled();
+
+    await tick(store, 1);
+    expect(listReads).toHaveBeenCalledOnce();
+
+    // The safety read starts the next interval.
+    await tick(store, 4);
+    expect(listReads).toHaveBeenCalledOnce();
+    await tick(store, 1);
+    expect(listReads).toHaveBeenCalledTimes(2);
+  });
+
+  it('restarts the safety interval after each realtime notification read', async () => {
+    const { store, listReads } = reconcilingStore('connected');
+    store.realtimeSync.markCaughtUp('cursor');
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'notifications'
+        ? [
+            new RealtimeResourceUpdate({
+              resource: { case: 'notifications', value: new ListNotificationOccurrencesResponse() }
+            })
+          ]
+        : []
+    );
+    try {
+      await tick(store, 4);
+      // A reconnect reads the list immediately at its caught_up.
+      await store.completeRealtimeCatchUp('cursor-2');
+      expect(apiMocks.readRealtimeResource).toHaveBeenCalledWith('notifications', 'cursor-2');
+      store.realtimeSync.markCaughtUp('cursor-2');
+      await tick(store, 4);
+      expect(listReads).not.toHaveBeenCalled();
+      await tick(store, 1);
+      expect(listReads).toHaveBeenCalledOnce();
+    } finally {
+      apiMocks.readRealtimeResource.mockReset().mockResolvedValue([]);
+    }
+  });
+
+  it('reads on the next tick when the socket leaves the caught-up state', async () => {
+    const { connection, store, listReads } = reconcilingStore('connected');
+    store.realtimeSync.markCaughtUp('cursor');
+    await tick(store, 2);
+    expect(listReads).not.toHaveBeenCalled();
+
+    connection.status = 'connecting';
+    await tick(store, 1);
+    expect(listReads).toHaveBeenCalledOnce();
+  });
+
+  it('reads on the next tick while authority is stale on a connected socket', async () => {
+    const { store, listReads } = reconcilingStore('connected');
+    store.realtimeSync.markCaughtUp('cursor');
+    store.realtimeSync.markStale();
+    await tick(store, 1);
+    expect(listReads).toHaveBeenCalledOnce();
+  });
+
+  it.each(['disconnected', 'connecting'] as const)(
+    'reads on every tick while %s',
+    async (status) => {
+      const { store, listReads } = reconcilingStore(status);
+      await tick(store, 3);
+      expect(listReads).toHaveBeenCalledTimes(3);
+    }
+  );
+
+  it('still skips a read that is only seconds old while disconnected', async () => {
+    const { store, listReads } = reconcilingStore('disconnected');
+    await vi.advanceTimersByTimeAsync(4_000);
+    await store.reconcileNotifications();
+    expect(listReads).not.toHaveBeenCalled();
+  });
+
+  it('reads on every tick while the server is dormant', async () => {
+    // Inactive polls run one server at a time and carry no hints.
+    const { store, listReads } = reconcilingStore('dormant');
+    await tick(store, 3);
+    expect(listReads).toHaveBeenCalledTimes(3);
+  });
+
+  it('reads at once after a failed read, even while live', async () => {
+    const { store, listReads } = reconcilingStore('connected');
+    store.realtimeSync.markCaughtUp('cursor');
+    listReads.mockRejectedValueOnce(new Error('unavailable'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await store.notifications.reconcile();
+    expect(listReads).toHaveBeenCalledOnce();
+    await tick(store, 1);
+    expect(listReads).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -784,6 +1037,55 @@ describe('ServerStateStore permissions', () => {
     expect(store.permissions.canManageRooms).toBe(false);
   });
 
+  it('reuses the preview until the viewer or accepted account changes', () => {
+    const store = makeStore(new FakeServerConnection([]));
+    store.currentUser.user = { id: 'U1' } as typeof store.currentUser.user;
+    const viewer = adminViewer('U1');
+    viewer.privilegedMode = new PrivilegedModeState({
+      available: true,
+      roleSelection: {
+        permissionPreview: {
+          basis: PrivilegedPermissionPreview_Basis.ALL_PROTECTED_ROLES_ACTIVE,
+          viewerPermissions: viewer.viewerPermissions
+        }
+      }
+    });
+    store.projection.viewer = viewer;
+    const preview = store.privilegedPermissionPreview;
+    expect(preview?.permissions.canManageServer).toBe(true);
+    expect(store.privilegedPermissionPreview).toBe(preview);
+    const active = viewer.clone();
+    active.privilegedMode = new PrivilegedModeState({
+      active: true,
+      available: true,
+      roleSelection: {
+        permissionPreview: { basis: PrivilegedPermissionPreview_Basis.NO_PROTECTED_ROLES_ACTIVE }
+      }
+    });
+    store.projection.viewer = active;
+    expect(store.privilegedPermissionPreview?.active).toBe(true);
+    expect(store.privilegedPermissionPreview?.permissions.canManageServer).toBe(false);
+    store.currentUser.user = { id: 'U2' } as typeof store.currentUser.user;
+    expect(store.privilegedPermissionPreview).toBeUndefined();
+  });
+
+  it.each([
+    PrivilegedPermissionPreview_Basis.UNSPECIFIED,
+    999 as PrivilegedPermissionPreview_Basis,
+    PrivilegedPermissionPreview_Basis.NO_PROTECTED_ROLES_ACTIVE
+  ])('ignores preview basis %i while Shield Mode is off', (basis) => {
+    const store = makeStore(new FakeServerConnection([]));
+    store.currentUser.user = { id: 'U1' } as typeof store.currentUser.user;
+    const viewer = adminViewer('U1');
+    viewer.privilegedMode = new PrivilegedModeState({
+      available: true,
+      roleSelection: { permissionPreview: { basis, viewerPermissions: viewer.viewerPermissions } }
+    });
+    store.projection.viewer = viewer;
+    expect(store.privilegedPermissionPreview).toBeUndefined();
+    expect(store.permissions.canManageServer).toBe(true);
+  });
+
   it('resets to unloaded when a privacy reset clears the viewer projection', () => {
     const store = makeStore(new FakeServerConnection([]));
     store.currentUser.user = { id: 'U1' } as typeof store.currentUser.user;
@@ -802,6 +1104,188 @@ describe('ServerStateStore permissions', () => {
 });
 
 describe('ServerStateStore privileged mode', () => {
+  // Only server responses and socket delivery are simulated; the connection,
+  // transport, and store must agree on which authority generation owns recovery.
+  it.each([
+    { overlap: false, fullRecovery: false, sequence: 'sequential' },
+    { overlap: true, fullRecovery: false, sequence: 'overlapping' },
+    { overlap: true, fullRecovery: true, sequence: 'overlapping during full recovery' }
+  ])(
+    'keeps realtime delivery after $sequence privilege changes',
+    async ({ overlap, fullRecovery }) => {
+      vi.useFakeTimers();
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'debug').mockImplementation(() => {});
+      type Socket = ReturnType<NonNullable<Parameters<typeof setRealtimeSocketFactoryForTests>[0]>>;
+      const sockets: Socket[] = [];
+      setRealtimeReconnectRandomForTests(() => 0);
+      const closes: Array<{ code?: number; reason?: string }> = [];
+      setRealtimeSocketFactoryForTests(() => {
+        const socket: Socket = {
+          binaryType: 'arraybuffer',
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: vi.fn(),
+          close: (code, reason) => {
+            socket.readyState = 3;
+            closes.push({ code, reason });
+            socket.onclose?.({ code, reason });
+          }
+        };
+        sockets.push(socket);
+        return socket;
+      });
+      const receive = async (socket: Socket, frame: RealtimeServerFrame['frame']) => {
+        socket.onmessage?.({ data: new RealtimeServerFrame({ frame }).toBinary() });
+        await flushPromises(50);
+      };
+      const catchUp = (socket: Socket, cursor: string) =>
+        receive(socket, {
+          case: 'caughtUp',
+          value: new RealtimeCaughtUp({ cursor, recovery: RealtimeRecovery.RESUMED })
+        });
+      const connection = new ServerConnection({
+        serverId: registered.id,
+        serverUrl: registered.url,
+        token: registered.token
+      });
+      const store = makeStore(connection);
+      try {
+        store.projection.viewer = new GetViewerResponse({
+          user: { profile: { id: 'U1' } },
+          privilegedMode: { available: true, active: false }
+        });
+        const sync = store.realtimeSync;
+        sync.markCaughtUp('before');
+        const controller = eventBusManager.ensureBus({
+          serverId: store.serverId,
+          connection,
+          projectionSupported: true,
+          sync,
+          projectionHandler: store.realtimeProjectionHandler,
+          completeProjectionCatchUp: (cursor, generation, inactivePoll) =>
+            store.completeRealtimeCatchUp(cursor, generation, inactivePoll),
+          waitForProjectionReconciliation: () => store.waitForRealtimeReconciliation()
+        });
+        controller.setMode('live');
+        sockets[0].onopen?.();
+        await catchUp(sockets[0], 'before');
+        expect(connection.status).toBe('connected');
+
+        const heldRooms = deferred<RealtimeResourceUpdate[]>();
+        apiMocks.readRealtimeResource.mockImplementation((family, cursor) => {
+          if (family === 'rooms' && cursor === 'activation') return heldRooms.promise;
+          if (family === 'viewer') {
+            return Promise.resolve([
+              new RealtimeResourceUpdate({
+                resource: { case: 'viewer', value: store.projection.viewer!.clone() }
+              })
+            ]);
+          }
+          return Promise.resolve([]);
+        });
+        if (fullRecovery) connection.forceReconnect('network recovery');
+        let activationFinished = false;
+        let deactivationFinished = false;
+        const activating = store.setPrivilegedMode(true).then(() => {
+          activationFinished = true;
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sockets).toHaveLength(2);
+        sockets[1].onopen?.();
+        await catchUp(sockets[1], 'activation');
+        expect(apiMocks.readRealtimeResource).toHaveBeenCalledWith('rooms', 'activation');
+        expect(connection.status).toBe('connecting');
+        expect(activationFinished).toBe(false);
+
+        const deactivate = () =>
+          store.setPrivilegedMode(false).then(() => {
+            deactivationFinished = true;
+          });
+        const deactivating = overlap ? deactivate() : undefined;
+        await flushPromises(50);
+        if (overlap) {
+          expect(apiMocks.deactivatePrivilegedMode).toHaveBeenCalledOnce();
+          expect(store.projection.viewer?.privilegedMode?.active).toBe(false);
+          // Replacement detaches the obsolete socket before the old read ends.
+          expect(sockets).toHaveLength(2);
+          expect(sockets[1].readyState).toBe(3);
+        }
+        heldRooms.resolve([]);
+        await flushPromises(50);
+
+        if (overlap) {
+          expect(store.projection.viewer?.privilegedMode?.active).toBe(false);
+          expect(connection.status).toBe('connecting');
+          expect(connection.showConnectionLostIcon).toBe(false);
+          expect(sync.resumeCursor).toBe('before');
+          expect(activationFinished).toBe(false);
+          expect(deactivationFinished).toBe(false);
+        } else {
+          await activating;
+          expect(connection.status).toBe('connected');
+          expect(errors).not.toHaveBeenCalled();
+        }
+
+        const finalDeactivation = deactivating ?? deactivate();
+        await vi.advanceTimersByTimeAsync(0);
+        sockets[2].onopen?.();
+        await catchUp(sockets[2], 'deactivation');
+        await Promise.all([activating, finalDeactivation]);
+        // No stale read failure or queued reconnect may replace this transport.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sockets).toHaveLength(3);
+        expect(errors).not.toHaveBeenCalled();
+        expect(closes.some(({ code }) => code === 4000)).toBe(false);
+        expect(connection.status).toBe('connected');
+        expect(sync.phase).toBe('ready');
+        expect(sync.authorizationRefreshRequired).toBe(false);
+        expect(store.projection.viewer?.privilegedMode?.active).toBe(false);
+        // Check real reducer delivery and cursor advancement after recovery.
+        await receive(sockets.at(-1)!, {
+          case: 'event',
+          value: new RealtimeEvent({
+            cursor: 'live-after-recovery',
+            actorId: 'U1',
+            event: {
+              case: 'presenceChanged',
+              value: new PresenceChangedEvent({ status: PresenceStatus.AWAY })
+            }
+          })
+        });
+        expect(store.presence.get('U1')).toBe(PresenceStatus.AWAY);
+        expect(sync.resumeCursor).toBe('live-after-recovery');
+      } finally {
+        store.dispose();
+        connection.dispose();
+      }
+    }
+  );
+
+  it('characterizes successful mutation completion after authorization recovery times out', async () => {
+    vi.useFakeTimers();
+    const store = makeStore(new FakeServerConnection([]));
+    store.projection.viewer = new GetViewerResponse({
+      user: { profile: { id: 'U1' } },
+      privilegedMode: { available: true, active: false }
+    });
+    store.realtimeSync.markCaughtUp('before');
+    const finished = vi.fn();
+    const activating = store.setPrivilegedMode(true).then(finished);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(finished).not.toHaveBeenCalled();
+    expect(store.projection.viewer?.privilegedMode?.active).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    await activating;
+    expect(finished).toHaveBeenCalledOnce();
+    expect(store.realtimeSync.phase).toBe('stale');
+    expect(store.realtimeSync.authorizationRefreshRequired).toBe(true);
+  });
+
   it('reads snapshots with current permissions while reconnect is still pending', async () => {
     const fake = new FakeServerConnection([]);
     const store = makeStore(fake);
@@ -857,7 +1341,9 @@ describe('ServerStateStore privileged mode', () => {
     expect(store.permissions.canAdminViewSystem).toBe(true);
     expect(store.realtimeSync.resumeCursor).toBe('cursor-after');
     expect(store.realtimeSync.authorizationRefreshRequired).toBe(false);
-    expect(fake.forceReconnect).toHaveBeenCalledWith('privileged mode changed');
+    expect(fake.forceReconnect).toHaveBeenCalledWith('privileged mode changed', {
+      authorizationRefreshGeneration: 1
+    });
     expect(eventMocks.authorityChanged).toHaveBeenCalledWith({ lost: false });
   });
 
@@ -925,7 +1411,9 @@ describe('ServerStateStore privileged mode', () => {
     expect(store.permissions.canAdminViewSystem).toBe(false);
     expect(store.realtimeSync.resumeCursor).toBe('cursor-after');
     expect(store.realtimeSync.authorizationRefreshRequired).toBe(false);
-    expect(fake.forceReconnect).toHaveBeenCalledWith('privileged mode changed');
+    expect(fake.forceReconnect).toHaveBeenCalledWith('privileged mode changed', {
+      authorizationRefreshGeneration: 1
+    });
     expect(eventMocks.authorityChanged).toHaveBeenCalledWith({ lost: true });
   });
 
@@ -966,7 +1454,7 @@ describe('ServerStateStore privileged mode', () => {
     fake.forceReconnect.mockImplementation(() => {
       const generation = store.realtimeSync.pendingAuthorizationRefreshGeneration;
       void store
-        .completeRealtimeCatchUp('cursor-after')
+        .completeRealtimeCatchUp('cursor-after', generation)
         .then(() => store.realtimeSync.markCaughtUp('cursor-after', generation));
     });
 
@@ -1017,7 +1505,7 @@ describe('ServerStateStore privileged mode', () => {
     fake.forceReconnect.mockImplementation(() => {
       const generation = store.realtimeSync.pendingAuthorizationRefreshGeneration;
       void store
-        .completeRealtimeCatchUp('cursor-after')
+        .completeRealtimeCatchUp('cursor-after', generation)
         .then(() => store.realtimeSync.markCaughtUp('cursor-after', generation));
     });
 
@@ -1027,6 +1515,333 @@ describe('ServerStateStore privileged mode', () => {
 
     await store.setPrivilegedMode(false);
     expect(store.roomList.rooms.map((entry) => entry.id)).toEqual(['R1']);
+  });
+
+  it.each([true, false])(
+    'skips cached profiles and unrelated reads on a resumed privilege change (active=%s)',
+    async (active) => {
+      const fake = new FakeServerConnection([]);
+      const store = makeStore(fake);
+      store.projection.viewer = new GetViewerResponse({
+        user: new ViewerUser({ profile: new User({ id: 'U1' }) }),
+        privilegedMode: new PrivilegedModeState({ available: true, active: !active })
+      });
+      // A large retained directory must not add requests to a privilege change.
+      for (let index = 0; index < 100_000; index++) {
+        const id = `cached-${index}`;
+        store.projection.users.set(id, new DirectoryMember({ user: new User({ id }) }));
+      }
+      const viewer = store.projection.viewer.user;
+      fake.forceReconnect.mockImplementation(() => {
+        const generation = store.realtimeSync.pendingAuthorizationRefreshGeneration;
+        void store
+          .completeRealtimeCatchUp('privilege-cursor', generation)
+          .then(() => store.realtimeSync.markCaughtUp('privilege-cursor', generation));
+      });
+
+      await store.setPrivilegedMode(active);
+
+      expect(apiMocks.readRealtimeResource.mock.calls).toEqual([
+        ['rooms', 'privilege-cursor'],
+        ['roomGroups', 'privilege-cursor']
+      ]);
+      expect(apiMocks.readRealtimeUsers).not.toHaveBeenCalled();
+      expect(store.projection.users.size).toBe(100_000);
+      expect(store.projection.viewer?.user).toEqual(viewer);
+      expect(store.projection.viewer?.privilegedMode?.active).toBe(active);
+    }
+  );
+
+  it('serializes concurrent privilege mutation responses', async () => {
+    const fake = new FakeServerConnection([]);
+    const store = makeStore(fake);
+    store.projection.viewer = new GetViewerResponse({
+      user: new ViewerUser({ profile: new User({ id: 'U1' }) })
+    });
+    const activation = {
+      privilegedMode: new PrivilegedModeState({ available: true, active: true }),
+      capabilities: new ViewerCapabilities(),
+      viewerPermissions: new ServerViewerPermissions()
+    };
+    let finish!: (value: typeof activation) => void;
+    apiMocks.activatePrivilegedMode.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    fake.forceReconnect.mockImplementation(() =>
+      store.realtimeSync.markCaughtUp(
+        'after',
+        store.realtimeSync.pendingAuthorizationRefreshGeneration
+      )
+    );
+    const activating = store.setPrivilegedMode(true);
+    await vi.waitFor(() => expect(apiMocks.activatePrivilegedMode).toHaveBeenCalledOnce());
+    const deactivating = store.setPrivilegedMode(false);
+    try {
+      await flushPromises();
+      expect(apiMocks.deactivatePrivilegedMode).not.toHaveBeenCalled();
+    } finally {
+      finish(activation);
+      await Promise.all([activating, deactivating]);
+    }
+    expect(apiMocks.deactivatePrivilegedMode).toHaveBeenCalledOnce();
+    expect(store.projection.viewer?.privilegedMode?.active).toBe(false);
+  });
+
+  it('deactivates without waiting for an earlier authorization recovery', async () => {
+    const fake = new FakeServerConnection([]);
+    const store = makeStore(fake);
+    store.projection.viewer = new GetViewerResponse({
+      user: new ViewerUser({ profile: new User({ id: 'U1' }) })
+    });
+    fake.forceReconnect.mockImplementation(() => {
+      if (fake.forceReconnect.mock.calls.length > 1) {
+        store.realtimeSync.markCaughtUp(
+          'after',
+          store.realtimeSync.pendingAuthorizationRefreshGeneration
+        );
+      }
+    });
+    const activating = store.setPrivilegedMode(true);
+    await vi.waitFor(() => expect(fake.forceReconnect).toHaveBeenCalledOnce());
+    const deactivating = store.setPrivilegedMode(false);
+    try {
+      await vi.waitFor(() => expect(apiMocks.deactivatePrivilegedMode).toHaveBeenCalledOnce(), {
+        timeout: 100
+      });
+    } finally {
+      store.realtimeSync.markCaughtUp(
+        'after',
+        store.realtimeSync.pendingAuthorizationRefreshGeneration
+      );
+      await Promise.all([activating, deactivating]);
+    }
+    expect(store.projection.viewer?.privilegedMode?.active).toBe(false);
+  });
+
+  it('continues queued privilege changes after a failed mutation', async () => {
+    const fake = new FakeServerConnection([]);
+    const store = makeStore(fake);
+    store.projection.viewer = new GetViewerResponse({
+      user: new ViewerUser({ profile: new User({ id: 'U1' }) })
+    });
+    apiMocks.activatePrivilegedMode.mockRejectedValueOnce(new Error('activation failed'));
+    fake.forceReconnect.mockImplementation(() =>
+      store.realtimeSync.markCaughtUp(
+        'after',
+        store.realtimeSync.pendingAuthorizationRefreshGeneration
+      )
+    );
+    const activating = expect(store.setPrivilegedMode(true)).rejects.toThrow('activation failed');
+    const deactivating = store.setPrivilegedMode(false);
+
+    await activating;
+    await deactivating;
+
+    expect(apiMocks.deactivatePrivilegedMode).toHaveBeenCalledOnce();
+    expect(store.projection.viewer?.privilegedMode?.active).toBe(false);
+  });
+
+  it('rejects queued privilege changes after the store is disposed', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const changing = store.setPrivilegedMode(true);
+    store.dispose();
+
+    await expect(changing).rejects.toThrow('no active server store');
+
+    expect(apiMocks.activatePrivilegedMode).not.toHaveBeenCalled();
+  });
+
+  it('hydrates only newly referenced DM profiles after a privilege refresh', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    store.projection.users.set('cached', new DirectoryMember({ user: new User({ id: 'cached' }) }));
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms'
+        ? [
+            roomResource([
+              new RoomWithViewerState({
+                room: new Room({ id: 'DM1', kind: RoomKind.DM }),
+                memberUserIds: ['cached', 'new-member']
+              })
+            ])
+          ]
+        : []
+    );
+    apiMocks.readRealtimeUsers.mockResolvedValueOnce([
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: { users: [new DirectoryMember({ user: new User({ id: 'new-member' }) })] }
+        }
+      })
+    ]);
+    const generation = store.realtimeSync.invalidateAuthorization();
+
+    await store.completeRealtimeCatchUp('privilege-cursor', generation);
+
+    expect(apiMocks.readRealtimeUsers).toHaveBeenCalledOnce();
+    expect(apiMocks.readRealtimeUsers).toHaveBeenCalledWith(['new-member'], 'privilege-cursor');
+    expect(store.projection.users.has('new-member')).toBe(true);
+    expect(store.projection.users.has('cached')).toBe(true);
+  });
+
+  it('rejects late privilege reads when a newer authorization change supersedes them', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    let finish!: (resources: RealtimeResourceUpdate[]) => void;
+    apiMocks.readRealtimeResource.mockImplementation((family) =>
+      family === 'rooms'
+        ? new Promise((resolve) => {
+            finish = resolve;
+          })
+        : Promise.resolve([])
+    );
+    const generation = store.realtimeSync.invalidateAuthorization();
+    const completion = store.completeRealtimeCatchUp('old-cursor', generation);
+    const rejected = expect(completion).rejects.toThrow('newer authorization change');
+    store.realtimeSync.invalidateAuthorization();
+    finish([roomResource([new RoomWithViewerState({ room: new Room({ id: 'stale' }) })])]);
+
+    await rejected;
+
+    expect(store.projection.rooms.has('stale')).toBe(false);
+    expect(store.realtimeSync.authorizationRefreshRequired).toBe(true);
+    expect(apiMocks.readRealtimeUsers).not.toHaveBeenCalled();
+  });
+
+  it('reloads only timelines whose message permissions changed at the privilege cursor', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const room = (id: string, read: boolean) =>
+      new RoomWithViewerState({
+        room: new Room({ id }),
+        viewerState: {
+          isMember: true,
+          permissions: [
+            { permission: 'message.read', granted: read },
+            { permission: 'message.post', granted: true }
+          ]
+        }
+      });
+    store.projection.rooms.set('changed', room('changed', true));
+    store.projection.rooms.set('unchanged', room('unchanged', true));
+    const changed = store.rooms.messages('changed');
+    const unchanged = store.rooms.messages('unchanged');
+    await flushPromises();
+    const reloadChanged = vi.spyOn(changed, 'hydrateRealtimeProjection').mockResolvedValue(true);
+    const reloadUnchanged = vi
+      .spyOn(unchanged, 'hydrateRealtimeProjection')
+      .mockResolvedValue(true);
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms' ? [roomResource([room('changed', false), room('unchanged', true)])] : []
+    );
+    const generation = store.realtimeSync.invalidateAuthorization();
+
+    await store.completeRealtimeCatchUp('privilege-cursor', generation);
+
+    expect(reloadChanged).toHaveBeenCalledOnce();
+    expect(reloadChanged).toHaveBeenCalledWith('privilege-cursor', expect.any(Function));
+    expect(reloadUnchanged).not.toHaveBeenCalled();
+  });
+
+  it('restores or cancels only a room timeline that exists', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const restore = vi.spyOn(MessagesStore.prototype, 'restoreLatestWindow');
+    const cancel = vi.spyOn(MessagesStore.prototype, 'cancelPendingHistoricalJump');
+    // A new timeline reads the latest window itself, so nothing is created.
+    store.restoreProjectedRoomWindow('R1');
+    store.cancelProjectedRoomJump('R1');
+    expect(restore).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+
+    const timeline = store.rooms.messages('R1');
+    await flushPromises();
+    store.cancelProjectedRoomJump('R1');
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cancel.mock.contexts[0]).toBe(timeline);
+    expect(restore).not.toHaveBeenCalled();
+    store.restoreProjectedRoomWindow('R1');
+    expect(restore).toHaveBeenCalledOnce();
+    restore.mockRestore();
+    cancel.mockRestore();
+    store.dispose();
+  });
+
+  it('refreshes thread cooldowns after an exemption is lost without clearing readable messages', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const room = (bypass: boolean) =>
+      new RoomWithViewerState({
+        room: { id: 'R1', slowModeSeconds: 30, threadSlowModeSeconds: 60 },
+        viewerState: {
+          isMember: true,
+          permissions: [
+            { permission: 'message.read', granted: true },
+            { permission: 'message.post', granted: true },
+            { permission: 'room.manage', granted: bypass }
+          ]
+        }
+      });
+    store.projection.rooms.set('R1', room(true));
+    const thread = store.rooms.thread('R1', 'ROOT');
+    await flushPromises();
+    const clear = vi.spyOn(thread, 'clearForAccessRevocation');
+    const refresh = vi.spyOn(thread, 'refreshCurrentWindow').mockResolvedValue({
+      hasOlder: false,
+      hasNewer: false,
+      refreshed: true,
+      changed: true
+    });
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms' ? [roomResource([room(false)])] : []
+    );
+    const generation = store.realtimeSync.invalidateAuthorization();
+    await store.completeRealtimeCatchUp('privilege-cursor', generation);
+    expect(refresh).toHaveBeenCalledWith(null, false, 'privilege-cursor', expect.any(Function));
+    expect(clear).not.toHaveBeenCalled();
+  });
+
+  it('uses full current-value recovery when a snapshot replaces a privilege resume', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    store.projection.users.set('cached', new DirectoryMember({ user: new User({ id: 'cached' }) }));
+    const generation = store.realtimeSync.invalidateAuthorization();
+
+    await store.completeRealtimeCatchUp('snapshot-cursor', generation);
+
+    expect(apiMocks.readRealtimeResource.mock.calls.map(([family]) => family)).toEqual([
+      'server',
+      'serverState',
+      'viewer',
+      'rooms',
+      'roomGroups',
+      'notifications'
+    ]);
+    expect([...apiMocks.readRealtimeUsers.mock.calls[0][0]]).toEqual(['cached', 'U1']);
+  });
+
+  it('keeps authorization stale after a failed privilege read', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    apiMocks.readRealtimeResource.mockRejectedValueOnce(new Error('room read failed'));
+    const generation = store.realtimeSync.invalidateAuthorization();
+
+    await expect(store.completeRealtimeCatchUp('privilege-cursor', generation)).rejects.toThrow(
+      'room read failed'
+    );
+
+    expect(store.realtimeSync.authorizationRefreshRequired).toBe(true);
+    // A normal reconnect can retry with full current-value recovery.
+    apiMocks.readRealtimeResource.mockClear();
+    await store.completeRealtimeCatchUp('retry-cursor');
+    expect(apiMocks.readRealtimeResource.mock.calls.map(([family]) => family)).toEqual([
+      'server',
+      'serverState',
+      'viewer',
+      'rooms',
+      'roomGroups',
+      'notifications'
+    ]);
   });
 
   it('clears expired activation and refreshes effective permissions', async () => {
@@ -1115,6 +1930,462 @@ describe('ServerStateStore authentication state', () => {
 });
 
 describe('ServerStateStore room search state', () => {
+  it('searches room members again after an ended session reconnects with a retained view', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const room = new RoomWithViewerState({
+      room: { id: 'room' },
+      viewerState: { isMember: true }
+    });
+    store.projection.rooms.set('room', room);
+    const profile = new User({ id: 'alice', login: 'alice', displayName: 'Alice' });
+    store.realtimeProjectionHandler(usersResource([profile], false));
+    apiMocks.listRoomMembers.mockClear();
+    apiMocks.listRoomMembers.mockResolvedValue({
+      members: [],
+      memberIds: ['alice'],
+      totalCount: 1,
+      hasMore: false
+    });
+    const members = store.rooms.members('room');
+    expect((await members.searchMembers('ali')).map((member) => member.id)).toEqual(['alice']);
+
+    // Authentication is required: the registry ends the session, which clears
+    // the shared profiles. After reauthentication, recovery keeps the view.
+    store.endSession();
+    store.realtimeSync.markCaughtUp('live');
+    store.realtimeSync.acceptProjectionEvent(undefined, true);
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms' ? [roomResource([room])] : []
+    );
+    await store.completeRealtimeCatchUp('recovery-cursor');
+    await flushPromises();
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(1);
+
+    apiMocks.listRoomMembers.mockImplementationOnce(async () => {
+      store.realtimeProjectionHandler(usersResource([profile], false));
+      return { members: [], memberIds: ['alice'], totalCount: 1, hasMore: false };
+    });
+    expect((await members.searchMembers('ali')).map((member) => member.id)).toEqual(['alice']);
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+  it('keeps resolved mentions during warm recovery and rechecks them at the recovery cursor', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const room = new RoomWithViewerState({
+      room: { id: 'room' },
+      viewerState: { isMember: true }
+    });
+    store.projection.rooms.set('room', room);
+    const profile = new User({ id: 'alice', login: 'alice', displayName: 'Alice' });
+    store.realtimeProjectionHandler(usersResource([profile], false));
+    apiMocks.listRoomMembers.mockClear();
+    apiMocks.listRoomMembers.mockResolvedValue({
+      members: [],
+      memberIds: ['alice'],
+      totalCount: 1,
+      hasMore: false
+    });
+    const members = store.rooms.members('room');
+    members.retainMentions(['alice']);
+    await flushPromises();
+    expect(members.mentionMembers.map((member) => member.id)).toEqual(['alice']);
+    store.realtimeProjectionHandler(usersResource([profile], false));
+    expect(members.mentionMembers.map((member) => member.id)).toEqual(['alice']);
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(1);
+
+    store.realtimeSync.markCaughtUp('live');
+    store.realtimeSync.acceptProjectionEvent(undefined, true);
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    expect(members.mentionMembers.map((member) => member.id)).toEqual(['alice']);
+    const refresh = deferred<MemberDirectoryPage>();
+    apiMocks.listRoomMembers.mockReturnValueOnce(refresh.promise);
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms' ? [roomResource([room])] : []
+    );
+    apiMocks.readRealtimeUsers.mockResolvedValue([
+      new RealtimeResourceUpdate({
+        resource: { case: 'users', value: { users: [new DirectoryMember({ user: profile })] } }
+      })
+    ]);
+    await store.completeRealtimeCatchUp('recovery-cursor');
+    await flushPromises();
+    expect(members.mentionMembers.map((member) => member.id)).toEqual(['alice']);
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(2);
+    expect(apiMocks.listRoomMembers).toHaveBeenLastCalledWith(
+      'room',
+      'alice',
+      250,
+      0,
+      expect.objectContaining({ minimumCursor: 'recovery-cursor' })
+    );
+    refresh.resolve({ members: [], memberIds: [], totalCount: 0, hasMore: false });
+    await flushPromises();
+    expect(members.mentionMembers).toEqual([]);
+    store.dispose();
+  });
+
+  it('resumes retained mention lookups after cold recovery and access restoration without a directory scan', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const room = new RoomWithViewerState({
+      room: new Room({ id: 'room' }),
+      viewerState: { isMember: true }
+    });
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms' ? [roomResource([room])] : []
+    );
+    apiMocks.listRoomMembers.mockClear();
+    apiMocks.listRoomMembers.mockResolvedValue({
+      members: [],
+      memberIds: ['alice'],
+      totalCount: 1,
+      hasMore: false
+    });
+    apiMocks.readRealtimeUsers.mockResolvedValue([
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [
+              new DirectoryMember({ user: { id: 'alice', login: 'alice', displayName: 'Alice' } })
+            ]
+          }
+        }
+      })
+    ]);
+    store.realtimeSync.beginCatchUp();
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    store.projection.users.set(
+      'alice',
+      new DirectoryMember({ user: { id: 'alice', login: 'alice', displayName: 'Alice' } })
+    );
+    const members = store.rooms.members('room');
+    const release = members.retainMentions(['alice']);
+    expect(members.mentionMembers).toEqual([]);
+    expect(apiMocks.listRoomMembers).not.toHaveBeenCalled();
+    await store.completeRealtimeCatchUp('snapshot-cursor');
+    store.realtimeSync.markCaughtUp('snapshot-cursor');
+    await flushPromises();
+    expect(members.mentionMembers.map((member) => member.id)).toEqual(['alice']);
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(1);
+    expect(apiMocks.listRoomMembers.mock.calls[0]?.slice(0, 4)).toEqual(['room', 'alice', 250, 0]);
+    for (const isMember of [false, true]) {
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          resource: roomResource([
+            new RoomWithViewerState({ room: room.room, viewerState: { isMember } })
+          ])
+        })
+      );
+      await flushPromises();
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(isMember ? 2 : 1);
+    }
+    expect(members.hasRequestedList).toBe(false);
+    release();
+    store.dispose();
+  });
+  it('discards mention-only reads at a permission boundary without starting a scan', async () => {
+    apiMocks.listRoomMembers.mockClear();
+    const store = makeStore(new FakeServerConnection([]));
+    const members = store.rooms.members('room');
+    const gate = deferred<MemberDirectoryPage>();
+    apiMocks.listRoomMembers.mockReturnValueOnce(gate.promise);
+    const search = members.searchMembers('alice');
+    const refresh = vi.spyOn(members, 'refresh');
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        event: new RealtimeEvent({ event: { case: 'viewerPermissionsChanged', value: {} } })
+      })
+    );
+    gate.resolve({ members: [], memberIds: ['late'], totalCount: 1, hasMore: false });
+    expect(await search).toEqual([]);
+    await store.waitForRealtimeReconciliation();
+    await members.searchMembers('alice');
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(2);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(members.hasRequestedList).toBe(false);
+    store.dispose();
+  });
+  it('does not scan a mention-only member store during snapshot recovery or access restoration', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const room = new RoomWithViewerState({
+      room: new Room({ id: 'room' }),
+      viewerState: { isMember: true }
+    });
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms' ? [roomResource([room])] : []
+    );
+    const members = store.rooms.members('room');
+    await members.searchMembers('alice');
+    apiMocks.listRoomMembers.mockClear();
+    store.realtimeSync.beginCatchUp();
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    await store.completeRealtimeCatchUp('snapshot-cursor');
+    store.realtimeSync.markCaughtUp('snapshot-cursor');
+    expect(apiMocks.listRoomMembers).not.toHaveBeenCalled();
+    for (const isMember of [false, true]) {
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          resource: roomResource([
+            new RoomWithViewerState({ room: room.room, viewerState: { isMember } })
+          ])
+        })
+      );
+    }
+    await flushPromises();
+    expect(apiMocks.listRoomMembers).not.toHaveBeenCalled();
+    store.loadRoomMembers('room');
+    await flushPromises();
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledOnce();
+    store.dispose();
+  });
+  it.each(['reset', 'access loss', 'dispose'] as const)(
+    'discards a cold member read completed after %s',
+    async (boundary) => {
+      const store = makeStore(new FakeServerConnection([]));
+      const room = new RoomWithViewerState({
+        room: new Room({ id: 'room' }),
+        viewerState: { isMember: true }
+      });
+      apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+        family === 'rooms' ? [roomResource([room])] : []
+      );
+      const gate = deferred<MemberDirectoryPage>();
+      apiMocks.listRoomMembers.mockReturnValueOnce(gate.promise);
+      store.realtimeSync.beginCatchUp();
+      store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+      store.loadRoomMembers('room');
+      const members = store.rooms.members('room');
+      await store.completeRealtimeCatchUp('snapshot-cursor');
+      store.realtimeSync.markCaughtUp('snapshot-cursor');
+      expect(members.isInitialLoading).toBe(true);
+
+      if (boundary === 'dispose') store.dispose();
+      else if (boundary === 'reset') {
+        store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+      } else {
+        store.realtimeProjectionHandler(
+          new RealtimeProjectionUpdate({
+            resource: roomResource([
+              new RoomWithViewerState({
+                room: room.room,
+                viewerState: { isMember: false }
+              })
+            ])
+          })
+        );
+      }
+      gate.resolve({ members: [], memberIds: ['late-member'], totalCount: 1, hasMore: false });
+      await flushPromises();
+      expect(members.hasFirstPage).toBe(false);
+      expect(members.totalCount).toBe(0);
+      store.dispose();
+    }
+  );
+
+  it.each(['first', 'later'] as const)(
+    'completes cold catch-up while the %s member page is pending',
+    async (pendingPage) => {
+      const store = makeStore(new FakeServerConnection([]));
+      const room = new RoomWithViewerState({
+        room: new Room({ id: 'room' }),
+        viewerState: { isMember: true }
+      });
+      apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+        family === 'rooms' ? [roomResource([room])] : []
+      );
+      const gate = deferred<MemberDirectoryPage>();
+      apiMocks.listRoomMembers.mockClear();
+      if (pendingPage === 'later') {
+        apiMocks.listRoomMembers.mockResolvedValueOnce({
+          members: [],
+          memberIds: ['first-member'],
+          consumedCount: 1,
+          totalCount: 2,
+          hasMore: true
+        });
+      }
+      apiMocks.listRoomMembers.mockReturnValueOnce(gate.promise);
+      store.realtimeSync.beginCatchUp();
+      store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+      store.loadRoomMembers('room');
+      store.loadRoomMembers('inaccessible');
+      const catchUp = store.completeRealtimeCatchUp('snapshot-cursor').then(() => {
+        store.realtimeSync.markCaughtUp('snapshot-cursor');
+      });
+      try {
+        await vi.waitFor(() => expect(store.realtimeSync.hasDisplayableView).toBe(true));
+        expect(store.rooms.members('room').hasLoadedAll).toBe(false);
+        expect(store.rooms.members('inaccessible').hasFirstPage).toBe(false);
+        expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(pendingPage === 'first' ? 1 : 2);
+        expect(apiMocks.listRoomMembers).toHaveBeenLastCalledWith(
+          'room',
+          '',
+          250,
+          pendingPage === 'first' ? 0 : 1,
+          { minimumCursor: 'snapshot-cursor' }
+        );
+        gate.resolve({ members: [], totalCount: 2, hasMore: false });
+        await vi.waitFor(() => expect(store.rooms.members('room').hasLoadedAll).toBe(true));
+      } finally {
+        gate.resolve({ members: [], totalCount: 0, hasMore: false });
+        await catchUp;
+        store.dispose();
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'loads a new member store once, with room access already known: %s',
+    async (known) => {
+      apiMocks.listRoomMembers.mockClear();
+      const store = makeStore(new FakeServerConnection([]));
+      const room = new RoomWithViewerState({
+        room: new Room({ id: 'room' }),
+        viewerState: { isMember: true }
+      });
+      if (known) store.projection.rooms.set('room', room);
+      store.loadRoomMembers('room');
+      if (!known) {
+        expect(apiMocks.listRoomMembers).not.toHaveBeenCalled();
+        store.realtimeProjectionHandler(
+          new RealtimeProjectionUpdate({ resource: roomResource([room]) })
+        );
+      }
+      await flushPromises();
+      expect(store.rooms.members('room').hasLoadedAll).toBe(true);
+      store.loadRoomMembers('room');
+      store.loadRoomMembers('room');
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledOnce();
+      store.dispose();
+    }
+  );
+
+  it.each(['snapshot', 'permission check'] as const)(
+    'does not start a navigation or membership read during a %s',
+    async (phase) => {
+      apiMocks.listRoomMembers.mockClear();
+      const store = makeStore(new FakeServerConnection([]));
+      const room = new RoomWithViewerState({
+        room: new Room({ id: 'room', universal: true }),
+        viewerState: { isMember: true }
+      });
+      const invited = new RoomWithViewerState({
+        room: new Room({ id: 'invited' }),
+        viewerState: { isMember: false }
+      });
+      store.loadRoomMembers('invited');
+      store.projection.rooms.set('room', room);
+      await store.rooms.members('room').loadInitial();
+      const gate = deferred<void>();
+      apiMocks.readRealtimeResource.mockImplementation(async (family) => {
+        await gate.promise;
+        return family === 'rooms' ? [roomResource([room, invited])] : [];
+      });
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate(
+          phase === 'snapshot'
+            ? { reset: true }
+            : {
+                event: new RealtimeEvent({ event: { case: 'viewerPermissionsChanged', value: {} } })
+              }
+        )
+      );
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          cursor: 'role-change',
+          event: new RealtimeEvent({
+            event: { case: 'roleAssigned', value: { userId: 'U2', roleName: 'helper' } }
+          })
+        })
+      );
+      store.loadRoomMembers('room');
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledOnce();
+      gate.resolve();
+      if (phase === 'snapshot') await store.completeRealtimeCatchUp('snapshot-cursor');
+      else await store.waitForRealtimeReconciliation();
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(2);
+      store.dispose();
+    }
+  );
+
+  it.each(['snapshot', 'permission check'] as const)(
+    'loads members requested while a %s awaits an earlier member list',
+    async (phase) => {
+      const store = makeStore(new FakeServerConnection([]));
+      store.realtimeSync.markCaughtUp('previous-cursor');
+      const rooms = ['first', 'late'].map(
+        (id) => new RoomWithViewerState({ room: new Room({ id }), viewerState: { isMember: true } })
+      );
+      for (const room of rooms) store.projection.rooms.set(room.room!.id, room);
+      await store.rooms.members('first').loadInitial();
+      const gate = deferred<MemberDirectoryPage>();
+      apiMocks.listRoomMembers.mockClear();
+      apiMocks.listRoomMembers.mockReturnValueOnce(gate.promise);
+      apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+        family === 'rooms' ? [roomResource(rooms)] : []
+      );
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate(
+          phase === 'snapshot'
+            ? { reset: true }
+            : {
+                event: new RealtimeEvent({ event: { case: 'viewerPermissionsChanged', value: {} } })
+              }
+        )
+      );
+      const recovery =
+        phase === 'snapshot'
+          ? store.completeRealtimeCatchUp('snapshot-cursor')
+          : store.waitForRealtimeReconciliation();
+      await vi.waitFor(() => expect(apiMocks.listRoomMembers).toHaveBeenCalledOnce());
+      store.loadRoomMembers('late');
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledOnce();
+      gate.resolve({ members: [], totalCount: 0, hasMore: false });
+      await recovery;
+      await flushPromises();
+      expect(store.rooms.members('late').hasLoadedAll).toBe(true);
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(2);
+      store.dispose();
+    }
+  );
+
+  it('refreshes cached universal membership at the event cursor', async () => {
+    apiMocks.listRoomMembers.mockClear();
+    const store = makeStore(new FakeServerConnection([]));
+    for (const id of ['first', 'second']) {
+      store.projection.rooms.set(
+        id,
+        new RoomWithViewerState({
+          room: new Room({ id, universal: true }),
+          viewerState: { isMember: true }
+        })
+      );
+      await store.rooms.members(id).loadInitial();
+    }
+    apiMocks.listRoomMembers.mockClear();
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        cursor: 'role-change',
+        event: new RealtimeEvent({
+          event: { case: 'roleAssigned', value: { userId: 'U2', roleName: 'helper' } }
+        })
+      })
+    );
+    await store.waitForRealtimeReconciliation();
+    expect(apiMocks.listRoomMembers).toHaveBeenCalledTimes(2);
+    for (const id of ['first', 'second']) {
+      expect(apiMocks.listRoomMembers).toHaveBeenCalledWith(id, '', 250, 0, {
+        minimumCursor: 'role-change'
+      });
+    }
+    store.dispose();
+  });
+
   it('keeps projected DM member IDs before their shared profiles arrive', () => {
     const store = makeStore(new FakeServerConnection([]));
     store.projection.rooms.set(
@@ -1625,8 +2896,8 @@ describe('ServerStateStore unified realtime resources', () => {
   it('drains queued resource reads before replacing their authority', async () => {
     const store = makeStore(new FakeServerConnection([]));
     const releases: Array<() => void> = [];
-    apiMocks.readRealtimeResource.mockImplementation(async (family, cursor) => {
-      if (family === 'rooms' && cursor !== 'permission') {
+    apiMocks.readRealtimeRooms.mockImplementation(async (_ids, cursor) => {
+      if (cursor !== 'permission') {
         await new Promise<void>((resolve) => {
           releases.push(resolve);
         });
@@ -1824,8 +3095,15 @@ describe('ServerStateStore unified realtime resources', () => {
     const search = vi.fn();
     store.onPermissionsChanged(search);
     const members = vi.spyOn(store.rooms.members('R1'), 'refresh').mockResolvedValue();
+    store.loadRoomMembers('R1');
     apiMocks.readRealtimeResource.mockImplementation(async (family) => {
       if (family === 'viewer') throw new Error('viewer offline');
+      if (family === 'rooms')
+        return [
+          roomResource([
+            new RoomWithViewerState({ room: { id: 'R1' }, viewerState: { isMember: true } })
+          ])
+        ];
       return [];
     });
     store.realtimeProjectionHandler(
@@ -1901,6 +3179,28 @@ describe('ServerStateStore unified realtime resources', () => {
     expect(store.serverInfo.version).toBe('0.5.0');
   });
 
+  it('applies deactivation and reactivation events without removing the profile', () => {
+    const store = makeStore(new FakeServerConnection([]));
+    store.projection.users.set(
+      'U2',
+      new DirectoryMember({ user: new User({ id: 'U2', login: 'bob' }) })
+    );
+    for (const deactivated of [true, false]) {
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          event: new RealtimeEvent({
+            event: {
+              case: 'userAccountDeactivationChanged',
+              value: new UserAccountDeactivationChangedEvent({ userId: 'U2', deactivated })
+            }
+          })
+        })
+      );
+      expect(store.projection.users.isDeactivated('U2')).toBe(deactivated);
+      expect(store.projection.users.view('U2')?.login).toBe('bob');
+    }
+  });
+
   it('scrubs a removed user before its authoritative resource refresh completes', () => {
     const store = makeStore(new FakeServerConnection([]));
     store.projection.users.set(
@@ -1914,11 +3214,46 @@ describe('ServerStateStore unified realtime resources', () => {
     expect(eventMocks.userDeleted).toHaveBeenCalledWith('U2');
   });
 
+  it('purges loaded message views of a deleted user without a reconnect', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const messages = store.rooms.messages('R1');
+    const files = store.rooms.files('R1');
+    const pins = store.rooms.pins('R1');
+    await flushPromises(20);
+    const scrub = vi.spyOn(messages, 'scrubUserReferences');
+    const refreshWindow = vi.spyOn(messages, 'refreshCurrentWindow');
+    const resetFiles = vi.spyOn(files, 'reset');
+    const resetPins = vi.spyOn(pins, 'reset');
+    const resetGeneration = store.realtimeSync.resetGeneration;
+
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        cursor: 'deleted-cursor',
+        event: new RealtimeEvent({
+          cursor: 'deleted-cursor',
+          event: {
+            case: 'userAccountDeleted',
+            value: new UserAccountDeletedEvent({ userId: 'U2' })
+          }
+        })
+      })
+    );
+    await store.waitForRealtimeReconciliation();
+
+    expect(scrub).toHaveBeenCalledWith('U2');
+    expect(resetFiles).toHaveBeenCalledWith({ rehydrateRetained: true });
+    expect(resetPins).toHaveBeenCalledWith({ rehydrateRetained: true });
+    // The loaded window is read again at the cursor of the deletion event.
+    expect(refreshWindow.mock.calls[0]?.[2]).toBe('deleted-cursor');
+    // The projection and its resume cursor stay: no snapshot is necessary.
+    expect(store.realtimeSync.resetGeneration).toBe(resetGeneration);
+  });
+
   it('coalesces the resource hints from a post before starting reads', async () => {
     const store = makeStore(new FakeServerConnection([]));
     store.rooms.messages('R1');
     await flushPromises(20);
-    apiMocks.readRealtimeResource.mockClear();
+    apiMocks.readRealtimeRooms.mockClear();
     store.realtimeProjectionHandler(
       new RealtimeProjectionUpdate({
         cursor: 'z-post',
@@ -1954,7 +3289,7 @@ describe('ServerStateStore unified realtime resources', () => {
       })
     );
     await store.waitForRealtimeReconciliation();
-    expect(apiMocks.readRealtimeResource.mock.calls).toEqual([['rooms', 'a-read']]);
+    expect(apiMocks.readRealtimeRooms.mock.calls).toEqual([[new Set(['R1']), 'a-read']]);
     expect(apiMocks.readMessages).toHaveBeenCalledExactlyOnceWith('R1', ['POST'], 'z-post');
     expect(apiMocks.readRealtimeUsers.mock.calls.every(([ids]) => [...ids].length === 0)).toBe(
       true
@@ -2020,7 +3355,7 @@ describe('ServerStateStore unified realtime resources', () => {
         })
       );
       await store.waitForRealtimeReconciliation();
-      expect(apiMocks.readRealtimeResource.mock.calls).toEqual([['rooms', undefined]]);
+      expect(apiMocks.readRealtimeRooms.mock.calls).toEqual([[new Set(['R1']), undefined]]);
     }
   );
 
@@ -2052,7 +3387,7 @@ describe('ServerStateStore unified realtime resources', () => {
       });
     store.projection.rooms.set('R1', row(false));
     const stale = deferred<RealtimeResourceUpdate[]>();
-    apiMocks.readRealtimeResource
+    apiMocks.readRealtimeRooms
       .mockReturnValueOnce(stale.promise)
       .mockResolvedValueOnce([roomResource([row(false)])]);
     const hint = (actorId: string) =>
@@ -2066,13 +3401,13 @@ describe('ServerStateStore unified realtime resources', () => {
         })
       });
     store.realtimeProjectionHandler(hint('U2'));
-    await vi.waitFor(() => expect(apiMocks.readRealtimeResource).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(apiMocks.readRealtimeRooms).toHaveBeenCalledOnce());
     store.realtimeProjectionHandler(hint('U1'));
     stale.resolve([roomResource([row(true)])]);
     await store.waitForRealtimeReconciliation();
-    expect(apiMocks.readRealtimeResource.mock.calls).toEqual([
-      ['rooms', undefined],
-      ['rooms', undefined]
+    expect(apiMocks.readRealtimeRooms.mock.calls).toEqual([
+      [new Set(['R1']), undefined],
+      [new Set(['R1']), undefined]
     ]);
     expect(store.projection.rooms.get('R1')?.viewerState?.hasUnread).toBe(false);
   });
@@ -2172,8 +3507,8 @@ describe('ServerStateStore unified realtime resources', () => {
         changed('new');
       } else store.dispose();
       await store.waitForRealtimeReconciliation();
-      expect(apiMocks.readRealtimeResource.mock.calls).toEqual(
-        boundary === 'reset' ? [['rooms', 'new']] : []
+      expect(apiMocks.readRealtimeRooms.mock.calls).toEqual(
+        boundary === 'reset' ? [[new Set(['R1']), 'new']] : []
       );
     }
   );
@@ -2307,7 +3642,7 @@ describe('ServerStateStore unified realtime resources', () => {
         store.projection.users.set('U2', deleted);
         completion = store.completeRealtimeCatchUp('before-deletion');
       } else if (path === 'dm') {
-        apiMocks.readRealtimeResource.mockResolvedValueOnce([
+        apiMocks.readRealtimeRooms.mockResolvedValueOnce([
           roomResource([
             new RoomWithViewerState({ room: new Room({ id: 'DM1' }), memberUserIds: ['U2', 'U3'] })
           ])
@@ -2358,7 +3693,7 @@ describe('ServerStateStore unified realtime resources', () => {
         store.projection.users.set('U2', member('U2', PresenceStatus.ONLINE));
         completion = store.completeRealtimeCatchUp('before-change');
       } else if (path === 'dm') {
-        apiMocks.readRealtimeResource.mockResolvedValueOnce([
+        apiMocks.readRealtimeRooms.mockResolvedValueOnce([
           roomResource([
             new RoomWithViewerState({ room: new Room({ id: 'DM1' }), memberUserIds: ['U2', 'U3'] })
           ])
@@ -2476,8 +3811,7 @@ describe('ServerStateStore unified realtime resources', () => {
       })
     ]);
     let roomReads = 0;
-    apiMocks.readRealtimeResource.mockImplementation((family) => {
-      if (family !== 'rooms') return Promise.resolve([]);
+    apiMocks.readRealtimeRooms.mockImplementation(() => {
       roomReads++;
       return roomReads === 1 ? firstRooms.promise : Promise.resolve([finalRooms]);
     });
@@ -2519,13 +3853,10 @@ describe('ServerStateStore unified realtime resources', () => {
     firstRooms.resolve([]);
     await store.completeRealtimeCatchUp('cursor-final');
 
-    const roomCalls = apiMocks.readRealtimeResource.mock.calls.filter(
-      ([family]) => family === 'rooms'
-    );
+    const roomCalls = apiMocks.readRealtimeRooms.mock.calls;
     expect(roomCalls).toEqual([
-      ['rooms', 'cursor-join-1'],
-      ['rooms', 'cursor-final'],
-      ['rooms', 'cursor-join-2']
+      [new Set(['R1']), 'cursor-join-1'],
+      [new Set(['R1']), 'cursor-join-2']
     ]);
     expect(store.projection.rooms.get('R1')?.memberUserIds).toEqual(['U1', 'U2']);
   });
@@ -2622,8 +3953,65 @@ describe('ServerStateStore unified realtime resources', () => {
     expect(store.projection.serverState?.motd).toBe('Current MOTD');
   });
 
+  it('skips the user read in the poll of an inactive server after a resumed stream', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    await store.completeRealtimeCatchUp('poll-cursor', undefined, true);
+    expect(apiMocks.readRealtimeResource).toHaveBeenCalledWith('rooms', 'poll-cursor');
+    expect(apiMocks.readRealtimeUsers).not.toHaveBeenCalled();
+
+    await store.completeRealtimeCatchUp('live-cursor');
+    expect(apiMocks.readRealtimeUsers).toHaveBeenCalledOnce();
+    store.dispose();
+  });
+
+  it('reads the server version again when a resumed stream catches up', async () => {
+    // An upgrade restarts the server without an event. Only this read clears
+    // the compatibility warning of the older version without a reload.
+    const store = makeStore(new FakeServerConnection([]));
+    const profile = (version: string) =>
+      new RealtimeResourceUpdate({
+        resource: { case: 'server', value: new ServerPublicProfile({ name: 'Remote', version }) }
+      });
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'server' ? [profile('0.5.0-beta.9')] : []
+    );
+    await store.completeRealtimeCatchUp('before-upgrade', undefined, true);
+    expect(store.serverInfo.compatibility).toEqual({
+      status: 'limited',
+      reason: 'server-too-old'
+    });
+
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'server' ? [profile(MINIMUM_SUPPORTED_SERVER_VERSION)] : []
+    );
+    await store.completeRealtimeCatchUp('after-upgrade', undefined, true);
+    expect(apiMocks.readRealtimeResource).toHaveBeenCalledWith('server', 'after-upgrade');
+    expect(store.serverInfo.version).toBe(MINIMUM_SUPPORTED_SERVER_VERSION);
+    expect(store.serverInfo.compatibilityProblem).toBeNull();
+    store.dispose();
+  });
+
+  it('reads users in the poll of an inactive server after a snapshot', async () => {
+    // Only this read can detect accounts that were deleted during the gap.
+    const store = makeStore(new FakeServerConnection([]));
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    await store.completeRealtimeCatchUp('snapshot-cursor', undefined, true);
+    expect(apiMocks.readRealtimeUsers).toHaveBeenCalledOnce();
+    store.dispose();
+  });
+
   it('reconciles latest-value resources and snapshot timelines at catch-up', async () => {
     const store = makeStore(new FakeServerConnection([]));
+    store.realtimeSync.markCaughtUp('previous-cursor');
+    apiMocks.readRealtimeResource.mockImplementation(async (family) =>
+      family === 'rooms'
+        ? [
+            roomResource([
+              new RoomWithViewerState({ room: { id: 'R1' }, viewerState: { isMember: true } })
+            ])
+          ]
+        : []
+    );
     const messages = store.rooms.messages('R1');
     const members = store.rooms.members('R1');
     const timelineRead = deferred<boolean>();
@@ -2632,6 +4020,7 @@ describe('ServerStateStore unified realtime resources', () => {
       .spyOn(messages, 'hydrateRealtimeProjection')
       .mockReturnValue(timelineRead.promise);
     const refreshMembers = vi.spyOn(members, 'refresh').mockReturnValue(membershipRead.promise);
+    store.loadRoomMembers('R1');
     await flushPromises();
     store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
     store.projection.users.set(
@@ -2723,6 +4112,106 @@ describe('ServerStateStore unified realtime resources', () => {
     expect(apiMocks.readRealtimeResource).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { threadLoaded: false, rootDeleted: false },
+    { threadLoaded: true, rootDeleted: false },
+    { threadLoaded: false, rootDeleted: true },
+    { threadLoaded: true, rootDeleted: true }
+  ])(
+    'refreshes thread summaries after a reply retraction (loaded: $threadLoaded, deleted root: $rootDeleted)',
+    async ({ threadLoaded, rootDeleted }) => {
+      const store = makeStore(new FakeServerConnection([]));
+      const messages = store.rooms.messages('R1');
+      const thread = threadLoaded ? store.rooms.thread('R1', 'ROOT') : null;
+      await flushPromises();
+      const postedAt = Timestamp.fromDate(new Date('2026-10-23T12:00:00Z'));
+      const root = new Message({
+        id: 'ROOT',
+        roomId: 'R1',
+        body: 'Root',
+        createdAt: postedAt,
+        thread: {
+          threadRootEventId: 'ROOT',
+          replyCount: 1,
+          lastReplyAt: postedAt,
+          participantCount: 1,
+          participantPreviewUserIds: ['U1']
+        }
+      });
+      const reply = new Message({
+        id: 'REPLY',
+        roomId: 'R1',
+        body: 'Reply',
+        createdAt: postedAt,
+        threadRootEventId: 'ROOT'
+      });
+      if (rootDeleted) {
+        root.body = undefined;
+        root.deletedAt = postedAt;
+      }
+      const users = { U1: new User({ id: 'U1', login: 'test-user' }) };
+      messages.ingestEvent(messageToTimelineEvent(root, users)!);
+      if (thread) {
+        const timeline = vi.mocked(createRoomTimelineAPI).mock.results.at(-1)!.value;
+        vi.mocked(timeline.getThreadEvents).mockResolvedValue({
+          events: [messageToTimelineEvent(root, users)!, messageToTimelineEvent(reply, users)!],
+          hasOlder: false,
+          hasNewer: false
+        });
+        await thread.refreshCurrentWindow();
+      }
+
+      const deletedAt = Timestamp.fromDate(new Date('2026-10-23T12:01:00Z'));
+      reply.body = undefined;
+      reply.deletedAt = deletedAt;
+      root.thread = new ThreadSummary({ threadRootEventId: 'ROOT' });
+      apiMocks.readMessages.mockImplementation(async (_roomId, ids) =>
+        (rootDeleted ? [] : [root])
+          .filter((message) => ids.includes(message.id))
+          .map((message) => ({ message, timeline: messageToTimelineEvent(message, {}) }))
+      );
+      for (const result of vi.mocked(createRoomTimelineAPI).mock.results) {
+        vi.mocked(result.value.getThreadEventsAround).mockResolvedValue({
+          events: [messageToTimelineEvent(root, {})!],
+          hasOlder: false,
+          hasNewer: false
+        });
+      }
+      const retraction = new RealtimeProjectionUpdate({
+        cursor: 'after-retraction',
+        event: new RealtimeEvent({
+          id: 'RETRACTION',
+          createdAt: deletedAt,
+          event: {
+            case: 'messageRetracted',
+            value: new MessageRetractedEvent({ roomId: 'R1', messageEventId: 'REPLY' })
+          }
+        })
+      });
+
+      // A duplicate delivery must use the summary, not decrement the count again.
+      for (let delivery = 0; delivery < 2; delivery++) {
+        store.realtimeProjectionHandler(retraction);
+        await store.waitForRealtimeReconciliation();
+        for (const timeline of [messages, ...(thread ? [thread] : [])]) {
+          expect(timeline.getEventById('ROOT')?.event).toMatchObject({
+            body: rootDeleted ? null : 'Root',
+            replyCount: 0,
+            lastReplyAt: null,
+            threadParticipantCount: 0,
+            threadParticipants: []
+          });
+        }
+      }
+      if (thread) {
+        expect(thread.getEventById('REPLY')?.event).toMatchObject({
+          body: null,
+          deletedAt: expect.any(String)
+        });
+      }
+    }
+  );
+
   it('does not complete a durable cursor when message hydration fails', async () => {
     const messageRead = deferred<MessageResource[]>();
     const store = makeStore(new FakeServerConnection([]));
@@ -2761,6 +4250,168 @@ describe('ServerStateStore unified realtime resources', () => {
     messageRead.reject(failure);
     await expect(completion).rejects.toBe(failure);
   });
+
+  it.each(['before replacement', 'after replacement'] as const)(
+    'retains the cursor when a shared read fails %s, then repairs the thread on replay',
+    async (failureTiming) => {
+      vi.useFakeTimers();
+      type Socket = ReturnType<NonNullable<Parameters<typeof setRealtimeSocketFactoryForTests>[0]>>;
+      const sockets: Socket[] = [];
+      setRealtimeReconnectRandomForTests(() => 0);
+      setRealtimeSocketFactoryForTests(() => {
+        const socket: Socket = {
+          binaryType: 'arraybuffer',
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: vi.fn(),
+          close: vi.fn((code, reason) => socket.onclose?.({ code, reason }))
+        };
+        sockets.push(socket);
+        return socket;
+      });
+      const receive = async (socket: Socket, frame: RealtimeServerFrame['frame']) => {
+        socket.onmessage?.({ data: new RealtimeServerFrame({ frame }).toBinary() });
+        await flushPromises(30);
+      };
+      const fake = new FakeServerConnection([]);
+      const store = makeStore(fake);
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          resource: roomResource([
+            new RoomWithViewerState({
+              room: { id: 'R1', name: 'Room' },
+              viewerState: {
+                isMember: true,
+                permissions: [{ permission: 'message.read', granted: true }]
+              }
+            })
+          ])
+        })
+      );
+      const messages = store.rooms.messages('R1');
+      await flushPromises(20);
+      const root = new Message({ id: 'ROOT', roomId: 'R1', body: 'Root message' });
+      const initialRoot = messageToTimelineEvent(root, {});
+      expect(initialRoot).not.toBeNull();
+      messages.ingestEvent(initialRoot!);
+      const pending = deferred<MessageResource[]>();
+      apiMocks.readMessages.mockReturnValueOnce(pending.promise);
+      const sync = store.realtimeSync;
+      sync.markCaughtUp('before-thread');
+      const controller = eventBusManager.ensureBus({
+        serverId: store.serverId,
+        connection: fake as unknown as ServerConnection,
+        projectionSupported: true,
+        sync,
+        projectionHandler: store.realtimeProjectionHandler,
+        waitForProjectionReconciliation: () => store.waitForRealtimeReconciliation(),
+        completeProjectionCatchUp: (cursor) => store.completeRealtimeCatchUp(cursor)
+      });
+      const event = new RealtimeEvent({
+        id: 'REPLY',
+        cursor: 'after-thread',
+        event: {
+          case: 'messagePosted',
+          value: new MessagePostedEvent({ roomId: 'R1', threadRootEventId: 'ROOT' })
+        }
+      });
+      controller.setMode('live');
+      sockets[0].onopen?.();
+      await receive(sockets[0], { case: 'event', value: event });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(apiMocks.readMessages).toHaveBeenCalledTimes(1);
+
+      fake.registerRealtimeReconnect.mock.calls[0][0]('tab wake');
+      if (failureTiming === 'before replacement') {
+        pending.reject(new Error('message read failed during wake'));
+        await flushPromises(30);
+        expect(sockets).toHaveLength(1);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[1].onopen?.();
+      await receive(sockets[1], { case: 'event', value: event });
+      if (failureTiming === 'after replacement') {
+        pending.reject(new Error('message read failed during wake'));
+      } else {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(sockets[1].close).toHaveBeenCalledWith(4000, 'resource reconciliation failed');
+      expect(sync.resumeCursor).toBe('before-thread');
+      expect(sync.phase).toBe('stale');
+
+      root.thread = new ThreadSummary({ threadRootEventId: 'ROOT', replyCount: 1 });
+      apiMocks.readMessages.mockResolvedValue([
+        { message: root, timeline: messageToTimelineEvent(root, {}) }
+      ]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      sockets[2].onopen?.();
+      expect(
+        RealtimeSubscribe.fromBinary(vi.mocked(sockets[2].send).mock.calls[0][0]).resumeCursor
+      ).toBe('before-thread');
+      await receive(sockets[2], { case: 'event', value: event });
+      await vi.advanceTimersByTimeAsync(10);
+      await receive(sockets[2], {
+        case: 'caughtUp',
+        value: new RealtimeCaughtUp({ cursor: 'after-thread', recovery: RealtimeRecovery.RESUMED })
+      });
+      expect(messages.getEventById('ROOT')?.event).toMatchObject({
+        threadExists: true,
+        replyCount: 1
+      });
+      expect(sync.resumeCursor).toBe('after-thread');
+      expect(sync.phase).toBe('ready');
+      expect(fake.setRealtimeConnectionStatus).toHaveBeenLastCalledWith('connected');
+    }
+  );
+
+  it.each(['full', 'privileged'] as const)(
+    'keeps errors for the new transport when an old %s catch-up finishes its auxiliary reads',
+    async (kind) => {
+      vi.useFakeTimers();
+      const store = makeStore(new FakeServerConnection([]));
+      store.rooms.messages('R1');
+      await flushPromises(20);
+      const auxiliaryRead = deferred<RealtimeResourceUpdate[]>();
+      const messageRead = deferred<MessageResource[]>();
+      apiMocks.readRealtimeResource.mockImplementation((family) =>
+        family === 'rooms' ? auxiliaryRead.promise : Promise.resolve([])
+      );
+      apiMocks.readMessages.mockReturnValueOnce(messageRead.promise);
+      const sync = store.realtimeSync;
+      sync.beginCatchUp();
+      const authorizationGeneration =
+        kind === 'privileged' ? sync.invalidateAuthorization() : undefined;
+      const oldCatchUp = store.completeRealtimeCatchUp('before', authorizationGeneration);
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          cursor: 'after',
+          event: new RealtimeEvent({
+            event: {
+              case: 'messageEdited',
+              value: new MessageEditedEvent({ roomId: 'R1', messageEventId: 'ROOT' })
+            }
+          })
+        })
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      expect(apiMocks.readMessages).toHaveBeenCalledOnce();
+
+      sync.beginCatchUp();
+      const failure = new Error('shared message read failed');
+      messageRead.reject(failure);
+      await vi.advanceTimersByTimeAsync(0);
+      const superseded = expect(oldCatchUp).rejects.toThrow('superseded by a newer transport');
+      auxiliaryRead.resolve([]);
+      await superseded;
+
+      await expect(store.waitForRealtimeReconciliation()).rejects.toBe(failure);
+    }
+  );
 
   it('waits for cursorless window reads and shared message reads without auxiliary RPCs', async () => {
     const store = makeStore(new FakeServerConnection([]));
@@ -2955,6 +4606,25 @@ describe('ServerStateStore unified realtime resources', () => {
       }
     };
   }
+
+  it('reads known messages across loaded room and thread timelines without creating stores', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const createRoom = vi.spyOn(store.rooms, 'messages');
+    expect(store.knownMessage('unopened', 'M1')).toBeUndefined();
+    expect(createRoom).not.toHaveBeenCalled();
+    const room = store.rooms.messages('R1');
+    const thread = store.rooms.thread('R1', 'ROOT');
+    await flushPromises(20);
+    room.ingestEvent(postedRow('M1'));
+    thread.events = [postedRow('ROOT')];
+    expect(store.knownMessage('R1', 'M1')?.id).toBe('M1');
+    expect(store.knownMessage('R1', 'ROOT')?.id).toBe('ROOT');
+    expect(store.knownMessage('other-room', 'M1')).toBeUndefined();
+    room.clearForAccessRevocation();
+    thread.clearForAccessRevocation();
+    expect(store.knownMessage('R1', 'M1')).toBeUndefined();
+    expect(store.knownMessage('R1', 'ROOT')).toBeUndefined();
+  });
 
   it('refreshes the window around a loaded message after another local message change', async () => {
     const store = makeStore(new FakeServerConnection([]));
@@ -3166,6 +4836,62 @@ describe('ServerStateStore unified realtime resources', () => {
       'E-THREADING-MODE',
       false,
       undefined,
+      expect.any(Function)
+    );
+  });
+
+  it('refreshes room state for membership display changes without treating them as timeline rows', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const refresh = apiMocks.readRealtimeRooms;
+    const messages = store.rooms.messages('R1');
+    const refreshWindow = vi.spyOn(messages, 'refreshCurrentWindow');
+    await flushPromises();
+    refresh.mockClear();
+    refreshWindow.mockClear();
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        event: new RealtimeEvent({
+          id: 'DISPLAY',
+          event: {
+            case: 'roomMembershipEventsVisibilityChanged',
+            value: { roomId: 'R1', showMembershipEvents: false }
+          }
+        })
+      })
+    );
+    await store.waitForRealtimeReconciliation();
+    expect(refresh).toHaveBeenCalledWith(new Set(['R1']), undefined);
+    expect(refreshWindow).not.toHaveBeenCalled();
+  });
+
+  it('refreshes independent thread deadlines without using the settings event as a message anchor', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const messages = store.rooms.messages('R1');
+    const thread = store.rooms.thread('R1', 'ROOT');
+    const result = { hasOlder: false, hasNewer: false, refreshed: true, changed: true };
+    const refreshRoom = vi.spyOn(messages, 'refreshCurrentWindow').mockResolvedValue(result);
+    const refreshThread = vi.spyOn(thread, 'refreshCurrentWindow').mockResolvedValue(result);
+    await flushPromises();
+    refreshRoom.mockClear();
+    refreshThread.mockClear();
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        cursor: 'settings-cursor',
+        event: new RealtimeEvent({
+          id: 'SETTINGS',
+          event: {
+            case: 'roomSlowModeChanged',
+            value: { roomId: 'R1', slowModeSeconds: 30, threadSlowModeSeconds: 0 }
+          }
+        })
+      })
+    );
+    await flushPromises();
+    expect(refreshRoom).toHaveBeenCalledWith(null, false, 'settings-cursor', expect.any(Function));
+    expect(refreshThread).toHaveBeenCalledWith(
+      null,
+      false,
+      'settings-cursor',
       expect.any(Function)
     );
   });
@@ -3630,7 +5356,7 @@ describe('ServerStateStore unified realtime resources', () => {
 
   it('refreshes canonical rooms after a neutral unread invalidation', async () => {
     const store = makeStore(new FakeServerConnection([]));
-    apiMocks.readRealtimeResource.mockClear();
+    apiMocks.readRealtimeRooms.mockClear();
 
     store.realtimeProjectionHandler(
       new RealtimeProjectionUpdate({
@@ -3645,7 +5371,7 @@ describe('ServerStateStore unified realtime resources', () => {
 
     await store.waitForRealtimeReconciliation();
     expect(apiMocks.readRealtimeResource).not.toHaveBeenCalledWith('notifications', undefined);
-    expect(apiMocks.readRealtimeResource).toHaveBeenCalledWith('rooms', undefined);
+    expect(apiMocks.readRealtimeRooms).toHaveBeenCalledWith(new Set(['R1']), undefined);
   });
 });
 
@@ -3783,15 +5509,99 @@ describe('ServerStateStore boundary events', () => {
 });
 
 describe('ServerStateStore realtime resource hints', () => {
+  it.each(['join', 'universal', 'rejoin'] as const)(
+    'discovers an existing call after gaining room membership through %s',
+    async (transition) => {
+      const store = makeStore(new FakeServerConnection([]));
+      const room = new Room({ id: 'R1', kind: RoomKind.CHANNEL });
+      const call = new ActiveCall({
+        room,
+        callId: 'existing-call',
+        participants: [new CallParticipant({ user: new User({ id: 'U2' }) })]
+      });
+      let isMember = transition === 'rejoin';
+      const rooms = () =>
+        roomResource([
+          new RoomWithViewerState({ room, viewerState: new RoomViewerState({ isMember }) })
+        ]);
+      store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ resource: rooms() }));
+      apiMocks.readRealtimeResource.mockImplementation(async (family) => {
+        if (family === 'rooms') return [rooms()];
+        if (family === 'activeCalls')
+          return [
+            new RealtimeResourceUpdate({
+              resource: {
+                case: 'activeCalls',
+                value: new ListActiveCallsResponse({ calls: [call] })
+              }
+            })
+          ];
+        return [];
+      });
+      if (transition === 'rejoin') {
+        store.projection.activeCalls = [call];
+        isMember = false;
+        store.realtimeProjectionHandler(userLeftRoom('R1', 'U1'));
+        await store.waitForRealtimeReconciliation();
+      }
+      expect(store.projection.activeCalls).toEqual([]);
+      isMember = true;
+      store.realtimeProjectionHandler(
+        new RealtimeProjectionUpdate({
+          cursor: 'membership-cursor',
+          event: new RealtimeEvent({
+            actorId: transition === 'universal' ? 'U2' : 'U1',
+            event:
+              transition === 'universal'
+                ? { case: 'roomUniversalChanged', value: { roomId: 'R1', universal: true } }
+                : { case: 'userJoinedRoom', value: { roomId: 'R1' } }
+          })
+        })
+      );
+      await store.waitForRealtimeReconciliation();
+      expect(store.projection.activeCalls).toEqual([call]);
+      expect(apiMocks.readRealtimeResource).toHaveBeenCalledWith(
+        'activeCalls',
+        'membership-cursor'
+      );
+    }
+  );
+
+  it('keeps the current call when another user joins the room', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    const call = new ActiveCall({
+      room: new Room({ id: 'R1' }),
+      callId: 'existing-call',
+      participants: [new CallParticipant({ user: new User({ id: 'U3' }) })]
+    });
+    store.projection.activeCalls = [call];
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        event: new RealtimeEvent({
+          actorId: 'U2',
+          event: { case: 'userJoinedRoom', value: { roomId: 'R1' } }
+        })
+      })
+    );
+    await store.waitForRealtimeReconciliation();
+    expect(store.projection.activeCalls).toEqual([call]);
+    expect(apiMocks.readRealtimeResource.mock.calls.map(([family]) => family)).not.toContain(
+      'activeCalls'
+    );
+  });
+
   it.each([
     ['voiceCallParticipantJoined', { roomId: 'R1' }, ['activeCalls']],
     ['voiceCallParticipantLeft', { roomId: 'R1' }, ['activeCalls']],
     ['voiceCallStarted', { roomId: 'R1' }, ['activeCalls']],
     ['voiceCallEnded', { roomId: 'R1' }, ['activeCalls']],
     ['roomCreated', { roomId: 'R1' }, ['rooms', 'roomGroups']],
-    ['roomUniversalChanged', { roomId: 'R1' }, ['rooms', 'roomGroups']],
-    ['roomThreadingModeChanged', { roomId: 'R1' }, ['rooms', 'roomGroups']],
-    ['roomDeleted', { roomId: 'R1' }, ['rooms', 'roomGroups']],
+    ['roomUniversalChanged', { roomId: 'R1' }, ['rooms', 'roomGroups', 'activeCalls']],
+    ['roomInvitationCreated', { roomId: 'R1', invitationId: 'I1' }, ['roomGroups']],
+    ['roomInvitationAccepted', { roomId: 'R1', invitationId: 'I1' }, ['roomGroups']],
+    ['roomInvitationDeclined', { roomId: 'R1', invitationId: 'I1' }, ['roomGroups']],
+    ['roomThreadingModeChanged', { roomId: 'R1' }, []],
+    ['roomDeleted', { roomId: 'R1' }, ['roomGroups']],
     ['roomLayoutChanged', {}, ['roomGroups']],
     ['serverProfileChanged', {}, ['server']],
     ['serverMotdChanged', {}, ['serverState']],
@@ -3927,5 +5737,1176 @@ describe('ServerStateStore loaded thread state', () => {
     expect(store.loadedThreadFollowState('R1', 'unknown')).toBeNull();
     expect(store.loadedThreadFollowState('R1', 'missing')).toBeNull();
     expect(store.loadedThreadFollowState('R2', 'followed-read')).toBeNull();
+  });
+});
+
+describe('targeted room reconciliation with ConnectRPC', () => {
+  const room = (id: string) =>
+    new RoomWithViewerState({ room: { id }, viewerState: { isMember: true } });
+  const changed = (store: ServerStateStore, id: string, cursor = 'room-cursor') =>
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        cursor,
+        event: new RealtimeEvent({ event: { case: 'roomUpdated', value: { roomId: id } } })
+      })
+    );
+
+  async function setup() {
+    const handlers = mockService(RoomDirectoryService);
+    handlers.batchGetRooms.mockImplementation(async (request) => ({
+      rooms: request.roomIds.map(room)
+    }));
+    const actual = await vi.importActual<typeof import('../api/realtimeResources.js')>(
+      '../api/realtimeResources.js'
+    );
+    const api = actual.createRealtimeResourceAPI(
+      fakeServer((router) => router.service(RoomDirectoryService, handlers))
+    );
+    apiMocks.readRealtimeRooms.mockImplementation(api.readRooms);
+    apiMocks.readRealtimeResource.mockImplementation(api.read);
+    const store = makeStore(new FakeServerConnection([]));
+    return { store, handlers };
+  }
+
+  it('batches named rooms at the latest cursor and preserves unrelated rooms and access', async () => {
+    const { store, handlers } = await setup();
+    store.projection.rooms.set('other', room('other'));
+    const lost = vi.fn();
+    store.onRoomAccessLost(lost);
+    changed(store, 'one', 'first');
+    changed(store, 'two', 'last');
+    changed(store, 'one', 'last');
+    await store.waitForRealtimeReconciliation();
+    expect(handlers.batchGetRooms).toHaveBeenCalledOnce();
+    expect(receivedRequest(handlers.batchGetRooms)?.roomIds).toEqual(['one', 'two']);
+    expect(
+      receivedContext(handlers.batchGetRooms)?.requestHeader.get('Chatto-Realtime-Minimum-Cursor')
+    ).toBe('last');
+    expect(handlers.listRooms).not.toHaveBeenCalled();
+    expect([...store.projection.rooms.keys()]).toEqual(['other', 'one', 'two']);
+    expect(lost.mock.calls.some(([loss]) => loss.roomId === 'other')).toBe(false);
+  });
+
+  it.each(['omitted', 'archived'])(
+    'removes an %s room through the access-loss boundary',
+    async (state) => {
+      const { store, handlers } = await setup();
+      store.projection.rooms.set('one', room('one'));
+      store.projection.rooms.set('other', room('other'));
+      const lost = vi.fn();
+      store.onRoomAccessLost(lost);
+      handlers.batchGetRooms.mockResolvedValue({
+        rooms: state === 'omitted' ? [] : [{ room: { id: 'one', archived: true } }]
+      });
+      changed(store, 'one');
+      await store.waitForRealtimeReconciliation();
+      expect(store.projection.rooms.has('one')).toBe(false);
+      expect(store.projection.rooms.has('other')).toBe(true);
+      expect(lost).toHaveBeenCalledWith({ roomId: 'one', messagesOnly: false, removed: true });
+    }
+  );
+
+  it('collects a follow-up batch while the first read is pending', async () => {
+    const { store, handlers } = await setup();
+    const first = deferred<{ rooms: RoomWithViewerState[] }>();
+    handlers.batchGetRooms.mockReturnValueOnce(first.promise);
+    changed(store, 'one', 'first');
+    await vi.waitFor(() => expect(handlers.batchGetRooms).toHaveBeenCalledOnce());
+    changed(store, 'one', 'second');
+    changed(store, 'two', 'third');
+    first.resolve({ rooms: [room('one')] });
+    await store.waitForRealtimeReconciliation();
+    expect(handlers.batchGetRooms).toHaveBeenCalledTimes(2);
+    expect(receivedRequest(handlers.batchGetRooms, 1)?.roomIds).toEqual(['one', 'two']);
+    expect(
+      receivedContext(handlers.batchGetRooms, 1)?.requestHeader.get(
+        'Chatto-Realtime-Minimum-Cursor'
+      )
+    ).toBe('third');
+  });
+
+  it('removes a deleted room after an older pending read and its follow-up', async () => {
+    const { store, handlers } = await setup();
+    const first = deferred<{ rooms: RoomWithViewerState[] }>();
+    handlers.batchGetRooms.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ rooms: [] });
+    handlers.listRoomGroups.mockResolvedValue({ groups: [] });
+    changed(store, 'one');
+    await vi.waitFor(() => expect(handlers.batchGetRooms).toHaveBeenCalledOnce());
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        event: new RealtimeEvent({ event: { case: 'roomDeleted', value: { roomId: 'one' } } })
+      })
+    );
+    first.resolve({ rooms: [room('one')] });
+    await store.waitForRealtimeReconciliation();
+    expect(store.projection.rooms.has('one')).toBe(false);
+    expect(handlers.batchGetRooms).toHaveBeenCalledTimes(2);
+    expect(handlers.listRooms).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'only removes an omitted room when retained stores exist: %s',
+    async (retained) => {
+      const { store, handlers } = await setup();
+      if (retained) store.rooms.members('one');
+      const lost = vi.fn();
+      store.onRoomAccessLost(lost);
+      handlers.batchGetRooms.mockResolvedValue({ rooms: [] });
+      changed(store, 'one');
+      await store.waitForRealtimeReconciliation();
+      expect(lost).toHaveBeenCalledTimes(retained ? 1 : 0);
+    }
+  );
+
+  it.each(['userJoinedRoom', 'userLeftRoom'] as const)(
+    'reads layout only for the viewer membership: %s',
+    async (kind) => {
+      const { store, handlers } = await setup();
+      handlers.listRoomGroups.mockResolvedValue({ groups: [] });
+      // Keep unrelated active-call reads on the existing stub for self joins.
+      const read = apiMocks.readRealtimeResource.getMockImplementation()!;
+      apiMocks.readRealtimeResource.mockImplementation((family, cursor) =>
+        family === 'activeCalls' ? Promise.resolve([]) : read(family, cursor)
+      );
+      for (const actorId of ['U2', 'U1']) {
+        store.realtimeProjectionHandler(
+          new RealtimeProjectionUpdate({
+            event: new RealtimeEvent({ actorId, event: { case: kind, value: { roomId: 'one' } } })
+          })
+        );
+        await store.waitForRealtimeReconciliation();
+        expect(handlers.listRoomGroups).toHaveBeenCalledTimes(actorId === 'U1' ? 1 : 0);
+      }
+      expect(handlers.batchGetRooms).toHaveBeenCalledTimes(2);
+      expect(handlers.listRooms).not.toHaveBeenCalled();
+    }
+  );
+
+  it('rejects cursor reconciliation when the targeted read fails', async () => {
+    const { store, handlers } = await setup();
+    handlers.batchGetRooms.mockRejectedValue(new ConnectError('offline', Code.Unavailable));
+    changed(store, 'one');
+    await expect(store.waitForRealtimeReconciliation()).rejects.toThrow('offline');
+    expect(handlers.listRooms).not.toHaveBeenCalled();
+  });
+});
+
+/** An in-memory device storage for the user directory copy. */
+class MemoryUserDirectoryStorage implements UserDirectoryStorage {
+  readonly copies = new Map<string, { cursor: string; users: Map<string, Uint8Array> }>();
+  readonly opened: string[] = [];
+  openSessions = 0;
+  failWrites = false;
+  /** When set, each write waits for this promise before it applies. */
+  writeGate: Promise<void> | null = null;
+
+  static key(serverId: string, viewerId: string): string {
+    return `${serverId}/${viewerId}`;
+  }
+
+  async open(scope: { serverId: string; viewerId: string }) {
+    const key = MemoryUserDirectoryStorage.key(scope.serverId, scope.viewerId);
+    for (const other of [...this.copies.keys()]) {
+      if (other.startsWith(`${scope.serverId}/`) && other !== key) this.copies.delete(other);
+    }
+    this.opened.push(key);
+    this.openSessions++;
+    let closed = false;
+    return {
+      load: async () => {
+        const copy = this.copies.get(key);
+        return copy ? { cursor: copy.cursor, users: [...copy.users.values()] } : null;
+      },
+      write: async (change: UserDirectoryWrite) => {
+        if (this.writeGate) await this.writeGate;
+        if (this.failWrites) throw new Error('quota exceeded');
+        const copy = this.copies.get(key) ?? { cursor: '', users: new Map<string, Uint8Array>() };
+        if (change.clear) copy.users.clear();
+        for (const id of change.deletes) copy.users.delete(id);
+        for (const [id, bytes] of change.upserts) copy.users.set(id, bytes);
+        copy.cursor = change.cursor;
+        this.copies.set(key, copy);
+      },
+      close: () => {
+        if (closed) return;
+        closed = true;
+        this.openSessions--;
+      }
+    };
+  }
+
+  async deleteServer(serverId: string): Promise<void> {
+    for (const key of [...this.copies.keys()]) {
+      if (key.startsWith(`${serverId}/`)) this.copies.delete(key);
+    }
+  }
+
+  storedLogins(serverId: string, viewerId: string): string[] {
+    const copy = this.copies.get(MemoryUserDirectoryStorage.key(serverId, viewerId));
+    return [...(copy?.users.values() ?? [])]
+      .map((bytes) => DirectoryMember.fromBinary(bytes).user?.login ?? '')
+      .sort();
+  }
+}
+
+describe('ServerStateStore user directory sync', () => {
+  /** One part of a sync with the given live users. */
+  function syncPage(
+    users: User[],
+    options: {
+      next: string;
+      hasMore?: boolean;
+      reset?: boolean;
+      deleted?: string[];
+      totalCount?: number;
+    }
+  ) {
+    return {
+      update: new RealtimeResourceUpdate({
+        resource: {
+          case: 'users' as const,
+          value: { users: users.map((user) => new DirectoryMember({ user })) }
+        },
+        replace: false
+      }),
+      deletedUserIds: options.deleted ?? [],
+      nextCursor: options.next,
+      hasMore: options.hasMore ?? false,
+      reset: options.reset ?? false,
+      totalCount: options.totalCount ?? users.length
+    };
+  }
+
+  /** The viewer is U1: the store needs a viewer to choose a device copy. */
+  function syncStore(storage?: MemoryUserDirectoryStorage) {
+    const store = makeStore(
+      new FakeServerConnection([]),
+      registered,
+      connectUnavailable(),
+      undefined,
+      {
+        loadUserDirectory: true,
+        userDirectoryStorage: storage ?? null
+      }
+    );
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({
+        resource: new RealtimeResourceUpdate({
+          resource: {
+            case: 'viewer',
+            value: new GetViewerResponse({
+              user: new ViewerUser({ profile: new User({ id: 'U1', login: 'alice' }) })
+            })
+          }
+        })
+      })
+    );
+    return store;
+  }
+
+  /** The server answers reads by ID for each requested user. */
+  function answerUserReads() {
+    apiMocks.readRealtimeUsers.mockImplementation(async (ids) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [...ids].map((id) => new DirectoryMember({ user: new User({ id, login: id }) }))
+          }
+        },
+        replace: false
+      })
+    ]);
+  }
+
+  it('lists every user with an empty cursor and follows the cursors of the pages', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U1', login: 'alice' })], { next: 'c1', hasMore: true })
+      )
+      .mockResolvedValueOnce(syncPage([new User({ id: 'U2', login: 'bob' })], { next: 'c2' }));
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    expect(apiMocks.readUserSyncPage.mock.calls.map(([cursor, limit]) => [cursor, limit])).toEqual([
+      ['', 500],
+      ['c1', 500]
+    ]);
+    expect(apiMocks.readUserDirectoryPage).not.toHaveBeenCalled();
+    expect(store.projection.users.get('U2')?.user?.login).toBe('bob');
+  });
+
+  it('loads a directory of any size with the sync read', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U2', login: 'bob' })], { next: 'c1', totalCount: 100_000 })
+      );
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    expect(store.projection.users.get('U2')?.user?.login).toBe('bob');
+  });
+
+  it('asks only for changes after a snapshot that keeps the view, and applies deletions', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage(
+          [
+            new User({ id: 'U1', login: 'alice' }),
+            new User({ id: 'U2', login: 'bob' }),
+            new User({ id: 'U3', login: 'carol' })
+          ],
+          { next: 'c1' }
+        )
+      );
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    apiMocks.readRealtimeUsers.mockClear();
+    apiMocks.readUserSyncPage.mockResolvedValueOnce(
+      syncPage([new User({ id: 'U2', login: 'bob', displayName: 'Bob Renamed' })], {
+        next: 'c2',
+        deleted: ['U3'],
+        totalCount: 2
+      })
+    );
+    await store.completeRealtimeCatchUp('cursor-2');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+    await flushPromises(20);
+
+    expect(apiMocks.readUserSyncPage.mock.calls.at(-1)?.[0]).toBe('c1');
+    expect(store.projection.users.get('U2')?.user?.displayName).toBe('Bob Renamed');
+    expect(store.projection.users.has('U3')).toBe(false);
+    expect(store.projection.users.isDeleted('U3')).toBe(true);
+    expect(eventMocks.userDeleted).toHaveBeenCalledWith('U3');
+    // A sync of changes names the deleted accounts: no read by ID checks the others.
+    const requested = apiMocks.readRealtimeUsers.mock.calls.flatMap(([ids]) => [...ids]);
+    expect(requested).not.toContain('U2');
+    expect(requested).not.toContain('U3');
+  });
+
+  it('checks the users that a reset listing does not return', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage.mockReset().mockResolvedValueOnce(
+      syncPage(
+        [new User({ id: 'U1', login: 'alice' }), new User({ id: 'U-gone', login: 'gone' })],
+        {
+          next: 'c1'
+        }
+      )
+    );
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    // The server does not accept the cursor and lists every user.
+    apiMocks.readUserSyncPage.mockResolvedValueOnce(
+      syncPage([new User({ id: 'U1', login: 'alice' })], { next: 'c2', reset: true })
+    );
+    apiMocks.readRealtimeUsers.mockImplementation(async (ids) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [...ids]
+              .filter((id) => id !== 'U-gone')
+              .map((id) => new DirectoryMember({ user: new User({ id, login: id }) }))
+          }
+        },
+        replace: false
+      })
+    ]);
+    await store.completeRealtimeCatchUp('cursor-2');
+    await vi.waitFor(() => expect(store.projection.users.has('U-gone')).toBe(false));
+    expect(store.projection.users.has('U1')).toBe(true);
+  });
+
+  it('forgets the cursor when the users are cleared', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValue(syncPage([new User({ id: 'U1', login: 'alice' })], { next: 'c1' }));
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    await store.completeRealtimeCatchUp('cursor-2');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    expect(apiMocks.readUserSyncPage.mock.calls.map(([cursor]) => cursor)).toEqual(['', '']);
+  });
+
+  it('uses offset pages on a server without the sync read and does not ask again', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserDirectoryPage.mockResolvedValue({
+      update: new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: { users: [new DirectoryMember({ user: new User({ id: 'U1', login: 'alice' }) })] }
+        },
+        replace: false
+      }),
+      count: 1,
+      totalCount: 1,
+      hasMore: false
+    });
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    await store.completeRealtimeCatchUp('cursor-2');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    expect(apiMocks.readUserSyncPage).toHaveBeenCalledOnce();
+    expect(apiMocks.readUserDirectoryPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a failed sync and keeps the cursor for the next load', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(syncPage([new User({ id: 'U1', login: 'alice' })], { next: 'c1' }));
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      apiMocks.readUserSyncPage.mockRejectedValueOnce(
+        new ConnectError('offline', Code.Unavailable)
+      );
+      await store.completeRealtimeCatchUp('cursor-2');
+      await vi.waitFor(() => expect(store.userDirectory.status).toBe('failed'));
+
+      apiMocks.readUserSyncPage.mockResolvedValueOnce(syncPage([], { next: 'c2' }));
+      await store.completeRealtimeCatchUp('cursor-3');
+      await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+      expect(apiMocks.readUserSyncPage.mock.calls.map(([cursor]) => cursor)).toEqual([
+        '',
+        'c1',
+        'c1'
+      ]);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('reads presence at each full catch-up and treats users that are not listed as offline', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage.mockReset().mockResolvedValue(
+      syncPage([new User({ id: 'U1', login: 'alice' }), new User({ id: 'U2', login: 'bob' })], {
+        next: 'c1'
+      })
+    );
+    apiMocks.readPresences.mockReset().mockResolvedValue([['U2', PresenceStatus.AWAY]]);
+    store.realtimeProjectionHandler(presenceChanged('U3', PresenceStatus.ONLINE));
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.presence.complete).toBe(true));
+
+    expect(store.presence.get('U2')).toBe(PresenceStatus.AWAY);
+    expect(store.presence.get('U3')).toBe(PresenceStatus.OFFLINE);
+    expect(store.presence.get('U-unknown')).toBe(PresenceStatus.OFFLINE);
+
+    await store.completeRealtimeCatchUp('cursor-2');
+    await vi.waitFor(() => expect(apiMocks.readPresences).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps a presence change that arrives during the presence read', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage.mockReset().mockResolvedValue(syncPage([], { next: 'c1' }));
+    const read = deferred<Array<[string, PresenceStatus]>>();
+    apiMocks.readPresences.mockReset().mockReturnValue(read.promise);
+
+    await store.completeRealtimeCatchUp('cursor');
+    store.realtimeProjectionHandler(presenceChanged('U2', PresenceStatus.DO_NOT_DISTURB));
+    store.realtimeProjectionHandler(presenceChanged('U3', PresenceStatus.ONLINE));
+    read.resolve([['U2', PresenceStatus.ONLINE]]);
+    await vi.waitFor(() => expect(store.presence.complete).toBe(true));
+
+    expect(store.presence.get('U2')).toBe(PresenceStatus.DO_NOT_DISTURB);
+    expect(store.presence.get('U3')).toBe(PresenceStatus.ONLINE);
+  });
+
+  it('ignores a presence read that ends after a newer one', async () => {
+    const store = syncStore();
+    answerUserReads();
+    apiMocks.readUserSyncPage.mockReset().mockResolvedValue(syncPage([], { next: 'c1' }));
+    const older = deferred<Array<[string, PresenceStatus]>>();
+    const newer = deferred<Array<[string, PresenceStatus]>>();
+    apiMocks.readPresences
+      .mockReset()
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+
+    await store.completeRealtimeCatchUp('cursor');
+    await store.completeRealtimeCatchUp('cursor-2');
+    // U2 went offline between the two reads.
+    newer.resolve([]);
+    await vi.waitFor(() => expect(store.presence.complete).toBe(true));
+    older.resolve([['U2', PresenceStatus.ONLINE]]);
+    await older.promise;
+    await Promise.resolve();
+
+    expect(store.presence.get('U2')).toBe(PresenceStatus.OFFLINE);
+  });
+
+  it('does not read presence for the poll of an inactive server or without the option', async () => {
+    const polled = syncStore();
+    await polled.completeRealtimeCatchUp('cursor', undefined, true);
+    const plain = makeStore(new FakeServerConnection([]));
+    await plain.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+
+    expect(apiMocks.readPresences).not.toHaveBeenCalled();
+  });
+
+  it('stores a listing and later changes, and restores the copy in a new store', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    const first = syncStore(storage);
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage(
+          [
+            new User({ id: 'U1', login: 'alice', presenceStatus: PresenceStatus.ONLINE }),
+            new User({ id: 'U2', login: 'bob', presenceStatus: PresenceStatus.AWAY })
+          ],
+          { next: 'c1', hasMore: true }
+        )
+      )
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U3', login: 'carol' }), new User({ id: 'U4', login: 'dave' })], {
+          next: 'c2'
+        })
+      );
+    await first.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(first.userDirectory.status).toBe('complete'));
+    await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+
+    expect(storage.storedLogins('store-event-test', 'U1')).toEqual([
+      'alice',
+      'bob',
+      'carol',
+      'dave'
+    ]);
+    expect(storage.copies.get('store-event-test/U1')?.cursor).toBe('c2');
+    const storedBob = DirectoryMember.fromBinary(
+      storage.copies.get('store-event-test/U1')!.users.get('U2')!
+    );
+    expect(storedBob.user?.presenceStatus).toBe(PresenceStatus.UNSPECIFIED);
+
+    // A new store, as after a page load: it has no users and no cursor in memory.
+    first.dispose();
+    resetUserStoresForTests();
+    const second = syncStore(storage);
+    apiMocks.readUserSyncPage.mockResolvedValueOnce(
+      syncPage([new User({ id: 'U2', login: 'bob', displayName: 'Bob Renamed' })], {
+        next: 'c3',
+        deleted: ['U3']
+      })
+    );
+    await second.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(second.userDirectory.status).toBe('complete'));
+    await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+
+    expect(apiMocks.readUserSyncPage.mock.calls.at(-1)?.[0]).toBe('c2');
+    // U4 did not change: only the device copy supplies it.
+    expect(second.projection.users.get('U4')?.user?.login).toBe('dave');
+    expect(second.projection.users.get('U2')?.user?.displayName).toBe('Bob Renamed');
+    expect(second.projection.users.has('U3')).toBe(false);
+    expect(storage.storedLogins('store-event-test', 'U1')).toEqual(['alice', 'bob', 'dave']);
+    expect(storage.copies.get('store-event-test/U1')?.cursor).toBe('c3');
+  });
+
+  it('replaces the copy when the server does not accept its cursor', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    storage.copies.set('store-event-test/U1', {
+      cursor: 'old',
+      users: new Map([
+        [
+          'U-gone',
+          new DirectoryMember({ user: new User({ id: 'U-gone', login: 'gone' }) }).toBinary()
+        ]
+      ])
+    });
+    const store = syncStore(storage);
+    apiMocks.readRealtimeUsers.mockImplementation(async (ids) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [...ids]
+              .filter((id) => id !== 'U-gone')
+              .map((id) => new DirectoryMember({ user: new User({ id, login: id }) }))
+          }
+        },
+        replace: false
+      })
+    ]);
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U1', login: 'alice' })], { next: 'new', reset: true })
+      );
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+    await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+
+    expect(apiMocks.readUserSyncPage.mock.calls[0]?.[0]).toBe('old');
+    expect(storage.storedLogins('store-event-test', 'U1')).toEqual(['alice']);
+    expect(storage.copies.get('store-event-test/U1')?.cursor).toBe('new');
+    // The restored user that the listing did not return is checked and removed.
+    await vi.waitFor(() => expect(store.projection.users.has('U-gone')).toBe(false));
+  });
+
+  it('keeps the earlier copy when a complete listing does not end', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    storage.copies.set('store-event-test/U1', {
+      cursor: 'old',
+      users: new Map([
+        ['U2', new DirectoryMember({ user: new User({ id: 'U2', login: 'bob' }) }).toBinary()]
+      ])
+    });
+    const store = syncStore(storage);
+    answerUserReads();
+    // The server does not accept the cursor and lists every user. The tab
+    // loses the second part of the listing.
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U1', login: 'alice' })], {
+          next: 'part',
+          hasMore: true,
+          reset: true
+        })
+      )
+      .mockRejectedValueOnce(new Error('offline'));
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('failed'));
+    await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+
+    // The cursor of a part of a listing is never stored with a part of the users.
+    expect(storage.copies.get('store-event-test/U1')?.cursor).toBe('old');
+    expect(storage.storedLogins('store-event-test', 'U1')).toEqual(['bob']);
+  });
+
+  it('does not let a stored user replace a profile that memory already has', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    storage.copies.set('store-event-test/U1', {
+      cursor: 'c1',
+      users: new Map([
+        [
+          'U2',
+          new DirectoryMember({
+            user: new User({ id: 'U2', login: 'bob', displayName: 'Stored Name' })
+          }).toBinary()
+        ]
+      ])
+    });
+    const store = syncStore(storage);
+    const current = new User({ id: 'U2', login: 'bob', displayName: 'Current Name' });
+    apiMocks.readRealtimeUsers.mockImplementation(async (ids) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [...ids].map(
+              (id) =>
+                new DirectoryMember({ user: id === 'U2' ? current : new User({ id, login: id }) })
+            )
+          }
+        },
+        replace: false
+      })
+    ]);
+    store.realtimeProjectionHandler(usersResource([current], false));
+    apiMocks.readUserSyncPage.mockReset().mockResolvedValueOnce(syncPage([], { next: 'c2' }));
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+
+    expect(store.projection.users.get('U2')?.user?.displayName).toBe('Current Name');
+  });
+
+  it('continues in memory when the device copy cannot be written', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    storage.failWrites = true;
+    const store = syncStore(storage);
+    answerUserReads();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(syncPage([new User({ id: 'U2', login: 'bob' })], { next: 'c1' }));
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await store.completeRealtimeCatchUp('cursor');
+      await vi.waitFor(() => expect(store.userDirectory.status).toBe('complete'));
+      await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+    } finally {
+      errorLog.mockRestore();
+    }
+
+    expect(store.projection.users.has('U2')).toBe(true);
+    expect(storage.copies.size).toBe(0);
+  });
+
+  it('drops the queued writes of a load that a session end stops', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    const gate = deferred<void>();
+    storage.writeGate = gate.promise;
+    const store = syncStore(storage);
+    answerUserReads();
+    const second = deferred<ReturnType<typeof syncPage>>();
+    apiMocks.readUserSyncPage
+      .mockReset()
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U2', login: 'bob' })], { next: 'c1', hasMore: true })
+      )
+      .mockResolvedValueOnce(
+        syncPage([new User({ id: 'U3', login: 'carol' })], { next: 'c2', hasMore: true })
+      )
+      .mockReturnValueOnce(second.promise);
+
+    await store.completeRealtimeCatchUp('cursor');
+    // Two pages are published: the first write waits at the gate, the second is queued.
+    await vi.waitFor(() => expect(apiMocks.readUserSyncPage).toHaveBeenCalledTimes(3));
+
+    store.endSession();
+    await storage.deleteServer('store-event-test');
+    gate.resolve();
+    await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+
+    // The write in progress finished before the deletion took effect in a
+    // real storage. The queued write did not run.
+    expect(storage.storedLogins('store-event-test', 'U1')).not.toContain('carol');
+    expect(store.userDirectory.status).toBe('idle');
+  });
+
+  it('releases the device copy when a reset stops the load', async () => {
+    const storage = new MemoryUserDirectoryStorage();
+    const store = syncStore(storage);
+    const page = deferred<ReturnType<typeof syncPage>>();
+    apiMocks.readUserSyncPage.mockReset().mockReturnValueOnce(page.promise);
+
+    await store.completeRealtimeCatchUp('cursor');
+    await vi.waitFor(() => expect(storage.openSessions).toBe(1));
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    await vi.waitFor(() => expect(storage.openSessions).toBe(0));
+
+    page.resolve(syncPage([new User({ id: 'U-late', login: 'late' })], { next: 'c1' }));
+    await flushPromises(20);
+    expect(store.projection.users.has('U-late')).toBe(false);
+    expect(storage.copies.size).toBe(0);
+  });
+});
+
+describe('ServerStateStore user directory load', () => {
+  /** One directory page with the given users. */
+  function directoryPage(users: User[], totalCount: number, hasMore: boolean) {
+    return {
+      update: new RealtimeResourceUpdate({
+        resource: {
+          case: 'users' as const,
+          value: { users: users.map((user) => new DirectoryMember({ user })) }
+        },
+        replace: false
+      }),
+      count: users.length,
+      totalCount,
+      hasMore
+    };
+  }
+
+  function directoryStore() {
+    return makeStore(new FakeServerConnection([]), registered, connectUnavailable(), undefined, {
+      loadUserDirectory: true
+    });
+  }
+
+  it('loads every page after a complete catch-up and keeps the presence of each user', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage
+      .mockResolvedValueOnce(
+        directoryPage(
+          [new User({ id: 'U1', login: 'alice', presenceStatus: PresenceStatus.ONLINE })],
+          2,
+          true
+        )
+      )
+      .mockResolvedValueOnce(
+        directoryPage(
+          [new User({ id: 'U2', login: 'bob', presenceStatus: PresenceStatus.AWAY })],
+          2,
+          false
+        )
+      );
+
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+
+    expect(
+      apiMocks.readUserDirectoryPage.mock.calls.map(([offset, limit]) => [offset, limit])
+    ).toEqual([
+      [0, 500],
+      [1, 500]
+    ]);
+    expect(store.userDirectory.status).toBe('complete');
+    expect(store.projection.users.get('U1')?.user?.login).toBe('alice');
+    expect(store.projection.users.get('U2')?.user?.login).toBe('bob');
+    expect(store.presence.get('U2')).toBe(PresenceStatus.AWAY);
+  });
+
+  it('does not load the directory when the host did not enable it', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+
+    expect(apiMocks.readUserDirectoryPage).not.toHaveBeenCalled();
+    expect(store.userDirectory.status).toBe('idle');
+  });
+
+  it('does not load the directory for the poll of an inactive server', async () => {
+    const store = directoryStore();
+
+    await store.completeRealtimeCatchUp('cursor', undefined, true);
+    await flushPromises(20);
+
+    expect(apiMocks.readUserDirectoryPage).not.toHaveBeenCalled();
+  });
+
+  it('does not read the directory again at a later catch-up without a reset', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 1, false)
+    );
+
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+    await store.completeRealtimeCatchUp('cursor-2');
+    await flushPromises(20);
+
+    expect(apiMocks.readUserDirectoryPage).toHaveBeenCalledOnce();
+  });
+
+  it('does not read the directory users again at a later catch-up', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage(
+        [new User({ id: 'U1', login: 'alice' }), new User({ id: 'U-far', login: 'far' })],
+        2,
+        false
+      )
+    );
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+    expect(store.userDirectory.status).toBe('complete');
+    apiMocks.readRealtimeUsers.mockClear();
+
+    await store.completeRealtimeCatchUp('cursor-2');
+
+    const requested = apiMocks.readRealtimeUsers.mock.calls.flatMap(([ids]) => [...ids]);
+    expect(requested).not.toContain('U-far');
+    expect(store.projection.users.has('U-far')).toBe(true);
+  });
+
+  it('reads every known user again at a catch-up when no directory load completed', async () => {
+    const store = makeStore(new FakeServerConnection([]));
+    store.realtimeProjectionHandler(
+      usersResource([new User({ id: 'U-met', login: 'met' })], false)
+    );
+    apiMocks.readRealtimeUsers.mockClear();
+
+    await store.completeRealtimeCatchUp('cursor');
+
+    const requested = apiMocks.readRealtimeUsers.mock.calls.flatMap(([ids]) => [...ids]);
+    expect(requested).toContain('U-met');
+  });
+
+  it('removes a retained user that a reload and a read by ID no longer return', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage(
+        [new User({ id: 'U1', login: 'alice' }), new User({ id: 'U-gone', login: 'gone' })],
+        2,
+        false
+      )
+    );
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+    expect(store.projection.users.has('U-gone')).toBe(true);
+
+    // A snapshot that keeps the view also keeps the known users.
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    expect(store.projection.users.has('U-gone')).toBe(true);
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 1, false)
+    );
+    apiMocks.readRealtimeUsers.mockClear();
+    // The server returns every requested user except the deleted one.
+    apiMocks.readRealtimeUsers.mockImplementation(async (ids) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [...ids]
+              .filter((id) => id !== 'U-gone')
+              .map((id) => new DirectoryMember({ user: new User({ id, login: id }) }))
+          }
+        },
+        replace: false
+      })
+    ]);
+
+    await store.completeRealtimeCatchUp('cursor-2');
+    await flushPromises(20);
+
+    const requested = apiMocks.readRealtimeUsers.mock.calls.map(([ids]) => [...ids]);
+    expect(requested).toContainEqual(['U-gone']);
+    expect(store.projection.users.has('U-gone')).toBe(false);
+    expect(store.projection.users.has('U1')).toBe(true);
+    expect(eventMocks.userDeleted).toHaveBeenCalledWith('U-gone');
+  });
+
+  it('keeps a profile that changed while a directory page was in flight', async () => {
+    const store = directoryStore();
+    const page = deferred<ReturnType<typeof directoryPage>>();
+    apiMocks.readUserDirectoryPage.mockReturnValueOnce(page.promise);
+    await store.completeRealtimeCatchUp('cursor');
+    // The page request starts after the sync read reported that it is absent.
+    await vi.waitFor(() => expect(apiMocks.readUserDirectoryPage).toHaveBeenCalled());
+
+    // A realtime refresh installs the new name before the page arrives.
+    store.realtimeProjectionHandler(
+      usersResource([new User({ id: 'U1', login: 'alice', displayName: 'New Name' })], false)
+    );
+    page.resolve(
+      directoryPage(
+        [
+          new User({ id: 'U1', login: 'alice', displayName: 'Old Name' }),
+          new User({ id: 'U2', login: 'bob', displayName: 'Bob' })
+        ],
+        2,
+        false
+      )
+    );
+    await flushPromises(20);
+
+    expect(store.userDirectory.status).toBe('complete');
+    expect(store.projection.users.get('U1')?.user?.displayName).toBe('New Name');
+    expect(store.projection.users.get('U2')?.user?.displayName).toBe('Bob');
+  });
+
+  it('reads an unconfirmed user again at the next catch-up when the check failed', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage(
+        [new User({ id: 'U1', login: 'alice' }), new User({ id: 'U-gone', login: 'gone' })],
+        2,
+        false
+      )
+    );
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 1, false)
+    );
+    // The server returns every requested user except the deleted one, but the
+    // check after the load fails.
+    const answer = async (ids: Iterable<string>) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users' as const,
+          value: {
+            users: [...ids]
+              .filter((id) => id !== 'U-gone')
+              .map((id) => new DirectoryMember({ user: new User({ id, login: id }) }))
+          }
+        },
+        replace: false
+      })
+    ];
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      apiMocks.readRealtimeUsers.mockImplementation(async (ids) => {
+        if ([...ids].includes('U-gone')) throw new Error('offline');
+        return answer(ids);
+      });
+      await store.completeRealtimeCatchUp('cursor-2');
+      await flushPromises(20);
+      expect(store.userDirectory.status).toBe('complete');
+      expect(store.projection.users.has('U-gone')).toBe(true);
+
+      apiMocks.readRealtimeUsers.mockImplementation(answer);
+      await store.completeRealtimeCatchUp('cursor-3');
+      await flushPromises(20);
+      expect(store.projection.users.has('U-gone')).toBe(false);
+      expect(store.projection.users.has('U1')).toBe(true);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('keeps a profile that changed while the check after a load was in flight', async () => {
+    const store = directoryStore();
+    // The client knows U-moved before the load, and the load does not return it.
+    store.realtimeProjectionHandler(
+      usersResource([new User({ id: 'U-moved', login: 'moved', displayName: 'Old Name' })], false)
+    );
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 1, false)
+    );
+    const check = deferred<RealtimeResourceUpdate[]>();
+    apiMocks.readRealtimeUsers.mockImplementation((ids) =>
+      [...ids].length === 1 && [...ids][0] === 'U-moved'
+        ? check.promise
+        : Promise.resolve([
+            new RealtimeResourceUpdate({
+              resource: {
+                case: 'users',
+                value: {
+                  users: [...ids].map(
+                    (id) => new DirectoryMember({ user: new User({ id, login: id }) })
+                  )
+                }
+              },
+              replace: false
+            })
+          ])
+    );
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+    expect(store.userDirectory.status).toBe('complete');
+
+    store.realtimeProjectionHandler(
+      usersResource([new User({ id: 'U-moved', login: 'moved', displayName: 'New Name' })], false)
+    );
+    check.resolve([
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [
+              new DirectoryMember({
+                user: new User({ id: 'U-moved', login: 'moved', displayName: 'Old Name' })
+              })
+            ]
+          }
+        },
+        replace: false
+      })
+    ]);
+    await flushPromises(20);
+
+    expect(store.projection.users.get('U-moved')?.user?.displayName).toBe('New Name');
+  });
+
+  it('loads a directory at the limit from a server without the sync read', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 20_000, false)
+    );
+
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+
+    expect(store.userDirectory.status).toBe('complete');
+  });
+
+  it('checks the retained users when the load after a retained view is skipped', async () => {
+    const store = directoryStore();
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage(
+        [new User({ id: 'U1', login: 'alice' }), new User({ id: 'U-gone', login: 'gone' })],
+        2,
+        false
+      )
+    );
+    await store.completeRealtimeCatchUp('cursor');
+    await flushPromises(20);
+
+    // During the gap, the account is deleted and the directory grows above the limit.
+    store.realtimeProjectionHandler(
+      new RealtimeProjectionUpdate({ reset: true, retainView: true })
+    );
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 20_001, true)
+    );
+    apiMocks.readRealtimeUsers.mockImplementation(async (ids) => [
+      new RealtimeResourceUpdate({
+        resource: {
+          case: 'users',
+          value: {
+            users: [...ids]
+              .filter((id) => id !== 'U-gone')
+              .map((id) => new DirectoryMember({ user: new User({ id, login: id }) }))
+          }
+        },
+        replace: false
+      })
+    ]);
+
+    await store.completeRealtimeCatchUp('cursor-2');
+    await flushPromises(20);
+
+    expect(store.userDirectory.status).toBe('skipped');
+    expect(store.projection.users.has('U-gone')).toBe(false);
+    expect(store.projection.users.has('U1')).toBe(true);
+  });
+
+  it('drops a page that arrives after a reset and loads again at the next catch-up', async () => {
+    const store = directoryStore();
+    const stale = deferred<ReturnType<typeof directoryPage>>();
+    apiMocks.readUserDirectoryPage.mockReturnValueOnce(stale.promise);
+
+    await store.completeRealtimeCatchUp('cursor');
+    expect(store.userDirectory.status).toBe('loading');
+
+    store.realtimeProjectionHandler(new RealtimeProjectionUpdate({ reset: true }));
+    expect(store.userDirectory.status).toBe('idle');
+    stale.resolve(directoryPage([new User({ id: 'U-stale', login: 'stale' })], 1, false));
+    await flushPromises(20);
+    expect(store.projection.users.has('U-stale')).toBe(false);
+
+    apiMocks.readUserDirectoryPage.mockResolvedValue(
+      directoryPage([new User({ id: 'U1', login: 'alice' })], 1, false)
+    );
+    await store.completeRealtimeCatchUp('cursor-2');
+    await flushPromises(20);
+    expect(store.userDirectory.status).toBe('complete');
+    expect(store.projection.users.has('U1')).toBe(true);
   });
 });

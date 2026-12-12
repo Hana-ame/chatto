@@ -103,10 +103,18 @@ function postedEventId(
 
 /**
  * Starts a second Chatto server for multi-instance tests.
- * Uses parallelIndex + 5 to avoid port collisions with the primary server.
+ * Adds five to the port index by default to avoid primary-server port collisions.
+ * E2E_SECOND_SERVER_PORT_OFFSET can reduce this for a single-worker workspace run.
+ *
+ * The server advertises `127.0.0.1`, the address that the tests add it with.
+ * This keeps its cookies separate from the primary server on `localhost`.
+ * The client refuses a sign-in response whose issuer is not the origin of the
+ * selected server, so the configured public URL must be this address.
  */
 export async function startSecondServer(testInfo: TestInfo): Promise<ServerInfo> {
-  return startServer(testInfo, { instanceId: 'secondary', portOffset: 5 });
+  // Focused single-worker runs can fit both servers inside a workspace port block.
+  const portOffset = Number(process.env.E2E_SECOND_SERVER_PORT_OFFSET ?? 5);
+  return startServer(testInfo, { instanceId: 'secondary', portOffset, hostname: '127.0.0.1' });
 }
 
 /**
@@ -422,8 +430,8 @@ export async function loginAdminOnRemote(
       `No userId returned from remote viewer RPC: ${JSON.stringify(viewer.toJson())}`
     );
   }
-  await viewerClient(remoteBaseURL).activatePrivilegedMode(
-    {},
+  await viewerClient(remoteBaseURL).activatePrivilegedRoles(
+    { roleNames: ['owner'] },
     { headers: authHeaders(loginData.token) }
   );
   return { token: loginData.token, userId };
@@ -457,32 +465,14 @@ export async function setMotdOnRemote(
 }
 
 /**
- * Joins the server that the Server Directory shows, opens it, then starts
- * sign-in from the server's signed-out view and returns the sign-in popup.
- * Joining only adds the server to the gutter: the directory stays open, and
- * the entry changes to the joined state with an Open action. `join` can also
- * be the Open action of a server that is already registered.
+ * Starts sign-in from the server's signed-out view and returns the sign-in popup.
+ * Address lookup opens this view before the helper runs.
  */
-export async function joinServerAndStartSignIn(
-  page: Page,
-  join = page.getByRole('button', { name: 'Join', exact: true })
-): Promise<Page> {
-  let popupsFromJoin = 0;
-  const countPopup = () => popupsFromJoin++;
-  page.on('popup', countPopup);
-  const label = (await join.textContent())?.trim();
-  await join.click();
-  if (label !== 'Open') {
-    const open = page.getByRole('button', { name: 'Open', exact: true });
-    await expect(open).toBeVisible({ timeout: 30_000 });
-    await open.click();
-  }
+export async function startServerSignIn(page: Page): Promise<Page> {
   const logIn = page
     .getByTestId('server-signed-out')
-    .getByRole('button', { name: 'Log in to this server' });
+    .getByRole('button', { name: 'Continue on server' });
   await expect(logIn).toBeVisible({ timeout: 30_000 });
-  page.off('popup', countPopup);
-  expect(popupsFromJoin).toBe(0);
   const popupPromise = page.waitForEvent('popup');
   await logIn.click();
   return popupPromise;
@@ -553,7 +543,7 @@ export async function connectRemoteInstance(
     });
   });
 
-  // Drive the real UI: open the directory from the sidebar → URL → card →
+  // Drive the real UI: open the directory from the sidebar → URL →
   // signed-out view → popup /oauth/authorize (intercepted) →
   // /servers/callback → token exchange → session. Attach the close listener
   // as soon as Playwright observes the popup so the fast intercepted callback
@@ -562,11 +552,10 @@ export async function connectRemoteInstance(
     await page.goto('/chat/-');
   }
   await page.getByTitle('Add Server').click();
+  await page.getByRole('button', { name: 'Connect by address', exact: true }).click();
   await page.getByLabel('Server URL').fill(hostname);
   await page.getByRole('button', { name: 'Find server' }).click();
-  const joinButton = page.getByRole('button', { name: /^(Join|Open)$/ });
-  await expect(joinButton).toBeVisible({ timeout: 30_000 });
-  const popup = await joinServerAndStartSignIn(page, joinButton);
+  const popup = await startServerSignIn(page);
   await popup.waitForEvent('close');
   await expectSignedOutViewGone(page);
 

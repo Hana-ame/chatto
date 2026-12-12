@@ -3,28 +3,23 @@ package sessions
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/runtimejson"
+	"github.com/chattocorp/chatto/authling/internal/storage"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/runtimejson"
-	"hmans.de/authling/internal/storage"
 )
 
 const (
-	// AbsoluteLifetime forces a full authentication ceremony each day.
-	AbsoluteLifetime = 24 * time.Hour
-	// InactivityLifetime expires a session that has not served a request.
-	InactivityLifetime = time.Hour
-	touchInterval      = 5 * time.Minute
-	tokenBytes         = 32
+	// AbsoluteLifetime remembers a browser for 90 days without sliding on activity.
+	AbsoluteLifetime = 90 * 24 * time.Hour
+	touchInterval    = 5 * time.Minute
+	tokenBytes       = 32
 )
 
 // ErrNotFound deliberately combines absent, expired, and malformed browser
@@ -49,36 +44,19 @@ type AuthenticationVersionResolver func(ctx context.Context, accountID string) (
 
 // Service stores encrypted session state in Authling's runtime KV bucket.
 type Service struct {
-	kv                    jetstream.KeyValue
-	js                    jetstream.JetStream
+	kv                    storage.KeyValue
 	key                   []byte
 	now                   func() time.Time
 	authenticationVersion AuthenticationVersionResolver
-
-	inventoryMu        sync.RWMutex
-	inventoryStarted   bool
-	inventoryReady     chan struct{}
-	inventoryFailed    chan struct{}
-	inventoryErr       error
-	inventoryRevision  uint64
-	inventoryChanged   chan struct{}
-	inventoryByKey     map[string]inventoryEntry
-	inventoryByAccount map[string]map[string]struct{}
 }
 
 // New constructs the browser-session boundary.
-func New(kv jetstream.KeyValue, js jetstream.JetStream, key []byte, authenticationVersion AuthenticationVersionResolver) *Service {
+func New(kv storage.KeyValue, key []byte, authenticationVersion AuthenticationVersionResolver) *Service {
 	return &Service{
 		kv:                    kv,
-		js:                    js,
 		key:                   append([]byte(nil), key...),
 		now:                   time.Now,
 		authenticationVersion: authenticationVersion,
-		inventoryReady:        make(chan struct{}),
-		inventoryFailed:       make(chan struct{}),
-		inventoryChanged:      make(chan struct{}),
-		inventoryByKey:        make(map[string]inventoryEntry),
-		inventoryByAccount:    make(map[string]map[string]struct{}),
 	}
 }
 
@@ -147,22 +125,16 @@ func (s *Service) create(ctx context.Context, accountID string, expectedVersion 
 			return "", Session{}, fmt.Errorf("create session while authentication generation changed")
 		}
 	}
-	if err := s.waitForInventoryRevision(ctx, revision); err != nil {
-		cleanupContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_ = s.kv.Delete(cleanupContext, key, jetstream.LastRevision(revision))
-		return "", Session{}, fmt.Errorf("wait for session inventory: %w", err)
-	}
 	return token, state, nil
 }
 
-// Validate authenticates a bearer and advances its inactivity frontier at a
+// Validate authenticates a bearer and records its last activity at a
 // bounded cadence. Absolute expiry never slides.
 func (s *Service) Validate(ctx context.Context, token string) (Session, error) {
 	return s.validate(ctx, token, true)
 }
 
-// Inspect authenticates a bearer without extending its inactivity lifetime.
+// Inspect authenticates a bearer without changing its last activity time.
 // Long-lived connections use it for passive revocation and expiry checks.
 func (s *Service) Inspect(ctx context.Context, token string) (Session, error) {
 	return s.validate(ctx, token, false)
@@ -179,7 +151,7 @@ func (s *Service) validate(ctx context.Context, token string, touch bool) (Sessi
 			return Session{}, err
 		}
 		now := s.now().UTC()
-		if !now.Before(state.ExpiresAt) || now.Sub(state.LastSeenAt) >= InactivityLifetime {
+		if !now.Before(state.ExpiresAt) {
 			_ = s.kv.Delete(ctx, key)
 			return Session{}, ErrNotFound
 		}
@@ -205,10 +177,7 @@ func (s *Service) validate(ctx context.Context, token string, touch bool) (Sessi
 		if err != nil {
 			return Session{}, err
 		}
-		if revision, err := storage.UpdateKeyWithTTL(ctx, s.js, storage.RuntimeStateBucket, key, data, entry.Revision(), remaining); err == nil {
-			if err := s.waitForInventoryRevision(ctx, revision); err != nil {
-				return Session{}, fmt.Errorf("wait for session inventory: %w", err)
-			}
+		if _, err := s.kv.UpdateWithTTL(ctx, key, data, entry.Revision(), remaining); err == nil {
 			return state, nil
 		}
 		// A concurrent request may have touched or revoked the session. Re-read
@@ -226,17 +195,13 @@ func (s *Service) Revoke(ctx context.Context, token string) error {
 	key := s.sessionKey(token)
 	for range 4 {
 		entry, err := s.kv.Get(ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("read session for revocation: %w", err)
 		}
-		revision, err := storage.DeleteKey(ctx, s.js, storage.RuntimeStateBucket, key, entry.Revision())
-		if err == nil {
-			if err := s.waitForInventoryRevision(ctx, revision); err != nil {
-				return fmt.Errorf("wait for session inventory: %w", err)
-			}
+		if _, err := s.kv.DeleteAt(ctx, key, entry.Revision()); err == nil {
 			return nil
 		}
 		// A concurrent activity update may have advanced the revision. Retry so
@@ -247,7 +212,7 @@ func (s *Service) Revoke(ctx context.Context, token string) error {
 
 func (s *Service) read(ctx context.Context, key string) (jetstream.KeyValueEntry, Session, error) {
 	entry, err := s.kv.Get(ctx, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, Session{}, ErrNotFound
 	}
 	if err != nil {
@@ -287,9 +252,7 @@ func (s *Service) seal(key string, state Session) ([]byte, error) {
 }
 
 func (s *Service) sessionKey(token string) string {
-	digest := hmac.New(sha256.New, s.key)
-	_, _ = digest.Write([]byte("session\x00" + token))
-	return "session." + base64.RawURLEncoding.EncodeToString(digest.Sum(nil))
+	return storage.DigestKey("session.", s.key, "session\x00"+token)
 }
 
 func sessionAAD(key string) []byte {

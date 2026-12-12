@@ -11,6 +11,7 @@ See the "UI" section of `docs/GLOSSARY.md`.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { gutterEnabled } from '$lib/frontendConfig';
   import { sidebarNav } from '$lib/state/globals.svelte';
   import { serverSidebarWidth } from '$lib/state/serverSidebarWidth.svelte';
   import {
@@ -20,6 +21,8 @@ See the "UI" section of `docs/GLOSSARY.md`.
   import { m } from '$lib/i18n/messages';
   import CurrentUserBar from './CurrentUserBar.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
+
+  const paneId = $props.id();
 
   let {
     children,
@@ -40,16 +43,18 @@ See the "UI" section of `docs/GLOSSARY.md`.
 </script>
 
 <div
+  id={paneId}
   data-app-sidebar="true"
   data-testid="server-sidebar"
   class={[
     'server-sidebar sidebar-drawer relative z-50 flex min-w-0 flex-col overflow-hidden border-e border-border bg-background',
     width,
     'md:flex-initial',
-    // Mobile: fixed overlay positioned after the Server Gutter (~68px); touch-pan-y so
-    // vertical scroll inside the panel still works while horizontal pans go to
-    // the sidebar swipe action.
-    'max-md:fixed max-md:start-17 max-md:end-0 max-md:mobile-sidebar-insets max-md:touch-pan-y',
+    // Mobile: fixed overlay positioned after the Server Gutter (~68px), or at the
+    // start edge when the gutter is hidden; touch-pan-y so vertical scroll inside
+    // the panel still works while horizontal pans go to the sidebar swipe action.
+    'max-md:fixed max-md:end-12 max-md:mobile-sidebar-insets max-md:touch-pan-y',
+    gutterEnabled ? 'max-md:start-17' : 'max-md:start-0',
     // Mobile: always rendered so the slide animation is visible.
     // Desktop: hide entirely when closed.
     !sidebarNav.isMobile && !sidebarNav.isOpen && 'hidden',
@@ -64,6 +69,7 @@ See the "UI" section of `docs/GLOSSARY.md`.
   {/if}
   {#if resizable && !sidebarNav.isMobile}
     <ResizeHandle
+      controls={paneId}
       width={serverSidebarWidth.value}
       min={SERVER_SIDEBAR_MIN_WIDTH}
       max={SERVER_SIDEBAR_MAX_WIDTH}

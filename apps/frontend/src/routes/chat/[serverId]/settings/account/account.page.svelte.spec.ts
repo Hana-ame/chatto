@@ -6,6 +6,10 @@ import { adminQueryKeys } from '$lib/query/admin';
 import { settingsQueryKeys } from '$lib/query/settings';
 import { createTestServerScope, type TestServerScope } from '$lib/test-utils/serverScope.svelte';
 import AccountPage from './+page.svelte';
+import {
+  PasswordChangeAvailability,
+  AccountDeletionAvailability
+} from '@chatto/client/api/actionAvailability';
 
 const mocks = vi.hoisted(() => ({
   listExternalIdentities: vi.fn(),
@@ -91,6 +95,84 @@ describe('Account settings page', () => {
     await expect.element(getByText('U123abcetc.')).toBeVisible();
   });
 
+  it.each([
+    PasswordChangeAvailability.UNSPECIFIED,
+    PasswordChangeAvailability.UNSUPPORTED_ACCOUNT,
+    99 as PasswordChangeAvailability
+  ])(
+    'keeps password restriction %s disabled without borrowing another action reason',
+    async (reason) => {
+      server.currentUser.user!.actions = {
+        changePassword: reason
+      };
+      const { getByLabelText, getByText } = render(AccountPage);
+      await settle();
+      await expect.element(getByLabelText('Current Password', { exact: true })).toBeDisabled();
+      await expect.element(getByText('This action is currently unavailable.')).toBeVisible();
+    }
+  );
+
+  it('keeps password controls visible but disabled on SSO-only servers', async () => {
+    server.scope.store.serverInfo.directLoginEnabled = false;
+    const { getByRole, getByLabelText, getByText } = render(AccountPage);
+    await settle();
+
+    await expect.element(getByText(/You cannot add or change a password/)).toBeVisible();
+    await expect.element(getByLabelText('Current Password', { exact: true })).toBeDisabled();
+    await expect.element(getByLabelText('New Password', { exact: true })).toBeDisabled();
+    await expect
+      .element(getByRole('button', { name: 'Change password', exact: true }))
+      .toBeDisabled();
+  });
+
+  it.each([AccountDeletionAvailability.UNSPECIFIED, 99 as AccountDeletionAvailability])(
+    'does not use the legacy deletion grant for explicit state %s',
+    async (deleteAccount) => {
+      server.currentUser.user!.viewerCanDeleteAccount = true;
+      server.currentUser.user!.actions = { deleteAccount };
+      const { getByRole } = render(AccountPage);
+      await settle();
+      await expect
+        .element(getByRole('button', { name: 'Delete account', exact: true }))
+        .not.toBeInTheDocument();
+    }
+  );
+
+  it.each([
+    { deleteAccount: undefined, legacy: true },
+    { deleteAccount: AccountDeletionAvailability.ALLOWED, legacy: false }
+  ])(
+    'uses the deletion decision, with a legacy fallback only for absence: $deleteAccount',
+    async ({ deleteAccount, legacy }) => {
+      server.currentUser.user!.viewerCanDeleteAccount = legacy;
+      server.currentUser.user!.actions = { deleteAccount };
+      const { getByRole } = render(AccountPage);
+      await settle();
+      await expect
+        .element(getByRole('button', { name: 'Delete account', exact: true }))
+        .toBeVisible();
+    }
+  );
+
+  it('allows password input when direct login is enabled', async () => {
+    const { getByLabelText, getByText } = render(AccountPage);
+    await settle();
+
+    await expect.element(getByLabelText('Current Password', { exact: true })).toBeEnabled();
+    await expect.element(getByText(/You cannot add or change a password/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the add-password controls disabled for passwordless SSO accounts', async () => {
+    server.scope.store.serverInfo.directLoginEnabled = false;
+    server.currentUser.user = { ...server.currentUser.user!, hasPassword: false };
+    const { getByRole, getByLabelText, getByText } = render(AccountPage);
+    await settle();
+
+    await expect.element(getByText(/You cannot add or change a password/)).toBeVisible();
+    await expect.element(getByLabelText('New Password', { exact: true })).toBeDisabled();
+    await expect.element(getByRole('button', { name: 'Add password', exact: true })).toBeDisabled();
+  });
+
   it('shows verified email addresses and their primary actions', async () => {
     mocks.listVerifiedEmails.mockResolvedValue([
       { email: 'alice@example.com', primary: true },
@@ -169,10 +251,10 @@ describe('Account settings page', () => {
       'alice.secondary@example.com'
     );
     expect(invalidateQueries).toHaveBeenCalledWith({
-      queryKey: adminQueryKeys.membersRoot('origin', server.scope.connection)
+      queryKey: adminQueryKeys.membersRoot(server.scope)
     });
     expect(invalidateQueries).toHaveBeenCalledWith({
-      queryKey: adminQueryKeys.member('origin', server.scope.connection, 'U123abcetc.'),
+      queryKey: adminQueryKeys.member(server.scope, 'U123abcetc.'),
       exact: true
     });
     expect(mocks.toastSuccess).toHaveBeenCalledOnce();
@@ -203,12 +285,10 @@ describe('Account settings page', () => {
     await settle();
 
     expect(
-      queryClient.getQueryData(
-        settingsQueryKeys.verifiedEmails('origin', server.scope.connection, 'U123abcetc.')
-      )
+      queryClient.getQueryData(settingsQueryKeys.verifiedEmails(server.scope, 'U123abcetc.'))
     ).toEqual(changed);
     expect(invalidateQueries).toHaveBeenCalledWith({
-      queryKey: adminQueryKeys.membersRoot('origin', server.scope.connection)
+      queryKey: adminQueryKeys.membersRoot(server.scope)
     });
     expect(mocks.toastSuccess).not.toHaveBeenCalled();
   });
@@ -235,9 +315,11 @@ describe('Account settings page', () => {
     await expect.element(submitButton).toBeEnabled();
     await submitButton.click();
 
+    // The app language goes with the request, so the email uses it.
     expect(mocks.requestEmailVerification).toHaveBeenCalledWith(
       'U123abcetc.',
-      'alice.new@example.com'
+      'alice.new@example.com',
+      { locale: expect.any(String) }
     );
     expect(mocks.goto).toHaveBeenCalledWith('/chat/-/settings/account/verify-email');
   });

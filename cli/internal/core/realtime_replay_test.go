@@ -11,17 +11,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/publiccursor"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/publiccursor"
 )
 
 func TestWaitForRealtimeCursorBringsAnotherReplicaToTheResourceBoundary(t *testing.T) {
-	primary, nc := setupTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	primary := startReplica(t, ns, testCoreConfig())
 	ctx := testContext(t)
 	viewer, err := primary.CreateUser(ctx, SystemActorID, "cursor-replica-viewer", "Cursor Replica Viewer", "password123")
 	if err != nil {
@@ -30,12 +32,12 @@ func TestWaitForRealtimeCursorBringsAnotherReplicaToTheResourceBoundary(t *testi
 	if _, err := primary.UpdateUserBio(ctx, viewer.GetId(), "visible at boundary E"); err != nil {
 		t.Fatalf("UpdateUserBio: %v", err)
 	}
-	plan, err := primary.PlanRealtimeReplay(ctx, viewer.GetId(), "")
+	plan, err := primary.PlanRealtimeReplay(ctx, viewer.GetId(), "", nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
 
-	replica, err := NewChattoCore(ctx, nc, config.CoreConfig{
+	replica, err := NewChattoCore(ctx, newReplicaConn(t, ns), config.CoreConfig{
 		SecretKey: "test-core-secret",
 		Assets:    config.AssetsConfig{SigningSecret: "test-signing-secret"},
 	})
@@ -72,7 +74,7 @@ func TestRealtimeReplayKeepsRoleChangesAsEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), "")
+	before, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +84,7 @@ func TestRealtimeReplayKeepsRoleChangesAsEvents(t *testing.T) {
 	if err := chatto.AssignServerRole(ctx, SystemActorID, viewer.GetId(), "helper"); err != nil {
 		t.Fatal(err)
 	}
-	after, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), before.BoundaryCursor)
+	after, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,17 +200,18 @@ func TestRealtimeCursorPreservesFullSequenceRange(t *testing.T) {
 }
 
 func TestWaitForRealtimeCursorWaitsOnlyForRequestedContentBoundary(t *testing.T) {
-	primary, nc := setupTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	primary := startReplica(t, ns, testCoreConfig())
 	ctx := testContext(t)
 	viewer, err := primary.CreateUser(ctx, SystemActorID, "exact-cursor-viewer", "Exact Cursor Viewer", "password123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	boundary, err := primary.PlanRealtimeReplay(ctx, viewer.GetId(), "")
+	boundary, err := primary.PlanRealtimeReplay(ctx, viewer.GetId(), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	replica, err := NewChattoCore(ctx, nc, config.CoreConfig{
+	replica, err := NewChattoCore(ctx, newReplicaConn(t, ns), config.CoreConfig{
 		SecretKey: "test-core-secret",
 		Assets:    config.AssetsConfig{SigningSecret: "test-signing-secret"},
 	})
@@ -285,11 +288,13 @@ func TestRealtimeCursorCoordinatesAndReplayBudgetAreIndependent(t *testing.T) {
 	}
 }
 
+// This test does not call t.Parallel: it publishes more than 10,000 events
+// within the testContext deadline, and concurrent tests can make it time out.
 func TestRealtimeCursorOutsideReplayWorkBudgetStillBoundsRPC(t *testing.T) {
 	chatto, _ := setupTestCore(t)
 	ctx := testContext(t)
 	const viewerID = "busy-stream-viewer"
-	before, err := chatto.PlanRealtimeReplay(ctx, viewerID, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, viewerID, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,18 +305,18 @@ func TestRealtimeCursorOutsideReplayWorkBudgetStillBoundsRPC(t *testing.T) {
 			Id:    fmt.Sprintf("budget-event-%d", index),
 			Event: &evtv1.Event_ServerWelcomeMessageChanged{ServerWelcomeMessageChanged: &evtv1.ServerWelcomeMessageChangedEvent{}},
 		}
-		if _, err := chatto.EventPublisher.AppendEventually(ctx, evtstream.ConfigAggregate().SubjectFor(event), event); err != nil {
+		if _, err := chatto.EventPublisher.AppendEventually(ctx, evtstream.ConfigSubjectAggregate(evtstream.ConfigSingletonID).SubjectFor(event), event); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := chatto.WaitForRealtimeCursor(ctx, viewerID, before.BoundaryCursor); err != nil {
 		t.Fatalf("valid minimum cursor outside replay window failed: %v", err)
 	}
-	replay, err := chatto.PlanRealtimeReplay(ctx, viewerID, before.BoundaryCursor)
+	replay, err := chatto.PlanRealtimeReplay(ctx, viewerID, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !replay.Reset || !replay.HadSequenceGap || len(replay.Events) != 0 {
+	if !replay.Reset || len(replay.Events) != 0 {
 		t.Fatalf("oversized replay did not select a complete fallback: %v", replay)
 	}
 }
@@ -347,70 +352,94 @@ func TestRealtimeCursorRejectsImplausibleFutureIssueTime(t *testing.T) {
 	}
 }
 
-func TestRealtimeCursorAtCurrentBoundary(t *testing.T) {
+func TestRealtimeCursorReplayBudget(t *testing.T) {
 	chatto, _ := setupTestCore(t)
 	ctx := testContext(t)
 	const userID = "cursor-boundary-viewer"
-
-	plan, err := chatto.PlanRealtimeReplay(ctx, userID, "")
+	identity, err := evtstream.Identity(chatto.storage.serverEvtStream)
 	if err != nil {
-		t.Fatalf("initial PlanRealtimeReplay: %v", err)
+		t.Fatal(err)
 	}
-	current, err := chatto.RealtimeCursorAtCurrentBoundary(ctx, userID, plan.BoundaryCursor)
-	if err != nil {
-		t.Fatalf("RealtimeCursorAtCurrentBoundary: %v", err)
-	}
-	if !current {
-		t.Fatal("boundary cursor reported stale")
-	}
-
-	if _, err := chatto.CreateUser(ctx, SystemActorID, "cursor-boundary-new-user", "Cursor Boundary User", "password123"); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-	current, err = chatto.RealtimeCursorAtCurrentBoundary(ctx, userID, plan.BoundaryCursor)
-	if err != nil {
-		t.Fatalf("RealtimeCursorAtCurrentBoundary after event: %v", err)
-	}
-	if current {
-		t.Fatal("cursor before a durable event reported current")
-	}
-	replay, err := chatto.PlanRealtimeReplay(ctx, userID, plan.BoundaryCursor)
-	if err != nil {
-		t.Fatalf("PlanRealtimeReplay after boundary advanced: %v", err)
-	}
-	if !replay.HadSequenceGap {
-		t.Fatal("replay did not report the gap that appeared after boundary classification")
-	}
-
-	for name, cursor := range map[string]string{
-		"empty":      "",
-		"invalid":    "not-a-cursor",
-		"cross-user": plan.BoundaryCursor,
-	} {
-		viewer := userID
-		if name == "cross-user" {
-			viewer = "different-viewer"
+	appendFact := func(index uint64) {
+		t.Helper()
+		event := &evtv1.Event{
+			Id: fmt.Sprintf("admission-cost-%d", index),
+			Event: &evtv1.Event_ServerWelcomeMessageChanged{
+				ServerWelcomeMessageChanged: &evtv1.ServerWelcomeMessageChangedEvent{},
+			},
 		}
-		current, err := chatto.RealtimeCursorAtCurrentBoundary(ctx, viewer, cursor)
+		if _, err := chatto.EventPublisher.AppendEventually(ctx, evtstream.ConfigSubjectAggregate(evtstream.ConfigSingletonID).SubjectFor(event), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index := uint64(0); index <= realtimeReplaySmallSequenceSpan; index++ {
+		appendFact(index)
+	}
+	info, err := chatto.storage.serverEvtStream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := func(viewer, stream string, sequence uint64, now time.Time) string {
+		t.Helper()
+		cursor, err := chatto.encodeRealtimeCursorAt(viewer, stream, sequence, now)
 		if err != nil {
-			t.Fatalf("%s cursor classification: %v", name, err)
+			t.Fatal(err)
 		}
-		if current {
-			t.Fatalf("%s cursor reported current", name)
-		}
+		return cursor
+	}
+	now := time.Now()
+	tail := info.State.LastSeq
+	smallCursor := seal(userID, identity, tail-realtimeReplaySmallSequenceSpan, now)
+	for _, tc := range []struct {
+		name   string
+		cursor string
+		want   bool
+	}{
+		{"empty", "", false},
+		{"invalid", "not-a-cursor", true},
+		{"current", seal(userID, identity, tail, now), false},
+		{"one event", seal(userID, identity, tail-1, now), false},
+		{"small limit", smallCursor, false},
+		{"above small limit", seal(userID, identity, tail-realtimeReplaySmallSequenceSpan-1, now), true},
+		{"future sequence", seal(userID, identity, tail+1, now), true},
+		{"expired", seal(userID, identity, tail, now.Add(-realtimeCursorLifetime-time.Second)), true},
+		{"cross-user", seal("another-viewer", identity, tail, now), true},
+		{"foreign stream", seal(userID, "evt-incarnation-v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", tail, now), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			charged := false
+			_, err := chatto.PlanRealtimeReplay(ctx, userID, tc.cursor, func() error {
+				if charged {
+					t.Fatal("one plan charged the replay budget twice")
+				}
+				charged = true
+				return nil
+			})
+			if err != nil || charged != tc.want {
+				t.Fatalf("plan admission = %v, %v; want %v, nil", charged, err, tc.want)
+			}
+		})
+	}
+	// The gap can grow while a transport is admitted. The plan uses its own
+	// exact boundary and rejects a newly expensive replay before scanning it.
+	appendFact(realtimeReplaySmallSequenceSpan + 1)
+	wantErr := errors.New("replay budget exhausted")
+	replay, err := chatto.PlanRealtimeReplay(ctx, userID, smallCursor, func() error { return wantErr })
+	if !errors.Is(err, wantErr) || replay.BoundaryCursor != "" || len(replay.Events) != 0 {
+		t.Fatalf("rejected plan = %+v, %v; want empty plan and admission error", replay, err)
 	}
 }
 
-func TestPlanRealtimeReplayReportsRetentionResetGap(t *testing.T) {
+func TestPlanRealtimeReplayRequiresBudgetAfterRetentionTruncation(t *testing.T) {
 	chatto, _ := setupTestCore(t)
 	ctx := testContext(t)
 	const userID = "cursor-retention-viewer"
 
-	before, err := chatto.PlanRealtimeReplay(ctx, userID, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, userID, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
-	for index := 0; index < 2; index++ {
+	for index := range 2 {
 		if _, err := chatto.CreateUser(ctx, SystemActorID, fmt.Sprintf("cursor-retention-%d", index), "Cursor Retention", "password123"); err != nil {
 			t.Fatalf("CreateUser %d: %v", index, err)
 		}
@@ -423,12 +452,16 @@ func TestPlanRealtimeReplayReportsRetentionResetGap(t *testing.T) {
 		t.Fatalf("purge retained EVT prefix: %v", err)
 	}
 
-	replay, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor)
+	charged := false
+	replay, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor, func() error {
+		charged = true
+		return nil
+	})
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay after retention truncation: %v", err)
 	}
-	if !replay.Reset || !replay.HadSequenceGap {
-		t.Fatalf("retention replay = %+v, want reset with reported sequence gap", replay)
+	if !replay.Reset || !charged {
+		t.Fatalf("retention replay = %+v, charged=%v; want reset with replay budget charge", replay, charged)
 	}
 }
 
@@ -443,7 +476,7 @@ func TestPlanRealtimeReplayResetsForExpiredPublicCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeRealtimeCursorAt: %v", err)
 	}
-	plan, err := chatto.PlanRealtimeReplay(ctx, "cursor-viewer", cursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, "cursor-viewer", cursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -457,7 +490,7 @@ func TestPlanRealtimeReplayReplaysAuthorizedReactionGap(t *testing.T) {
 	ctx := testContext(t)
 	user, room, messageEventID := setupReactionTest(t, chatto, ctx)
 
-	before, err := chatto.PlanRealtimeReplay(ctx, user.Id, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, user.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -465,14 +498,14 @@ func TestPlanRealtimeReplayReplaysAuthorizedReactionGap(t *testing.T) {
 		t.Fatalf("initial replay plan = %+v", before)
 	}
 
-	if added, err := chatto.ReactionModel().addReaction(ctx, KindChannel, room.Id, messageEventID, "thumbsup", user.Id); err != nil || !added {
+	if added, err := chatto.ReactionModel().AddReaction(ctx, ReactionMutationInput{ActorID: user.Id, RoomID: room.Id, MessageEventID: messageEventID, Emoji: "thumbsup"}); err != nil || !added {
 		t.Fatalf("AddReaction = %v, %v", added, err)
 	}
-	if removed, err := chatto.ReactionModel().removeReaction(ctx, KindChannel, room.Id, messageEventID, "thumbsup", user.Id); err != nil || !removed {
+	if removed, err := chatto.ReactionModel().RemoveReaction(ctx, ReactionMutationInput{ActorID: user.Id, RoomID: room.Id, MessageEventID: messageEventID, Emoji: "thumbsup"}); err != nil || !removed {
 		t.Fatalf("RemoveReaction = %v, %v", removed, err)
 	}
 
-	replay, err := chatto.PlanRealtimeReplay(ctx, user.Id, before.BoundaryCursor)
+	replay, err := chatto.PlanRealtimeReplay(ctx, user.Id, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -493,7 +526,7 @@ func TestPlanRealtimeReplayReplaysAuthorizedReactionGap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser outsider: %v", err)
 	}
-	outsiderReplay, err := chatto.PlanRealtimeReplay(ctx, outsider.Id, before.BoundaryCursor)
+	outsiderReplay, err := chatto.PlanRealtimeReplay(ctx, outsider.Id, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("outsider PlanRealtimeReplay: %v", err)
 	}
@@ -520,7 +553,7 @@ func TestPlanRealtimeReplayReplaysAuthorizedAssetLifecycleGap(t *testing.T) {
 		t.Fatalf("PostMessage: %v", err)
 	}
 
-	before, err := chatto.PlanRealtimeReplay(ctx, user.Id, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, user.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -534,7 +567,7 @@ func TestPlanRealtimeReplayReplaysAuthorizedAssetLifecycleGap(t *testing.T) {
 		t.Fatalf("RecordAssetDeleted: %v", err)
 	}
 
-	replay, err := chatto.PlanRealtimeReplay(ctx, user.Id, before.BoundaryCursor)
+	replay, err := chatto.PlanRealtimeReplay(ctx, user.Id, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -554,7 +587,7 @@ func TestPlanRealtimeReplayReplaysAuthorizedAssetLifecycleGap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser outsider: %v", err)
 	}
-	outsiderReplay, err := chatto.PlanRealtimeReplay(ctx, outsider.Id, before.BoundaryCursor)
+	outsiderReplay, err := chatto.PlanRealtimeReplay(ctx, outsider.Id, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("outsider PlanRealtimeReplay: %v", err)
 	}
@@ -577,7 +610,7 @@ func TestPlanRealtimeReplayReplaysLegacyRoomScopedAssetLifecycleGap(t *testing.T
 	if err != nil {
 		t.Fatalf("PostMessage: %v", err)
 	}
-	before, err := chatto.PlanRealtimeReplay(ctx, user.Id, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, user.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -589,7 +622,7 @@ func TestPlanRealtimeReplayReplaysLegacyRoomScopedAssetLifecycleGap(t *testing.T
 		t.Fatalf("append legacy asset event: %v", err)
 	}
 
-	replay, err := chatto.PlanRealtimeReplay(ctx, user.Id, before.BoundaryCursor)
+	replay, err := chatto.PlanRealtimeReplay(ctx, user.Id, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -636,7 +669,7 @@ func TestPlanRealtimeReplayResetsForDifferentStreamIncarnation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeRealtimeCursor: %v", err)
 	}
-	plan, err := chatto.PlanRealtimeReplay(ctx, "user", cursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, "user", cursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -645,7 +678,10 @@ func TestPlanRealtimeReplayResetsForDifferentStreamIncarnation(t *testing.T) {
 	}
 }
 
-func TestPlanRealtimeReplayResetsAfterUserKeyShredding(t *testing.T) {
+// An account deletion must not force a snapshot. Replay delivers the
+// key-shredding request, which the public mapper reports as an account
+// deletion, and omits the internal completion fact.
+func TestPlanRealtimeReplayDeliversUserKeyShreddingRequest(t *testing.T) {
 	chatto, _ := setupTestCore(t)
 	ctx := testContext(t)
 	viewer, err := chatto.CreateUser(ctx, SystemActorID, "replay-shred-viewer", "Replay Shred Viewer", "password123")
@@ -668,7 +704,7 @@ func TestPlanRealtimeReplayResetsAfterUserKeyShredding(t *testing.T) {
 	if _, err := chatto.PostMessage(ctx, KindChannel, room.Id, author.Id, "must be purged", nil, "", "", nil, false); err != nil {
 		t.Fatalf("PostMessage: %v", err)
 	}
-	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "")
+	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -676,12 +712,26 @@ func TestPlanRealtimeReplayResetsAfterUserKeyShredding(t *testing.T) {
 		t.Fatalf("DeleteUser author: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
-	if !plan.Reset || len(plan.Events) != 0 {
-		t.Fatalf("PlanRealtimeReplay plan = %+v, want snapshot fallback", plan)
+	if plan.Reset {
+		t.Fatalf("PlanRealtimeReplay plan = %+v, want resumed replay without snapshot fallback", plan)
+	}
+	requested, deleted := -1, -1
+	for i, e := range plan.Events {
+		switch {
+		case e.EVTEvent().GetUserKeyShreddingRequested().GetUserId() == author.Id:
+			requested = i
+		case e.EVTEvent().GetUserAccountDeleted().GetUserId() == author.Id:
+			deleted = i
+		case e.EVTEvent().GetUserKeyShredded() != nil:
+			t.Fatalf("replay delivered the internal key-shredding completion fact")
+		}
+	}
+	if requested == -1 || deleted == -1 || requested > deleted {
+		t.Fatalf("replay events = %+v, want the key-shredding request before the account deletion", plan.Events)
 	}
 }
 
@@ -690,7 +740,7 @@ func TestPlanRealtimeReplayDeliversViewerLeaveAfterVisibilityCloses(t *testing.T
 	ctx := testContext(t)
 	viewer, room, _ := setupReactionTest(t, chatto, ctx)
 
-	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "")
+	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -698,7 +748,7 @@ func TestPlanRealtimeReplayDeliversViewerLeaveAfterVisibilityCloses(t *testing.T
 		t.Fatalf("LeaveRoom: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -718,7 +768,7 @@ func TestPlanRealtimeReplayResetsForRoomCreationWithoutCurrentMembership(t *test
 	if err != nil {
 		t.Fatalf("CreateUser owner: %v", err)
 	}
-	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "")
+	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -726,7 +776,7 @@ func TestPlanRealtimeReplayResetsForRoomCreationWithoutCurrentMembership(t *test
 		t.Fatalf("CreateRoom: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -746,7 +796,7 @@ func TestPlanRealtimeReplayOmitsMessagesWithoutAReadMode(t *testing.T) {
 	if err := chatto.DenyRoomPermission(ctx, SystemActorID, room.Id, RoleEveryone, PermMessageReadInteractions); err != nil {
 		t.Fatalf("DenyRoomPermission message.read-interactions: %v", err)
 	}
-	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "")
+	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -754,7 +804,7 @@ func TestPlanRealtimeReplayOmitsMessagesWithoutAReadMode(t *testing.T) {
 		t.Fatalf("PostMessage without message.read: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.Id, boundary.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -801,7 +851,7 @@ func TestPlanRealtimeReplayIncludesOnlyRelatedThreadMessages(t *testing.T) {
 	if err := chatto.GrantUserRoomPermission(ctx, SystemActorID, room.GetId(), viewer.GetId(), PermMessageReadInteractions); err != nil {
 		t.Fatalf("GrantUserRoomPermission message.read-interactions: %v", err)
 	}
-	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), "")
+	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -828,7 +878,7 @@ func TestPlanRealtimeReplayIncludesOnlyRelatedThreadMessages(t *testing.T) {
 		t.Fatalf("AddReaction unrelated root = %v, %v", added, err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), boundary.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), boundary.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay interactions: %v", err)
 	}
@@ -877,7 +927,7 @@ func TestPlanRealtimeReplayOmitsDMMessagesAfterMessageReadDenial(t *testing.T) {
 	if err := chatto.SetUserPermissionState(ctx, admin.GetId(), viewer.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, PermMessageRead, PermissionStateDeny); err != nil {
 		t.Fatalf("deny DM message.read: %v", err)
 	}
-	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), "")
+	boundary, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -886,7 +936,7 @@ func TestPlanRealtimeReplayOmitsDMMessagesAfterMessageReadDenial(t *testing.T) {
 		t.Fatalf("PostMessage: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), boundary.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, viewer.GetId(), boundary.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -929,7 +979,7 @@ func TestPlanRealtimeReplayIncludesDurableUserPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	before, err := chatto.PlanRealtimeReplay(ctx, user.GetId(), "")
+	before, err := chatto.PlanRealtimeReplay(ctx, user.GetId(), "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -938,7 +988,7 @@ func TestPlanRealtimeReplayIncludesDurableUserPreferences(t *testing.T) {
 		t.Fatalf("UpdateUserSettings: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, user.GetId(), before.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, user.GetId(), before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -962,7 +1012,7 @@ func TestPlanRealtimeReplayResetsForUnknownFutureEvent(t *testing.T) {
 	ctx := testContext(t)
 	const userID = "future-event-viewer"
 
-	before, err := chatto.PlanRealtimeReplay(ctx, userID, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, userID, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -976,11 +1026,11 @@ func TestPlanRealtimeReplayResetsForUnknownFutureEvent(t *testing.T) {
 		t.Fatalf("publish future EVT event: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay after future event: %v", err)
 	}
-	if !plan.Reset || !plan.HadSequenceGap || len(plan.Events) != 0 {
+	if !plan.Reset || len(plan.Events) != 0 {
 		t.Fatalf("future event replay = %+v, want exact snapshot fallback", plan)
 	}
 }
@@ -990,7 +1040,7 @@ func TestPlanRealtimeReplayResetsForUnknownAggregateNamespace(t *testing.T) {
 	ctx := testContext(t)
 	const userID = "future-aggregate-viewer"
 
-	before, err := chatto.PlanRealtimeReplay(ctx, userID, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, userID, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -1013,11 +1063,11 @@ func TestPlanRealtimeReplayResetsForUnknownAggregateNamespace(t *testing.T) {
 		t.Fatalf("publish future aggregate event: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay after future aggregate: %v", err)
 	}
-	if !plan.Reset || !plan.HadSequenceGap || len(plan.Events) != 0 {
+	if !plan.Reset || len(plan.Events) != 0 {
 		t.Fatalf("future aggregate replay = %+v, want exact snapshot fallback", plan)
 	}
 }
@@ -1027,7 +1077,7 @@ func TestPlanRealtimeReplayResetsForMismatchedUserSubject(t *testing.T) {
 	ctx := testContext(t)
 	const userID = "mismatched-user-subject-viewer"
 
-	before, err := chatto.PlanRealtimeReplay(ctx, userID, "")
+	before, err := chatto.PlanRealtimeReplay(ctx, userID, "", nil)
 	if err != nil {
 		t.Fatalf("initial PlanRealtimeReplay: %v", err)
 	}
@@ -1050,11 +1100,11 @@ func TestPlanRealtimeReplayResetsForMismatchedUserSubject(t *testing.T) {
 		t.Fatalf("publish mismatched user event: %v", err)
 	}
 
-	plan, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor)
+	plan, err := chatto.PlanRealtimeReplay(ctx, userID, before.BoundaryCursor, nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay after mismatched user event: %v", err)
 	}
-	if !plan.Reset || !plan.HadSequenceGap || len(plan.Events) != 0 {
+	if !plan.Reset || len(plan.Events) != 0 {
 		t.Fatalf("mismatched user replay = %+v, want exact snapshot fallback", plan)
 	}
 }
@@ -1068,5 +1118,26 @@ func TestRealtimeReplayRoomSubject(t *testing.T) {
 	}
 	if _, ok := realtimeReplayRoomSubject("evt.user.U1.custom_status_set"); ok {
 		t.Fatal("user subject accepted as room replay subject")
+	}
+}
+
+func TestWaitForRealtimeCursorTreatsExpiredCursorAsSatisfied(t *testing.T) {
+	chatto, _ := setupTestCore(t)
+	ctx := testContext(t)
+	const viewerID = "expired-barrier-viewer"
+	identity, err := evtstream.Identity(chatto.storage.serverEvtStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A client that slept for longer than the lifetime still holds this cursor.
+	cursor, err := chatto.encodeRealtimeCursorAt(viewerID, identity, 1, time.Now().Add(-realtimeCursorLifetime-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chatto.WaitForRealtimeCursor(ctx, viewerID, cursor); err != nil {
+		t.Fatalf("expired minimum cursor = %v, want satisfied barrier", err)
+	}
+	if err := chatto.WaitForRealtimeCursor(ctx, viewerID, "not-a-cursor"); !errors.Is(err, ErrRealtimeCursorInvalid) {
+		t.Fatalf("invalid minimum cursor = %v, want ErrRealtimeCursorInvalid", err)
 	}
 }

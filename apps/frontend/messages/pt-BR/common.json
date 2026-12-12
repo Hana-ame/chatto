@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "Código",
+    "code_render": "Visualização",
+    "code_render_failed": "Prévia indisponível. O código continua disponível.",
+    "keyboard_shortcuts": {
+      "description": "Escolha teclas para ações comuns",
+      "system": "Atalhos do sistema",
+      "push_to_talk": "Pressionar para falar",
+      "toggle_mute": "Silenciar ou ativar o microfone",
+      "record": "Pressione {modifier} ou {alternative} com uma tecla",
+      "unavailable": "Atalho indisponível. Escolha outra combinação.",
+      "reset": "Redefinir",
+      "title": "Atalhos de teclado",
+      "app": "Aplicativo",
+      "undo": "Desfazer",
+      "redo": "Refazer",
+      "new_line": "Nova linha",
+      "edit_last": "Editar a última mensagem (rascunho vazio)",
+      "complete": "Completar menção ou emoji"
+    },
+    "action_unavailable": "Esta ação está indisponível no momento.",
+    "edit": "Editar",
+    "copy_failed": "Não foi possível copiar para a área de transferência. Selecione o texto e copie-o manualmente.",
     "cancel": "Cancelar",
     "close_sidebar": "Fechar barra lateral",
     "or": "ou",
@@ -21,13 +43,14 @@
     "password_placeholder": "Sua senha",
     "email_placeholder": "you@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "Pelo menos 8 caracteres",
+    "password_bytes_placeholder": "Escolha uma senha",
     "password_confirm_placeholder": "Digite a senha novamente",
     "validation": {
       "email": "Insira um endereço de e-mail válido",
-      "password_min": "Deve ter pelo menos 8 caracteres",
+      "password_min_bytes": "A senha é muito curta",
+      "password_max": "A senha é muito longa",
       "username_min": "Deve ter pelo menos 2 caracteres",
-      "username_max": "Deve ter no máximo 32 caracteres",
+      "username_max": "Deve ter no máximo {max} caracteres",
       "username_charset": "Somente letras, números, pontos, traços, sublinhados",
       "username_end_alphanumeric": "Deve terminar com uma letra ou número",
       "username_no_consecutive_periods": "Não são permitidos períodos consecutivos",
@@ -53,6 +76,11 @@
     "saved": "Salvo!",
     "rooms": "Quartos",
     "copy_to_clipboard": "Copiar para a área de transferência",
-    "copied_to_clipboard": "Copiado para a área de transferência"
+    "copied_to_clipboard": "Copiado para a área de transferência",
+    "user_search_placeholder": "Pesquise por login ou nome de exibição...",
+    "no_users": "Nenhum usuário encontrado",
+    "user_id": "ID do usuário",
+    "reason": "Motivo",
+    "message_of_the_day": "Mensagem do Dia"
   }
 }

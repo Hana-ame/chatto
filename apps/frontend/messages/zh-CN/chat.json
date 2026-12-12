@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "选择草稿的目标会话",
+      "title": "分享到 Chatto",
+      "unavailable": "此分享内容不可用。请从其他应用重新分享。",
+      "no_rooms": "没有可用的房间。请登录一个有你可以发言的房间的服务器。"
+    },
     "privileged_mode": {
       "enable": "启用特权模式",
       "disable": "停用特权模式",
+      "select_roles": "选择要启用 15 分钟的角色。",
       "confirmation": "这会在 15 分钟内启用你在此服务器上获得的额外权限。"
     },
     "notifications": {
+      "all_notifications": "所有通知",
+      "all_types": "所有类型",
+      "filter_status": "状态",
+      "filter_type": "类型",
+      "reactions": "表情回应",
+      "replies": "回复",
+      "mentions": "提及",
+      "next_unread_source": "前往下一个未读通知来源",
+      "no_unread": "没有未读通知",
       "title": "通知",
       "subtitle": "最新动态",
-      "list_title": "最近动态",
       "clear_read": "清除已读",
       "empty_title": "暂无通知",
       "empty_body": "你已查看所有通知！",
@@ -19,24 +34,42 @@
       "unread": "未读",
       "activity": "新动态",
       "summary": {
-        "direct_message": "{actor} 给你发了一条私信。",
-        "reaction": "{actor} 在 {channel} 中用“{emoji}”回应了你的消息。",
-        "reaction_group": "{actor} 和其他用户在 {channel} 中用“{emoji}”回应了你的消息。",
-        "reply": "{actor} 回复了你的消息。",
-        "mention": "{actor} 提到了你。",
-        "followed_thread": "{actor} 回复了你关注的主题。",
-        "new_message": "{actor} 发布了一条新消息。",
-        "activity": "{actor} 向你发送了一条通知。"
+        "direct_message": "{actor} 给你发了一条私信",
+        "reaction": "{actor} 用 {emoji} 回应了你的消息",
+        "reaction_group": "{actor} 和其他用户用 {emoji} 回应了你的消息",
+        "reply": "{actor} 回复了你的消息",
+        "mention": "{actor} 提到了你",
+        "followed_thread": "{actor} 回复了你关注的主题",
+        "new_message": "{actor} 发布了一条新消息",
+        "activity": "{actor} 向你发送了一条通知",
+        "incoming_call": "{actor} 发起了通话",
+        "room_invitation": "{actor} 邀请你加入房间"
       }
     },
-    "sign_out": {
-      "title": "退出登录",
-      "current_server": "当前服务器",
-      "all_servers": "所有服务器",
-      "description": "仅退出所选服务器，或断开此客户端与所有服务器的连接。"
-    },
     "overview": {
-      "title": "概览"
+      "title": "概览",
+      "welcome_title": "欢迎",
+      "happening_now": "正在进行",
+      "call_participants_count": {
+        "other": "通话中有 {count} 人"
+      },
+      "catch_up": "待查看",
+      "catch_up_unread": "未读消息",
+      "neighbors": "邻居",
+      "open_neighbor": "打开 {server}",
+      "view_neighbor": "在服务器目录中查找 {server}",
+      "setup": {
+        "title": "完成服务器设置",
+        "missing": "仍未设置：{items}。",
+        "edit_profile": "编辑服务器资料",
+        "hide": "隐藏设置提醒",
+        "items": {
+          "logo": "徽标",
+          "banner": "横幅",
+          "description": "描述",
+          "welcome_message": "欢迎消息"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "返回服务器",
@@ -44,22 +77,50 @@
       "administration": "服务器管理"
     },
     "user_menu": {
+      "edit_profile": "编辑个人资料",
       "profile": "用户个人资料",
-      "send_message": "发送消息",
+      "send_message": "打开会话",
       "view_profile": "查看个人资料",
       "profile_requires_direct_message": "查看此个人资料需要有私信会话。",
       "manage_bot": "管理机器人",
       "view_in_admin": "在服务器管理中查看",
       "copy_user_id": "复制用户 ID"
     },
+    "server_info": {
+      "title": "服务器信息",
+      "details": "服务器详细信息"
+    },
+    "compatibility": {
+      "older_frontend": "你的应用不支持此服务器的所有功能",
+      "frontend_upgrade": "你正在使用应用版本 {version}。请更新应用，或请提供应用的服务器管理员更新。功能的使用还取决于服务器设置和你的权限。",
+      "frontend_requires": "需要应用版本 {version} 或更新版本",
+      "title": "兼容性",
+      "view": "查看兼容性",
+      "limited": "较旧的服务器版本",
+      "supported": "没有已知的兼容性问题",
+      "affected": "受影响的功能",
+      "requires": "需要 {version} 或更新版本",
+      "thread_views_title": "话题视图的支持有限",
+      "thread_views_description": "此服务器可能无法分别列出你关注的话题和你发起的话题。",
+      "independent_slow_mode_title": "独立慢速模式不可用",
+      "independent_slow_mode_description": "此服务器对频道消息和话题回复使用共用的冷却时间。",
+      "upgrade": "如需完整支持，请要求服务器管理员升级到 {version} 或更新版本。",
+      "background_jobs_title": "后台任务不可用",
+      "background_jobs_description": "此服务器无法在服务器设置中显示或重试后台任务。",
+      "shield_role_selection_title": "特权模式角色选择",
+      "shield_role_selection_description": "此服务器会同时启用所有可用权限。"
+    },
     "server_gutter": {
+      "move_up": "向上移动",
+      "move_down": "向下移动",
       "add_server": "添加服务器",
-      "log_in": "登录此服务器",
-      "sign_out": "退出此服务器",
+      "log_in": "登录服务器",
+      "sign_out": "退出服务器",
       "version": "版本 {version}",
       "unreachable": "无法访问服务器",
       "connection_unavailable": "连接不可用",
-      "compatibility_server_too_old": "此应用需要服务器升级到 Chatto 0.5 或更高版本后才能连接。",
+      "protocol_unsupported": "此服务器不支持本应用使用的实时通信协议。",
+      "compatibility_server_too_old": "此应用需要服务器升级到 Chatto {version} 或更高版本后才能连接。",
       "compatibility_unknown": "此应用无法根据服务器版本确定兼容性。",
       "go_to_notifications_count": {
         "one": "前往查看 {count} 条通知",
@@ -70,7 +131,13 @@
       "notifications_count": {
         "one": "{count} 条通知",
         "other": "{count} 条通知"
-      }
+      },
+      "sign_out_this_device": "此设备",
+      "sign_out_all_devices": "所有设备和应用",
+      "sign_out_this_prompt": "仅结束此会话。你的其他设备和应用将保持登录状态。",
+      "sign_out_failed": "无法退出此服务器。请重试。",
+      "sign_out_all_auth_required": "请重新登录，以退出其他设备和应用。",
+      "sign_out_all_prompt": "你将在此设备以及所有其他设备和应用上退出此服务器。"
     },
     "server_unavailable": {
       "too_old_title": "需要升级服务器",
@@ -88,9 +155,16 @@
       "body": "登录后即可在此服务器上阅读和发送消息。"
     },
     "threads": {
-      "title": "我的话题串",
-      "subtitle": "你关注的话题串",
-      "list_title": "关注的话题串",
+      "sort_label": "话题排序",
+      "sort_activity": "活动",
+      "sort_created": "创建时间",
+      "tab_started": "我的",
+      "tab_followed": "已关注",
+      "tab_label": "话题视图",
+      "empty_mine_title": "你尚未发起话题",
+      "empty_mine_body": "你发起并关注的话题将显示在这里。",
+      "title": "话题串",
+      "subtitle": "你的话题串中的新动态",
       "filter_label": "筛选话题串",
       "filter_all": "全部",
       "filter_unread": "未读",
@@ -109,11 +183,12 @@
       }
     },
     "profile": {
+      "verified_identities": "已验证的身份",
       "title": "个人资料",
       "fallback_title": "个人资料",
       "not_found": "未找到该用户",
       "bot": "机器人",
-      "local_time": "当地时间 {time}（{zone}）",
+      "local_time": "当地时间 {time}",
       "permissions": {
         "title": "它能做什么",
         "empty": "没有对你可见的有效权限。",
@@ -138,7 +213,40 @@
         "manage_messages": "管理消息"
       },
       "owned_by": "所有者",
-      "open_card": "打开 {name} 的个人资料卡"
+      "time_offset": {
+        "ahead": "比你快{offset}",
+        "behind": "比你慢{offset}",
+        "same": "与你的时间相同"
+      },
+      "member_since": "加入时间：{date}",
+      "roles": "角色",
+      "details": "详情",
+      "actions": "操作"
+    },
+    "management_nav": {
+      "general": "常规",
+      "neighbors": "邻居",
+      "members": "成员",
+      "rooms": "聊天室",
+      "moderation": "内容管理",
+      "roles": "角色",
+      "permissions": "权限",
+      "security": "安全",
+      "event_log": "事件日志",
+      "system": "系统",
+      "back_to_server": "返回服务器",
+      "invites": "邀请",
+      "registration": "注册",
+      "jobs": "任务"
+    },
+    "owner_welcome": {
+      "title": "你的服务器已准备就绪",
+      "intro": "你是此服务器的所有者。为保护你的账户，日常使用时所有者权限保持关闭。",
+      "shield_active": "特权模式将在接下来的 15 分钟内保持开启，你现在就可以设置服务器。之后要再次开启，请使用名称旁的盾牌按钮。",
+      "shield_inactive": "要设置服务器，请使用名称旁的盾牌按钮启用特权模式。它会保持开启 15 分钟。",
+      "shield_failed": "无法启用特权模式。",
+      "next_steps": "后续步骤",
+      "continue_setup": "继续设置"
     }
   }
 }

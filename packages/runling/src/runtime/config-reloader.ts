@@ -4,13 +4,15 @@ import { stat } from 'node:fs/promises';
 import { watch } from 'chokidar';
 import { createJiti } from 'jiti';
 import * as runling from './index.ts';
-import * as agents from './agents/index.ts';
 import * as web from './web-config.ts';
+import * as docker from './docker.ts';
+import * as git from './git.ts';
 import { isWebConfig, type WebConfig } from './web-config.ts';
 
 /** Reload project modules without replacing active runs or installed packages. */
 export class ConfigReloader {
   private current?: WebConfig;
+  private readonly fixed: boolean;
   private hasLoadedFile = false;
   private pending?: Promise<WebConfig>;
   private timer?: ReturnType<typeof setTimeout>;
@@ -24,8 +26,14 @@ export class ConfigReloader {
   /** Load once by default. Explicit reload() remains available without a watcher. */
   constructor(
     readonly path: string,
-    options: { watch?: boolean } = {}
+    options: { watch?: boolean; config?: WebConfig } = {}
   ) {
+    this.fixed = options.config !== undefined;
+    if (options.config) {
+      if (!isWebConfig(options.config)) throw new TypeError('Invalid Runling configuration');
+      this.current = options.config;
+      return;
+    }
     if (!options.watch) return;
     const root = dirname(path);
     const watcher = (this.watcher = watch(root, {
@@ -68,6 +76,7 @@ export class ConfigReloader {
     return this.current ? Promise.resolve(this.current) : (this.pending ?? this.reload());
   }
   reload(): Promise<WebConfig> {
+    if (this.fixed) return Promise.resolve(this.current!);
     if (this.pending) return this.pending;
     this.pending = this.read().finally(() => {
       this.pending = undefined;
@@ -96,7 +105,12 @@ export class ConfigReloader {
         tryNative: false,
         interopDefault: false,
         // Reuse the host runtime: live events must reach its AsyncLocalStorage.
-        virtualModules: { runling, 'runling/agents': agents, 'runling/web': web }
+        virtualModules: {
+          runling,
+          'runling/web': web,
+          'runling/docker': docker,
+          'runling/git': git
+        }
       });
       const module = await jiti.import<{ default?: unknown }>(this.path);
       if (!isWebConfig(module.default))

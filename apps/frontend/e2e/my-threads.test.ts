@@ -1,4 +1,6 @@
 import { expect } from '@playwright/test';
+import { Timestamp } from '@bufbuild/protobuf';
+import { ListFollowedThreadsResponse } from '@chatto/api-types/api/v1/threads_pb';
 import { createAndLoginTestUser } from './fixtures/testUser';
 import { postThreadReplyFromServerUser, withServerUser } from './fixtures/serverUser';
 import {
@@ -13,17 +15,155 @@ import { TIMEOUTS, POLLING_INTERVALS } from './constants';
 import * as routes from './routes';
 
 test.describe('My Threads', () => {
+  test('uses Today and relative time for activity, and the root day and clock time for Age', async ({
+    page,
+    chatPage
+  }) => {
+    await createAndLoginTestUser(page);
+    await chatPage.goto();
+    await chatPage.enterRoom('general');
+    const roomId = await getRoomIdByNameViaConnect(page, 'general');
+    const root = await postMessageViaConnect(page, roomId, 'Calendar day thread');
+    await postThreadReplyViaConnect(page, roomId, 'Recent reply', root);
+    const rootDate = await page.evaluate(() => {
+      const date = new Date();
+      date.setDate(date.getDate() - 3);
+      date.setHours(13, 45, 0, 0);
+      return date.toISOString();
+    });
+    await page.route('**/chatto.api.v1.ThreadService/ListFollowedThreads', async (route) => {
+      const response = await route.fetch();
+      const body = ListFollowedThreadsResponse.fromBinary(await response.body());
+      for (const item of body.threads) {
+        if (item.thread?.threadRootEventId === root && item.rootMessage)
+          item.rootMessage.createdAt = Timestamp.fromDate(new Date(rootDate));
+      }
+      await route.fulfill({ response, body: Buffer.from(body.toBinary()) });
+    });
+    const myThreads = new MyThreadsPage(page);
+    await myThreads.goto();
+    await expect(page.getByRole('heading', { name: 'Today', exact: true })).toBeVisible();
+    await expect(myThreads.threadItems).toContainText(/Just now|\d+[sm] ago/);
+    await page.getByRole('radio', { name: 'Age', exact: true }).check();
+    await expect(page.getByRole('heading', { name: 'Today', exact: true })).toHaveCount(0);
+    await expect(myThreads.threadItems).toContainText(/(?:13|01):45/);
+    await expect(myThreads.threadItems).not.toContainText(/Just now|ago/);
+  });
+
+  test('refreshes cached threads when switching tabs and returning to the page', async ({
+    page,
+    chatPage
+  }) => {
+    await createAndLoginTestUser(page);
+    await chatPage.goto();
+    await chatPage.enterRoom('general');
+    const roomId = await getRoomIdByNameViaConnect(page, 'general');
+    const root = await postMessageViaConnect(page, roomId, 'Refresh cached thread');
+    await postThreadReplyViaConnect(page, roomId, 'First reply', root);
+
+    // Simulate server snapshots changing without a realtime notification.
+    // Returning to a cached view must still read the new snapshot.
+    let rootBody = 'Snapshot one';
+    await page.route('**/chatto.api.v1.ThreadService/ListFollowedThreads', async (route) => {
+      const response = await route.fetch();
+      const body = ListFollowedThreadsResponse.fromBinary(await response.body());
+      for (const thread of body.threads ?? []) {
+        if (thread.thread?.threadRootEventId === root && thread.rootMessage)
+          thread.rootMessage.body = rootBody;
+      }
+      await route.fulfill({ response, body: Buffer.from(body.toBinary()) });
+    });
+
+    const myThreads = new MyThreadsPage(page);
+    await myThreads.goto();
+    await expect(myThreads.threadItems).toContainText('Snapshot one');
+    await page.getByRole('radio', { name: 'Mine', exact: true }).check();
+    await expect(myThreads.threadItems).toContainText('Snapshot one');
+
+    rootBody = 'Snapshot two';
+    await page.getByRole('radio', { name: 'Followed', exact: true }).check();
+    await expect(myThreads.threadItems).toContainText('Snapshot two');
+    rootBody = 'Snapshot three';
+    await page.getByRole('radio', { name: 'Mine', exact: true }).check();
+    await expect(myThreads.threadItems).toContainText('Snapshot three');
+
+    await page.getByRole('link', { name: 'Overview', exact: true }).click();
+    rootBody = 'Snapshot four';
+    await myThreads.goto();
+    await expect(myThreads.threadItems).toContainText('Snapshot four');
+  });
+
+  test('includes own threads in Followed and narrows Mine while retaining unread selection', async ({
+    page,
+    chatPage,
+    browser,
+    serverURL
+  }) => {
+    await createAndLoginTestUser(page);
+    await chatPage.goto();
+    await chatPage.enterRoom('general');
+    const roomId = await getRoomIdByNameViaConnect(page, 'general');
+    const mineText = `My conversation ${Date.now()}`;
+    const theirsText = `Their conversation ${Date.now()}`;
+    const mine = await postMessageViaConnect(page, roomId, mineText);
+    await withServerUser(browser, serverURL, async (other) => {
+      await other.chatPage.enterRoom('general');
+      const theirs = await postMessageViaConnect(other.page, roomId, theirsText);
+      await postThreadReplyViaConnect(page, roomId, 'Join their conversation', theirs);
+      await postThreadReplyViaConnect(other.page, roomId, 'Reply to my conversation', mine);
+      await postThreadReplyViaConnect(
+        other.page,
+        roomId,
+        'Unread reply in their conversation',
+        theirs
+      );
+    });
+    const myThreads = new MyThreadsPage(page);
+    await myThreads.goto();
+    await expect(page.getByRole('radio', { name: 'Followed', exact: true })).toBeChecked();
+    await expect(page.getByRole('radio').first()).toHaveAccessibleName('Followed');
+    await expect(myThreads.threadItems).toHaveCount(2);
+    await expect(myThreads.threadItems.filter({ hasText: mineText })).toBeVisible();
+    await expect(myThreads.threadItems.filter({ hasText: theirsText })).toBeVisible();
+    await page.getByRole('radio', { name: 'Mine', exact: true }).check();
+    await expect(myThreads.threadItems).toHaveCount(1);
+    await expect(myThreads.threadItems).toContainText(mineText);
+    await page.getByRole('radio', { name: 'Unread', exact: true }).check();
+    const mineTab = page.getByRole('radio', { name: 'Mine', exact: true });
+    await mineTab.focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.getByRole('radio', { name: 'Followed', exact: true })).toBeChecked();
+    await expect(page.getByRole('radio', { name: 'Unread', exact: true })).toBeChecked();
+    await expect(myThreads.threadItems).toHaveCount(2);
+    await expect(myThreads.threadItems.filter({ hasText: mineText })).toBeVisible();
+    const theirThread = myThreads.threadItems.filter({ hasText: theirsText });
+    await theirThread.hover();
+    await theirThread.getByRole('button', { name: 'Unfollow thread', exact: true }).click();
+    await expect(myThreads.threadItems).toHaveCount(1);
+    await expect(myThreads.threadItems).toContainText(mineText);
+    await mineTab.check();
+    await expect(myThreads.threadItems).toHaveCount(1);
+    await expect(myThreads.threadItems).toContainText(mineText);
+  });
+
   test('shows empty state when no threads are followed', async ({ page, chatPage }) => {
     await createAndLoginTestUser(page);
     await chatPage.goto();
 
     const myThreads = new MyThreadsPage(page);
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Should show empty state
+    await expect(page.getByText('No threads started by you')).toBeVisible();
+    await expect(page.getByText('Threads you start and follow will appear here.')).toBeVisible();
+    await page.getByRole('radio', { name: 'Followed', exact: true }).check();
     await expect(page.getByText('No followed threads')).toBeVisible();
-    await expect(page.getByText('Threads you follow will appear here')).toBeVisible();
+    await expect(
+      page.getByText(
+        'Threads you follow will appear here. You automatically follow threads you participate in.'
+      )
+    ).toBeVisible();
   });
 
   test('followed thread appears in My Threads list', async ({ page, chatPage, roomPage }) => {
@@ -41,15 +181,16 @@ test.describe('My Threads', () => {
     await roomPage.postThreadReply(`Reply ${Date.now()}`);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
-    // Thread should appear with room name, root message preview, and reply count
-    await expect(page.getByRole('heading', { name: 'Today' })).toBeVisible();
+    // Thread shows its room and root context without a reply count.
+    await expect(page.getByRole('heading', { name: 'Today', exact: true })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Today', exact: true })).toBeVisible();
     const threadItem = myThreads.threadItems;
     await expect(threadItem).toBeVisible();
     await expect(threadItem.getByText('#general')).toBeVisible();
     await expect(threadItem.getByText(rootText)).toBeVisible();
-    await expect(threadItem.getByText('1 reply')).toBeVisible();
+    await expect(threadItem.getByText('1 reply')).toHaveCount(0);
   });
 
   test('followed thread without a visible latest reply uses the root as its activity', async ({
@@ -71,14 +212,14 @@ test.describe('My Threads', () => {
     await roomPage.closeThread();
 
     const myThreads = new MyThreadsPage(page);
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     const threadItem = myThreads.threadItems;
     await expect(threadItem).toBeVisible();
     await expect(threadItem.getByText(rootText)).toBeVisible();
-    // The canonical thread projection counts only visible replies. Retraction
-    // removes this reply from both the latest activity and the reply count.
-    await expect(threadItem.getByText('0 replies')).toBeVisible();
+    // Removing the final reply preserves the original-message preview.
+    await expect(threadItem.getByText(replyText)).toHaveCount(0);
+    await expect(threadItem.getByText('0 replies')).toHaveCount(0);
     await expect(threadItem.getByText('Message no longer available')).not.toBeVisible();
   });
 
@@ -101,7 +242,7 @@ test.describe('My Threads', () => {
     await roomPage.postThreadReply(`Reply ${Date.now()}`);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Click the thread entry
     await myThreads.threadItems.click();
@@ -130,13 +271,13 @@ test.describe('My Threads', () => {
     await rootMsg.toggleThreadFollow();
     await rootMsg.expectNotFollowingThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Thread should not appear
-    await expect(page.getByText('No followed threads')).toBeVisible();
+    await expect(page.getByText('No threads started by you')).toBeVisible();
   });
 
-  test('new reply updates reply count in real-time', async ({
+  test('new reply updates unread state while keeping the root preview', async ({
     page,
     chatPage,
     roomPage,
@@ -154,32 +295,33 @@ test.describe('My Threads', () => {
     const rootMsg = await roomPage.sendMessage(rootText);
     await rootMsg.openThread();
     await roomPage.expectThreadPaneVisible();
-    await roomPage.postThreadReply(`Reply from A ${Date.now()}`);
+    const firstReply = `Reply from A ${Date.now()}`;
+    await roomPage.postThreadReply(firstReply);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
-    // Verify 1 reply shown
-    await expect(page.getByText('1 reply')).toBeVisible();
+    await expect(myThreads.threadItems).toContainText(rootText);
+    await expect(myThreads.threadItems).not.toContainText(firstReply);
 
     // Reload on My Threads so the source room timeline is not retained. Reply
     // activity must still refresh the query-backed conversation summary.
     await page.reload();
-    await expect(page.getByRole('heading', { name: 'My Threads' })).toBeVisible();
-    await expect(page.getByText('1 reply')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Threads', exact: true })).toBeVisible();
+    await page.getByRole('radio', { name: 'Mine', exact: true }).check();
+    await expect(myThreads.threadItems).toContainText(rootText);
+    await expect(myThreads.threadItems).toHaveAttribute('data-thread-state', 'read');
 
     // User B opens the thread and posts a reply
-    await postThreadReplyFromServerUser(
-      browser!,
-      serverURL,
-      rootText,
-      `Reply from B ${Date.now()}`
-    );
+    const nextReply = `Reply from B ${Date.now()}`;
+    await postThreadReplyFromServerUser(browser!, serverURL, rootText, nextReply);
 
-    // User A should see the reply count update
-    await expect(page.getByText('2 replies')).toBeVisible({
+    // Reply activity updates the row without replacing the original message.
+    await expect(myThreads.threadItems).toHaveAttribute('data-thread-state', 'unread', {
       timeout: TIMEOUTS.REALTIME_EVENT
     });
+    await expect(myThreads.threadItems).toContainText(rootText);
+    await expect(myThreads.threadItems).not.toContainText(nextReply);
   });
 
   test('unread indicator appears when new replies arrive', async ({
@@ -203,7 +345,7 @@ test.describe('My Threads', () => {
     await roomPage.postThreadReply(`Reply from A ${Date.now()}`);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Initially there is no mark-read action (we just replied, so it is read).
     // Use toPass() to allow subscriptions to settle before asserting absence
@@ -270,7 +412,7 @@ test.describe('My Threads', () => {
 
     // Navigate to My Threads — sidebar indicator should still be visible (visiting the list
     // doesn't mark threads as read; you need to open each thread individually)
-    await myThreads.goto();
+    await myThreads.goto('mine');
     await expect(myThreads.sidebarUnreadIndicator).toBeVisible();
   });
 
@@ -318,7 +460,7 @@ test.describe('My Threads', () => {
       await expect(myThreads.sidebarUnreadIndicator).not.toBeVisible();
     }).toPass({ timeout: TIMEOUTS.UI_STANDARD, intervals: POLLING_INTERVALS });
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
     await page.getByRole('radio', { name: 'Unread' }).click();
     await expect(page.getByText('All caught up')).toBeVisible();
     await expect(myThreads.myThreadsLink.locator('[data-testid]')).toHaveCount(0);
@@ -358,12 +500,13 @@ test.describe('My Threads', () => {
       await postThreadReplyFromServerUser(browser!, serverURL, rootText, replyText);
 
       const myThreads = new MyThreadsPage(page);
-      await myThreads.goto();
+      await myThreads.goto('mine');
       await page.getByRole('radio', { name: 'Unread' }).click();
       const threadItem = myThreads.threadItems;
       await expect(threadItem).toHaveCount(1);
       await expect(threadItem).toHaveAttribute('data-thread-state', 'unread');
-      await expect(threadItem.getByText(replyText)).toBeVisible();
+      await expect(threadItem.getByText(rootText)).toBeVisible();
+      await expect(threadItem.getByText(replyText)).toHaveCount(0);
       await expect(threadItem).toHaveAttribute('data-thread-attention', 'none');
       await expect(myThreads.myThreadsLink.locator('[data-testid]')).toHaveCount(0);
 
@@ -378,7 +521,7 @@ test.describe('My Threads', () => {
     });
   }
 
-  test('manually following a thread from room view shows it in My Threads', async ({
+  test('manually following another author shows the thread in Followed', async ({
     page,
     chatPage,
     roomPage,
@@ -420,8 +563,10 @@ test.describe('My Threads', () => {
     await rootMsg.toggleThreadFollow();
     await rootMsg.expectFollowingThread();
 
-    // Navigate to My Threads — the manually followed thread should appear
-    await myThreads.goto();
+    // Other authors appear only in Followed.
+    await myThreads.goto('mine');
+    await expect(myThreads.threadItems).toHaveCount(0);
+    await page.getByRole('radio', { name: 'Followed', exact: true }).check();
 
     const threadItem = myThreads.threadItems;
     await expect(threadItem).toBeVisible();
@@ -447,7 +592,7 @@ test.describe('My Threads', () => {
     await roomPage.postThreadReply(`Reply ${Date.now()}`);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Default filter is "All" — thread is visible
     await expect(myThreads.threadItems).toBeVisible();
@@ -500,7 +645,7 @@ test.describe('My Threads', () => {
       `Reply from B ${Date.now()}`
     );
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // "All" shows both threads
     await expect(myThreads.threadItems).toHaveCount(2, {
@@ -529,7 +674,7 @@ test.describe('My Threads', () => {
     await roomPage.postThreadReply(`Reply ${Date.now()}`);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Switch to "Unread" filter
     await page.getByRole('radio', { name: 'Unread' }).click();
@@ -580,7 +725,7 @@ test.describe('My Threads', () => {
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     // Navigate to My Threads
-    await myThreads.goto();
+    await myThreads.goto('mine');
     await expect(myThreads.threadItems).toBeVisible();
 
     // Click the thread — opens room with thread pane
@@ -635,7 +780,7 @@ test.describe('My Threads', () => {
     await roomPage.postThreadReply(`Reply to second ${Date.now()}`);
     await roomPage.closeThread();
 
-    await myThreads.goto();
+    await myThreads.goto('mine');
 
     // Both threads should be visible
     const items = myThreads.threadItems;

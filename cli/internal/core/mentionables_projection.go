@@ -9,12 +9,10 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/dekstore"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 type mentionableOwnerKind string
@@ -43,13 +41,6 @@ type MentionablesProjection struct {
 	userLoginSources map[string]*evtv1.Event
 	dekResolver      *unwrappedDEKResolver
 	dekEvents        map[string]map[evtv1.UserDEKPurpose]map[int32]*evtv1.UserDEKGeneratedEvent
-}
-
-// NewMentionablesProjection creates the global mentionable-handle read model.
-// It keeps encrypted DEK event references for replay, while raw key bytes are
-// resolved through the shared unwrapped-DEK resolver.
-func NewMentionablesProjection(keyWrapper kms.KeyWrapper, dekStore dekstore.Reader) *MentionablesProjection {
-	return newMentionablesProjectionWithDEKResolver(newUnwrappedDEKResolver(keyWrapper, dekStore))
 }
 
 func newMentionablesProjectionWithDEKResolver(dekResolver *unwrappedDEKResolver) *MentionablesProjection {
@@ -377,6 +368,8 @@ type MentionableAvailability struct {
 	OwnerID   string
 }
 
+// MentionablesModel owns lookups in the global mention-handle namespace and
+// the readiness of the Mentionables projection.
 type MentionablesModel struct {
 	mentionables events.ProjectionHandle[*MentionablesProjection]
 }

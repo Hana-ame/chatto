@@ -18,7 +18,7 @@ vi.mock('@chatto/client/server/serverIds', async (importOriginal) => ({
 }));
 vi.mock('$lib/client', async () => ({
   ...(await import('$lib/test-utils/clientMock')).clientMockDefaults,
-  serverRegistry: { getServer: () => ({ url: 'https://remote.example' }) },
+  serverRegistry: { servers: [], getServer: () => ({ url: 'https://remote.example' }) },
   serverConnectionManager: {
     getClient: () => ({
       queryScope: 'test-session',
@@ -251,14 +251,124 @@ describe('HTML viewer', () => {
   );
 });
 
+describe('Native PDF previews', () => {
+  function pdfModal(expired = false) {
+    const modal = modalState(expired);
+    modal.items[0].filename = 'report.pdf';
+    modal.items[0].contentType = 'application/pdf';
+    if (!expired) modal.items[0].assetUrl!.url = 'about:blank';
+    return modal;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(navigator, 'pdfViewerEnabled', 'get').mockReturnValue(true);
+    mocks.refreshUrls.mockResolvedValue(freshUrls());
+    mocks.getMetadata.mockResolvedValue({ size: 1536 });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['application/pdf', ' Application/PDF; version=1.7 '])(
+    'automatically previews %s without HTML consent',
+    async (contentType) => {
+      const modal = pdfModal();
+      modal.items[0].contentType = contentType;
+      const view = mount(modal);
+      await expect.element(view.getByTitle('Preview of report.pdf')).toBeVisible();
+      const frame = view.container.querySelector('iframe')!;
+      expect(frame.src).toBe('about:blank');
+      expect(frame.referrerPolicy).toBe('no-referrer');
+      expect(frame.hasAttribute('sandbox')).toBe(false);
+      await expect.element(view.getByRole('link', { name: 'Download', exact: true })).toBeVisible();
+      expect(mocks.refreshUrls).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([false, undefined])('keeps the fallback when PDF capability is %s', async (supported) => {
+    vi.spyOn(navigator, 'pdfViewerEnabled', 'get').mockReturnValue(supported as boolean);
+    const view = mount(pdfModal(true));
+    await expect
+      .element(view.getByText('No preview is available for this file. Use Download to save it.'))
+      .toBeVisible();
+    expect(view.container.querySelector('iframe')).toBeNull();
+    expect(mocks.refreshUrls).not.toHaveBeenCalled();
+    await expect
+      .element(view.getByRole('link', { name: 'Download', exact: true }))
+      .toHaveAttribute('href', 'https://remote.example/assets/files/html?access=ticket&download=1');
+  });
+
+  it('does not infer PDF support from a filename', async () => {
+    const modal = pdfModal();
+    modal.items[0].contentType = 'application/octet-stream';
+    const view = mount(modal);
+    await expect
+      .element(view.getByText('No preview is available for this file. Use Download to save it.'))
+      .toBeVisible();
+    expect(view.container.querySelector('iframe')).toBeNull();
+  });
+
+  it('refreshes an expired PDF URL before embedding the document', async () => {
+    const view = mount(pdfModal(true));
+    await expect
+      .element(view.getByTitle('Preview of report.pdf'))
+      .toHaveAttribute('src', 'about:blank');
+    expect(mocks.refreshUrls).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers retry when URL refresh fails', async () => {
+    mocks.refreshUrls.mockRejectedValueOnce(new Error('Unavailable'));
+    const view = mount(pdfModal(true));
+    await expect.element(view.getByRole('alert')).toHaveTextContent('Could not load preview');
+    expect(view.container.querySelector('iframe')).toBeNull();
+    await view.getByRole('button', { name: 'Try Again', exact: true }).click();
+    await expect.element(view.getByTitle('Preview of report.pdf')).toBeVisible();
+  });
+
+  it('removes the document on selection change and close', async () => {
+    const modal = pdfModal();
+    modal.items.push({
+      ...modal.items[0],
+      id: 'archive',
+      filename: 'archive.zip',
+      contentType: 'application/zip'
+    });
+    const view = mount(modal);
+    await expect.element(view.getByTitle('Preview of report.pdf')).toBeVisible();
+    const frame = view.container.querySelector('iframe')!;
+    await view.getByRole('button', { name: 'Next image' }).click();
+    expect(frame.isConnected).toBe(false);
+    expect(view.container.querySelector('iframe')).toBeNull();
+    await view.getByRole('button', { name: 'Next image' }).click();
+    await expect.element(view.getByTitle('Preview of report.pdf')).toBeVisible();
+    await view.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect.poll(() => view.onclose.mock.calls.length).toBe(1);
+    await expect.poll(() => view.container.querySelector('iframe')).toBeNull();
+  });
+
+  it('discards a PDF URL refresh that finishes after close', async () => {
+    let resolve!: (urls: Map<string, RefreshedAttachmentUrls>) => void;
+    mocks.refreshUrls.mockReturnValue(
+      new Promise<Map<string, RefreshedAttachmentUrls>>((done) => {
+        resolve = done;
+      })
+    );
+    const view = mount(pdfModal(true));
+    await view.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect.poll(() => view.onclose.mock.calls.length).toBe(1);
+    resolve(freshUrls());
+    await tick();
+    expect(view.container.querySelector('iframe')).toBeNull();
+  });
+});
+
 /** Viewer tests use controlled byte responses, including responses that ignore abort. */
-describe('Markdown attachment previews', () => {
+describe.each(['Markdown', 'text'])('%s attachment previews', (format) => {
   const fetchDocument = vi.fn<typeof fetch>();
 
   function documentModal(expired = false) {
     const modal = modalState(expired);
-    modal.items[0].filename = 'report.md';
-    modal.items[0].contentType = 'text/markdown';
+    modal.items[0].filename = format === 'Markdown' ? 'report.md' : 'console.txt';
+    modal.items[0].contentType = format === 'Markdown' ? 'text/markdown' : 'text/plain';
     return modal;
   }
 
@@ -272,93 +382,152 @@ describe('Markdown attachment previews', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it('automatically renders Markdown and preserves metadata and the original download', async () => {
-    fetchDocument.mockResolvedValue(
-      new Response(
-        '# Report\n\n**Summary**\n\n- First item\n- Second item\n\n' +
-          '| Item | Status |\n| --- | --- |\n| Preview | Ready |\n\n' +
-          '[Reference](https://example.com)\n\n```text\nexample code\n```\n\n@alice'
-      )
-    );
-    const modal = documentModal();
-    modal.items[0].description = 'Notes from the author.';
-    const view = mount(modal);
-    await expect.element(view.getByRole('heading', { name: 'Report', exact: true })).toBeVisible();
-    expect(view.container.querySelector('strong')?.textContent).toBe('Summary');
-    expect(view.container.querySelectorAll('li')).toHaveLength(2);
-    expect(view.container.querySelector('table')).not.toBeNull();
-    expect(view.container.querySelector('pre code')?.textContent).toContain('example code');
-    expect(view.container.querySelector('[data-mention-handle]')).toBeNull();
-    await expect
-      .element(view.getByRole('link', { name: 'Reference' }))
-      .toHaveAttribute('rel', 'noopener noreferrer');
-    await expect.element(view.getByText('Notes from the author.')).toBeVisible();
-    await expect.element(view.getByText('1.5 KiB', { exact: true })).toBeVisible();
-    await expect
-      .element(view.getByRole('link', { name: 'Download', exact: true }))
-      .toHaveAttribute('href', 'https://remote.example/assets/files/html?access=ticket&download=1');
-    expect(view.container.querySelector('iframe')).toBeNull();
-    expect(fetchDocument).toHaveBeenCalledExactlyOnceWith(
-      'https://remote.example/assets/files/html?access=ticket',
-      { signal: expect.any(AbortSignal), credentials: 'omit', referrerPolicy: 'no-referrer' }
-    );
-    expect(mocks.refreshUrls).not.toHaveBeenCalled();
-  });
-
-  it.each(['text/plain', 'application/octet-stream', ''])(
-    'automatically previews a Markdown filename with type %s',
-    async (contentType) => {
+  if (format === 'Markdown') {
+    it('automatically renders Markdown and preserves metadata and the original download', async () => {
+      fetchDocument.mockResolvedValue(
+        new Response(
+          '# Report\n\n**Summary**\n\n- First item\n- Second item\n\n' +
+            '| Item | Status |\n| --- | --- |\n| Preview | Ready |\n\n' +
+            '[Reference](https://example.com)\n\n```text\nexample code\n```\n\n@alice'
+        )
+      );
       const modal = documentModal();
-      modal.items[0].contentType = contentType;
+      modal.items[0].description = 'Notes from the author.';
       const view = mount(modal);
       await expect
         .element(view.getByRole('heading', { name: 'Report', exact: true }))
         .toBeVisible();
-    }
-  );
+      expect(view.container.querySelector('strong')?.textContent).toBe('Summary');
+      expect(view.container.querySelectorAll('li')).toHaveLength(2);
+      expect(view.container.querySelector('table')).not.toBeNull();
+      expect(view.container.querySelector('pre code')?.textContent).toContain('example code');
+      expect(view.container.querySelector('[data-mention-handle]')).toBeNull();
+      await expect
+        .element(view.getByRole('link', { name: 'Reference' }))
+        .toHaveAttribute('rel', 'noopener noreferrer');
+      await expect.element(view.getByText('Notes from the author.')).toBeVisible();
+      await expect.element(view.getByText('1.5 KiB', { exact: true })).toBeVisible();
+      await expect
+        .element(view.getByRole('link', { name: 'Download', exact: true }))
+        .toHaveAttribute(
+          'href',
+          'https://remote.example/assets/files/html?access=ticket&download=1'
+        );
+      expect(view.container.querySelector('iframe')).toBeNull();
+      expect(fetchDocument).toHaveBeenCalledExactlyOnceWith(
+        'https://remote.example/assets/files/html?access=ticket',
+        { signal: expect.any(AbortSignal), credentials: 'omit', referrerPolicy: 'no-referrer' }
+      );
+      expect(mocks.refreshUrls).not.toHaveBeenCalled();
+    });
 
-  it('keeps raw HTML inert while rendering markdown images through the proxy', async () => {
-    fetchDocument.mockResolvedValue(
-      new Response(
-        '# Safe\n\n<script>alert(1)</script>\n\n<img src="https://example.com/tracker">\n\n' +
-          '![Tracker](https://example.com/image.png)\n\n[Unsafe](javascript:alert(1))'
+    it.each(['text/plain', 'application/octet-stream', ''])(
+      'automatically previews a Markdown filename with type %s',
+      async (contentType) => {
+        const modal = documentModal();
+        modal.items[0].contentType = contentType;
+        const view = mount(modal);
+        await expect
+          .element(view.getByRole('heading', { name: 'Report', exact: true }))
+          .toBeVisible();
+      }
+    );
+
+    // 【本地改动 2026-12-13 合并上游】上游本轮把 Markdown/text 两条 describe 合并成
+    // describe.each 并新增了「自动预览 Markdown 文件名」用例，本 fork 的这条用例保留
+    // 在 `if (format === 'Markdown')` 内（fork 原先就是 Markdown-only 的 describe）。
+    it('keeps raw HTML inert while rendering markdown images through the proxy', async () => {
+      fetchDocument.mockResolvedValue(
+        new Response(
+          '# Safe\n\n<script>alert(1)</script>\n\n<img src="https://example.com/tracker">\n\n' +
+            '![Tracker](https://example.com/image.png)\n\n[Unsafe](javascript:alert(1))'
+        )
+      );
+      const view = mount(documentModal());
+      await expect.element(view.getByRole('heading', { name: 'Safe' })).toBeVisible();
+      // 【本地改动 2026-10-05】上游这条断言是 `querySelector('script, img, iframe')`
+      // 为 null，且当时 markdown.ts 的 DISABLED_RULES 里禁用了 'image' 规则
+      // （上游 markdown.ts:22），所以正文里不会出现任何 <img>。
+      //
+      // 本 fork 按需求「允许 md pic 插入」重新启用了 image 规则（markdown.ts 的
+      // DISABLED_RULES 里 'image' 已被移除），并给 image 渲染器加了
+      // proxyImageSource() 重写 src——图片统一走 IMAGE_PROXY_BASE，
+      // 不让观看者 IP/Referer 泄漏给图片源站。
+      //
+      // 于是这里必须把两件事**拆开**断言：
+      //   1. 裸 HTML 的 <script>/<img>/<iframe> 仍然必须被丢弃（安全断言，不变）
+      //   2. markdown 图片 ![](x) 渲染成 <img>，但 src 必须是代理域名
+      // 上游那条「一个 img 都不许有」是 image 规则被禁用时代的产物，
+      // 在本 fork 已不成立；直接沿用会让 test-workspace 永远红。
+      expect(view.container.querySelector('script, iframe')).toBeNull();
+      expect(view.container.querySelector('a[href^="javascript:"]')).toBeNull();
+      // 裸 HTML <img src="https://example.com/tracker"> 不该原样落进 DOM。
+      expect(view.container.querySelector('img[src="https://example.com/tracker"]')).toBeNull();
+      // markdown 图片渲染出来，但 src 已被 proxyImageSource 重写到代理域名。
+      // 格式见 markdown.ts:598-604（pathname + proxy_host/proxy_scheme），
+      // 与 markdown.test.ts 的 'rewrites an http(s) image through the proxy' 一致。
+      const images = Array.from(view.container.querySelectorAll('img'));
+      expect(images.length).toBe(1);
+      expect(images[0]!.getAttribute('src')).toBe(
+        'https://proxy.moonchan.xyz/image.png?proxy_host=example.com&proxy_scheme=https'
+      );
+      expect(fetchDocument).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  if (format === 'text') {
+    it.each(['text/plain', 'Text/Plain; charset=utf-8', 'text/csv', 'text/javascript'])(
+      'renders %s as literal text without interpreting markup or loading resources',
+      async (contentType) => {
+        const body =
+          '# Console\n\n  indented\tvalue\n<script>alert(1)</script>\n<img src="https://example.com/tracker">\n[link](https://example.com)\n日本語';
+        fetchDocument.mockResolvedValue(new Response(body));
+        const modal = documentModal();
+        modal.items[0].contentType = contentType;
+        const view = mount(modal);
+        await expect.poll(() => view.container.querySelector('pre')?.textContent).toBe(body);
+        await expect
+          .element(view.getByRole('region', { name: 'Preview of console.txt' }))
+          .toBeVisible();
+        expect(view.container.querySelector('script, img, iframe, h1')).toBeNull();
+        expect(view.container.querySelector('a[href="https://example.com"]')).toBeNull();
+        expect(fetchDocument).toHaveBeenCalledExactlyOnceWith(
+          'https://remote.example/assets/files/html?access=ticket',
+          { signal: expect.any(AbortSignal), credentials: 'omit', referrerPolicy: 'no-referrer' }
+        );
+        await expect
+          .element(view.getByRole('link', { name: 'Download', exact: true }))
+          .toBeVisible();
+      }
+    );
+  }
+
+  it('clears rendered content when navigating to HTML and still requires consent', async () => {
+    const modal = documentModal();
+    modal.items.push({ ...modalState().items[0], id: 'next-html' });
+    const view = mount(modal);
+    await expect
+      .poll(
+        () =>
+          view.container.querySelector(format === 'Markdown' ? '.markdown-html' : 'pre') !== null
       )
-    );
-    const view = mount(documentModal());
-    await expect.element(view.getByRole('heading', { name: 'Safe' })).toBeVisible();
-    // 【本地改动 2026-10-05】上游这条断言是 `querySelector('script, img, iframe')`
-    // 为 null，且当时 markdown.ts 的 DISABLED_RULES 里禁用了 'image' 规则
-    // （上游 markdown.ts:22），所以正文里不会出现任何 <img>。
-    //
-    // 本 fork 按需求「允许 md pic 插入」重新启用了 image 规则（markdown.ts 的
-    // DISABLED_RULES 里 'image' 已被移除），并给 image 渲染器加了
-    // proxyImageSource() 重写 src——图片统一走 IMAGE_PROXY_BASE，
-    // 不让观看者 IP/Referer 泄漏给图片源站。
-    //
-    // 于是这里必须把两件事**拆开**断言：
-    //   1. 裸 HTML 的 <script>/<img>/<iframe> 仍然必须被丢弃（安全断言，不变）
-    //   2. markdown 图片 ![](x) 渲染成 <img>，但 src 必须是代理域名
-    // 上游那条「一个 img 都不许有」是 image 规则被禁用时代的产物，
-    // 在本 fork 已不成立；直接沿用会让 test-workspace 永远红。
-    expect(view.container.querySelector('script, iframe')).toBeNull();
-    expect(view.container.querySelector('a[href^="javascript:"]')).toBeNull();
-    // 裸 HTML <img src="https://example.com/tracker"> 不该原样落进 DOM。
-    expect(view.container.querySelector('img[src="https://example.com/tracker"]')).toBeNull();
-    // markdown 图片渲染出来，但 src 已被 proxyImageSource 重写到代理域名。
-    // 格式见 markdown.ts:598-604（pathname + proxy_host/proxy_scheme），
-    // 与 markdown.test.ts 的 'rewrites an http(s) image through the proxy' 一致。
-    const images = Array.from(view.container.querySelectorAll('img'));
-    expect(images.length).toBe(1);
-    expect(images[0]!.getAttribute('src')).toBe(
-      'https://proxy.moonchan.xyz/image.png?proxy_host=example.com&proxy_scheme=https'
-    );
+      .toBe(true);
+    await view.getByRole('button', { name: 'Next image' }).click();
+    await expect.element(view.getByRole('button', { name: 'Show preview' })).toBeVisible();
+    expect(view.container.querySelector('pre, .markdown-html, iframe')).toBeNull();
     expect(fetchDocument).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshUrls).not.toHaveBeenCalled();
   });
 
   it('shows an empty file as a valid preview', async () => {
     fetchDocument.mockResolvedValue(new Response(''));
     const view = mount(documentModal());
-    await expect.poll(() => view.container.querySelector('.markdown-html') !== null).toBe(true);
+    await expect
+      .poll(
+        () =>
+          view.container.querySelector(format === 'Markdown' ? '.markdown-html' : 'pre') !== null
+      )
+      .toBe(true);
     expect(view.container.textContent).not.toContain('No preview is available');
   });
 
@@ -380,16 +549,24 @@ describe('Markdown attachment previews', () => {
     expect(view.container.querySelector('.markdown-html')).toBeNull();
     resolve('# Loaded document');
     await expect
-      .element(view.getByRole('heading', { name: 'Loaded document', exact: true }))
+      .element(
+        format === 'Markdown'
+          ? view.getByRole('heading', { name: 'Loaded document', exact: true })
+          : view.getByText('# Loaded document', { exact: true })
+      )
       .toBeVisible();
-    await expect
-      .element(view.getByRole('link', { name: 'Download', exact: true }))
-      .toHaveAttribute('aria-disabled', 'false');
+    await expect.element(view.getByRole('link', { name: 'Download', exact: true })).toBeEnabled();
   });
 
   it('refreshes an expired URL before requesting document bytes', async () => {
     const view = mount(documentModal(true));
-    await expect.element(view.getByRole('heading', { name: 'Report', exact: true })).toBeVisible();
+    await expect
+      .element(
+        format === 'Markdown'
+          ? view.getByRole('heading', { name: 'Report', exact: true })
+          : view.getByText('# Report\n\nDocument body.', { exact: true })
+      )
+      .toBeVisible();
     expect(mocks.refreshUrls).toHaveBeenCalledTimes(1);
     expect(fetchDocument.mock.calls[0][0]).toBe('about:blank');
   });
@@ -397,7 +574,13 @@ describe('Markdown attachment previews', () => {
   it('refreshes and retries once after a failed byte request', async () => {
     fetchDocument.mockResolvedValueOnce(new Response('', { status: 403 }));
     const view = mount(documentModal());
-    await expect.element(view.getByRole('heading', { name: 'Report', exact: true })).toBeVisible();
+    await expect
+      .element(
+        format === 'Markdown'
+          ? view.getByRole('heading', { name: 'Report', exact: true })
+          : view.getByText('# Report\n\nDocument body.', { exact: true })
+      )
+      .toBeVisible();
     expect(mocks.refreshUrls).toHaveBeenCalledTimes(1);
     expect(fetchDocument).toHaveBeenCalledTimes(2);
   });
@@ -410,7 +593,13 @@ describe('Markdown attachment previews', () => {
     expect(mocks.refreshUrls).toHaveBeenCalledTimes(1);
     fetchDocument.mockResolvedValue(new Response('# Recovered'));
     await view.getByRole('button', { name: 'Try Again', exact: true }).click();
-    await expect.element(view.getByRole('heading', { name: 'Recovered' })).toBeVisible();
+    await expect
+      .element(
+        format === 'Markdown'
+          ? view.getByRole('heading', { name: 'Recovered' })
+          : view.getByText('# Recovered', { exact: true })
+      )
+      .toBeVisible();
     expect(fetchDocument).toHaveBeenCalledTimes(3);
     expect(mocks.refreshUrls).toHaveBeenCalledTimes(2);
   });
@@ -426,14 +615,22 @@ describe('Markdown attachment previews', () => {
           })
       );
       const modal = documentModal();
-      modal.items.push({ ...modal.items[0], id: 'next', filename: 'next.md' });
+      modal.items.push({
+        ...modal.items[0],
+        id: 'next',
+        filename: format === 'Markdown' ? 'next.md' : 'next.txt'
+      });
       const view = mount(modal);
       await expect.poll(() => fetchDocument.mock.calls.length).toBe(1);
       const signal = (fetchDocument.mock.calls[0][1] as RequestInit).signal!;
       if (action === 'navigate') {
         await view.getByRole('button', { name: 'Next image' }).click();
         await expect
-          .element(view.getByRole('heading', { name: 'Report', exact: true }))
+          .element(
+            format === 'Markdown'
+              ? view.getByRole('heading', { name: 'Report', exact: true })
+              : view.getByText('# Report\n\nDocument body.', { exact: true })
+          )
           .toBeVisible();
       } else if (action === 'close') {
         await view.getByRole('button', { name: 'Close', exact: true }).click();
@@ -519,6 +716,45 @@ describe('shared attachment previews', () => {
     await view.getByRole('button', { name: 'Next image' }).click();
     await expect.element(view.getByText('100%')).toBeVisible();
     await expect.element(view.getByAltText('second.gif')).toBeVisible();
+  });
+
+  it('keeps the same zoom controls through loading, rapid navigation, and retry', async () => {
+    const view = mount(gallery());
+    await expect.element(view.getByAltText('first.gif')).toBeVisible();
+    const increase = view.getByRole('button', { name: 'Zoom in' });
+    const button = increase.element();
+    const toolbar = button.parentElement!;
+    await increase.click();
+    await expect.element(view.getByText('125%')).toBeVisible();
+
+    let resolve!: (value: Map<string, RefreshedAttachmentUrls>) => void;
+    mocks.refreshUrls.mockImplementationOnce(() => new Promise((done) => (resolve = done)));
+    await view.getByRole('button', { name: 'Next image' }).click();
+    expect(button.isConnected).toBe(true);
+    expect(increase.element()).toBe(button);
+    await expect.element(increase).toBeDisabled();
+    await expect.element(view.getByText('100%')).toBeVisible();
+    expect(toolbar.closest('[data-image-controls]')).not.toBeNull();
+
+    // A newer selection must own the controls even when an old request finishes late.
+    await view.getByRole('button', { name: 'Next image' }).click();
+    await expect.element(view.getByAltText('first.gif')).toBeVisible();
+    resolve(imageUrls('second'));
+    await tick();
+    expect(increase.element()).toBe(button);
+    await increase.click();
+    await expect.element(view.getByText('125%')).toBeVisible();
+
+    mocks.refreshUrls.mockRejectedValueOnce(new Error('Unavailable'));
+    await view.getByRole('button', { name: 'Next image' }).click();
+    await expect.element(view.getByRole('alert')).toBeVisible();
+    expect(increase.element()).toBe(button);
+    await expect.element(increase).toBeDisabled();
+    await view.getByRole('button', { name: 'Try Again', exact: true }).click();
+    await expect.element(view.getByAltText('second.gif')).toBeVisible();
+    expect(increase.element()).toBe(button);
+    await increase.click();
+    await expect.element(view.getByText('125%')).toBeVisible();
   });
 
   it('supports zoom keys without changing gallery navigation', async () => {
@@ -619,7 +855,7 @@ describe('shared attachment previews', () => {
     await expect.poll(() => mocks.refreshUrls.mock.calls.length).toBe(3);
   });
 
-  it.each(['application/pdf', 'application/zip', 'text/plain'])(
+  it.each(['application/pdf', 'application/zip'])(
     'does not request unsupported %s document bytes',
     async (contentType) => {
       const modal = modalState();
@@ -663,5 +899,110 @@ describe('shared attachment previews', () => {
       .toBe(true);
     await view.unmount();
     expect(view.container.querySelector('audio, video')).toBeNull();
+  });
+});
+
+describe('attachment downloads in the iOS Home Screen app', () => {
+  const share = vi.fn<(data: ShareData) => Promise<void>>();
+  const canShare = vi.fn(() => true);
+  const fetchFile = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canShare.mockReturnValue(true);
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPhone');
+    for (const [key, value] of Object.entries({ standalone: true, share, canShare })) {
+      Object.defineProperty(navigator, key, { configurable: true, value });
+    }
+    mocks.getMetadata.mockResolvedValue({ size: 20 });
+    fetchFile.mockImplementation(async () => new Response('original bytes'));
+    vi.stubGlobal('fetch', fetchFile);
+  });
+
+  afterEach(() => {
+    for (const key of ['standalone', 'share', 'canShare']) Reflect.deleteProperty(navigator, key);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('shares the named PDF on a fresh tap and can retry a cancelled sheet', async () => {
+    const modal = modalState();
+    Object.assign(modal.items[0], { filename: 'minutes.pdf', contentType: 'application/pdf' });
+    const view = mount(modal);
+    expect(fetchFile).not.toHaveBeenCalled();
+    await view.getByRole('button', { name: 'Download', exact: true }).click();
+    const save = view.getByRole('button', { name: 'Save or share…' });
+    await expect.element(save).toBeEnabled();
+    expect(fetchFile).toHaveBeenCalledWith(
+      'https://remote.example/assets/files/html?access=ticket&download=1',
+      expect.objectContaining({ credentials: 'omit', referrerPolicy: 'no-referrer' })
+    );
+    expect(share).not.toHaveBeenCalled();
+    share.mockRejectedValueOnce(new DOMException('Cancelled', 'AbortError'));
+    await save.click();
+    await expect.element(save).toBeEnabled();
+    expect(view.container.querySelector('[role="alert"]')).toBeNull();
+    await save.click();
+    const payload = share.mock.calls[1][0];
+    expect(Object.keys(payload)).toEqual(['files']);
+    const file = payload.files![0];
+    expect(file.name).toBe('minutes.pdf');
+    expect(file.type).toBe('application/pdf');
+    expect(await file.text()).toBe('original bytes');
+    expect(fetchFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes expired tickets and keeps the download link for unsupported files', async () => {
+    const urls = freshUrls();
+    urls.get('html')!.assetUrl!.url = '/assets/files/html?access=fresh';
+    mocks.refreshUrls.mockResolvedValue(urls);
+    canShare.mockImplementation((data?: ShareData) => data?.files?.[0]?.size === 0);
+    const view = mount(modalState(true));
+    await view.getByRole('button', { name: 'Download', exact: true }).click();
+    await expect
+      .element(view.getByRole('link', { name: 'Download' }))
+      .toHaveAttribute('href', 'https://remote.example/assets/files/html?access=fresh&download=1');
+    expect(fetchFile.mock.calls[0][0]).toBe(
+      'https://remote.example/assets/files/html?access=fresh&download=1'
+    );
+    expect(view.container.querySelector('iframe')).toBeNull();
+    expect(share).not.toHaveBeenCalled();
+  });
+
+  it('uses the native link immediately when iOS cannot share the file type', async () => {
+    canShare.mockReturnValue(false);
+    const view = mount();
+    await expect.element(view.getByRole('link', { name: 'Download' })).toBeVisible();
+    expect(fetchFile).not.toHaveBeenCalled();
+  });
+
+  it('lets the user retry after a failed file request', async () => {
+    fetchFile.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const view = mount();
+    const download = view.getByRole('button', { name: 'Download', exact: true });
+    await download.click();
+    await expect.element(view.getByRole('alert')).toBeVisible();
+    await download.click();
+    await expect.element(view.getByRole('button', { name: 'Save or share…' })).toBeEnabled();
+    expect(fetchFile).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['unmount', 'navigate'])('aborts a pending file download on %s', async (action) => {
+    fetchFile.mockImplementationOnce(
+      (_url, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(options.signal?.reason));
+        })
+    );
+    const modal = modalState();
+    modal.items.push({ ...modal.items[0], id: 'other', filename: 'other.html' });
+    const view = mount(modal);
+    await view.getByRole('button', { name: 'Download', exact: true }).click();
+    await vi.waitFor(() => expect(fetchFile).toHaveBeenCalledTimes(1));
+    const signal = fetchFile.mock.calls[0][1]?.signal;
+    if (action === 'unmount') await view.unmount();
+    else await view.getByRole('button', { name: 'Next image' }).click();
+    expect(signal?.aborted).toBe(true);
+    expect(share).not.toHaveBeenCalled();
   });
 });

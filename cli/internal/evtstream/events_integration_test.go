@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,16 +15,18 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	. "hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
-	. "hmans.de/chatto/pkg/events"
+	. "github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	. "github.com/chattocorp/chatto/pkg/events"
 )
 
 // ============================================================================
@@ -36,7 +40,7 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
-func testLogger() Logger {
+func testLogger() *log.Logger {
 	return log.New(io.Discard)
 }
 
@@ -45,8 +49,14 @@ func testLogger() Logger {
 // the wired-up bits plus a cleanup-registered teardown.
 func setupTestStream(t *testing.T) (jetstream.JetStream, jetstream.Stream) {
 	t.Helper()
+	js, stream, _ := setupTestStreamWithServer(t)
+	return js, stream
+}
 
-	_, nc := testutil.StartNATS(t)
+// setupTestStreamWithServer also exposes the isolated store for recreation tests.
+func setupTestStreamWithServer(t *testing.T) (jetstream.JetStream, jetstream.Stream, *server.Server) {
+	t.Helper()
+	ns, nc := testutil.StartNATS(t)
 
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -64,7 +74,7 @@ func setupTestStream(t *testing.T) (jetstream.JetStream, jetstream.Stream) {
 		t.Fatalf("create test stream: %v", err)
 	}
 
-	return js, stream
+	return js, stream, ns
 }
 
 func testStreamIdentity(t *testing.T, stream jetstream.Stream) string {
@@ -101,16 +111,30 @@ func testCreatedStreamIdentity(t *testing.T, ctx context.Context, stream jetstre
 	return identity
 }
 
-func recreateTestStream(t *testing.T, ctx context.Context, js jetstream.JetStream) jetstream.Stream {
+func recreateTestStream(t *testing.T, ctx context.Context, js jetstream.JetStream, ns *server.Server) jetstream.Stream {
 	t.Helper()
 	if err := js.DeleteStream(ctx, "EVT_TEST"); err != nil {
 		t.Fatalf("delete original stream: %v", err)
 	}
-	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{
-		Name:               "EVT_TEST",
-		Subjects:           []string{SubjectRoot + ">"},
-		Storage:            jetstream.FileStorage,
-		AllowAtomicPublish: true,
+	// DeleteStream returns before the server removes the old store. Remove
+	// both names before reusing EVT_TEST, as ResetChattoJetStream does.
+	for _, name := range []string{"EVT_TEST", ".EVT_TEST"} {
+		if err := os.RemoveAll(filepath.Join(ns.JetStreamConfig().StoreDir, "$G", "streams", name)); err != nil {
+			t.Fatalf("remove deleted stream directory: %v", err)
+		}
+	}
+	// The server can still be removing the old store when the create request
+	// arrives. It then reports a store creation error, which is safe to retry.
+	stream, err := jetstreamutil.CreateJetStreamResourceWithRetry(ctx, jetstreamutil.JetStreamResourceRetryPolicy{
+		MaxAttempts: 20,
+		RetryDelay:  50 * time.Millisecond,
+	}, func(ctx context.Context) (jetstream.Stream, error) {
+		return js.CreateStream(ctx, jetstream.StreamConfig{
+			Name:               "EVT_TEST",
+			Subjects:           []string{SubjectRoot + ">"},
+			Storage:            jetstream.FileStorage,
+			AllowAtomicPublish: true,
+		})
 	})
 	if err != nil {
 		t.Fatalf("recreate stream: %v", err)
@@ -158,14 +182,14 @@ func makeMessagePostedEvent(roomID, userID string) *evtv1.Event {
 // Publisher
 // ============================================================================
 
-func TestPublisher_Append_HappyPath(t *testing.T) {
+func TestPublisher_AppendEventually_HappyPath(t *testing.T) {
 	js, stream := setupTestStream(t)
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
 
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
 
-	seq1, err := pub.Append(ctx, subject, makeEvent("R1", "U1"))
+	seq1, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("first Append: %v", err)
 	}
@@ -173,7 +197,7 @@ func TestPublisher_Append_HappyPath(t *testing.T) {
 		t.Errorf("expected non-zero seq, got 0")
 	}
 
-	seq2, err := pub.Append(ctx, subject, makeEvent("R1", "U2"))
+	seq2, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U2"))
 	if err != nil {
 		t.Fatalf("second Append: %v", err)
 	}
@@ -185,7 +209,7 @@ func TestPublisher_Append_HappyPath(t *testing.T) {
 func TestReader_EventAtReadsNewlyAppendedEvent(t *testing.T) {
 	js, stream := setupTestStream(t)
 	publisher := NewPublisher(js, stream, testLogger())
-	reader, err := NewReader(stream, StreamMessageReaderConfig{})
+	reader, err := NewReader(stream, StreamMessageReaderOptions{})
 	if err != nil {
 		t.Fatalf("NewReader: %v", err)
 	}
@@ -193,7 +217,7 @@ func TestReader_EventAtReadsNewlyAppendedEvent(t *testing.T) {
 	event := makeEvent("R1", "U1")
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
 
-	sequence, err := publisher.Append(ctx, subject, event)
+	sequence, err := publisher.AppendEventually(ctx, subject, event)
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -206,13 +230,13 @@ func TestReader_EventAtReadsNewlyAppendedEvent(t *testing.T) {
 	}
 }
 
-func TestPublisher_Append_SetsNATSMsgID(t *testing.T) {
+func TestPublisher_AppendEventually_SetsNATSMsgID(t *testing.T) {
 	js, stream := setupTestStream(t)
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
 
 	event := makeEvent("R1", "U1")
-	seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), event)
+	seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), event)
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -226,7 +250,7 @@ func TestPublisher_Append_SetsNATSMsgID(t *testing.T) {
 	}
 }
 
-func TestPublisher_Append_DuplicateEventIDSuppressesSecondAppend(t *testing.T) {
+func TestPublisher_AppendEventually_DuplicateEventIDSuppressesSecondAppend(t *testing.T) {
 	js, stream := setupTestStream(t)
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
@@ -234,12 +258,12 @@ func TestPublisher_Append_DuplicateEventIDSuppressesSecondAppend(t *testing.T) {
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
 	event := makeEvent("R1", "U1")
 
-	seq1, err := pub.Append(ctx, subject, event)
+	seq1, err := pub.AppendEventually(ctx, subject, event)
 	if err != nil {
 		t.Fatalf("first Append: %v", err)
 	}
 
-	seq2, err := pub.Append(ctx, subject, event)
+	seq2, err := pub.AppendEventually(ctx, subject, event)
 	if err != nil {
 		t.Fatalf("duplicate Append: %v", err)
 	}
@@ -256,7 +280,7 @@ func TestPublisher_Append_DuplicateEventIDSuppressesSecondAppend(t *testing.T) {
 	}
 }
 
-func TestPublisher_Append_RejectsInvalidEvent(t *testing.T) {
+func TestPublisher_AppendEventually_RejectsInvalidEvent(t *testing.T) {
 	js, stream := setupTestStream(t)
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
@@ -270,7 +294,7 @@ func TestPublisher_Append_RejectsInvalidEvent(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), tc.event)
+			_, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), tc.event)
 			if !errors.Is(err, ErrInvalidEvent) {
 				t.Errorf("want ErrInvalidEvent, got %v", err)
 			}
@@ -280,7 +304,7 @@ func TestPublisher_Append_RejectsInvalidEvent(t *testing.T) {
 
 func TestPublisher_AppendEventually_ConcurrentWrites(t *testing.T) {
 	// Multiple goroutines append to the same subject. Each should succeed
-	// (AppendEventually retries on OCC conflict); the final per-subject
+	// (AppendEventually publishes without a guard); the final per-subject
 	// seq should equal the number of writes.
 	js, stream := setupTestStream(t)
 	pub := NewPublisher(js, stream, testLogger())
@@ -291,7 +315,7 @@ func TestPublisher_AppendEventually_ConcurrentWrites(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, writers)
-	for i := 0; i < writers; i++ {
+	for i := range writers {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -326,12 +350,12 @@ func TestPublisher_AppendAt_ConflictReturnsTypedError(t *testing.T) {
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
 
 	// Place one event so the subject's current last seq is non-zero.
-	if _, err := pub.Append(ctx, subject, makeEvent("R1", "U1")); err != nil {
+	if _, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1")); err != nil {
 		t.Fatalf("seed Append: %v", err)
 	}
 
 	// AppendAt with expectedSeq=0 must fail with ErrConflict.
-	_, err := pub.AppendAt(ctx, subject, makeEvent("R1", "U2"), 0)
+	_, err := pub.AppendAt(ctx, subject, makeEvent("R1", "U2"), ExpectSubjectSeq(0))
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("want ErrConflict, got %v", err)
 	}
@@ -348,8 +372,8 @@ func TestPublisher_AppendAt_DeterministicSequence(t *testing.T) {
 	const count = 5
 
 	var expectedSeq uint64 // 0 = no prior message
-	for i := 0; i < count; i++ {
-		seq, err := pub.AppendAt(ctx, subject, makeEvent("R1", "U"+itoa(i)), expectedSeq)
+	for i := range count {
+		seq, err := pub.AppendAt(ctx, subject, makeEvent("R1", "U"+itoa(i)), ExpectSubjectSeq(expectedSeq))
 		if err != nil {
 			t.Fatalf("AppendAt[%d]: %v", i, err)
 		}
@@ -362,7 +386,7 @@ func TestPublisher_AppendAt_DeterministicSequence(t *testing.T) {
 	// A second run starting at expectedSeq=0 must conflict on the first
 	// call (migration replayability: re-running no-ops on already-emitted
 	// subjects).
-	_, err := pub.AppendAt(ctx, subject, makeEvent("R1", "Ureplay"), 0)
+	_, err := pub.AppendAt(ctx, subject, makeEvent("R1", "Ureplay"), ExpectSubjectSeq(0))
 	if !errors.Is(err, ErrConflict) {
 		t.Errorf("want ErrConflict on replay, got %v", err)
 	}
@@ -382,12 +406,12 @@ func TestPublisher_AppendBatch_LandsContiguouslyAtomic(t *testing.T) {
 	ctx := testContext(t)
 
 	// Seed an unrelated subject so the batch lands at a non-trivial offset.
-	if _, err := pub.Append(ctx, RoomAggregate("WARMUP").Subject(EventUserJoinedRoom), makeEvent("WARMUP", "U")); err != nil {
+	if _, err := pub.AppendEventually(ctx, RoomAggregate("WARMUP").Subject(EventUserJoinedRoom), makeEvent("WARMUP", "U")); err != nil {
 		t.Fatalf("warmup: %v", err)
 	}
 
 	entries := []BatchEntry{
-		{Subject: GroupAggregate("GA").Subject(EventUserJoinedRoom), Event: makeEvent("RA", "U1"), HasOCC: true, ExpectedSeq: 0},
+		{Subject: GroupAggregate("GA").Subject(EventUserJoinedRoom), Event: makeEvent("RA", "U1"), Expect: ExpectSubjectSeq(0)},
 		{Subject: GroupAggregate("GB").Subject(EventUserJoinedRoom), Event: makeEvent("RB", "U2")},
 		{Subject: GroupAggregate("GC").Subject(EventUserJoinedRoom), Event: makeEvent("RC", "U3")},
 	}
@@ -411,8 +435,8 @@ func TestPublisher_AppendBatch_LandsContiguouslyAtomic(t *testing.T) {
 			t.Errorf("batch msg %d Nats-Msg-Id = %q, want %q", i, got, entries[i].Event.GetId())
 		}
 		wantExpectedSeq := ""
-		if entries[i].HasOCC {
-			wantExpectedSeq = fmt.Sprintf("%d", entries[i].ExpectedSeq)
+		if i == 0 {
+			wantExpectedSeq = "0" // only the first entry carries ExpectSubjectSeq(0)
 		}
 		if got := msg.Header.Get(jetstream.ExpectedLastSubjSeqHeader); got != wantExpectedSeq {
 			t.Errorf("batch msg %d expected-last-subject-sequence = %q, want %q", i, got, wantExpectedSeq)
@@ -462,16 +486,16 @@ func TestPublisher_AppendBatch_OCCFailureRejectsEntireBatch(t *testing.T) {
 	ctx := testContext(t)
 
 	// Make subject GA non-empty so an "expect seq 0" OCC must fail.
-	seqA, err := pub.Append(ctx, GroupAggregate("GA").Subject(EventUserJoinedRoom), makeEvent("RA", "Useed"))
+	seqA, err := pub.AppendEventually(ctx, GroupAggregate("GA").Subject(EventUserJoinedRoom), makeEvent("RA", "Useed"))
 	if err != nil {
 		t.Fatalf("seed GA: %v", err)
 	}
 
 	entries := []BatchEntry{
 		// GB has no events yet — expect seq 0 passes.
-		{Subject: GroupAggregate("GB").Subject(EventUserJoinedRoom), Event: makeEvent("RB", "U"), HasOCC: true, ExpectedSeq: 0},
+		{Subject: GroupAggregate("GB").Subject(EventUserJoinedRoom), Event: makeEvent("RB", "U"), Expect: ExpectSubjectSeq(0)},
 		// GA already has seqA — expecting 0 must fail.
-		{Subject: GroupAggregate("GA").Subject(EventUserJoinedRoom), Event: makeEvent("RA", "U"), HasOCC: true, ExpectedSeq: 0},
+		{Subject: GroupAggregate("GA").Subject(EventUserJoinedRoom), Event: makeEvent("RA", "U"), Expect: ExpectSubjectSeq(0)},
 	}
 
 	_, err = pub.AppendBatch(ctx, entries)
@@ -740,9 +764,33 @@ type gatedSnapshotSource struct {
 	snapshot ProjectionSnapshot
 }
 
+// stateSnapshotComponents returns the one state component of a single-payload
+// test snapshot. completeTestSnapshot binds it to the requested component.
+func stateSnapshotComponents(payload string) []ProjectionSnapshotComponent {
+	return []ProjectionSnapshotComponent{{
+		Parts: []ProjectionSnapshotPart{{Key: SnapshotStatePartKey, Payload: []byte(payload)}},
+	}}
+}
+
+// capturedStatePayload returns the payload of a captured single-payload
+// snapshot.
+func capturedStatePayload(snapshot ProjectionSnapshot) string {
+	if len(snapshot.Components) != 1 || len(snapshot.Components[0].Parts) != 1 {
+		return ""
+	}
+	return string(snapshot.Components[0].Parts[0].Payload)
+}
+
 func completeTestSnapshot(snapshot ProjectionSnapshot, request ProjectionSnapshotLoadRequest) ProjectionSnapshot {
 	if snapshot.ContractID == "" {
 		snapshot.ContractID = request.ContractID
+	}
+	snapshot.Components = slices.Clone(snapshot.Components)
+	for i := range snapshot.Components {
+		if snapshot.Components[i].Key == "" && i < len(request.Components) {
+			snapshot.Components[i].Key = request.Components[i].Key
+			snapshot.Components[i].ContractID = request.Components[i].ContractID
+		}
 	}
 	if snapshot.StreamName == "" {
 		snapshot.StreamName = request.StreamName
@@ -807,14 +855,14 @@ func TestProjector_AppliesEventsInOrder(t *testing.T) {
 
 	// Seed three events before the projector starts.
 	ctx := testContext(t)
-	for i := 0; i < 3; i++ {
-		if _, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i))); err != nil {
+	for i := range 3 {
+		if _, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i))); err != nil {
 			t.Fatalf("seed Append: %v", err)
 		}
 	}
 
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -839,11 +887,11 @@ func TestProjector_AppliesEventsInOrder(t *testing.T) {
 func TestProjectorSkipsBroadReplaySubjectsBeforeDecoding(t *testing.T) {
 	js, stream := setupTestStream(t)
 	ctx := testContext(t)
-	if _, err := js.Publish(ctx, ConfigAggregate().Subject(EventServerNameChanged), []byte("not protobuf")); err != nil {
+	if _, err := js.Publish(ctx, ConfigSubjectAggregate(ConfigSingletonID).Subject(EventServerNameChanged), []byte("not protobuf")); err != nil {
 		t.Fatalf("publish malformed unrelated event: %v", err)
 	}
 	pub := NewPublisher(js, stream, testLogger())
-	if _, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1")); err != nil {
+	if _, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1")); err != nil {
 		t.Fatalf("publish logical event: %v", err)
 	}
 
@@ -851,7 +899,7 @@ func TestProjectorSkipsBroadReplaySubjectsBeforeDecoding(t *testing.T) {
 		[]string{RoomEventTypeFilter(EventUserJoinedRoom)},
 		[]string{EventSubjectFilter()},
 	)
-	projector := NewProjector(js, stream, projection, testLogger())
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -875,7 +923,7 @@ func TestProjectorRunsProjectionWithoutSnapshotMethods(t *testing.T) {
 	}
 
 	projection := &minimalProjection{subject: subject}
-	projector := NewProjector(js, stream, projection, testLogger())
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = projector.Run(runCtx) }()
@@ -905,7 +953,7 @@ func TestProjectorBatchesOnlyCapturedStartupReplay(t *testing.T) {
 	}
 
 	projection := newStartupBatchTrackingProjection(2, subject)
-	projector := NewProjector(js, stream, projection, testLogger())
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -953,7 +1001,7 @@ func TestProjectorStartupBatchFailureStartsAtFirstUncommittedSequence(t *testing
 	applyErr := errors.New("batch apply failed")
 	projection := newStartupBatchTrackingProjection(2, subject)
 	projection.batchErr = applyErr
-	projector := NewProjector(js, stream, projection, testLogger())
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	errCh := make(chan error, 1)
@@ -987,7 +1035,7 @@ func TestProjectorDecodeFailureIncludesPendingStartupBatch(t *testing.T) {
 	}
 
 	projection := newStartupBatchTrackingProjection(3, subject)
-	projector := NewProjector(js, stream, projection, testLogger())
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	errCh := make(chan error, 1)
@@ -1023,10 +1071,7 @@ func TestProjectorRestoresLocalCheckpointAndReplaysTail(t *testing.T) {
 
 	projection := newCheckpointTrackingProjection(subject)
 	projection.checkpoint = seqs[1]
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	// Configuration captures the contract before the projection can change it.
 	projection.contractID = "checkpoint-v2"
 
@@ -1072,10 +1117,7 @@ func TestProjectorRestoresLocalCheckpointBeyondFilteredTail(t *testing.T) {
 
 	projection := newCheckpointTrackingProjection(subject)
 	projection.checkpoint = unrelatedSeq
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = projector.Run(runCtx) }()
@@ -1108,10 +1150,7 @@ func TestProjectorResetsInvalidLocalCheckpoint(t *testing.T) {
 
 	projection := newCheckpointTrackingProjection(subject)
 	projection.restoreErr = fmt.Errorf("%w: contract mismatch", ErrProjectionCheckpointInvalid)
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = projector.Run(runCtx) }()
@@ -1130,10 +1169,7 @@ func TestProjectorDoesNotResetCheckpointOnOperationalRestoreFailure(t *testing.T
 	js, stream := setupTestStream(t)
 	projection := newCheckpointTrackingProjection(RoomSubjectFilter())
 	projection.restoreErr = errors.New("local volume unavailable")
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 
 	err := projector.Run(testContext(t))
 	if err == nil || !strings.Contains(err.Error(), "local volume unavailable") {
@@ -1143,7 +1179,7 @@ func TestProjectorDoesNotResetCheckpointOnOperationalRestoreFailure(t *testing.T
 		t.Fatalf("checkpoint resets = %d, want 0", projection.resets)
 	}
 	status := projector.Status()
-	if !status.Failed || status.Err == nil {
+	if status.Err == nil {
 		t.Fatalf("restore failure status = %+v, want failed projector", status)
 	}
 }
@@ -1160,10 +1196,7 @@ func TestProjectorResetsFutureLocalCheckpoint(t *testing.T) {
 
 	projection := newCheckpointTrackingProjection(subject)
 	projection.checkpoint = seq + 1
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = projector.Run(runCtx) }()
@@ -1194,10 +1227,7 @@ func TestProjectorResetsCheckpointBehindRetainedEVT(t *testing.T) {
 
 	projection := newCheckpointTrackingProjection(subject)
 	projection.checkpoint = seqs[0]
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = projector.Run(runCtx) }()
@@ -1214,19 +1244,16 @@ func TestProjectorResetsCheckpointBehindRetainedEVT(t *testing.T) {
 }
 
 func TestProjectorResolvesCheckpointIdentityWithFreshStreamBounds(t *testing.T) {
-	js, originalStream := setupTestStream(t)
+	js, originalStream, ns := setupTestStreamWithServer(t)
 	ctx := testContext(t)
 	originalIdentity := testCreatedStreamIdentity(t, ctx, originalStream)
 
 	projection := newCheckpointTrackingProjection(RoomSubjectFilter())
 	projection.checkpoint = 1
 	projection.expectedStreamIdentity = originalIdentity
-	projector := NewProjector(js, originalStream, projection, testLogger())
-	if err := projector.ConfigureCheckpoint("search", createdStreamIdentity); err != nil {
-		t.Fatal(err)
-	}
+	projector := must(NewProjector(js, originalStream, projection, ProjectorOptions{Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: createdStreamIdentity}}))
 
-	recreatedStream := recreateTestStream(t, ctx, js)
+	recreatedStream := recreateTestStream(t, ctx, js, ns)
 	recreatedIdentity := testCreatedStreamIdentity(t, ctx, recreatedStream)
 	if recreatedIdentity == originalIdentity {
 		t.Fatalf("recreated identity = original identity %q", originalIdentity)
@@ -1249,7 +1276,7 @@ func TestProjectorResolvesCheckpointIdentityWithFreshStreamBounds(t *testing.T) 
 }
 
 func TestProjectorResolvesSnapshotIdentityFromRecreatedStream(t *testing.T) {
-	js, originalStream := setupTestStream(t)
+	js, originalStream, ns := setupTestStreamWithServer(t)
 	ctx := testContext(t)
 	originalIdentity := testCreatedStreamIdentity(t, ctx, originalStream)
 
@@ -1259,15 +1286,12 @@ func TestProjectorResolvesSnapshotIdentityFromRecreatedStream(t *testing.T) {
 		snapshot: ProjectionSnapshot{
 			GenerationID:   "old-generation",
 			CutoffSequence: 1,
-			Payload:        []byte("old-state"),
+			Components:     stateSnapshotComponents("old-state"),
 		},
 	}
-	projector := NewProjector(js, originalStream, projection, testLogger())
-	if err := projector.ConfigureSnapshots("tracking", source, createdStreamIdentity); err != nil {
-		t.Fatal(err)
-	}
+	projector := must(NewProjector(js, originalStream, projection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: createdStreamIdentity}}))
 
-	recreatedStream := recreateTestStream(t, ctx, js)
+	recreatedStream := recreateTestStream(t, ctx, js, ns)
 	recreatedIdentity := testCreatedStreamIdentity(t, ctx, recreatedStream)
 	if recreatedIdentity == originalIdentity {
 		t.Fatalf("recreated identity = original identity %q", originalIdentity)
@@ -1294,7 +1318,7 @@ func TestProjectorResolvesSnapshotIdentityFromRecreatedStream(t *testing.T) {
 	if captured.StreamIdentity != recreatedIdentity {
 		t.Fatalf("captured snapshot identity = %q, want recreated %q", captured.StreamIdentity, recreatedIdentity)
 	}
-	recreateTestStream(t, ctx, js)
+	recreateTestStream(t, ctx, js, ns)
 	if _, err := projector.CaptureSnapshot(ctx); err == nil || !strings.Contains(err.Error(), "stream identity changed") {
 		t.Fatalf("CaptureSnapshot after another recreation error = %v, want stream identity change", err)
 	}
@@ -1318,10 +1342,7 @@ func TestProjectorSnapshotPublicationRecoversAfterTransientIdentityFailure(t *te
 	}
 	projection := newSnapshotTrackingProjection(RoomSubjectFilter())
 	source := &staticSnapshotSource{}
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureSnapshots("tracking", source, resolveIdentity); err != nil {
-		t.Fatal(err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: resolveIdentity}}))
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1360,10 +1381,7 @@ func TestProjectorSnapshotIdentityLookupDoesNotHoldApplyBarrier(t *testing.T) {
 	}
 
 	projection := newSnapshotTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, projection, testLogger())
-	if err := projector.ConfigureSnapshots("tracking", &staticSnapshotSource{err: errors.New("snapshot unavailable")}, resolveIdentity); err != nil {
-		t.Fatal(err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: &staticSnapshotSource{err: errors.New("snapshot unavailable")}, ResolveStreamIdentity: resolveIdentity}}))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = projector.Run(runCtx) }()
@@ -1382,7 +1400,7 @@ func TestProjectorSnapshotIdentityLookupDoesNotHoldApplyBarrier(t *testing.T) {
 		t.Fatal("snapshot identity lookup did not start")
 	}
 
-	sequence, err := publisher.Append(
+	sequence, err := publisher.AppendEventually(
 		ctx,
 		RoomAggregate("R1").Subject(EventUserJoinedRoom),
 		makeEvent("R1", "U2"),
@@ -1413,37 +1431,29 @@ func TestProjectorSnapshotIdentityLookupDoesNotHoldApplyBarrier(t *testing.T) {
 
 func TestProjectorRejectsCompetingRestoreAuthorities(t *testing.T) {
 	js, stream := setupTestStream(t)
-	source := &staticSnapshotSource{}
-	identity := testStreamIdentity(t, stream)
+	identity := fixedStreamIdentity(testStreamIdentity(t, stream))
 
-	checkpointFirst := NewProjector(js, stream, newCheckpointTrackingProjection(RoomSubjectFilter()), testLogger())
-	if err := checkpointFirst.ConfigureCheckpoint("search", fixedStreamIdentity(identity)); err != nil {
-		t.Fatalf("ConfigureCheckpoint: %v", err)
-	}
-	if err := checkpointFirst.ConfigureSnapshots("search", source, fixedStreamIdentity(identity)); err == nil {
-		t.Fatal("ConfigureSnapshots succeeded after ConfigureCheckpoint")
-	}
-
-	snapshotFirst := NewProjector(js, stream, newCheckpointTrackingProjection(RoomSubjectFilter()), testLogger())
-	if err := snapshotFirst.ConfigureSnapshots("search", source, fixedStreamIdentity(identity)); err != nil {
-		t.Fatalf("ConfigureSnapshots: %v", err)
-	}
-	if err := snapshotFirst.ConfigureCheckpoint("search", fixedStreamIdentity(identity)); err == nil {
-		t.Fatal("ConfigureCheckpoint succeeded after ConfigureSnapshots")
+	_, err := NewProjector(js, stream, newCheckpointTrackingProjection(RoomSubjectFilter()), ProjectorOptions{
+		Checkpoint: &CheckpointOptions{Key: "search", ResolveStreamIdentity: identity},
+		Snapshots:  &SnapshotOptions{Key: "search", Source: &staticSnapshotSource{}, ResolveStreamIdentity: identity},
+	})
+	if err == nil {
+		t.Fatal("NewProjector accepted both a checkpoint and snapshots")
 	}
 }
 
 func TestProjectorRequiresStreamIdentityForPersistence(t *testing.T) {
 	js, stream := setupTestStream(t)
 
-	checkpoint := NewProjector(js, stream, newCheckpointTrackingProjection(RoomSubjectFilter()), testLogger())
-	if err := checkpoint.ConfigureCheckpoint("search", nil); err == nil {
-		t.Fatal("ConfigureCheckpoint accepted a nil stream identity resolver")
+	if _, err := NewProjector(js, stream, newCheckpointTrackingProjection(RoomSubjectFilter()), ProjectorOptions{
+		Checkpoint: &CheckpointOptions{Key: "search"},
+	}); err == nil {
+		t.Fatal("NewProjector accepted a checkpoint without a stream identity resolver")
 	}
-
-	snapshot := NewProjector(js, stream, newSnapshotTrackingProjection(RoomSubjectFilter()), testLogger())
-	if err := snapshot.ConfigureSnapshots("tracking", &staticSnapshotSource{}, nil); err == nil {
-		t.Fatal("ConfigureSnapshots accepted a nil stream identity resolver")
+	if _, err := NewProjector(js, stream, newSnapshotTrackingProjection(RoomSubjectFilter()), ProjectorOptions{
+		Snapshots: &SnapshotOptions{Key: "tracking", Source: &staticSnapshotSource{}},
+	}); err == nil {
+		t.Fatal("NewProjector accepted snapshots without a stream identity resolver")
 	}
 }
 
@@ -1452,8 +1462,8 @@ func TestProjectorsRestoreAndReplayIndependently(t *testing.T) {
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
 	var seqs []uint64
-	for i := 0; i < 3; i++ {
-		seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i)))
+	for i := range 3 {
+		seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1462,13 +1472,10 @@ func TestProjectorsRestoreAndReplayIndependently(t *testing.T) {
 
 	restoredProjection := newSnapshotTrackingProjection(RoomSubjectFilter())
 	coldProjection := newTrackingProjection(RoomSubjectFilter())
-	restoredProjector := NewProjector(js, stream, restoredProjection, testLogger())
-	coldProjector := NewProjector(js, stream, coldProjection, testLogger())
+	coldProjector := must(NewProjector(js, stream, coldProjection, ProjectorOptions{}))
 	createdAt := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
-	source := &staticSnapshotSource{snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: seqs[1], CreatedAt: createdAt, Payload: []byte("restored")}}
-	if err := restoredProjector.ConfigureSnapshots("tracking", source, fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatal(err)
-	}
+	source := &staticSnapshotSource{snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: seqs[1], CreatedAt: createdAt, Components: stateSnapshotComponents("restored")}}
+	restoredProjector := must(NewProjector(js, stream, restoredProjection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	// Configuration captures the contract once so restore and publication cannot
 	// diverge if projection wiring changes later.
 	restoredProjection.contractID = "tracking-v2"
@@ -1510,21 +1517,21 @@ func TestProjectorsStartAfterTheirOwnSnapshotCutoffs(t *testing.T) {
 	}
 	malformedSeq := malformedAck.Sequence
 	pub := NewPublisher(js, stream, testLogger())
-	lastSeq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "tail"))
+	lastSeq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "tail"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	firstProjection := newSnapshotTrackingProjection(RoomSubjectFilter())
 	secondProjection := newSnapshotTrackingProjection(RoomSubjectFilter())
-	first := NewProjector(js, stream, firstProjection, testLogger())
-	second := NewProjector(js, stream, secondProjection, testLogger())
-	for projector, cutoff := range map[*Projector]uint64{first: malformedSeq, second: lastSeq} {
-		source := &staticSnapshotSource{snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: cutoff, Payload: []byte("restored")}}
-		if err := projector.ConfigureSnapshots("tracking", source, fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-			t.Fatal(err)
-		}
+	restoredAt := func(projection Projection, cutoff uint64) *Projector {
+		source := &staticSnapshotSource{snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: cutoff, Components: stateSnapshotComponents("restored")}}
+		return must(NewProjector(js, stream, projection, ProjectorOptions{
+			Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))},
+		}))
 	}
+	first := restoredAt(firstProjection, malformedSeq)
+	second := restoredAt(secondProjection, lastSeq)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1539,7 +1546,7 @@ func TestProjectorsStartAfterTheirOwnSnapshotCutoffs(t *testing.T) {
 		if projector == second {
 			wantMessages = 0
 		}
-		if status.Failed || !status.SnapshotRestored || status.LastSeq != lastSeq || status.StartupMessages != wantMessages {
+		if status.Err != nil || !status.SnapshotRestored || status.LastSeq != lastSeq || status.StartupMessages != wantMessages {
 			t.Fatalf("%s status = %#v", name, status)
 		}
 	}
@@ -1550,8 +1557,8 @@ func TestProjectorConfiguresRestoredConsumerAfterItsCutoff(t *testing.T) {
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
 	var seqs []uint64
-	for i := 0; i < 3; i++ {
-		seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i)))
+	for i := range 3 {
+		seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1559,15 +1566,12 @@ func TestProjectorConfiguresRestoredConsumerAfterItsCutoff(t *testing.T) {
 	}
 
 	projection := newSnapshotTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, projection, testLogger())
 	source := &staticSnapshotSource{snapshot: ProjectionSnapshot{
 		GenerationID:   "generation",
 		CutoffSequence: seqs[1],
-		Payload:        []byte("restored"),
+		Components:     stateSnapshotComponents("restored"),
 	}}
-	if err := projector.ConfigureSnapshots("tracking", source, fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatal(err)
-	}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -1594,16 +1598,13 @@ func TestProjectorRestoreReleasesWaiterRegisteredInFlight(t *testing.T) {
 	js, stream := setupTestStream(t)
 	ctx := context.Background()
 	pub := NewPublisher(js, stream, testLogger())
-	seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "joined"))
+	seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "joined"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	projection := newSnapshotTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, projection, testLogger())
-	source := &gatedSnapshotSource{started: make(chan struct{}), release: make(chan struct{}), snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: seq, Payload: []byte("restored")}}
-	if err := projector.ConfigureSnapshots("tracking", source, fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-		t.Fatal(err)
-	}
+	source := &gatedSnapshotSource{started: make(chan struct{}), release: make(chan struct{}), snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: seq, Components: stateSnapshotComponents("restored")}}
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -1630,12 +1631,12 @@ func TestProjectorSnapshotCutoffTracksItsLogicalEvents(t *testing.T) {
 	ctx := context.Background()
 	pub := NewPublisher(js, stream, testLogger())
 	joined := makeEvent("R1", "joined")
-	joinedSeq, err := pub.Append(ctx, RoomAggregate("R1").SubjectFor(joined), joined)
+	joinedSeq, err := pub.AppendEventually(ctx, RoomAggregate("R1").SubjectFor(joined), joined)
 	if err != nil {
 		t.Fatal(err)
 	}
 	posted := makeMessagePostedEvent("R1", "poster")
-	if _, err := pub.Append(ctx, RoomAggregate("R1").SubjectFor(posted), posted); err != nil {
+	if _, err := pub.AppendEventually(ctx, RoomAggregate("R1").SubjectFor(posted), posted); err != nil {
 		t.Fatal(err)
 	}
 	projection := &snapshotReplayTrackingProjection{
@@ -1645,7 +1646,7 @@ func TestProjectorSnapshotCutoffTracksItsLogicalEvents(t *testing.T) {
 		},
 		replay: []string{RoomSubjectFilter()},
 	}
-	projector := NewProjector(js, stream, projection, testLogger())
+	projector := must(NewProjector(js, stream, projection, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -1675,17 +1676,14 @@ func TestProjectorRejectsFutureSnapshotAndFallsBackAfterRestoreFailure(t *testin
 			js, stream := setupTestStream(t)
 			pub := NewPublisher(js, stream, testLogger())
 			ctx := testContext(t)
-			seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
+			seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			projection := newSnapshotTrackingProjection(RoomSubjectFilter())
 			projection.restoreErr = test.restoreErr
-			projector := NewProjector(js, stream, projection, testLogger())
-			source := &staticSnapshotSource{snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: seq + test.cutoffDelta, Payload: []byte("bad")}}
-			if err := projector.ConfigureSnapshots("tracking", source, fixedStreamIdentity(testStreamIdentity(t, stream))); err != nil {
-				t.Fatal(err)
-			}
+			source := &staticSnapshotSource{snapshot: ProjectionSnapshot{GenerationID: "generation", CutoffSequence: seq + test.cutoffDelta, Components: stateSnapshotComponents("bad")}}
+			projector := must(NewProjector(js, stream, projection, ProjectorOptions{Snapshots: &SnapshotOptions{Key: "tracking", Source: source, ResolveStreamIdentity: fixedStreamIdentity(testStreamIdentity(t, stream))}}))
 			runCtx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
 			go func() { _ = projector.Run(runCtx) }()
@@ -1704,12 +1702,12 @@ func TestProjectorCaptureWaitsForApplyBarrier(t *testing.T) {
 	js, stream := setupTestStream(t)
 	pub := NewPublisher(js, stream, testLogger())
 	ctx := testContext(t)
-	seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := newBlockingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, &structSnapshotBlockingProjection{blockingProjection: base}, testLogger())
+	projector := must(NewProjector(js, stream, &structSnapshotBlockingProjection{blockingProjection: base}, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -1728,7 +1726,7 @@ func TestProjectorCaptureWaitsForApplyBarrier(t *testing.T) {
 	close(base.release)
 	select {
 	case captured := <-capturedCh:
-		if captured.CutoffSequence != seq || string(captured.Payload) != "captured" {
+		if captured.CutoffSequence != seq || capturedStatePayload(captured) != "captured" {
 			t.Fatalf("captured = %#v", captured)
 		}
 	case <-ctx.Done():
@@ -1748,7 +1746,7 @@ func (structSnapshotBlockingProjection) Restore([]byte) error      { return nil 
 func TestProjector_CompletesEmptyStartupReplayOnce(t *testing.T) {
 	js, stream := setupTestStream(t)
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1767,16 +1765,16 @@ func TestProjectorsConsumeTheSameEventsIndependently(t *testing.T) {
 	pub := NewPublisher(js, stream, testLogger())
 
 	ctx := testContext(t)
-	for i := 0; i < 3; i++ {
-		if _, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i))); err != nil {
+	for i := range 3 {
+		if _, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U"+itoa(i))); err != nil {
 			t.Fatalf("seed Append: %v", err)
 		}
 	}
 
 	projA := newTrackingProjection(RoomSubjectFilter())
 	projB := newTrackingProjection(RoomSubjectFilter())
-	projectorA := NewProjector(js, stream, projA, testLogger())
-	projectorB := NewProjector(js, stream, projB, testLogger())
+	projectorA := must(NewProjector(js, stream, projA, ProjectorOptions{}))
+	projectorB := must(NewProjector(js, stream, projB, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1809,12 +1807,12 @@ func TestProjectorBroadReplayFilterSkipsNonLogicalSubjects(t *testing.T) {
 
 	ctx := testContext(t)
 	joined := makeEvent("R1", "U1")
-	joinedSeq, err := pub.Append(ctx, RoomAggregate("R1").SubjectFor(joined), joined)
+	joinedSeq, err := pub.AppendEventually(ctx, RoomAggregate("R1").SubjectFor(joined), joined)
 	if err != nil {
 		t.Fatalf("Append joined: %v", err)
 	}
 	posted := makeMessagePostedEvent("R1", "U2")
-	postedSeq, err := pub.Append(ctx, RoomAggregate("R1").SubjectFor(posted), posted)
+	postedSeq, err := pub.AppendEventually(ctx, RoomAggregate("R1").SubjectFor(posted), posted)
 	if err != nil {
 		t.Fatalf("Append posted: %v", err)
 	}
@@ -1824,8 +1822,8 @@ func TestProjectorBroadReplayFilterSkipsNonLogicalSubjects(t *testing.T) {
 		[]string{RoomEventTypeFilter(EventUserJoinedRoom)},
 		[]string{RoomSubjectFilter()},
 	)
-	broadProjector := NewProjector(js, stream, broad, testLogger())
-	focusedProjector := NewProjector(js, stream, focused, testLogger())
+	broadProjector := must(NewProjector(js, stream, broad, ProjectorOptions{}))
+	focusedProjector := must(NewProjector(js, stream, focused, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1857,7 +1855,7 @@ func TestProjector_StatusReportsStartupDuration(t *testing.T) {
 	ctx := testContext(t)
 
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
-	seq, err := pub.Append(ctx, subject, makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -1872,7 +1870,7 @@ func TestProjector_StatusReportsStartupDuration(t *testing.T) {
 	}
 	t.Cleanup(releaseProjection)
 
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
@@ -1912,13 +1910,13 @@ func TestProjector_WaitFor_AlreadyReached(t *testing.T) {
 	ctx := testContext(t)
 
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
-	seq, err := pub.Append(ctx, subject, makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1939,7 +1937,7 @@ func TestProjector_WaitFor_UnblocksOnApply(t *testing.T) {
 	pub := NewPublisher(js, stream, testLogger())
 
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1948,7 +1946,7 @@ func TestProjector_WaitFor_UnblocksOnApply(t *testing.T) {
 	// Publish, capture subject + seq, then WaitFor must return without timing out.
 	ctx := testContext(t)
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
-	seq, err := pub.Append(ctx, subject, makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -1968,7 +1966,7 @@ func TestProjector_WaitFor_HonoursContextCancel(t *testing.T) {
 	pub := NewPublisher(js, stream, testLogger())
 	proj := newBlockingProjection(RoomSubjectFilter())
 	t.Cleanup(func() { close(proj.release) })
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	t.Cleanup(cancelRun)
@@ -1977,7 +1975,7 @@ func TestProjector_WaitFor_HonoursContextCancel(t *testing.T) {
 
 	ctx := testContext(t)
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
-	seq, err := pub.Append(ctx, subject, makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -2001,19 +1999,19 @@ func TestProjector_WaitForRejectsUnconsumedSubject(t *testing.T) {
 	ctx := testContext(t)
 
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
 
 	userSubject := UserAggregate("U1").Subject(EventUserAccountCreated)
-	userSeq, err := pub.Append(ctx, userSubject, makeEvent("R1", "U1"))
+	userSeq, err := pub.AppendEventually(ctx, userSubject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("user Append: %v", err)
 	}
 	roomSubject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
-	roomSeq, err := pub.Append(ctx, roomSubject, makeEvent("R1", "U2"))
+	roomSeq, err := pub.AppendEventually(ctx, roomSubject, makeEvent("R1", "U2"))
 	if err != nil {
 		t.Fatalf("room Append: %v", err)
 	}
@@ -2036,14 +2034,14 @@ func TestProjector_WaitForRejectsSequenceSubjectMismatch(t *testing.T) {
 	ctx := testContext(t)
 
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
 
 	userSubject := UserAggregate("U1").Subject(EventUserAccountCreated)
-	userSeq, err := pub.Append(ctx, userSubject, makeEvent("R1", "U1"))
+	userSeq, err := pub.AppendEventually(ctx, userSubject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("user Append: %v", err)
 	}
@@ -2061,14 +2059,14 @@ func TestProjector_WaitForAcceptsSubjectFilter(t *testing.T) {
 	ctx := testContext(t)
 
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = projector.Run(runCtx) }()
 
 	subject := RoomAggregate("R1").Subject(EventUserJoinedRoom)
-	seq, err := pub.Append(ctx, subject, makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, subject, makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -2095,7 +2093,7 @@ func TestProjector_WaitFor_ReturnsProjectionError(t *testing.T) {
 		trackingProjection: newTrackingProjection(RoomSubjectFilter()),
 		err:                applyErr,
 	}
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	t.Cleanup(cancelRun)
@@ -2103,7 +2101,7 @@ func TestProjector_WaitFor_ReturnsProjectionError(t *testing.T) {
 	waitForProjectorStarted(t, projector)
 
 	ctx := testContext(t)
-	seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -2120,8 +2118,8 @@ func TestProjector_WaitFor_ReturnsProjectionError(t *testing.T) {
 	}
 
 	status := projector.Status()
-	if !status.Failed {
-		t.Fatal("Status.Failed = false, want true")
+	if status.Err == nil {
+		t.Fatal("Status.Err = nil, want a projection failure")
 	}
 	if status.FailedSeq != seq {
 		t.Fatalf("Status.FailedSeq = %d, want %d", status.FailedSeq, seq)
@@ -2139,7 +2137,7 @@ func TestProjector_RunReturnsProjectionError(t *testing.T) {
 		trackingProjection: newTrackingProjection(RoomSubjectFilter()),
 		err:                applyErr,
 	}
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	t.Cleanup(cancelRun)
@@ -2148,7 +2146,7 @@ func TestProjector_RunReturnsProjectionError(t *testing.T) {
 	waitForProjectorStarted(t, projector)
 
 	ctx := testContext(t)
-	seq, err := pub.Append(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
+	seq, err := pub.AppendEventually(ctx, RoomAggregate("R1").Subject(EventUserJoinedRoom), makeEvent("R1", "U1"))
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -2166,8 +2164,8 @@ func TestProjector_RunReturnsProjectionError(t *testing.T) {
 	}
 
 	status := projector.Status()
-	if !status.Failed {
-		t.Fatal("Status.Failed = false, want true")
+	if status.Err == nil {
+		t.Fatal("Status.Err = nil, want a projection failure")
 	}
 	if status.FailedSeq != seq {
 		t.Fatalf("Status.FailedSeq = %d, want %d", status.FailedSeq, seq)
@@ -2177,7 +2175,7 @@ func TestProjector_RunReturnsProjectionError(t *testing.T) {
 func TestProjector_RunFailsOnUnmarshalableEvent(t *testing.T) {
 	js, stream := setupTestStream(t)
 	proj := newTrackingProjection(RoomSubjectFilter())
-	projector := NewProjector(js, stream, proj, testLogger())
+	projector := must(NewProjector(js, stream, proj, ProjectorOptions{}))
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	t.Cleanup(cancelRun)
@@ -2205,8 +2203,8 @@ func TestProjector_RunFailsOnUnmarshalableEvent(t *testing.T) {
 	}
 
 	status := projector.Status()
-	if !status.Failed {
-		t.Fatal("Status.Failed = false, want true")
+	if status.Err == nil {
+		t.Fatal("Status.Err = nil, want a projection failure")
 	}
 	if status.FailedSeq != ack.Sequence {
 		t.Fatalf("Status.FailedSeq = %d, want %d", status.FailedSeq, ack.Sequence)
@@ -2301,14 +2299,6 @@ func TestSubjectHelpers(t *testing.T) {
 		want := "evt.user.*.dek_generated"
 		if got != want {
 			t.Errorf("AggregateEventTypeFilter: got %q, want %q", got, want)
-		}
-	})
-
-	t.Run("ConfigEventTypeFilter", func(t *testing.T) {
-		got := ConfigEventTypeFilter(EventServerNameChanged)
-		want := "evt.config.*.server_name_changed"
-		if got != want {
-			t.Errorf("ConfigEventTypeFilter: got %q, want %q", got, want)
 		}
 	})
 
@@ -2710,7 +2700,7 @@ func TestHistoricalAuthorizationFenceEventRemainsReadable(t *testing.T) {
 	if subject != "evt.authorization.server.fence_advanced" {
 		t.Fatalf("historical authorization fence subject = %q", subject)
 	}
-	if _, err := publisher.Append(ctx, subject, event); err != nil {
+	if _, err := publisher.AppendEventually(ctx, subject, event); err != nil {
 		t.Fatalf("append historical authorization fence: %v", err)
 	}
 	stored, _, err := publisher.SubjectEvents(ctx, subject)
@@ -2751,9 +2741,6 @@ func TestAuthAggregate_Subject(t *testing.T) {
 	want := "evt.auth.server.registration_verification_code_issued"
 	if got != want {
 		t.Fatalf("AuthAggregate subject = %q, want %q", got, want)
-	}
-	if AuthSubjectFilter() != "evt.auth.>" {
-		t.Fatalf("AuthSubjectFilter = %q", AuthSubjectFilter())
 	}
 }
 
@@ -2892,4 +2879,13 @@ func itoa(i int) string {
 		buf[pos] = '-'
 	}
 	return string(buf[pos:])
+}
+
+// must returns value or panics with err. Tests use it for constructors that
+// must succeed.
+func must[T any](value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
 }

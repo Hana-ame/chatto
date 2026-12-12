@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Taslağın açılacağı yer",
+      "title": "Chatto’da paylaş",
+      "unavailable": "Bu içerik kullanılamıyor. Diğer uygulamadan tekrar paylaşın.",
+      "no_rooms": "Kullanılabilir oda yok. Gönderi paylaşabileceğiniz bir odası olan bir sunucuda oturum açın."
+    },
     "privileged_mode": {
       "enable": "Ayrıcalıklı modu etkinleştir",
       "disable": "Ayrıcalıklı modu devre dışı bırak",
+      "select_roles": "15 dakika boyunca etkinleştirmek istediğiniz rolleri seçin.",
       "confirmation": "Bu işlem, bu sunucuda sana atanmış ek izinleri 15 dakika boyunca etkinleştirir."
     },
     "notifications": {
+      "all_notifications": "Tüm bildirimler",
+      "all_types": "Tüm türler",
+      "filter_status": "Durum",
+      "filter_type": "Tür",
+      "reactions": "Tepkiler",
+      "replies": "Yanıtlar",
+      "mentions": "Bahsetmeler",
+      "next_unread_source": "Sonraki okunmamış kaynağa gidin",
+      "no_unread": "Okunmamış bildirim yok",
       "title": "Bildirimler",
       "subtitle": "İşte yenilikler",
-      "list_title": "Son etkinlik",
       "clear_read": "Okunanları temizle",
       "empty_title": "Bildirim yok",
       "empty_body": "Hepiniz yakalandınız!",
@@ -19,24 +34,43 @@
       "unread": "Okunmadı",
       "activity": "Yeni etkinlik",
       "summary": {
-        "direct_message": "{actor} sana doğrudan mesaj gönderdi.",
-        "reaction": "{actor}, {channel} kanalındaki mesajına ‘{emoji}’ ile tepki verdi.",
-        "reaction_group": "{actor} ve diğerleri, {channel} kanalındaki mesajına ‘{emoji}’ ile tepki verdi.",
-        "reply": "{actor} mesajına yanıt verdi.",
-        "mention": "{actor} senden bahsetti.",
-        "followed_thread": "{actor} takip ettiğin bir konuya yanıt verdi.",
-        "new_message": "{actor} yeni bir mesaj yayınladı.",
-        "activity": "{actor} sana bir bildirim gönderdi."
+        "direct_message": "{actor} sana doğrudan mesaj gönderdi",
+        "reaction": "{actor}, mesajına {emoji} ile tepki verdi",
+        "reaction_group": "{actor} ve diğerleri mesajına {emoji} ile tepki verdi",
+        "reply": "{actor} mesajına yanıt verdi",
+        "mention": "{actor} senden bahsetti",
+        "followed_thread": "{actor} takip ettiğin bir konuya yanıt verdi",
+        "new_message": "{actor} yeni bir mesaj yayınladı",
+        "activity": "{actor} sana bir bildirim gönderdi",
+        "incoming_call": "{actor} bir arama başlattı",
+        "room_invitation": "{actor} sizi bir odaya davet etti"
       }
     },
-    "sign_out": {
-      "title": "Oturumu Kapat",
-      "current_server": "Mevcut Sunucu",
-      "all_servers": "Tüm Sunucular",
-      "description": "Yalnızca seçilen sunucudaki oturumu kapatın veya bu istemcideki tüm sunucuların bağlantısını kesin."
-    },
     "overview": {
-      "title": "Genel Bakış"
+      "title": "Genel Bakış",
+      "welcome_title": "Hoş geldiniz",
+      "happening_now": "Şu anda olanlar",
+      "call_participants_count": {
+        "one": "Görüşmede {count} kişi",
+        "other": "Görüşmede {count} kişi"
+      },
+      "catch_up": "Kaçırdıklarınız",
+      "catch_up_unread": "Okunmamış mesajlar",
+      "neighbors": "Komşular",
+      "open_neighbor": "{server} sunucusunu açın",
+      "view_neighbor": "{server} sunucusunu Sunucu Dizini’nde bulun",
+      "setup": {
+        "title": "Sunucunuzun kurulumunu tamamlayın",
+        "missing": "Hâlâ eksik: {items}.",
+        "edit_profile": "Sunucu profilini düzenleyin",
+        "hide": "Kurulum hatırlatıcısını gizleyin",
+        "items": {
+          "logo": "logo",
+          "banner": "afiş",
+          "description": "açıklama",
+          "welcome_message": "karşılama mesajı"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Sunucuya Geri Dön",
@@ -44,22 +78,50 @@
       "administration": "Sunucu yönetimi"
     },
     "user_menu": {
+      "edit_profile": "Profili düzenleyin",
       "profile": "Kullanıcı profili",
-      "send_message": "Mesaj Gönder",
-      "view_profile": "Profili görüntüle",
+      "send_message": "Sohbeti açın",
+      "view_profile": "Profili görüntüleyin",
       "profile_requires_direct_message": "Bu profili görüntülemek için doğrudan mesaj gerekir.",
-      "manage_bot": "Botu yönet",
-      "view_in_admin": "Sunucu yönetiminde görüntüle",
-      "copy_user_id": "Kullanıcı kimliğini kopyala"
+      "manage_bot": "Botu yönetin",
+      "view_in_admin": "Sunucu yönetiminde görüntüleyin",
+      "copy_user_id": "Kullanıcı kimliğini kopyalayın"
+    },
+    "server_info": {
+      "title": "Sunucu bilgileri",
+      "details": "Sunucu ayrıntıları"
+    },
+    "compatibility": {
+      "older_frontend": "Uygulamanız bu sunucudaki tüm özellikleri desteklemiyor",
+      "frontend_upgrade": "Uygulamanın {version} sürümünü kullanıyorsunuz. Uygulamanızı güncelleyin veya uygulamayı sağlayan sunucunun yöneticisinden güncellemesini isteyin. Özelliklere erişim, sunucu ayarlarına ve izinlerinize de bağlıdır.",
+      "frontend_requires": "Uygulamanın {version} veya daha yeni bir sürümünü gerektirir",
+      "title": "Uyumluluk",
+      "view": "Uyumluluğu görüntüle",
+      "limited": "Eski sunucu sürümü",
+      "supported": "Bilinen uyumluluk sorunu yok",
+      "affected": "Etkilenen özellikler",
+      "requires": "{version} veya daha yeni bir sürüm gerektirir",
+      "thread_views_title": "Konu görünümleri sınırlı olarak destekleniyor",
+      "thread_views_description": "Takip ettiğiniz ve başlattığınız konular bu sunucuda ayrı ayrı listelenmeyebilir.",
+      "independent_slow_mode_title": "Bağımsız yavaş mod kullanılamıyor",
+      "independent_slow_mode_description": "Bu sunucu, kanal mesajları ve konu yanıtları için ortak bir bekleme süresi kullanır.",
+      "upgrade": "Tam destek için sunucu yöneticisinden {version} veya daha yeni bir sürüme yükseltmesini isteyin.",
+      "background_jobs_title": "Arka plan işleri kullanılamıyor",
+      "background_jobs_description": "Bu sunucu, sunucu ayarlarında arka plan işlerini gösteremez veya yeniden deneyemez.",
+      "shield_role_selection_title": "Ayrıcalıklı modda rol seçimi",
+      "shield_role_selection_description": "Bu sunucu kullanılabilir tüm ayrıcalıkları aynı anda etkinleştirir."
     },
     "server_gutter": {
+      "move_up": "Yukarı taşıyın",
+      "move_down": "Aşağı taşıyın",
       "add_server": "Sunucu Ekle",
-      "log_in": "Bu sunucuda oturum aç",
-      "sign_out": "Bu sunucudaki oturumu kapat",
+      "log_in": "Sunucuda oturum açın",
+      "sign_out": "Sunucudaki oturumu kapatın",
       "version": "Sürüm {version}",
       "unreachable": "Sunucuya ulaşılamıyor",
       "connection_unavailable": "Bağlantı kullanılamıyor",
-      "compatibility_server_too_old": "Bu uygulamanın bağlanabilmesi için bu sunucunun Chatto 0,5 veya daha yeni bir sürüme yükseltilmesi gerekir.",
+      "protocol_unsupported": "Bu sunucu, uygulamanın kullandığı gerçek zamanlı iletişim protokolünü desteklemiyor.",
+      "compatibility_server_too_old": "Bu uygulamanın bağlanabilmesi için bu sunucunun Chatto {version} veya daha yeni bir sürüme yükseltilmesi gerekir.",
       "compatibility_unknown": "Bu uygulama, sunucu sürümünden uyumluluğu belirleyemez.",
       "go_to_notifications_count": {
         "one": "{count} bildirime git",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} bildirim",
         "other": "{count} bildirim"
-      }
+      },
+      "sign_out_this_device": "Bu cihaz",
+      "sign_out_all_devices": "Tüm cihazlar ve uygulamalar",
+      "sign_out_this_prompt": "Yalnızca bu oturum sona erecek. Diğer cihazlarınız ve uygulamalarınızda oturum açık kalacak.",
+      "sign_out_failed": "Bu sunucudan çıkış yapılamadı. Tekrar deneyin.",
+      "sign_out_all_auth_required": "Diğer cihaz ve uygulamalardan çıkış yapmak için yeniden giriş yapın.",
+      "sign_out_all_prompt": "Bu cihazda ve diğer tüm cihaz ve uygulamalarda bu sunucudan çıkış yapacaksınız."
     },
     "server_unavailable": {
       "too_old_title": "Sunucu yükseltmesi gerekli",
@@ -88,9 +156,16 @@
       "body": "Bu sunucuda mesaj okumak ve göndermek için oturum açın."
     },
     "threads": {
-      "title": "Konularım",
-      "subtitle": "Takip ettiğiniz konular",
-      "list_title": "Takip edilen konular",
+      "sort_label": "Konuları sırala",
+      "sort_activity": "Etkinlik",
+      "sort_created": "Yaş",
+      "tab_started": "Benim",
+      "tab_followed": "Takip edilenler",
+      "tab_label": "Konu görünümü",
+      "empty_mine_title": "Başlattığınız konu yok",
+      "empty_mine_body": "Başlattığınız ve takip ettiğiniz konular burada görünür.",
+      "title": "Konular",
+      "subtitle": "Konularınızdaki yeni etkinlikler",
       "filter_label": "Konuları filtrele",
       "filter_all": "Hepsi",
       "filter_unread": "Okunmamış",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Doğrulanmış kimlikler",
       "title": "Profil",
       "fallback_title": "Profil",
       "not_found": "Kullanıcı bulunamadı",
       "bot": "Bot",
-      "local_time": "{time} yerel saat ({zone})",
+      "local_time": "{time} yerel saat",
       "permissions": {
         "title": "Yapabilecekleri",
         "empty": "Görebildiğin etkin bir izin yok.",
@@ -138,7 +214,40 @@
         "manage_messages": "Mesajları yönet"
       },
       "owned_by": "Sahibi",
-      "open_card": "{name} profil kartını aç"
+      "time_offset": {
+        "ahead": "Sizden {offset} ileride",
+        "behind": "Sizden {offset} geride",
+        "same": "Sizinle aynı saat"
+      },
+      "member_since": "{date} tarihinden beri üye",
+      "roles": "Roller",
+      "details": "Ayrıntılar",
+      "actions": "İşlemler"
+    },
+    "management_nav": {
+      "general": "Genel",
+      "neighbors": "Komşular",
+      "members": "Üyeler",
+      "rooms": "Odalar",
+      "moderation": "Moderasyon",
+      "roles": "Roller",
+      "permissions": "İzinler",
+      "security": "Güvenlik",
+      "event_log": "Olay Günlüğü",
+      "system": "Sistem",
+      "back_to_server": "Sunucuya Geri Dön",
+      "invites": "Davetler",
+      "registration": "Kayıt",
+      "jobs": "İşler"
+    },
+    "owner_welcome": {
+      "title": "Sunucunuz hazır",
+      "intro": "Bu sunucunun sahibisiniz. Hesabınızı korumak için sahip izinleriniz normal kullanım sırasında kapalı kalır.",
+      "shield_active": "Ayrıcalıklı mod sonraki 15 dakika boyunca açık, bu nedenle sunucunuzu şimdi kurabilirsiniz. Daha sonra yeniden açmak için adınızın yanındaki kalkan düğmesini kullanın.",
+      "shield_inactive": "Sunucunuzu kurmak için adınızın yanındaki kalkan düğmesiyle ayrıcalıklı modu etkinleştirin. 15 dakika boyunca açık kalır.",
+      "shield_failed": "Ayrıcalıklı mod etkinleştirilemedi.",
+      "next_steps": "Sonraki adımlar",
+      "continue_setup": "Kuruluma devam edin"
     }
   }
 }

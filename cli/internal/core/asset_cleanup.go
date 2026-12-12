@@ -5,45 +5,20 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
 )
 
-func (s *AssetModel) configureCleanup(ctx context.Context, stream jetstream.Stream) error {
-	consumer, err := evtstream.CreateEffectConsumer(ctx, stream, evtstream.EffectConsumerConfig{
-		Name:           assetCleanupConsumerName,
-		Description:    "Shared durable queue for Chatto asset deletion",
-		FilterSubjects: []string{evtstream.AssetEventTypeFilter(evtstream.EventAssetDeleted)},
-		AckWait:        assetCleanupAckWait,
-		MaxAckPending:  assetCleanupMaxPending,
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		return fmt.Errorf("create asset cleanup consumer: %w", err)
-	}
-	worker, err := evtstream.NewEffectWorker(consumer, s.processCleanupDelivery, evtstream.EffectWorkerOptions{
-		MaxConcurrent:     assetCleanupMaxPending,
-		RetryDelay:        assetCleanupRetryDelay,
-		AckTimeout:        assetCleanupAckTimeout,
-		HeartbeatInterval: assetCleanupHeartbeat,
-		Logger:            s.logger.WithPrefix("core.AssetCleanup"),
-	})
+// configureCleanup registers the asset cleanup job. The effect handoff
+// consumer hands it asset deletion facts.
+func (s *AssetModel) configureCleanup() error {
+	_, err := s.newEVTEffectJob(jobTypeAssetCleanup, []string{evtstream.AssetEventTypeFilter(evtstream.EventAssetDeleted)}, s.processCleanupDelivery, jobqueue.EffectOptions{MaxAttempts: jobqueue.UnlimitedAttempts, RetryDelay: assetCleanupRetryDelay})
 	if err != nil {
 		return fmt.Errorf("configure asset cleanup worker: %w", err)
 	}
-	s.cleanupConsumer = consumer
-	s.cleanupWorker = worker
 	return nil
-}
-
-// Run starts shared, recoverable physical cleanup for asset deletion facts.
-func (s *AssetModel) Run(ctx context.Context) error {
-	if s == nil || s.cleanupWorker == nil {
-		return fmt.Errorf("asset cleanup worker is not configured")
-	}
-	return s.cleanupWorker.Run(ctx)
 }
 
 func (s *AssetModel) processCleanupDelivery(ctx context.Context, delivery events.DurableDelivery) error {

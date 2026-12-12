@@ -12,13 +12,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/net/html"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type mastodonOEmbed struct {
@@ -410,10 +411,8 @@ func mastodonHTMLText(source string) string {
 func hasHTMLClass(node *html.Node, className string) bool {
 	for _, attr := range node.Attr {
 		if attr.Key == "class" {
-			for _, value := range strings.Fields(attr.Val) {
-				if value == className {
-					return true
-				}
+			if slices.Contains(strings.Fields(attr.Val), className) {
+				return true
 			}
 		}
 	}

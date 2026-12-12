@@ -27,8 +27,8 @@ package core
 
 import (
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/projection/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
 	"sort"
 	"sync"
 	"time"
@@ -36,11 +36,11 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
-var notificationDecisionSnapshotContractID = snapshotContractID("v2", &projectionv1.NotificationDecisionProjectionSnapshot{})
+var notificationDecisionSnapshotContractID = snapshotContractID("v4", &projectionv1.NotificationDecisionProjectionSnapshot{})
 
 // NotificationDecisionProjection keeps the compact current state needed to
 // derive notification recipients and policy while enforcing persistent
@@ -60,12 +60,6 @@ type NotificationDecisionProjection struct {
 	// badges indexes the sources of computed Badge attention, thread follow
 	// states, and thread reply counts.
 	badges *notificationBadgeSources
-}
-
-// NewNotificationDecisionProjection returns an empty projection with a private
-// event ID table.
-func NewNotificationDecisionProjection() *NotificationDecisionProjection {
-	return newNotificationDecisionProjection(nil)
 }
 
 // newNotificationDecisionProjection returns an empty projection that interns
@@ -121,6 +115,7 @@ func notificationDecisionProjectionSubjects() []string {
 		evtstream.UserEventTypeFilter(evtstream.EventUserAccountCreated),
 		evtstream.UserEventTypeFilter(evtstream.EventUserAccountDeleted),
 		evtstream.UserEventTypeFilter(evtstream.EventUserVerifiedEmailAdded),
+		evtstream.UserEventTypeFilter(evtstream.EventUserExternalIdentityLinked),
 	}
 }
 
@@ -144,7 +139,7 @@ func (p *NotificationDecisionProjection) Apply(event *evtv1.Event, seq uint64) e
 }
 
 func notificationVisibilityPermission(permission string) bool {
-	return permission == string(PermRoomJoin) || permission == string(PermMessageRead) || permission == string(PermMessageReadInteractions)
+	return permission == string(PermCallJoin) || permission == string(PermRoomJoin) || permission == string(PermMessageRead) || permission == string(PermMessageReadInteractions)
 }
 
 func (*NotificationDecisionProjection) SnapshotContractID() string {
@@ -414,32 +409,29 @@ func (s *notificationDecisionSnapshot) threadFollowerIDs(roomID, threadRootEvent
 	return s.badges.followerIDs(roomID, threadRootEventID)
 }
 
-func (s *notificationDecisionSnapshot) threadFollowState(userID, roomID, threadRootEventID string) ThreadFollowState {
-	return s.badges.followState(userID, roomID, threadRootEventID)
+// followedThreadRecipientIDs returns the users for whom a thread reply is
+// followed-thread activity.
+func (s *notificationDecisionSnapshot) followedThreadRecipientIDs(messageEventID string) []string {
+	return s.badges.followedThreadRecipientIDs(messageEventID)
 }
 
-// threadReplyCount returns the number of posted replies of a thread root.
-func (s *notificationDecisionSnapshot) threadReplyCount(threadRootEventID string) uint64 {
-	return s.badges.replyCount(threadRootEventID)
-}
-
-func (s *notificationDecisionSnapshot) effectiveNotificationMode(userID, roomID string, signal *notificationv1.NotificationSignal) evtv1.NotificationDeliveryMode {
+func (s *notificationDecisionSnapshot) effectiveNotificationMode(userID, roomID string, roomKind RoomKind, signal *notificationv1.NotificationSignal) evtv1.NotificationDeliveryMode {
 	s.config.RLock()
 	defer s.config.RUnlock()
 	if user := s.config.users[userID]; user != nil {
-		if mode := notificationModeForSignal(user.roomModesByRoom[roomID], signal); mode != evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED {
+		if mode := notificationModeForSignal(user.roomModesByRoom[roomID], roomKind, signal); mode != evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED {
 			return mode
 		}
 		if groupID := s.groups.Groups.GroupForRoom(roomID); groupID != "" {
-			if mode := notificationModeForSignal(user.roomGroupModesByGroup[groupID], signal); mode != evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED {
+			if mode := notificationModeForSignal(user.roomGroupModesByGroup[groupID], roomKind, signal); mode != evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED {
 				return mode
 			}
 		}
-		if mode := notificationModeForSignal(user.serverModes, signal); mode != evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED {
+		if mode := notificationModeForSignal(user.serverModes, roomKind, signal); mode != evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED {
 			return mode
 		}
 	}
-	return notificationModeForSignal(defaultNotificationDeliveryModes, signal)
+	return notificationModeForSignal(defaultNotificationDeliveryModes, roomKind, signal)
 }
 
 // defaultNotificationDeliveryModes holds the product defaults. It is read-only;
@@ -526,23 +518,19 @@ func (s *notificationDecisionSnapshot) roomPermissionAllowed(userID, roomID, gro
 		scopes = append(scopes, permissionScopeTarget{scope: ScopeServer, level: LevelServer})
 	}
 
-	nearest := func(subject string) (TraceEntry, bool) {
-		for _, target := range scopes {
-			decision := s.rbac.GetDecision(target.scope, target.id, subject, permission)
-			if decision != DecisionNone {
-				return TraceEntry{Level: target.level, RoleName: subject, Decision: decision, ObjectID: target.objectID()}, true
-			}
-		}
-		return TraceEntry{}, false
+	nearest := func(subject string, allows bool) TraceEntry {
+		entry, _ := nearestSubjectDecision(scopes, subject, allows, func(target permissionScopeTarget) DecisionKind {
+			return s.rbac.GetDecision(target.scope, target.id, subject, permission)
+		})
+		return entry
 	}
-
 	var decisions applicablePermissionDecisions
 	for _, subject := range append([]string{userID}, s.rbac.GetUserRoles(userID)...) {
-		if entry, ok := nearest(subject); ok {
+		if entry := nearest(subject, subject == userID || !s.rbac.RoleRequiresShieldMode(subject)); entry.Decision != "" {
 			decisions.named = append(decisions.named, entry)
 		}
 	}
-	if entry, ok := nearest(RoleEveryone); ok {
+	if entry := nearest(RoleEveryone, true); entry.Decision != "" {
 		decisions.everyone = &entry
 	}
 	decision, _, _ := resolveApplicablePermissionDecisions(decisions)

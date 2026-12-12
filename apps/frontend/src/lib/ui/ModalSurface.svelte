@@ -8,6 +8,7 @@ the handle claims drag gestures; content retains native scrolling.
   import { m } from '$lib/i18n/messages';
   import { panGesture } from '$lib/hooks/panGesture.svelte';
   import { shouldAutoFocus } from '$lib/utils/shouldAutoFocus';
+  import { modalViewport } from './modalViewport';
 
   let {
     visible = $bindable(false),
@@ -17,6 +18,8 @@ the handle claims drag gestures; content retains native scrolling.
     describedBy,
     ariaLabel,
     autofocusContent = false,
+    mediaViewerMotion = false,
+    oncloserequest,
     onclose,
     onkeydown,
     children
@@ -28,6 +31,10 @@ the handle claims drag gestures; content retains native scrolling.
     describedBy?: string;
     ariaLabel?: string;
     autofocusContent?: boolean;
+    /** Give media frames a gentle zoom and fade. */
+    mediaViewerMotion?: boolean;
+    /** Runs when dismissal starts, before the closing animation. */
+    oncloserequest?: () => void;
     onclose?: () => void;
     onkeydown?: (event: KeyboardEvent) => void;
     children: Snippet<[close: () => void, handle: Snippet]>;
@@ -94,31 +101,12 @@ the handle claims drag gestures; content retains native scrolling.
     } else if (!visible && node.open && !closing) node.close();
   }
 
-  /** Top-layer dialogs do not inherit body height fixes for virtual keyboards. */
-  function viewport(node: HTMLDialogElement) {
-    const vv = window.visualViewport;
-    if (!vv) return;
-    function update() {
-      node.style.setProperty('--modal-viewport-height', `${vv!.height}px`);
-      node.style.setProperty(
-        '--modal-viewport-bottom',
-        `${Math.max(0, window.innerHeight - vv!.height - vv!.offsetTop)}px`
-      );
-    }
-    update();
-    vv.addEventListener('resize', update);
-    vv.addEventListener('scroll', update);
-    return () => {
-      vv.removeEventListener('resize', update);
-      vv.removeEventListener('scroll', update);
-    };
-  }
-
   function close() {
     if (!dialogEl?.open || closing) return;
     closing = true;
     // Also close when an animation is disabled or interrupted.
     closeTimer = setTimeout(() => dialogEl?.close(), sheet ? 350 : 100);
+    oncloserequest?.();
   }
 
   function nativeClose() {
@@ -151,6 +139,7 @@ the handle claims drag gestures; content retains native scrolling.
 {#snippet handle()}
   {#if sheet}
     <button
+      data-press-feedback="none"
       use:panGesture={{
         axis: 'y',
         enabled: () => !closing,
@@ -192,9 +181,14 @@ the handle claims drag gestures; content retains native scrolling.
 <dialog
   {@attach lifetime}
   {@attach syncVisibility}
-  {@attach viewport}
+  {@attach modalViewport}
   onclose={nativeClose}
-  {onkeydown}
+  onkeydown={(event) => {
+    // Keep Escape inside this modal. Descendants can cancel it to dismiss a
+    // dropdown; otherwise the browser sends the native dialog cancel event.
+    if (event.key === 'Escape') event.stopPropagation();
+    onkeydown?.(event);
+  }}
   oncancel={(event) => {
     event.preventDefault();
     if (
@@ -236,6 +230,7 @@ the handle claims drag gestures; content retains native scrolling.
   class={[
     'modal-surface bg-transparent p-0 backdrop:bg-black/50',
     sheet ? 'bottom-sheet' : 'm-auto',
+    mediaViewerMotion && 'media-viewer-motion',
     className
   ]}
   class:closing
@@ -283,6 +278,28 @@ the handle claims drag gestures; content retains native scrolling.
   }
   .modal-surface[open].closing::backdrop {
     animation: backdrop-out 100ms ease-in forwards;
+  }
+  .modal-surface.media-viewer-motion[open] {
+    animation: viewer-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .modal-surface.media-viewer-motion[open].closing {
+    animation: viewer-out 100ms ease-in forwards;
+  }
+  @keyframes viewer-in {
+    from {
+      opacity: 0;
+      scale: 0.97;
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+  @keyframes viewer-out {
+    to {
+      opacity: 0;
+      scale: 0.97;
+    }
   }
   .bottom-sheet[open] {
     animation: slide-up var(--motion-duration-pane) var(--ease-out-expo);
@@ -332,7 +349,9 @@ the handle claims drag gestures; content retains native scrolling.
       opacity: 0;
     }
   }
-  @media (prefers-reduced-motion: reduce) {
+  :global(:root[data-motion='reduced']) {
+    .modal-surface.media-viewer-motion[open],
+    .modal-surface.media-viewer-motion[open].closing,
     .modal-surface[open],
     .modal-surface[open].closing,
     .modal-surface[open]::backdrop,

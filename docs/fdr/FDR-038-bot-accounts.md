@@ -1,14 +1,15 @@
 # FDR-038: Bot Accounts
 
 **Status:** Experimental
-**Last reviewed:** 2026-09-27
+**Last reviewed:** 2026-11-19
 
 ## Overview
 
 Bot accounts let people run integrations as clearly identified Chatto users
 without sharing a human login credential. A bot can use the normal public API
-within an explicit permission allowlist, but it cannot sign in as a person or
-exercise more authority than its human owner currently possesses.
+within an explicit permission allowlist, bounded by its human owner's current
+authority. It cannot sign in as a person. A `bot.manage` grant includes issuing
+credentials for other bots; those credentials use the target bot's authority.
 
 ## Behavior
 
@@ -31,11 +32,13 @@ exercise more authority than its human owner currently possesses.
   It shows the section only when the room has bots. Bot presence does not move
   them to another section. Offline bots are not dimmed and have no presence
   dot. Bots with Online, Away, or Do Not Disturb presence show their normal dot.
+  A bot is Online while its host sends presence heartbeats with the bot's API
+  key, as `@chatto/client` does with `server.reportPresence()`. Without
+  heartbeats, the bot is Offline.
 
 - Bot profiles show an **Owned by** row below the bot identity. The owner's
   avatar and name open the shared user profile card on click or tap. The card
-  includes the room’s message and profile actions, subject to viewer permissions. This row
-  stays visible when permissions are collapsed. Owner identity refreshes every
+  includes the room’s message and profile actions, subject to viewer permissions. Owner identity refreshes every
   30 seconds while the bot profile is open.
 
 - A bot's profile pane shows **What it can do** to all authenticated
@@ -43,11 +46,11 @@ exercise more authority than its human owner currently possesses.
   authority is applied. Channel rooms and direct messages have separate
   descriptions. Message and call actions still require membership and other
   action-specific conditions.
-- Actions appear as short lists aligned below scope headings, with bundled
-  icons in a separate column. Room browsing and
-  joining share one bullet when both apply to the same scope. The section
-  starts expanded and remembers its collapsed state for each server on this
-  device.
+- Actions appear as short lists below scope headings. Each scope heading has
+  a bundled icon, and each action has a check mark in the same column. Room
+  browsing and joining share one row when both apply to the same scope. The
+  section starts expanded and remembers its collapsed state for each server on
+  this device.
 - The profile reads `chatto.api.v1.PermissionService.ListEffectivePermissions`.
   Any authenticated member can read bot effective permissions. Human targets,
   including the caller, require `user.manage-permissions`. The read returns only
@@ -84,8 +87,9 @@ exercise more authority than its human owner currently possesses.
   with `bot.manage`, and to a human with `user.manage-accounts`. The item
   opens the detail page of the bot. The client finds the owner from the public
   `User.bot` reference.
-- On a fresh RBAC bootstrap, `everyone` receives `bot.create`, while `admin`
-  and `owner` have `bot.manage`. The owner grant follows Chatto's normal
+- On a fresh RBAC bootstrap, `admin` receives `bot.create` and `bot.manage`.
+  `owner` has both through the effective-owner override. Other members need an
+  explicit `bot.create` grant. The owner grant follows Chatto's normal
   effective-owner override rather than being stored as an editable permission
   row.
 - Bot status and ownership are explicit, durable account properties. Human and
@@ -130,7 +134,7 @@ exercise more authority than its human owner currently possesses.
   Chatto posts its formatted message, including firing or resolved status.
 - An incoming webhook uses stable room IDs. It can select any channel room
   where the bot is a member and has the normal posting permissions. It can
-  select an existing human-started DM that contains the bot. It cannot create
+  select an existing DM that contains the bot. It cannot create
   or find a DM. It can create or reply in a DM thread when its DM-scoped
   allowlist and owner ceiling permit it.
 - Newly issued keys use a 128-bit random secret to remain compact enough for
@@ -170,31 +174,32 @@ exercise more authority than its human owner currently possesses.
   change takes effect immediately after confirmation. Cancel leaves membership
   unchanged; grants stay unchanged.
   `user.manage-accounts` or `room.manage` for the room can override a
-  missing join permission. Otherwise joining requires the bot's effective
-  `room.join`, including the owner's permission ceiling. Bans and archived
+  missing join permission. Otherwise adding the bot requires the acting caller's
+  effective `room.join`. The bot's own `room.join` controls self-service joins,
+  not additions by its owner or a caller with `bot.manage`. Bans and archived
   rooms prevent joining. Bot owners do not need `room.manage`. Removal does
   not require `room.join`. Archived channels have no matrix column; their
   permissions and membership stay unchanged. Unarchiving restores their columns
-  on the next matrix fetch. Universal membership is automatic; server,
-  group, and DM columns have no membership control.
+  on the next matrix fetch. Universal membership is automatic: the bot is
+  a member when its effective `room.join` allows it. The Joined cell of a
+  Universal room tells whether `room.join` adds the bot, and the row help tells
+  how to remove it: clear `room.join` where it is granted, or suspend the bot
+  in that room. Server, group, and DM columns have no membership control.
 - Channel-room membership does not give a bot message content. The bot needs
   an explicit `message.read` grant for broad access or an explicit
   `message.read-interactions` grant for related threads. The broad grant
   includes the narrow permission. Each grant is bounded by sufficient
   effective authority on its owner. DM membership remains necessary, and the
   bot also needs a DM-scoped broad or interaction read grant.
-- A bot cannot start or fetch a DM through `RoomService.StartDM`, even if it
-  has `message.post` or the DM already exists. A human must start a DM that
-  includes the bot. The bot can then interact in that DM through its normal
-  message permissions.
+- A bot can start a DM with an explicit `message.post` grant at DM scope,
+  bounded by its owner's authority. It can fetch an existing DM through
+  `RoomService.StartDM` without posting permission, like a human participant.
 - Bot permissions are granted explicitly at their applicable server, room
   group, or room scope. The bot's effective permission is allowed only when
   both the bot's allowlist and its owner's current RBAC entitlement allow
   it at that scope. The owner ceiling does not depend on privileged mode in
   any human session. Bot permission inspection uses the same rule.
-- Granting an elevation-required permission requires the acting human to have
-  that permission active at the target scope. Clearing a grant uses the normal
-  bot management checks and does not require activation of that permission.
+- A bot manager can grant any permission within the owner's entitlement at the target scope and can clear any saved grant.
 - Bot permission mutations accept only allow or clear; explicit denials are
   rejected. The editor therefore presents each applicable permission as
   enabled or disabled instead of exposing RBAC's general three-state control.
@@ -211,36 +216,47 @@ exercise more authority than its human owner currently possesses.
   permissions for, and delete their own bots. Losing `bot.create` does not
   remove management of bots they already own.
 - The permission matrix exposes room scopes only when they are visible through
-  the normal room-directory policy to both the bot owner and the managing
-  caller. It exposes the complete directory group layout, including empty
+  the room directory to the managing caller. For a different owner, the room must also be visible with the owner’s full entitlement. It exposes the complete directory group layout, including empty
   groups, so group-scoped permissions such as `room.create` remain usable.
-- A human user with `bot.manage` can manage any bot. Changes made by a global
+- A human or bot with `bot.manage` can manage any bot. Changes made by a global
   bot manager remain bounded by that bot's owner's permission ceiling.
-- A human user with `bot.manage` can reassign a bot to another active human
+- A human or bot with `bot.manage` can reassign a bot to another active human
   account. Ownership alone does not authorize reassignment, and the recipient
   does not need to accept it or hold `bot.create`.
 - Reassignment preserves the bot's configured permission allowlist and active
   API keys. Effective permissions immediately use the new owner's permission
   ceiling. The previous owner loses owner-derived management access, while the
   new owner gains it; either person may still have independent `bot.manage`.
-- Bot accounts cannot create, own, or manage other bots, even if a
-  bot-management permission appears in their stored allowlist.
+- Bots can create and manage bots with explicit `bot.create` and `bot.manage`
+  grants, bounded by their human owner's authority. A bot-created account
+  belongs to the creating bot's human owner and starts without grants.
+  Bots cannot own bots. Reassignment during creation rejects a stale owner
+  choice with a conflict; the caller can retry.
+- `bot.manage` includes creating and revoking keys and webhooks. A caller can
+  issue a key for a bot with greater authority than its own. This is part of
+  the permission's authority, and applies equally to human and bot callers.
 - Bots cannot have passwords, verified emails, external identities, browser
   sessions, OAuth access tokens, password-reset flows, or other human sign-in
-  methods. A bot API key can update its own public profile and avatar through
-  `UserService`. It cannot change ownership, permissions, or API keys.
-- A bot owner, a human with `bot.manage`, or a human with
+  methods. A bot API key can use administrative operations with the same
+  permission checks as a human. It does not need interactive privileged mode.
+- A bot owner, a caller with `bot.manage`, or a caller with
   `user.manage-accounts` can change a bot's login, display name, and bio, and
-  can upload or delete its avatar. A login change by the owner or a human with
+  can upload or delete its avatar. A login change by the owner or a caller with
   `bot.manage` checks and starts the 30-day username cooldown of the bot. A
-  human with `user.manage-accounts` bypasses the cooldown. A case-only change
+  caller with `user.manage-accounts` bypasses the cooldown. A case-only change
   does not check or start it. The owner and bot managers can see the start of
   the cooldown through `BotService`, without `admin.view-users`. The bot detail page
   asks for confirmation before a login change that starts the cooldown, and it
   locks the username field while the cooldown runs. `Bot.last_login_change`
-  reports the start of the cooldown. A bot cannot target another account.
-- Bots cannot request their own deletion. Only their owner or a human user with
+  reports the start of the cooldown. These rules apply to human and bot callers.
+- Bots cannot use the human account-deletion flow. Their owner or a caller with
   `bot.manage` can delete them through `BotService`.
+- An administrator with `admin.view-users` and `user.manage-accounts` can
+  deactivate and reactivate a bot on its overview page, like a human account
+  (FDR-018). The page shows the control only when the server's admin member
+  read permits the change. The bot keeps
+  its data, API keys, and webhooks. The server rejects them until reactivation.
+  The bot list marks a deactivated bot, and its detail pages show a notice.
 - Deleting a bot uses the normal account-deletion and crypto-shredding
   behavior. Deleting a human owner also deletes every bot they own at deletion
   time and revokes those bots' API keys. Bots reassigned beforehand remain
@@ -298,19 +314,20 @@ revocation meaningful.
 grant may appear configured but temporarily ineffective, so management UIs
 must show the owner's ceiling and explain unavailable cells.
 
-### 5. Bot creation is broadly available; global management is administrative
+### 5. Bot creation is administrative by default
 
-**Decision:** `bot.create` lets a human create bots, ownership lets them manage
-their existing bots, and `bot.manage` lets a human manage any bot. Fresh RBAC
-state grants `bot.create` to `everyone` and `bot.manage` to `admin`; effective
-owners receive `bot.manage` through the normal virtual owner override. Bots do
-not inherit `everyone` and cannot exercise either capability themselves.
-**Why:** Every human member can create automation for their own use, while
-global recovery and moderation remain administrative. Creators must not lose
-access to revoke keys or delete an existing bot just because their ability to
-create more bots is revoked.
-**Tradeoff:** Servers that want bot creation to be restricted must change the
-fresh default, and existing servers are not backfilled when defaults change.
+**Decision:** `bot.create` lets humans and bots create bots. Human ownership
+permits management of existing bots, and `bot.manage` permits management of any bot. Fresh RBAC
+state grants `bot.create` and `bot.manage` to `admin`. Effective owners receive
+both through the normal virtual owner override. Bots need explicit grants for
+these capabilities and do not inherit `everyone`. Upgraded 0.4 servers receive
+neither grant (ADR-113).
+**Why:** A bot holds API credentials and acts for its owner. Operators decide
+which members may create one. Human owners retain management access if their
+ability to create more bots is revoked. Bot creators need `bot.manage` for
+later management; sharing a human owner grants no implicit access.
+**Tradeoff:** Servers that want members to create bots must grant `bot.create`
+to `everyone` or to a role. Startup does not reconcile later default changes.
 Bot-management authorization also has an ownership path alongside the
 permission path used by global managers.
 
@@ -331,7 +348,7 @@ revocation for that key.
 
 ### 7. Administrative reassignment preserves running integrations
 
-**Decision:** A human with `bot.manage` can reassign a bot directly to another
+**Decision:** A caller with `bot.manage` can reassign a bot directly to another
 active human account. Reassignment keeps the configured permission allowlist
 and active API keys, while immediately applying the new owner's permission
 ceiling. User-family OCC serializes reassignment with deletion of the previous
@@ -359,17 +376,15 @@ across existing and future surfaces.
 **Tradeoff:** Older clients that do not understand the additive bot marker will
 render a bot like an ordinary user until they are upgraded.
 
-### 9. Bots cannot start DMs
+### 9. Bots use normal DM permissions
 
-**Decision:** Bot account kind always denies `RoomService.StartDM`. This rule
-applies before RBAC and has no owner override. A human can start a DM with a
-bot, after which DM membership and normal message permissions apply.
-**Why:** An automation credential must not create an unsolicited private
-conversation. The account-kind rule is visible and cannot be enabled by an
-incorrect permission grant.
-**Tradeoff:** A bot cannot use the idempotent start operation to get an
-existing DM. It must use the room state that Chatto sends after a human starts
-the DM.
+**Decision:** Bots can start DMs with `message.post` at DM scope, subject to
+explicit grants and the owner's authority ceiling. Existing DM lookup does
+not require posting permission. New group DMs remain unsupported.
+**Why:** Workflows such as invoice approval need bots to contact people.
+An account-kind restriction does not prevent spam from human credentials.
+**Tradeoff:** Existing bots with DM posting authority can initiate contact.
+There is no separate permission or approval step for initiation.
 
 ### 10. Semantic public events are the bot activation contract
 
@@ -387,7 +402,7 @@ alternate clients, and a future reliable delivery transport.
 **Tradeoff:** Realtime provides bounded reconnect recovery, not indefinite
 delivery. Bots must deduplicate stable event IDs. An integration that must
 process every event after a long outage needs a future acknowledged transport
-or paged activity feature. Outbound webhooks are also best effort.
+or paged activity feature. Outbound webhook jobs survive restart and use bounded retries.
 
 ### 11. Incoming webhooks use a separate action credential
 
@@ -440,14 +455,15 @@ Row actions use icons with accessible labels and hover hints.
 Pause and resume preserve credentials. Resume accepts
 only new messages and does not revive cancelled retries. Revocation stops one
 endpoint permanently; an HTTP request already in flight can still finish.
-Paused endpoints count toward the limit. Bot accounts cannot manage endpoints.
+Paused endpoints count toward the limit. Bots can manage endpoints with `bot.manage`.
 The UI uses the same collection and dialog layout as API keys and incoming
 webhooks, with toast feedback for completed actions.
 
 Chatto retries failed requests within an operator-configured lifetime and
-attempt limit. Delivery is best effort: pending work and retries live in memory
-and are lost on restart, without a failure record. Eight workers per process
-use a channel with 64 slots; a full channel blocks source handoff. Requests
+attempt limit. Pending work and retries are durable jobs and survive restart. The webhook job
+pool limits concurrent attempts to `core.job_concurrency` on each replica. Exhausted or expired jobs remain failed in
+server settings until someone retries or deletes them. A failed, unexpired job can be retried manually with the
+required permission. Requests
 have a stable delivery ID. A receiver must tolerate duplicates. The bot page shows recent failures for each endpoint. Failures expire after
 the operator-configured retention period, seven days by default. Later success
 does not clear an earlier failure. An empty history does not prove successful
@@ -457,7 +473,12 @@ edit. Retracted or inaccessible messages are not sent.
 
 ## Permissions
 
-- `bot.create` — create bot accounts and become their owner.
+- A bot can receive `user.delete-self` when its owner has that permission. The
+  grant appears in the bot's effective permissions. Only human accounts can
+  use it to delete their own account.
+
+- `bot.create` — create bot accounts. Human callers become the owner; bot
+  callers use their current human owner.
 - `bot.manage` — view and manage every bot on the server, including reassigning
   its owner, while preserving the current owner's permission ceiling.
 - `message.read` — give the bot broad message access in configured channel
@@ -485,13 +506,13 @@ Notification delivery modes are user preferences, not permissions. A bot can
 change its own notification policy through the normal notification policy API
 when it has access to the selected scope.
 
-Fresh RBAC bootstrap grants `bot.create` to `everyone` and `bot.manage` to
-`admin`. Effective owners have `bot.manage` through the virtual owner override,
-so no editable owner permission row is seeded.
+Fresh RBAC bootstrap grants `bot.create` and `bot.manage` to `admin`. Effective
+owners have both through the virtual owner override, so no editable owner
+permission row is seeded.
 
 Bot ownership authorizes management of the owner's existing bots without a
 separate permission. Effective owners retain their normal all-permissions
-override, but bots themselves cannot exercise bot-management operations.
+override. Bot callers need explicit grants within their owner's authority.
 
 ## API Compatibility
 
@@ -510,9 +531,8 @@ render bot accounts as ordinary users, and the bundled client does not call
 bot-management operations on an older server.
 
 Operators must replace all replicas before they create or revoke bot
-credentials, reassign bot ownership, or depend on the rule that bots cannot
-start DMs. An older replica can omit newer bot facts or accept the earlier DM
-behavior. Updated servers continue to accept the first longer bot-key format
+credentials or reassign bot ownership. An older replica can omit newer bot
+facts. Updated servers continue to accept the first longer bot-key format
 while issuing the current shorter format. Exact field, method, event, and
 version-gate details belong in the public schema and API compatibility guide.
 
@@ -554,7 +574,7 @@ editor only when the server version is 0.5.0-beta.9 or later.
 
 ## Related
 
-- **ADRs:** ADR-100 (shared integration client), ADR-111 (client state layer in `@chatto/client`), ADR-098 (retained operational log), ADR-097 (best-effort outbound bot webhooks), ADR-007 (per-user encryption and crypto-shredding), ADR-033
+- **ADRs:** ADR-113 (one-time upgrade grants for new permissions), ADR-100 (shared integration client), ADR-111 (client state layer in `@chatto/client`), ADR-098 (retained operational log), ADR-123 (durable background jobs), ADR-097 (webhook security and selection), ADR-007 (per-user encryption and crypto-shredding), ADR-033
   (event-sourced state), ADR-036 (runtime state), ADR-040 (permission-only RBAC
   with owner override), ADR-045 (public API stability tiers), ADR-046 (typed
   runtime credentials), ADR-052

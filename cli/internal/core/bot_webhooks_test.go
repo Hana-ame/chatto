@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,14 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	logv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/log/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	logv1 "hmans.de/chatto/internal/pb/chatto/core/log/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 func webhookTestBot(t *testing.T, c *ChattoCore) (string, string, string) {
@@ -30,6 +34,7 @@ func webhookTestBot(t *testing.T, c *ChattoCore) (string, string, string) {
 	ctx := testContext(t)
 	owner, err := c.CreateUser(ctx, SystemActorID, "webhook-owner", "Owner", "password123")
 	require.NoError(t, err)
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "outbound_bot", "Outbound")
 	require.NoError(t, err)
 	require.NoError(t, c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, PermMessageRead, PermissionStateAllow))
@@ -50,22 +55,84 @@ func waitWebhookOutcome(t *testing.T, c *ChattoCore, owner, bot, status string) 
 	return result.Latest
 }
 
-// waitWebhookDeliveriesDrained waits for source handoff and all local delivery work.
+// waitWebhookDeliveriesDrained waits for source handoff and all durable delivery work.
 func waitWebhookDeliveriesDrained(t *testing.T, c *ChattoCore, replicas ...*ChattoCore) {
 	t.Helper()
 	ctx := testContext(t)
+	// The server updates pending counts asynchronously after a publish, so an
+	// empty consumer alone does not prove handoff. Wait for the acknowledgement
+	// floor to reach the latest posted message.
+	target, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.RoomEventTypeFilter(evtstream.EventMessagePosted))
+	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		source, err := c.botWebhooks.sourceConsumer.Info(ctx)
-		if err != nil || source.NumPending != 0 || source.NumAckPending != 0 {
+		if err != nil || source.AckFloor.Stream < target || source.NumPending != 0 || source.NumAckPending != 0 {
 			return false
 		}
-		for _, core := range append(replicas, c) {
-			if core.botWebhooks.pending.Load() != 0 {
+		// The job view applies a fact after JOBS stores it. Thus the view
+		// can lack a job that the source has just handed off, and a view
+		// without unfinished jobs does not prove that the work is done. Read
+		// the facts from the stream first.
+		finished, unfinished, err := webhookJobFacts(ctx, c)
+		if err != nil || unfinished {
+			return false
+		}
+		jobs, _, err := c.jobs.List(ctx, jobqueue.ListOptions{Limit: 200})
+		if err != nil {
+			return false
+		}
+		listed := make(map[string]bool, len(jobs))
+		for _, job := range jobs {
+			if job.Type != jobTypeWebhook {
+				continue
+			}
+			if job.Status == jobqueue.Queued || job.Status == jobqueue.Running {
+				return false
+			}
+			listed[job.ID] = true
+		}
+		// Callers read job results from the view, so it must have each
+		// finished job.
+		for id := range finished {
+			if !listed[id] {
 				return false
 			}
 		}
 		return true
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// webhookJobFacts reads the facts of the webhook jobs from the JOBS stream. It
+// returns the IDs of the jobs with a final fact, and whether a job has a fact
+// that is not final. A finished job keeps only its final fact, because the
+// queue removes the earlier facts.
+func webhookJobFacts(ctx context.Context, c *ChattoCore) (finished map[string]bool, unfinished bool, err error) {
+	// Use a private handle: a refresh of the shared stream handle is a data
+	// race with the readers of its cached information.
+	stream, err := c.js.Stream(ctx, natsresources.Jobs)
+	if err != nil {
+		return nil, false, err
+	}
+	info, err := stream.Info(ctx, jetstream.WithSubjectFilter(jobSubjectPrefix+"."+jobTypeWebhook+".>"))
+	if err != nil {
+		return nil, false, err
+	}
+	finished = make(map[string]bool)
+	for subject := range info.State.Subjects {
+		// Subject: jobs.webhook.{jobId}.{fact}.
+		parts := strings.Split(subject, ".")
+		if len(parts) != 4 {
+			return nil, false, fmt.Errorf("unexpected job subject %q", subject)
+		}
+		switch parts[3] {
+		case "succeeded", "failed":
+			finished[parts[2]] = true
+		case "deleted":
+		default:
+			unfinished = true
+		}
+	}
+	return finished, unfinished, nil
 }
 func requireNoWebhookOutcomes(t *testing.T, c *ChattoCore) {
 	t.Helper()
@@ -78,7 +145,7 @@ func requireNoWebhookOutcomes(t *testing.T, c *ChattoCore) {
 		return
 	}
 	for _, key := range keys {
-		require.NotContains(t, key, "bot_webhook", "webhooks must not use KV")
+		require.NotContains(t, key, "bot_webhook", "webhooks use job facts in JOBS, not runtime state")
 	}
 }
 func TestBotOutboundWebhookSourceSyncSharesOnlyCapturedPrefix(t *testing.T) {
@@ -143,7 +210,7 @@ func TestBotOutboundWebhookRetriesAndAcknowledgement(t *testing.T) {
 	require.Equal(t, int32(3), calls.Load())
 	var previous time.Time
 	id := botWebhookDeliveryID(bot, metadata.ID, source.GetId())
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		request := <-received
 		var payload botWebhookPayload
 		require.NoError(t, json.Unmarshal(request.body, &payload))
@@ -160,15 +227,14 @@ func TestBotOutboundWebhookRetriesAndAcknowledgement(t *testing.T) {
 		}
 		previous = request.at
 	}
-	// A repeated source handoff can send again. The receiver gets the same ID.
+	// A repeated source handoff cannot recreate a completed job.
 	data, err := proto.Marshal(source)
 	require.NoError(t, err)
 	seq, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.RoomAggregate(room).Subject("message_posted"))
 	require.NoError(t, err)
 	require.NoError(t, c.botWebhooks.materialize(ctx, events.DurableDelivery{Data: data, StreamSequence: seq}))
 	waitWebhookDeliveriesDrained(t, c)
-	require.Equal(t, int32(4), calls.Load())
-	require.Equal(t, id, (<-received).headers.Get("Chatto-Webhook-Id"))
+	require.Equal(t, int32(3), calls.Load())
 	requireNoWebhookOutcomes(t, c)
 	stored := c.botWebhooks.projection.Projection().get(bot, metadata.ID).Configuration
 	encoded, err := proto.Marshal(stored)
@@ -290,8 +356,11 @@ func TestBotOutboundWebhookExpiryAndRevocation(t *testing.T) {
 	}
 }
 
-func TestBotOutboundWebhookRestartDiscardsRetryState(t *testing.T) {
-	c, nc := newTestCore(t)
+func TestBotOutboundWebhookRestartRecoversRetryState(t *testing.T) {
+	ns, _ := testutil.StartNATS(t)
+	firstNC := newReplicaConn(t, ns)
+	c, err := NewChattoCore(testContext(t), firstNC, testCoreConfig())
+	require.NoError(t, err)
 	c.config.BotWebhooks = config.BotWebhooksConfig{MaxAttempts: 2, RetryDelay: config.Duration(time.Second)}
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(503) }))
@@ -304,34 +373,34 @@ func TestBotOutboundWebhookRestartDiscardsRetryState(t *testing.T) {
 	require.NoError(t, c.WaitForBoot(testContext(t)))
 	owner, bot, room := webhookTestBot(t, c)
 	ctx := testContext(t)
-	_, _, err := c.CreateBotOutboundWebhook(ctx, owner, bot, "Test endpoint", strings.Replace(server.URL, "127.0.0.1", "localhost", 1), "", true)
+	_, _, err = c.CreateBotOutboundWebhook(ctx, owner, bot, "Test endpoint", strings.Replace(server.URL, "127.0.0.1", "localhost", 1), "", true)
 	require.NoError(t, err)
 	_, err = c.PostMessage(ctx, KindDM, room, owner, "Hello", nil, "", "", nil, false)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		info, err := c.botWebhooks.sourceConsumer.Info(ctx)
-		return err == nil && info.NumPending == 0 && info.NumAckPending == 0 && c.botWebhooks.pending.Load() == 1 && calls.Load() == 1
+		return err == nil && info.NumPending == 0 && info.NumAckPending == 0 && calls.Load() == 1
 	}, 3*time.Second, 10*time.Millisecond)
-	// EVT is already acknowledged while the delivery waits in memory. Shutdown
-	// abandons its retry; a new process must not recover that accepted work.
+	// EVT is acknowledged after durable acceptance. A new process recovers the
+	// pending retry without repeating source fanout.
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("core did not stop")
 	}
-	replica, err := NewChattoCore(ctx, nc, c.config)
-	require.NoError(t, err)
-	startCoreServices(t, replica)
+	// Close the connection of the stopped core, as a process exit does.
+	firstNC.Close()
+	replica := startReplica(t, ns, c.config)
 	waitWebhookDeliveriesDrained(t, replica)
-	require.Never(t, func() bool { return calls.Load() != 1 }, 1200*time.Millisecond, 10*time.Millisecond)
+	require.Equal(t, int32(2), calls.Load())
 	requireNoWebhookOutcomes(t, replica)
 }
 
 func TestBotOutboundWebhookBackoff(t *testing.T) {
 	job := &botWebhookDelivery{RetryDelay: 30 * time.Second}
 	for i, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
-		require.Equal(t, want, webhookRetryDelay(job, uint64(i+1)))
+		require.Equal(t, want, jobqueue.Backoff(job.RetryDelay, uint32(i+1)))
 	}
 }
 
@@ -359,7 +428,9 @@ func TestBotOutboundWebhookRedirectDoesNotForwardSecrets(t *testing.T) {
 }
 
 func TestBotOutboundWebhookFanoutAcrossReplicas(t *testing.T) {
-	c, nc := newTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	c, err := NewChattoCore(testContext(t), newReplicaConn(t, ns), testCoreConfig())
+	require.NoError(t, err)
 	c.config.BotWebhooks = config.BotWebhooksConfig{MaxAttempts: 2, RetryDelay: config.Duration(10 * time.Millisecond)}
 	var good, bad atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -374,16 +445,14 @@ func TestBotOutboundWebhookFanoutAcrossReplicas(t *testing.T) {
 	defer server.Close()
 	c.botWebhooks.client = newBotWebhookModel(c, c.botWebhooks.projection).client
 	startCoreServices(t, c)
-	replica, err := NewChattoCore(testContext(t), nc, c.config)
-	require.NoError(t, err)
-	startCoreServices(t, replica)
+	replica := startReplica(t, ns, c.config)
 	owner, first, _ := webhookTestBot(t, c)
 	ctx := testContext(t)
+	allowBotCreation(t, ctx, c, owner)
 	second, err := c.CreateBot(ctx, owner, "second_bot", "Second")
 	require.NoError(t, err)
 	require.NoError(t, c.SetUserPermissionState(ctx, owner, second.User.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, PermMessageRead, PermissionStateAllow))
-	room, _, err := c.FindOrCreateDM(ctx, owner, []string{first, second.User.GetId()})
-	require.NoError(t, err)
+	room := createLegacyDMForTest(t, c, ctx, []string{owner, first, second.User.GetId()})
 	_, _, err = c.CreateBotOutboundWebhook(ctx, owner, first, "Test endpoint", strings.Replace(server.URL, "127.0.0.1", "localhost", 1)+"/good", "", true)
 	require.NoError(t, err)
 	_, _, err = c.CreateBotOutboundWebhook(ctx, owner, second.User.GetId(), "Test endpoint", strings.Replace(server.URL, "127.0.0.1", "localhost", 1)+"/bad", "", true)
@@ -421,9 +490,11 @@ func TestBotOutboundWebhookDMReadInteractions(t *testing.T) {
 	c, _ := newTestCore(t)
 	c.config.BotWebhooks = config.BotWebhooksConfig{}
 	var calls atomic.Int32
+	delivered := make(chan struct{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusNoContent)
+		delivered <- struct{}{}
 	}))
 	defer server.Close()
 	c.botWebhooks.client = newBotWebhookModel(c, c.botWebhooks.projection).client
@@ -448,6 +519,12 @@ func TestBotOutboundWebhookDMReadInteractions(t *testing.T) {
 	allowed, err = c.CanReadMessageEvent(ctx, bot, KindDM, room, message)
 	require.NoError(t, err)
 	require.True(t, allowed)
+	// The jobs view can lag source acknowledgement. Await the HTTP effect.
+	select {
+	case <-delivered:
+	case <-ctx.Done():
+		t.Fatal("wait for webhook delivery:", ctx.Err())
+	}
 	waitWebhookDeliveriesDrained(t, c)
 	require.Equal(t, int32(1), calls.Load())
 
@@ -455,10 +532,15 @@ func TestBotOutboundWebhookDMReadInteractions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = c.RoomTimelineReads().GetMessage(ctx, other.GetId(), room, message.GetId())
 	require.ErrorIs(t, err, ErrNotRoomMember)
-	group, _, err := c.FindOrCreateDM(ctx, other.GetId(), []string{owner, bot})
-	require.NoError(t, err)
+	group := createLegacyDMForTest(t, c, ctx, []string{other.GetId(), owner, bot})
 	_, err = c.PostMessage(ctx, KindDM, group.GetId(), other.GetId(), "Group DM without a mention", nil, "", "", nil, false)
 	require.NoError(t, err)
+	// The jobs view can lag source acknowledgement. Await the HTTP effect.
+	select {
+	case <-delivered:
+	case <-ctx.Done():
+		t.Fatal("wait for webhook delivery:", ctx.Err())
+	}
 	waitWebhookDeliveriesDrained(t, c)
 	require.Equal(t, int32(2), calls.Load())
 
@@ -527,14 +609,14 @@ func TestBotOutboundWebhookConcurrentCreationReturnsOwnSecret(t *testing.T) {
 		err     error
 	}
 	responses := make(chan response, 8)
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		go func() {
 			w, s, err := c.CreateBotOutboundWebhook(ctx, owner, bot, "Test endpoint", "https://example.com/hook", "", false)
 			responses <- response{w, s, err}
 		}()
 	}
 	var succeeded []response
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		r := <-responses
 		if errors.Is(r.err, events.ErrConflict) {
 			continue
@@ -584,25 +666,17 @@ func TestBotOutboundWebhookMembershipLossIsTerminal(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 }
 
-// A full handoff buffer blocks the source handler and remains cancellable.
-func TestBotOutboundWebhookBoundedHandoff(t *testing.T) {
-	m := &botWebhookModel{deliveries: make(chan *botWebhookDelivery, botWebhookBuffer)}
-	ctx, cancel := context.WithCancel(testContext(t))
-	defer cancel()
-	for range botWebhookBuffer {
-		require.NoError(t, m.enqueue(ctx, &botWebhookDelivery{}))
-	}
-	done := make(chan error, 1)
-	go func() { done <- m.enqueue(ctx, &botWebhookDelivery{}) }()
-	require.Eventually(t, func() bool { return m.pending.Load() == botWebhookBuffer+1 }, time.Second, time.Millisecond)
-	select {
-	case <-done:
-		t.Fatal("handoff bypassed full buffer")
-	default:
-	}
-	cancel()
-	require.ErrorIs(t, <-done, context.Canceled)
-	require.Equal(t, int64(botWebhookBuffer), m.pending.Load())
+// Repeated source handoff persists one immutable job before acknowledgement.
+func TestBotOutboundWebhookDurableHandoff(t *testing.T) {
+	c, _ := newTestCore(t)
+	ctx := testContext(t)
+	request := &botWebhookDelivery{DeliveryID: "stable-job", BotUserID: "bot", WebhookID: "endpoint", SourceEventID: "source", MaxAttempts: 3, RetryDelay: time.Second, ExpiresAt: time.Now().Add(time.Hour)}
+	require.NoError(t, c.botWebhooks.enqueue(ctx, request))
+	require.NoError(t, c.botWebhooks.enqueue(ctx, request))
+	// The job has one queued fact; the repeated handoff changed nothing.
+	info, err := c.storage.jobsStream.Info(ctx, jetstream.WithSubjectFilter("jobs.webhook.stable-job.>"))
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"jobs.webhook.stable-job.queued": 1}, info.State.Subjects)
 }
 
 func TestBotOutboundWebhookFailureIsIdempotent(t *testing.T) {
@@ -611,7 +685,7 @@ func TestBotOutboundWebhookFailureIsIdempotent(t *testing.T) {
 	delivery := &botWebhookDelivery{DeliveryID: "terminal-test", BotUserID: "bot", WebhookID: "endpoint", SourceEventID: "source"}
 	require.NoError(t, c.botWebhooks.fail(ctx, delivery, 2, "http_error", 503))
 	require.NoError(t, c.botWebhooks.fail(ctx, delivery, 2, "http_error", 503))
-	require.NoError(t, c.botWebhooks.deliver(ctx, delivery))
+
 	info, err := c.storage.logStream.Info(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), info.State.Msgs)
@@ -654,7 +728,7 @@ func TestBotOutboundWebhookPoolBoundsHTTPAndCancelsOnShutdown(t *testing.T) {
 		info, err := c.botWebhooks.sourceConsumer.Info(ctx)
 		return err == nil && info.NumPending == 0 && info.NumAckPending == 0 && calls.Load() == botWebhookConcurrency
 	}, 3*time.Second, 10*time.Millisecond)
-	require.Equal(t, int64(botWebhookConcurrency+1), c.botWebhooks.pending.Load())
+	require.Len(t, jobsOfType(t, ctx, c, "webhook"), botWebhookConcurrency+1)
 	cancel()
 	select {
 	case <-done:
@@ -761,11 +835,10 @@ func TestBotOutboundWebhookPauseResumeCancelsOldRetry(t *testing.T) {
 }
 
 func TestBotOutboundWebhookLimitAcrossReplicas(t *testing.T) {
-	c, nc := setupTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	c := startReplica(t, ns, testCoreConfig())
+	replica := startReplica(t, ns, c.config)
 	ctx := testContext(t)
-	replica, err := NewChattoCore(ctx, nc, c.config)
-	require.NoError(t, err)
-	startCoreServices(t, replica)
 	owner, bot, _ := webhookTestBot(t, c)
 	for range 19 {
 		_, _, err := c.CreateBotOutboundWebhook(ctx, owner, bot, "Endpoint", "https://example.com/hook", "", false)
@@ -810,6 +883,7 @@ func TestBotOutboundWebhookLifecycleManagerBoundary(t *testing.T) {
 		require.Error(t, err)
 		require.Error(t, c.RevokeBotOutboundWebhook(ctx, actor, bot, endpoint.ID))
 	}
+	allowBotCreation(t, ctx, c, owner)
 	otherBot, err := c.CreateBot(ctx, owner, "other_bot", "Other bot")
 	require.NoError(t, err)
 	_, err = c.UpdateBotOutboundWebhook(ctx, owner, otherBot.User.GetId(), endpoint.ID, BotOutboundWebhookPatch{Enabled: &enabled})
@@ -937,11 +1011,10 @@ func TestBotOutboundWebhookEditCancelsOldRetry(t *testing.T) {
 }
 
 func TestBotOutboundWebhookConcurrentEditsMergeAcrossReplicas(t *testing.T) {
-	c, nc := setupTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	c := startReplica(t, ns, testCoreConfig())
+	replica := startReplica(t, ns, c.config)
 	ctx := testContext(t)
-	replica, err := NewChattoCore(ctx, nc, c.config)
-	require.NoError(t, err)
-	startCoreServices(t, replica)
 	owner, bot, _ := webhookTestBot(t, c)
 	endpoint, secret, err := c.CreateBotOutboundWebhook(ctx, owner, bot, "Endpoint", "https://example.com/old", "", false)
 	require.NoError(t, err)
@@ -966,4 +1039,23 @@ func TestBotOutboundWebhookConcurrentEditsMergeAcrossReplicas(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, authorization, creds.Authorization)
 	require.Equal(t, secret, creds.SigningSecret)
+}
+
+// Queue categories that the webhook log does not know must still produce a
+// diagnostic entry, recorded as internal_error.
+func TestBotOutboundWebhookFailureMapsQueueCategories(t *testing.T) {
+	c, _ := setupTestCore(t)
+	ctx := testContext(t)
+	for i, reason := range []string{"attempt_failed", "attempts_exhausted", "invalid_payload", "transport_error"} {
+		delivery := &botWebhookDelivery{DeliveryID: fmt.Sprintf("mapped-%d", i), BotUserID: "bot", WebhookID: "endpoint", SourceEventID: "source"}
+		require.NoError(t, c.botWebhooks.fail(ctx, delivery, 1, reason, 0))
+		entry, err := c.latestOperationalLog(ctx, strings.TrimSuffix(botWebhookLogFilter("bot", "endpoint"), "*")+delivery.DeliveryID)
+		require.NoError(t, err)
+		require.NotNil(t, entry)
+		want := "internal_error"
+		if reason == "transport_error" {
+			want = reason
+		}
+		require.Equal(t, want, entry.GetBotWebhookDeliveryFailed().GetReason())
+	}
 }

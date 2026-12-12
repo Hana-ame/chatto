@@ -3,51 +3,15 @@ package core
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"time"
-
-	"hmans.de/chatto/internal/core/linkpreview"
 )
 
-const (
-	providerAvatarFetchTimeout = 10 * time.Second
-	providerAvatarMaxBytes     = 5 * 1024 * 1024
-)
-
-var providerAvatarClient = linkpreview.NewSSRFSafeClient(providerAvatarFetchTimeout)
-
-// ImportUserAvatarFromURL downloads a remote provider avatar and stores it as a
-// Chatto-managed user avatar asset.
+// ImportUserAvatarFromURL fetches a remote provider avatar and stores it as a
+// Chatto-managed user avatar asset. Errors do not contain the URL, which can
+// identify the account; callers log them.
 func (c *ChattoCore) ImportUserAvatarFromURL(ctx context.Context, userID, avatarURL string) error {
-	u, err := url.Parse(avatarURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, avatarURL, nil)
+	avatarData, err := c.FetchRemoteImage(ctx, avatarURL)
 	if err != nil {
 		return err
-	}
-
-	resp, err := providerAvatarClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-
-	avatarData, err := io.ReadAll(io.LimitReader(resp.Body, providerAvatarMaxBytes+1))
-	if err != nil {
-		return err
-	}
-	if len(avatarData) > providerAvatarMaxBytes {
-		return fmt.Errorf("avatar exceeds maximum size of %d bytes", providerAvatarMaxBytes)
 	}
 
 	asset, err := c.UploadUserAvatar(ctx, userID, bytes.NewReader(avatarData))

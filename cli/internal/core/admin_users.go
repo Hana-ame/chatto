@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"strings"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
 )
 
 // AdminUserView is the core representation returned by operator user
 // administration workflows.
 type AdminUserView struct {
-	User           *evtv1.User
+	User           *readmodel.User
 	RoleNames      []string
 	VerifiedEmails []VerifiedEmail
 }
@@ -75,13 +75,16 @@ func (c *ChattoCore) AdminListUsers(ctx context.Context, search string, limit, o
 		}, nil
 	}
 
-	members, totalCount, err := c.GetServerMembers(ctx, search, limit, offset)
+	ids, totalCount, err := c.ListServerMemberIDs(ctx, search, limit, offset)
 	if err != nil {
 		return nil, err
 	}
-	users := make([]*AdminUserView, 0, len(members))
-	for _, member := range members {
-		user, err := c.AdminGetUser(ctx, member.UserID)
+	users := make([]*AdminUserView, 0, len(ids))
+	for _, id := range ids {
+		user, err := c.AdminGetUser(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -120,7 +123,7 @@ func (c *ChattoCore) AdminGetUser(ctx context.Context, userID string) (*AdminUse
 func (c *ChattoCore) AdminCreateUserAs(ctx context.Context, actorID string, req AdminCreateUserRequest) (*AdminUserView, error) {
 	displayName := strings.TrimSpace(req.DisplayName)
 	if displayName == "" {
-		displayName = strings.TrimSpace(req.Login)
+		displayName = LoginDisplayName(req.Login)
 	}
 	if email := strings.TrimSpace(req.VerifiedEmail); email != "" {
 		claimed, err := c.IsEmailClaimed(ctx, email)

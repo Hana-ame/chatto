@@ -646,7 +646,7 @@ func (x *BatchGetBotsResponse) GetBots() []*Bot {
 	return nil
 }
 
-// Request creation of a bot owned by the authenticated human caller.
+// Request creation of a bot owned by the human caller or a bot caller's human owner.
 type CreateBotRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Bot login. Uses the same username rules as a human account.
@@ -2331,9 +2331,10 @@ const file_chatto_api_v1_bots_proto_rawDesc = "" +
 	"\b\x01\x10d\"\x04r\x02\x10\x01R\n" +
 	"botUserIds\">\n" +
 	"\x14BatchGetBotsResponse\x12&\n" +
-	"\x04bots\x18\x01 \x03(\v2\x12.chatto.api.v1.BotR\x04bots\"\xa2\x01\n" +
-	"\x10CreateBotRequest\x12\x1f\n" +
-	"\x05login\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10\x02\x18 R\x05login\x12*\n" +
+	"\x04bots\x18\x01 \x03(\v2\x12.chatto.api.v1.BotR\x04bots\"\xa3\x01\n" +
+	"\x10CreateBotRequest\x12 \n" +
+	"\x05login\x18\x01 \x01(\tB\n" +
+	"\xbaH\ar\x05\x10\x02\x18\xfe\x01R\x05login\x12*\n" +
 	"\fdisplay_name\x18\x02 \x01(\tB\a\xbaH\x04r\x02\x18 R\vdisplayName\x120\n" +
 	"\fapi_key_name\x18\x03 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@H\x00R\n" +
 	"apiKeyName\x88\x01\x01B\x0f\n" +
@@ -2466,8 +2467,8 @@ const file_chatto_api_v1_bots_proto_rawDesc = "" +
 	"\x0fRevokeBotApiKey\x12%.chatto.api.v1.RevokeBotApiKeyRequest\x1a&.chatto.api.v1.RevokeBotApiKeyResponse\"\x03\x90\x02\x02\x12{\n" +
 	"\x18CreateBotIncomingWebhook\x12..chatto.api.v1.CreateBotIncomingWebhookRequest\x1a/.chatto.api.v1.CreateBotIncomingWebhookResponse\x12\x80\x01\n" +
 	"\x18RevokeBotIncomingWebhook\x12..chatto.api.v1.RevokeBotIncomingWebhookRequest\x1a/.chatto.api.v1.RevokeBotIncomingWebhookResponse\"\x03\x90\x02\x02\x12h\n" +
-	"\x10ReassignBotOwner\x12&.chatto.api.v1.ReassignBotOwnerRequest\x1a'.chatto.api.v1.ReassignBotOwnerResponse\"\x03\x90\x02\x02B\xa5\x01\n" +
-	"\x11com.chatto.api.v1B\tBotsProtoP\x01Z/hmans.de/chatto/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
+	"\x10ReassignBotOwner\x12&.chatto.api.v1.ReassignBotOwnerRequest\x1a'.chatto.api.v1.ReassignBotOwnerResponse\"\x03\x90\x02\x02B\xb6\x01\n" +
+	"\x11com.chatto.api.v1B\tBotsProtoP\x01Z@github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
 
 var (
 	file_chatto_api_v1_bots_proto_rawDescOnce sync.Once

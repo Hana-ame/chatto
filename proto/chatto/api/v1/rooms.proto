@@ -23,6 +23,16 @@ enum RoomKind {
   ROOM_KIND_DM = 2;
 }
 
+// How a channel room presents its conversation and calls.
+enum RoomFormat {
+  // A direct-message room or a server that does not report room formats.
+  ROOM_FORMAT_UNSPECIFIED = 0;
+  // Opens the conversation by default.
+  ROOM_FORMAT_CHAT = 1;
+  // Opens the call view by default.
+  ROOM_FORMAT_CALL = 2;
+}
+
 // Public room metadata returned by room commands.
 message Room {
   // Stable room ID.
@@ -40,12 +50,70 @@ message Room {
   string group_id = 6;
   // True when a channel grants effective membership to eligible server members.
   bool universal = 7;
-  // Minimum number of seconds a non-exempt member must wait between message
+  // Minimum number of seconds a non-exempt member must wait between root message
   // posts. Channel rooms only; zero means slow mode is disabled.
   uint32 slow_mode_seconds = 8;
-  // Threading policy for this channel room. Direct-message rooms report
-  // UNSPECIFIED because they do not support threads.
+  // Effective threading policy for this room. Direct-message rooms always
+  // report ENABLED.
   RoomThreadingMode threading_mode = 9;
+  // Per-user interval within each thread, including its root. Zero disables
+  // the interval. Absent on servers without independent thread slow mode.
+  optional uint32 thread_slow_mode_seconds = 10;
+  // When the room was created. Absent when unavailable on an older server.
+  google.protobuf.Timestamp created_at = 11;
+  // Whether clients show room join/leave activity. Absence on older servers
+  // means true. Membership state and event delivery are not affected.
+  optional bool show_membership_events = 12;
+  // True when a channel requires an invitation or a manager add for access.
+  // This value is fixed at creation.
+  bool private = 13;
+  // Format of this channel. Direct-message rooms report UNSPECIFIED.
+  RoomFormat format = 14;
+}
+
+// Current member-only notice in a channel room.
+message RoomNotice {
+  // Markdown source. Empty means the notice has been cleared.
+  string body = 1;
+  // Opaque write version. Send it with every mutation. Empty before first publish.
+  string version = 2;
+  // Opaque dismissal revision. Corrections preserve it; publish and republish
+  // replace it. Empty when there is no published notice.
+  string publication_id = 3;
+  // Time of publication or explicit republishing. Corrections preserve it.
+  // Absent when cleared or unavailable on an older server.
+  google.protobuf.Timestamp published_at = 4;
+}
+
+// Reads the current channel notice, including its version when cleared.
+message GetNoticeRequest {
+  string room_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+message GetNoticeResponse {
+  RoomNotice notice = 1;
+}
+
+// Publishes or replaces a notice. Replacements preserve dismissals unless
+// republish is true. A new publication always has a fresh dismissal revision.
+message PublishNoticeRequest {
+  string room_id = 1 [(buf.validate.field).string.min_len = 1];
+  string body = 2 [(buf.validate.field).string = {min_len: 1, max_len: 4000}];
+  string expected_version = 3;
+  // True announces the replacement to members who dismissed the previous notice.
+  // False preserves dismissals. A first publication always announces the notice.
+  bool republish = 4;
+}
+message PublishNoticeResponse {
+  RoomNotice notice = 1;
+}
+
+// Clears the current notice without removing its concurrency version.
+message ClearNoticeRequest {
+  string room_id = 1 [(buf.validate.field).string.min_len = 1];
+  string expected_version = 2;
+}
+message ClearNoticeResponse {
+  RoomNotice notice = 1;
 }
 
 // Lightweight room reference for cross-resource rows.
@@ -77,6 +145,12 @@ message CreateRoomRequest {
   bool universal = 4;
   // Threading policy for the new channel. UNSPECIFIED selects ENABLED.
   RoomThreadingMode threading_mode = 5;
+  // Create a private channel and add the caller as its first member.
+  // Requires Chatto 0.7.0-beta.0 or later. A private room stays private
+  // for its lifetime and cannot be universal.
+  bool private = 6;
+  // Format of the new channel. UNSPECIFIED selects CHAT.
+  RoomFormat format = 7;
 }
 
 // Result of creating a room.
@@ -103,18 +177,27 @@ message UpdateRoomRequest {
   // New universal membership state, when changing it. Direct-message rooms
   // cannot be universal.
   optional bool universal = 4;
-  // New per-user posting interval in seconds. Zero disables slow mode. The
+  // New per-user root posting interval in seconds. Zero disables slow mode. The
   // maximum supported interval is six hours. Direct-message rooms cannot use
   // slow mode.
   optional uint32 slow_mode_seconds = 5 [(buf.validate.field).uint32.lte = 21600];
   // New threading policy. Direct-message rooms cannot set this field, and an
   // explicitly supplied UNSPECIFIED or unknown value is rejected.
   optional RoomThreadingMode threading_mode = 6;
-  // Editable fields to apply or reset: name, description, universal, slow_mode_seconds, threading_mode.
+  // Editable fields to apply or reset: name, description, universal, slow_mode_seconds, threading_mode, thread_slow_mode_seconds, show_membership_events, format.
   // Omit to infer populated fields; * selects all editable fields. An explicit
   // empty mask is invalid. Unselected values are ignored. Selected absent values
-  // reset the field to its default, subject to field validation.
+  // reset the field to its default, subject to field validation. A wildcard
+  // preserves format when the request omits its value.
   google.protobuf.FieldMask update_mask = 7;
+  // Per-user interval within each thread. The root starts its author's timer.
+  // Zero disables it. Updating this field does not change the root interval.
+  optional uint32 thread_slow_mode_seconds = 8 [(buf.validate.field).uint32.lte = 21600];
+  // Whether clients show join/leave activity in this channel's history and live
+  // timeline. Requires room.manage. Selecting an absent value resets to true.
+  optional bool show_membership_events = 9;
+  // New channel format. Selecting an absent value resets to CHAT.
+  optional RoomFormat format = 10;
 }
 
 // Result of updating a room.
@@ -171,10 +254,12 @@ message JoinRoomGroupResponse {
   repeated string joined_room_ids = 1;
 }
 
-// Request to start a direct-message room for a human caller, or fetch an
-// existing one. A human caller can fetch an existing DM without message.post.
-// A valid request from a bot receives PERMISSION_DENIED, including when the
-// room already exists.
+// Request to start a direct-message room, or fetch an existing one.
+// Human and bot callers need message.post at DM scope to create a room.
+// Participants can fetch an existing DM without message.post.
+// New DMs have at most two distinct participants, including the caller.
+// Larger new participant sets receive INVALID_ARGUMENT. Use a channel room
+// for new group conversations. Existing group DMs remain accessible.
 message StartDMRequest {
   // Other participants to include in the direct-message room. The current user
   // is always included by the server. An empty list creates or fetches the
@@ -211,6 +296,11 @@ message AddMemberRequest {
   string room_id = 1 [(buf.validate.field).string.min_len = 1];
   // Required. User to add as an explicit room member.
   string user_id = 2 [(buf.validate.field).string.min_len = 1];
+  // In a private room, share conversations from before the member joins.
+  // By default, the member can read only conversations started after joining.
+  // Requires the caller to be a member who can read the full history.
+  // Has no effect in other rooms.
+  bool include_history = 3;
 }
 
 // Result of adding a user to a room.
@@ -414,6 +504,15 @@ message RefreshTypingIndicatorResponse {
 // should still be preferred when an operation is not naturally room-scoped or
 // when the resource needs an independent CRUD/batch surface.
 service RoomService {
+  // Reads a channel notice. Requires current room membership, including in
+  // archived rooms. A room without a notice returns an empty body.
+  rpc GetNotice(GetNoticeRequest) returns (GetNoticeResponse);
+  // Publishes, corrects, or explicitly republishes a notice. Requires current
+  // membership and room.manage-notice. Archived rooms reject writes. A stale
+  // expected_version returns ABORTED; preserve the draft and reload before retry.
+  rpc PublishNotice(PublishNoticeRequest) returns (PublishNoticeResponse);
+  // Clears a notice under the same access and version rules as PublishNotice.
+  rpc ClearNotice(ClearNoticeRequest) returns (ClearNoticeResponse);
   // Reads the current viewer's stored marker without changing it. Requires the
   // same membership and read access as MarkRoomAsRead. Missing resources
   // return NOT_FOUND; inaccessible resources return PERMISSION_DENIED.
@@ -443,6 +542,9 @@ service RoomService {
   // participant set, or fetches its existing DM. message.post is required
   // only when the DM must be created. A valid request from a bot receives
   // PERMISSION_DENIED and cannot use this RPC to fetch an existing DM.
+  // New DMs support the caller and at most one other user. New group DMs
+  // receive INVALID_ARGUMENT; use a channel room instead. Existing group
+  // DMs can still be fetched.
   rpc StartDM(StartDMRequest) returns (StartDMResponse);
   // Leaves the room as the current user. Direct-message and universal rooms
   // cannot be left.
@@ -462,7 +564,8 @@ service RoomService {
   // Adds an account as an explicit channel-room member. room.manage for this
   // room or user.manage-accounts overrides the target's missing room.join.
   // Bot owners and bot.manage holders may also add bots, but without either
-  // override the bot needs effective room.join, bounded by its owner's authority.
+  // override the acting human needs effective room.join. The bot's own
+  // room.join is required only when the bot joins itself through JoinRoom.
   // Preserves permission grants. Suspensions, archived, universal, and DM rooms prevent adding.
   rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
   // Removes an explicit channel-room member. Requires room.manage for this room,
@@ -484,11 +587,11 @@ service RoomService {
   // pins from threads that the caller cannot read. Direct-message rooms do not
   // support pins.
   rpc ListPinnedMessages(ListPinnedMessagesRequest) returns (ListPinnedMessagesResponse);
-  // Pins a current message. The caller must have room.manage and must be able
+  // Pins a current message. The caller must have message.pin and must be able
   // to read the message. Repeating an existing pin is idempotent. Direct-message
   // rooms are rejected.
   rpc CreatePinnedMessage(CreatePinnedMessageRequest) returns (CreatePinnedMessageResponse);
-  // Removes a current pin. The caller must have room.manage. Removing a
+  // Removes a current pin. The caller must have message.pin. Removing a
   // missing pin is idempotent. Direct-message rooms are rejected.
   rpc DeletePinnedMessage(DeletePinnedMessageRequest) returns (DeletePinnedMessageResponse);
   // Refreshes the current user's live-only typing indicator for a room or

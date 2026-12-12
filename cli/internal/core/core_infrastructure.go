@@ -9,13 +9,14 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/dekstore"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	"hmans.de/chatto/internal/notificationstream"
-	"hmans.de/chatto/internal/projectionsnapshot"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/dekstore"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	"github.com/chattocorp/chatto/cli/internal/logbridge"
+	"github.com/chattocorp/chatto/cli/internal/notificationstream"
+	"github.com/chattocorp/chatto/cli/internal/projectionsnapshot"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // coreInfrastructure contains the storage and event-sourcing primitives that
@@ -88,11 +89,11 @@ func initializeCoreInfrastructure(
 	}, nil
 }
 
-func evtReadCacheConfig(cfg config.CoreConfig, logger *log.Logger) events.StreamMessageReaderConfig {
+func evtReadCacheConfig(cfg config.CoreConfig, logger *log.Logger) events.StreamMessageReaderOptions {
 	cacheLogger := logger.WithPrefix("core.EVTReadCache")
 	idleTTL := cfg.EVTReadCacheIdleTTLOrDefault()
 	maxBytes := cfg.EVTReadCacheMaxBytesOrDefault()
-	cacheLogger.Info(
+	cacheLogger.Debug(
 		"EVT read cache configured",
 		"idle_ttl", idleTTL,
 		"max_bytes", maxBytes,
@@ -101,10 +102,10 @@ func evtReadCacheConfig(cfg config.CoreConfig, logger *log.Logger) events.Stream
 	if maxBytes > 0 {
 		frameworkMaxBytes = uint64(maxBytes)
 	}
-	return events.StreamMessageReaderConfig{
+	return events.StreamMessageReaderOptions{
 		CacheIdleTTL:  idleTTL,
 		CacheMaxBytes: frameworkMaxBytes,
-		Logger:        cacheLogger,
+		Logger:        logbridge.Slog(cacheLogger),
 	}
 }
 
@@ -149,16 +150,7 @@ func initializeProjectionSnapshotRepository(
 	if cfg.Assets.StorageBackend == config.StorageBackendS3 && s3Client != nil {
 		snapshotBlobs = s3SnapshotBlobStore{client: s3Client}
 	} else {
-		snapshotStore, err := createJetStreamResourceWithRetry(ctx, func(ctx context.Context) (jetstream.ObjectStore, error) {
-			return js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{
-				Bucket:      projectionSnapshotObjectStoreName,
-				Description: "Encrypted ephemeral projection snapshots",
-				Storage:     jetstream.FileStorage,
-				Compression: true,
-				Replicas:    cfg.Replicas,
-				TTL:         cfg.ProjectionSnapshotRetentionOrDefault(),
-			})
-		})
+		snapshotStore, err := createObjectStore(ctx, js, projectionSnapshotsConfig(cfg))
 		if err != nil {
 			logger.Warn("Projection snapshots disabled after object store initialization failure",
 				"backend", "nats",
@@ -189,6 +181,6 @@ func initializeProjectionSnapshotRepository(
 		return nil
 	}
 
-	logger.Info("Projection snapshot storage initialized", "backend", repository.Backend())
+	logger.Debug("Projection snapshot storage initialized", "backend", repository.Backend())
 	return repository
 }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func TestChattoCore_GetRoomEvents(t *testing.T) {
@@ -13,11 +13,11 @@ func TestChattoCore_GetRoomEvents(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create space and room
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
 
 	// Create users and set up memberships
-	user1, _ := core.CreateUser(ctx, "system", "user1", "user1", "password123")
-	user2, _ := core.CreateUser(ctx, "system", "user2", "user2", "password123")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1", "user1", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2", "user2", "password123")
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room.Id)
 	core.JoinRoom(ctx, user2.Id, KindChannel, user2.Id, room.Id)
 
@@ -70,10 +70,10 @@ func TestChattoCore_GetRoomEvents_JoinAndLeaveEvents(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create space and room
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
 
 	// Create a user
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// User joins the room
 	_, err := core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -147,8 +147,8 @@ func TestChattoCore_GetRoomEvents_RoomLifecycleCommandsAreImmediatelyVisible(t *
 	if _, err := core.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
 		ActorID:     managerID,
 		RoomID:      room.Id,
-		Name:        stringPtrForCoreTest("renamed-lifecycle-room"),
-		Description: stringPtrForCoreTest("Updated description"),
+		Name:        new("renamed-lifecycle-room"),
+		Description: new("Updated description"),
 	}); err != nil {
 		t.Fatalf("Failed to update room: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestChattoCore_GetRoomEvents_RoomLifecycleCommandsAreImmediatelyVisible(t *
 		return unarchived != nil && unarchived.RoomId == room.Id
 	})
 
-	if err := core.DeleteRoom(ctx, "test-user", KindChannel, room.Id); err != nil {
+	if err := core.roomCommands.DeleteRoom(ctx, "test-user", KindChannel, room.Id); err != nil {
 		t.Fatalf("Failed to delete room: %v", err)
 	}
 	assertLatestRoomEvent(t, core, ctx, KindChannel, room.Id, func(event *evtv1.Event) bool {
@@ -191,10 +191,10 @@ func TestChattoCore_GetRoomEvents_JoinAfterLastMessage(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create space and room
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
 
 	// Create user1 and have them post a message
-	user1, _ := core.CreateUser(ctx, "system", "user1", "user1", "password123")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1", "user1", "password123")
 	_, err := core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room.Id)
 	if err != nil {
 		t.Fatalf("Failed to join room: %v", err)
@@ -208,7 +208,7 @@ func TestChattoCore_GetRoomEvents_JoinAfterLastMessage(t *testing.T) {
 	// In production, this could be hours or days
 
 	// Create user2 and have them join the room AFTER the last message
-	user2, _ := core.CreateUser(ctx, "system", "user2", "user2", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2", "user2", "password123")
 	_, err = core.JoinRoom(ctx, user2.Id, KindChannel, user2.Id, room.Id)
 	if err != nil {
 		t.Fatalf("Failed to join room: %v", err)
@@ -244,9 +244,9 @@ func TestChattoCore_GetRoomEvents_DeletedMessageBody(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room (required for posting messages)
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -314,9 +314,9 @@ func TestChattoCore_GetRoomEvents_Pagination(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	t.Run("returns newest messages when more than limit exist", func(t *testing.T) {
@@ -472,7 +472,7 @@ func TestChattoCore_GetRoomEventByEventID(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
+	// Create room and user
 
 	user, err := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
 	if err != nil {

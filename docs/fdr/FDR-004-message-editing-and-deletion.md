@@ -1,7 +1,7 @@
 # FDR-004: Message Editing & Deletion
 
 **Status:** Active
-**Last reviewed:** 2026-10-02
+**Last reviewed:** 2026-10-12
 
 ## Overview
 
@@ -33,10 +33,12 @@ attachments and initially leave a "[Message deleted]" placeholder.
   metadata row, after thread controls and before the echo link and reactions.
   This label is not a control and is hidden for deleted messages.
 - Deletions remove the message body and all attachments. The client removes the
-  row immediately when no visible context remains.
+  row immediately when no visible context remains, except in a DM whose other
+  participant was deleted.
 - Attachment bytes are deleted only when the durable asset owner is the exact message being changed; a duplicate reference left by an older vulnerable server is removed without damaging the owning message.
 - A deleted-message placeholder remains visible only while the message has a
-  current attachment or link preview, a reaction, or a reply in its thread.
+  current attachment or link preview, a reaction, or a reply in its thread, or
+  when the other DM participant was deleted.
 - Being a reply, a message inside a thread, or a channel echo does not by itself keep a deleted-message placeholder visible.
 - Deleting an already-deleted message is a no-op.
 - Editing a message does not re-resolve mentions. Mentions and mention notifications remain tied to the original posted message.
@@ -96,7 +98,7 @@ body from EVT.
 
 ### 6. Delete physically removes the body payload, not just hides it
 
-**Decision:** Message body content is stored in private body payload events separate from public post/edit facts. Delete appends the public retraction fact, securely deletes body payload events where the storage backend supports it, and removes attachment storage only after verifying that the asset is durably attached to that exact message. Only the placeholder rendering remains.
+**Decision:** Message body content is stored in private body payload events separate from public post/edit facts. Delete appends the public retraction fact. An edit or retraction starts a durable job to erase obsolete body payloads. The new message state is visible before physical erasure finishes. The job retries storage failures and can resume on another replica. Attachment removal requires proof that the asset belongs to that exact message. Only the placeholder rendering remains.
 **Why:** GDPR. Soft-delete leaves user-generated content in the database, which is the wrong default for an open-source chat app where users expect "delete" to mean delete. Separating public message facts from body payloads preserves the conversation audit trail while allowing body material to be removed. See ADR-007.
 **Tradeoff:** No undo. Moderators can't restore a deleted message. Older embedded-body EVT histories remain readable for compatibility but cannot be physically shredded at body granularity.
 
@@ -105,10 +107,13 @@ body from EVT.
 **Decision:** The client immediately removes deleted-message placeholders that
 have no visible attachments, previews, reactions, or thread replies. The same
 rule applies to deleted replies, thread messages, channel echoes, and
-attachment-only messages after removal of their final attachment.
+attachment-only messages after removal of their final attachment. A DM whose
+other participant was deleted keeps these placeholders in its room and thread
+timelines. See [FDR-007](FDR-007-direct-messages.md).
 **Why:** A placeholder has value only when visible conversation state still
 refers to the deleted message. An empty placeholder adds noise and does not help
-the reader.
+the reader. In a DM with a deleted user, placeholders help the remaining
+participant understand the conversation after the other user's messages are gone.
 **Tradeoff:** A deletion can create an immediate gap in a timeline. Replies that
 merely point at a deleted message do not retain its placeholder unless the
 message's thread summary contains a reply.
@@ -116,7 +121,7 @@ message's thread summary contains a reply.
 ## Permissions
 
 - `message.manage` — edit messages at any time, and edit and delete other users'
-  messages. A human session must also have privileged mode active.
+  messages.
 - `message.read` — read and edit any room message.
 - `message.read-interactions` — read and edit a message in a related thread.
   Deletion remains independently authorized by authorship or `message.manage`.

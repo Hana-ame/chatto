@@ -1,7 +1,7 @@
 # FDR-019: Room Lifecycle
 
 **Status:** Active
-**Last reviewed:** 2026-09-24
+**Last reviewed:** 2026-12-04
 
 ## Overview
 
@@ -11,15 +11,36 @@ A channel room goes through a lifecycle of create, edit, archive, unarchive, and
 
 - **Create** — server admins (or anyone with `room.create` in the target group) can start room creation from that group in the sidebar. They give the channel a visible 1–30-code-point Unicode name, an optional description, a room group, and the desired Threading Mode, with Enabled as the default. They may also enable Universal. Names are unique across the server after Unicode compatibility normalization and full case folding.
 - **Edit** — `room.manage` holders can change the name, description, group, Universal setting, Threading Mode, and explicit member set of an existing channel room.
+- **Room Format** — the creator or a room manager selects Chat or Call for a
+  channel room. Chat opens the timeline. Call opens the wide call pane and
+  keeps the timeline available. Existing rooms use Chat. Changing the
+  format preserves room access, messages, and threads. Private and
+  Universal rooms can use either format.
+  See [FDR-016](FDR-016-voice-calls.md).
 - **Settings update** — one room-settings request commits its supplied name,
-  description, Universal, Slow Mode, and Threading Mode together. A rejected
+  description, Universal, Slow Mode, Room Format, and Threading Mode together. A rejected
   commit leaves all requested fields unchanged. Omitted fields retain their
   latest values when a concurrent update causes a retry. Group moves and
   membership changes remain separate commands.
 - **Settings access** — a visible room's sidebar action menu links `room.manage` holders directly to that room's management page and lets them start the archive flow. Effective `room.manage` holders can change general settings; server-wide `role.manage` holders can configure the room's role permission matrix without receiving general room-management authority. The management read can load private-room metadata for either capability and is deliberately separate from the visibility-gated room directory.
 - **Display** — when set, the optional description appears after the channel room name in the desktop room pane header.
+- **Membership activity** — `room.manage` holders can turn **Show join/leave events** off in General settings. It is on by default for new and existing channel rooms. The current setting applies to history and live activity for all clients that support it. Turning it on reveals stored activity again. It does not change membership, event delivery, calls, or moderation records. Older clients can continue to show the activity; older servers cannot edit the setting.
 - **Join preview** — a non-member who is allowed to list and join a visible channel room sees its group, description, exact effective member count, and up to five member identities before joining. Messages, files, and activity remain hidden. A user who cannot join sees only the access-denied state.
 - **Universal** — a channel room with Universal enabled behaves as joined for every server member who is currently eligible to join it. The system does not fan out `UserJoinedRoomEvent` facts for implicit membership. Existing explicit memberships remain intact, so disabling Universal restores the prior explicit membership set.
+- **Private** — the creator can select Private for a new channel room. The
+  creator becomes its first member. The room has a closed lock icon. To join,
+  a person accepts an invitation or a manager adds them. A pending invite
+  shows the room to its recipient. Private rooms do not appear in ordinary
+  room discovery before an invitation or membership. Role and direct user
+  grants cannot allow self-service joining or discovery. Shield Mode does not
+  change this rule. Room management remains available to authorized managers.
+  Private rooms cannot be Universal. The Private setting is fixed at creation.
+  A private room stays private for its lifetime.
+- **Private room history** — members admitted by invitation or a manager add
+  can read conversations started after they join. This is the default.
+  A current member with full history access without privileged mode can
+  explicitly include earlier conversations. The new member still needs the
+  applicable read permission. See FDR-039 and FDR-051.
 - **Bootstrap defaults** — fresh servers seed `#announcements` as Universal with announcement-only posting defaults and `#general` as a normal channel room in the default Lobby group. Those posting defaults are an explicit trusted seed option; a user-created room merely named `announcements` receives ordinary permissions.
 - **Join / leave** — joining a Universal room succeeds without writing an explicit membership event. Leaving a Universal room is rejected; users can instead configure that room's notification policy. DMs cannot be Universal.
 - **API surface** — ConnectRPC `RoomService` exposes create, edit, archive, unarchive, Universal, Threading Mode, join, leave, manager add/remove, moderated removal, suspension listing, and suspension lifting. ConnectRPC `RoomDirectoryService` exposes the complementary room list, room-group/sidebar list, single-room refresh, per-room viewer capability state, and group join-all command.
@@ -155,16 +176,54 @@ guard. Other settings need only the target room's guard. Concurrent edits to
 the same supplied field can still replace each other because the request does
 not contain a client revision.
 
+### 15. The room owns membership activity display
+
+**Decision:** Keep the display setting as durable room state. Clients apply it
+to timeline rows only.
+**Why:** Room managers choose the shared display behavior. Hiding rows reduces
+timeline noise without removing facts that clients and integrations need.
+**Tradeoff:** Older clients can continue to show membership activity.
+
+### 16. Private rooms require explicit membership
+
+**Decision:** Store Private as a room setting. Apply it before permission
+checks for discovery and self-service joins.
+**Why:** Changes to roles, grants, or the room group cannot open a private
+room to other members.
+**Tradeoff:** A role cannot admit people to a private room. A member can
+invite them, or an authorized manager can add them.
+
+### 17. Private room history is part of the current membership
+
+**Decision:** Record the history restriction with the join fact. For a
+restricted membership, the join position is the exclusive lower bound for
+thread roots. Leaving or removal ends the membership. A later restricted
+admission uses the new join position. A duplicate add does not change an
+existing membership. Join facts from before this feature keep their existing
+access.
+**Why:** The join position orders membership and posts from all replicas.
+A later edit, reply, mention, or echo cannot reveal a conversation that
+started before the cutoff.
+**Tradeoff:** Older replicas do not apply the cutoff. Upgrade all serving
+replicas before you rely on it. Roll back only to a version that enforces
+the cutoff after you admit a restricted member.
+
 ## Permissions
 
 - `room.create` — create a new channel room in a group. Configurable per group.
 - `room.manage` — edit, archive, unarchive, delete, change Universal and Threading Mode state, and list, inspect, add, or remove members for a channel room. Configurable per group and per room.
 - `role.manage` — configure role permission decisions at room scope without granting general room-management authority.
 - `room.remove-member` — remove a current channel-room member with a reason and optional suspension. Configurable per group and per room.
-- `room.join` — gates whether a user can become an explicit member of an unarchived room and whether a user is an implicit member of a Universal room. Configurable per group and per room.
-- `room.list` + `room.join` — together allow a channel-room nonmember without `room.manage` to list its effective members. Existing members and room managers do not need these grants for member listing.
+- `room.join` — gates self-service joins to unarchived rooms and implicit membership in Universal rooms. Private rooms require an invitation or a manager add. Configurable per group and per room.
+- `room.list` + `room.join` — together allow a nonmember without `room.manage` to list the members of a channel room that allows self-service joining. Existing members and room managers do not need these grants for member listing.
 
 ## Related
 
-- **ADRs:** ADR-031 (room-group-centric ACL), ADR-033 (event-sourced state with projections), ADR-035 (per-aggregate phased migration), ADR-076 (notification occurrences), ADR-077 (persistent notification list), ADR-086 (atomic room-layout structural mutations), ADR-091 (semantic realtime events), ADR-095 (DM permission scope and threads)
+- **ADRs:** ADR-031 (room-group-centric ACL), ADR-033 (event-sourced state with projections), ADR-035 (per-aggregate phased migration), ADR-076 (notification occurrences), ADR-077 (persistent notification list), ADR-086 (atomic room-layout structural mutations), ADR-091 (semantic realtime events), ADR-095 (DM permission scope and threads), [ADR-115](../adr/ADR-115-in-process-domain-services.md) (in-process domain services)
 - **FDRs:** FDR-001 (Roles & Permissions), FDR-002 (Replies & Threads), FDR-007 (Direct Messages), FDR-012 (Notifications), FDR-017 (Room Groups & Sidebar Layout), FDR-045 (Realtime Event Stream)
+
+## Room invitations
+
+Members with `room.invite` can invite human server members. Invited rooms
+appear in the sidebar before membership. Acceptance bypasses `room.join` only.
+See [FDR-051](FDR-051-room-invitations.md).

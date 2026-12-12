@@ -4,13 +4,15 @@ import (
 	"context"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 type viewerService struct {
@@ -28,7 +30,7 @@ const (
 	viewerCapabilityAdminViewSystem  = "admin.view-system"
 	viewerCapabilityAdminViewAudit   = string(core.PermAdminAuditView)
 	viewerCapabilityManageUserPerms  = string(core.PermUserManagePermissions)
-	viewerCapabilityManageInvites    = string(core.PermUserInvite)
+	viewerCapabilityManageInvites    = string(core.PermUserManageInvites)
 )
 
 func (s *viewerService) GetViewer(ctx context.Context, _ *connect.Request[apiv1.GetViewerRequest]) (*connect.Response[apiv1.GetViewerResponse], error) {
@@ -44,6 +46,22 @@ func (s *viewerService) GetViewer(ctx context.Context, _ *connect.Request[apiv1.
 }
 
 func (s *viewerService) ActivatePrivilegedMode(ctx context.Context, _ *connect.Request[apiv1.ActivatePrivilegedModeRequest]) (*connect.Response[apiv1.ActivatePrivilegedModeResponse], error) {
+	result, err := s.activatePrivilegedRoles(ctx, nil, core.ActivateAllPrivilegedRoles)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&apiv1.ActivatePrivilegedModeResponse{PrivilegedMode: result.PrivilegedMode, Capabilities: result.Capabilities, ViewerPermissions: result.ViewerPermissions}), nil
+}
+
+func (s *viewerService) ActivatePrivilegedRoles(ctx context.Context, req *connect.Request[apiv1.ActivatePrivilegedRolesRequest]) (*connect.Response[apiv1.ActivatePrivilegedRolesResponse], error) {
+	result, err := s.activatePrivilegedRoles(ctx, req.Msg.RoleNames, core.ActivateSelectedPrivilegedRoles)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(result), nil
+}
+
+func (s *viewerService) activatePrivilegedRoles(ctx context.Context, requested []string, action core.PrivilegedModeAction) (*apiv1.ActivatePrivilegedRolesResponse, error) {
 	caller, err := requireCaller(ctx)
 	if err != nil {
 		return nil, err
@@ -51,27 +69,24 @@ func (s *viewerService) ActivatePrivilegedMode(ctx context.Context, _ *connect.R
 	if credential, ok := authctx.CredentialForContext(ctx); ok && credential.Kind == authctx.RuntimeCredentialKindBotAPIKey {
 		return nil, core.ErrHumanAccountRequired
 	}
-	available, err := s.api.core.HasAnyPrivilegedModeEntitlement(ctx, caller.UserID)
+	activation, err := s.api.setPrivilegedMode(ctx, caller.UserID, action, requested...)
 	if err != nil {
 		return nil, err
 	}
-	if !available {
-		return nil, core.ErrPrivilegedModeUnavailable
-	}
-	deadline, err := s.api.setPrivilegedMode(ctx, caller.UserID, true)
+	ctx = privilegedModeContext(ctx, activation.ExpiresAt, activation.Roles...)
+	capabilities, permissions, err := s.api.buildViewerAuthorization(ctx, caller.UserID)
 	if err != nil {
 		return nil, err
 	}
-	ctx = privilegedModeContext(ctx, deadline)
-	viewer, err := s.api.buildViewer(ctx, caller.UserID)
-	if err != nil {
+	state := privilegedModeState(activation.ExpiresAt, s.api.core.ProtectedRoles(caller.UserID)...)
+	if err := s.api.addPrivilegedPreview(ctx, caller.UserID, state); err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&apiv1.ActivatePrivilegedModeResponse{
-		PrivilegedMode:    privilegedModeState(true, deadline),
-		Capabilities:      viewer.GetCapabilities(),
-		ViewerPermissions: viewer.GetViewerPermissions(),
-	}), nil
+	return &apiv1.ActivatePrivilegedRolesResponse{
+		PrivilegedMode:    state,
+		Capabilities:      capabilities,
+		ViewerPermissions: permissions,
+	}, nil
 }
 
 func (s *viewerService) DeactivatePrivilegedMode(ctx context.Context, _ *connect.Request[apiv1.DeactivatePrivilegedModeRequest]) (*connect.Response[apiv1.DeactivatePrivilegedModeResponse], error) {
@@ -79,58 +94,111 @@ func (s *viewerService) DeactivatePrivilegedMode(ctx context.Context, _ *connect
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.api.setPrivilegedMode(ctx, caller.UserID, false); err != nil {
+	if _, err := s.api.setPrivilegedMode(ctx, caller.UserID, core.DeactivatePrivilegedMode); err != nil {
 		return nil, err
 	}
-	available, err := s.api.core.HasAnyPrivilegedModeEntitlement(ctx, caller.UserID)
-	if err != nil {
-		return nil, err
-	}
+	roles := s.api.core.ProtectedRoles(caller.UserID)
 	ctx = privilegedModeContext(ctx, time.Time{})
-	viewer, err := s.api.buildViewer(ctx, caller.UserID)
+	capabilities, permissions, err := s.api.buildViewerAuthorization(ctx, caller.UserID)
 	if err != nil {
+		return nil, err
+	}
+	state := privilegedModeState(time.Time{}, roles...)
+	if err := s.api.addPrivilegedPreview(ctx, caller.UserID, state); err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&apiv1.DeactivatePrivilegedModeResponse{
-		PrivilegedMode:    privilegedModeState(available, time.Time{}),
-		Capabilities:      viewer.GetCapabilities(),
-		ViewerPermissions: viewer.GetViewerPermissions(),
+		PrivilegedMode:    state,
+		Capabilities:      capabilities,
+		ViewerPermissions: permissions,
 	}), nil
 }
 
-func privilegedModeContext(ctx context.Context, deadline time.Time) context.Context {
+func privilegedModeContext(ctx context.Context, deadline time.Time, roles ...string) context.Context {
 	credential, ok := authctx.CredentialForContext(ctx)
 	if !ok {
 		return ctx
 	}
 	credential.PrivilegedModeExpiresAt = deadline
+	credential.PrivilegedRoles = roles
 	return authctx.WithCredential(ctx, credential)
 }
 
-func (a *API) setPrivilegedMode(ctx context.Context, userID string, active bool) (time.Time, error) {
+func (a *API) setPrivilegedMode(ctx context.Context, userID string, action core.PrivilegedModeAction, roles ...string) (core.PrivilegedModeActivation, error) {
 	credential, ok := authctx.CredentialForContext(ctx)
 	if !ok || credential.UserID != userID {
-		return time.Time{}, core.ErrNotAuthenticated
+		return core.PrivilegedModeActivation{}, core.ErrNotAuthenticated
 	}
 	switch credential.Kind {
 	case authctx.RuntimeCredentialKindBearerToken:
-		return a.core.SetBearerPrivilegedMode(ctx, credential.Handle, active)
+		return a.core.SetBearerPrivilegedMode(ctx, credential.Handle, action, roles...)
 	case authctx.RuntimeCredentialKindCookieSession:
-		return a.core.SetCookiePrivilegedMode(ctx, credential.Handle, active)
+		return a.core.SetCookiePrivilegedMode(ctx, credential.Handle, action, roles...)
 	case authctx.RuntimeCredentialKindBotAPIKey:
-		return time.Time{}, core.ErrHumanAccountRequired
+		return core.PrivilegedModeActivation{}, core.ErrHumanAccountRequired
 	default:
-		return time.Time{}, core.ErrNotAuthenticated
+		return core.PrivilegedModeActivation{}, core.ErrNotAuthenticated
 	}
 }
 
-func privilegedModeState(available bool, deadline time.Time) *apiv1.PrivilegedModeState {
-	active := available && time.Now().Before(deadline)
-	state := &apiv1.PrivilegedModeState{Available: available, Active: active}
+func privilegedModeState(deadline time.Time, roles ...string) *apiv1.PrivilegedModeState {
+	available := len(roles) > 0
+	active := time.Now().Before(deadline)
+	state := &apiv1.PrivilegedModeState{Available: available, Active: active, RoleSelection: &apiv1.PrivilegedRoleSelection{AvailableRoles: roles}}
 	if active {
 		state.ExpiresAt = timestamppb.New(deadline)
 	}
 	return state
+}
+
+// addPrivilegedPreview evaluates only decisions, with a request-local role
+// selection. It never changes the credential stored for this session.
+func (a *API) addPrivilegedPreview(ctx context.Context, userID string, state *apiv1.PrivilegedModeState) error {
+	if !state.Available {
+		return nil
+	}
+	basis := apiv1.PrivilegedPermissionPreview_BASIS_NO_PROTECTED_ROLES_ACTIVE
+	previewCtx := privilegedModeContext(ctx, time.Time{})
+	if !state.Active {
+		basis = apiv1.PrivilegedPermissionPreview_BASIS_ALL_PROTECTED_ROLES_ACTIVE
+		previewCtx = privilegedModeContext(ctx, time.Now().Add(core.PrivilegedModeWindow), state.RoleSelection.AvailableRoles...)
+	}
+	permissions, err := a.serverViewerPermissions(previewCtx, userID)
+	if err != nil {
+		return err
+	}
+	grants, err := viewerCapabilityGrants(previewCtx, a, userID)
+	if err != nil {
+		return err
+	}
+	state.RoleSelection.PermissionPreview = &apiv1.PrivilegedPermissionPreview{
+		Basis:             basis,
+		ViewerPermissions: permissions,
+		Grants:            grants,
+	}
+	return nil
+}
+
+// buildViewerAuthorization assembles the fields returned by privilege mutations.
+// It avoids profile, settings, and room-unread reads required only by GetViewer.
+func (a *API) buildViewerAuthorization(ctx context.Context, userID string) (*apiv1.ViewerCapabilities, *apiv1.ServerViewerPermissions, error) {
+	var capabilities *apiv1.ViewerCapabilities
+	var permissions *apiv1.ServerViewerPermissions
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var err error
+		capabilities, err = viewerCapabilities(groupCtx, a, userID)
+		return err
+	})
+	group.Go(func() error {
+		var err error
+		permissions, err = a.serverViewerPermissions(groupCtx, userID)
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return nil, nil, err
+	}
+	return capabilities, permissions, nil
 }
 
 func (a *API) buildViewer(ctx context.Context, userID string) (*apiv1.GetViewerResponse, error) {
@@ -167,19 +235,16 @@ func (a *API) buildViewer(ctx context.Context, userID string) (*apiv1.GetViewerR
 	})
 	group.Go(func() error {
 		if hasCredential && credential.Kind == authctx.RuntimeCredentialKindBotAPIKey {
-			privilegedMode = privilegedModeState(false, time.Time{})
+			privilegedMode = privilegedModeState(time.Time{})
 			return nil
 		}
-		available, err := a.core.HasAnyPrivilegedModeEntitlement(groupCtx, userID)
-		if err != nil {
-			return err
-		}
+		roles := a.core.ProtectedRoles(userID)
 		deadline := time.Time{}
 		if hasCredential && credential.UserID == userID {
 			deadline = credential.PrivilegedModeExpiresAt
 		}
-		privilegedMode = privilegedModeState(available, deadline)
-		return nil
+		privilegedMode = privilegedModeState(deadline, roles...)
+		return a.addPrivilegedPreview(groupCtx, userID, privilegedMode)
 	})
 	if err := group.Wait(); err != nil {
 		return nil, err
@@ -194,7 +259,7 @@ func (a *API) buildViewer(ctx context.Context, userID string) (*apiv1.GetViewerR
 	}, nil
 }
 
-func viewerUser(ctx context.Context, api *API, user *evtv1.User) (*apiv1.ViewerUser, error) {
+func viewerUser(ctx context.Context, api *API, user *readmodel.User) (*apiv1.ViewerUser, error) {
 	var (
 		hasVerifiedEmail bool
 		settings         *evtv1.ServerUserPreferences
@@ -202,8 +267,17 @@ func viewerUser(ctx context.Context, api *API, user *evtv1.User) (*apiv1.ViewerU
 		canDeleteAccount bool
 		lastLoginChange  time.Time
 		hasPassword      bool
+		usernameManaged  bool
 	)
 	group, groupCtx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		if user.GetIsBot() {
+			return nil
+		}
+		var err error
+		usernameManaged, err = api.core.UsernameManaged(groupCtx, user.GetId())
+		return err
+	})
 	group.Go(func() error {
 		var err error
 		hasVerifiedEmail, err = api.core.HasVerifiedEmail(groupCtx, user.GetId())
@@ -238,11 +312,16 @@ func viewerUser(ctx context.Context, api *API, user *evtv1.User) (*apiv1.ViewerU
 		return nil, err
 	}
 
+	actions, err := accountActions(ctx, api, user, usernameManaged, canDeleteAccount, lastLoginChange)
+	if err != nil {
+		return nil, err
+	}
 	response := &apiv1.ViewerUser{
 		HasVerifiedEmail:       hasVerifiedEmail,
 		HasPassword:            hasPassword,
+		Actions:                actions,
 		Settings:               coreUserSettingsToAPI(settings),
-		ViewerCanDeleteAccount: canDeleteAccount,
+		ViewerCanDeleteAccount: actions.GetDeleteAccount() == apiv1.AccountDeletionAvailability_ACCOUNT_DELETION_AVAILABILITY_ALLOWED,
 		Profile:                apiUser,
 	}
 	if !lastLoginChange.IsZero() {
@@ -253,6 +332,27 @@ func viewerUser(ctx context.Context, api *API, user *evtv1.User) (*apiv1.ViewerU
 }
 
 func viewerCapabilities(ctx context.Context, api *API, userID string) (*apiv1.ViewerCapabilities, error) {
+	var grants []*apiv1.CapabilityGrant
+	var hasUnreadFollowedThreads bool
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var err error
+		grants, err = viewerCapabilityGrants(groupCtx, api, userID)
+		return err
+	})
+	group.Go(func() error {
+		var err error
+		hasUnreadFollowedThreads, err = api.core.HasUnreadFollowedThreads(groupCtx, userID, []core.RoomKind{core.KindChannel, core.KindDM})
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return &apiv1.ViewerCapabilities{Grants: grants, HasUnreadFollowedThreads: hasUnreadFollowedThreads}, nil
+}
+
+// viewerCapabilityGrants resolves capability decisions without reading resource state.
+func viewerCapabilityGrants(ctx context.Context, api *API, userID string) ([]*apiv1.CapabilityGrant, error) {
 	var (
 		canViewAdmin             bool
 		canStartDMs              bool
@@ -264,12 +364,11 @@ func viewerCapabilities(ctx context.Context, api *API, userID string) (*apiv1.Vi
 		canAdminViewSystem       bool
 		canAdminViewAudit        bool
 		canManageInvites         bool
-		hasUnreadFollowedThreads bool
 	)
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.Go(func() error {
 		var err error
-		canManageInvites, err = api.core.HasServerPermission(groupCtx, userID, core.PermUserInvite)
+		canManageInvites, err = api.core.HasServerPermission(groupCtx, userID, core.PermUserManageInvites)
 		return err
 	})
 	group.Go(func() error {
@@ -317,34 +416,24 @@ func viewerCapabilities(ctx context.Context, api *API, userID string) (*apiv1.Vi
 		canAdminViewAudit, err = api.core.CanAdminAuditView(groupCtx, userID)
 		return err
 	})
-	group.Go(func() error {
-		var err error
-		hasUnreadFollowedThreads, err = api.core.HasUnreadFollowedThreads(groupCtx, userID, []string{
-			core.LegacySpaceIDForRoomKind(core.KindChannel),
-			core.LegacySpaceIDForRoomKind(core.KindDM),
-		})
-		return err
-	})
+
 	if err := group.Wait(); err != nil {
 		return nil, err
 	}
 	canAdminViewRoles := canAdminManageRoles || canAssignRoles || canManageUserPermissions
 
-	return &apiv1.ViewerCapabilities{
-		Grants: []*apiv1.CapabilityGrant{
-			{Capability: viewerCapabilityAdminView, Granted: canViewAdmin},
-			{Capability: viewerCapabilityDMStart, Granted: canStartDMs},
-			{Capability: viewerCapabilityAdminViewUsers, Granted: canAdminViewUsers},
-			{Capability: viewerCapabilityAdminManageUsers, Granted: canAdminManageAccounts},
-			{Capability: viewerCapabilityAssignRoles, Granted: canAssignRoles},
-			{Capability: viewerCapabilityAdminViewRoles, Granted: canAdminViewRoles},
-			{Capability: viewerCapabilityAdminManageRoles, Granted: canAdminManageRoles},
-			{Capability: viewerCapabilityAdminViewSystem, Granted: canAdminViewSystem},
-			{Capability: viewerCapabilityAdminViewAudit, Granted: canAdminViewAudit},
-			{Capability: viewerCapabilityManageUserPerms, Granted: canManageUserPermissions},
-			{Capability: viewerCapabilityManageInvites, Granted: canManageInvites},
-		},
-		HasUnreadFollowedThreads: hasUnreadFollowedThreads,
+	return []*apiv1.CapabilityGrant{
+		{Capability: viewerCapabilityAdminView, Granted: canViewAdmin},
+		{Capability: viewerCapabilityDMStart, Granted: canStartDMs},
+		{Capability: viewerCapabilityAdminViewUsers, Granted: canAdminViewUsers},
+		{Capability: viewerCapabilityAdminManageUsers, Granted: canAdminManageAccounts},
+		{Capability: viewerCapabilityAssignRoles, Granted: canAssignRoles},
+		{Capability: viewerCapabilityAdminViewRoles, Granted: canAdminViewRoles},
+		{Capability: viewerCapabilityAdminManageRoles, Granted: canAdminManageRoles},
+		{Capability: viewerCapabilityAdminViewSystem, Granted: canAdminViewSystem},
+		{Capability: viewerCapabilityAdminViewAudit, Granted: canAdminViewAudit},
+		{Capability: viewerCapabilityManageUserPerms, Granted: canManageUserPermissions},
+		{Capability: viewerCapabilityManageInvites, Granted: canManageInvites},
 	}, nil
 }
 
@@ -375,8 +464,4 @@ func coreTimeFormatToAPI(format evtv1.TimeFormat) apiv1.TimeFormat {
 	default:
 		return apiv1.TimeFormat_TIME_FORMAT_AUTO
 	}
-}
-
-func stringPtr(value string) *string {
-	return &value
 }

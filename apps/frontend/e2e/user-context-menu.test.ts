@@ -140,12 +140,15 @@ test.describe('User context menu', () => {
           const messageArticle = page.locator('[role="article"]', {
             hasText: 'Private timezone profile test'
           });
+          // The popup does not show time zones; the sidebar profile does.
           await messageArticle.locator('button').first().click({ button: 'right' });
-          const profileDialog = page.getByRole('dialog', { name: 'User profile' });
-          await expect(profileDialog).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
-          await expect(profileDialog.getByText('America/New_York', { exact: false })).toHaveCount(
-            0
-          );
+          await page
+            .getByRole('dialog', { name: 'User profile' })
+            .getByRole('button', { name: 'View profile', exact: true })
+            .click();
+          const profile = page.getByTestId('room-sidebar-profile');
+          await expect(profile).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
+          await expect(profile.getByText('America/New_York', { exact: false })).toHaveCount(0);
 
           const shareTimezone = page2.getByRole('checkbox', {
             name: 'Show my time zone on my profile'
@@ -154,19 +157,16 @@ test.describe('User context menu', () => {
           await shareTimezoneLabel.click();
           await expect(shareTimezone).toBeChecked();
           await save.click();
-          await expect(profileDialog.getByText('America/New_York', { exact: false })).toBeVisible({
+          await expect(profile.getByText('America/New_York', { exact: false })).toBeVisible({
             timeout: TIMEOUTS.REALTIME_EVENT
           });
 
           await shareTimezoneLabel.click();
           await expect(shareTimezone).not.toBeChecked();
           await save.click();
-          await expect(profileDialog.getByText('America/New_York', { exact: false })).toHaveCount(
-            0,
-            {
-              timeout: TIMEOUTS.REALTIME_EVENT
-            }
-          );
+          await expect(profile.getByText('America/New_York', { exact: false })).toHaveCount(0, {
+            timeout: TIMEOUTS.REALTIME_EVENT
+          });
           await expect(timezoneInput).toHaveValue('America/New_York');
         }
       );
@@ -246,7 +246,7 @@ test.describe('User context menu', () => {
       await expect(profileDialog.getByText(`@${user.login}`)).toBeVisible();
     });
 
-    test('the member menu button opens the profile while the identity stays passive', async ({
+    test('the member identity and menu button both open the profile', async ({
       page,
       chatPage,
       roomPage
@@ -258,11 +258,14 @@ test.describe('User context menu', () => {
       await roomPage.expectMemberVisible(user.login, { timeout: TIMEOUTS.UI_STANDARD });
 
       await roomPage.getMemberDisplayName(user.login).click();
-      await expect(page.getByRole('dialog', { name: 'User profile' })).not.toBeVisible();
+      await expect(page.getByRole('dialog', { name: 'User profile' })).toBeVisible();
+      await page.keyboard.press('Escape');
 
-      // Control the real pointer before checking CSS hover visibility.
+      // Move focus out of the card before checking pointer-only hover visibility.
+      await page.getByRole('textbox', { name: 'Type a message...' }).focus();
       const memberButton = roomPage.memberList.getByRole('button', {
-        name: new RegExp(user.displayName)
+        name: `View profile of ${user.displayName}`,
+        exact: true
       });
       const menuSurface = memberButton.locator('..');
       await page.mouse.move(0, 0);
@@ -326,8 +329,12 @@ test.describe('User context menu', () => {
     });
   });
 
-  test.describe('Send Message button', () => {
-    test('user profile dialog shows Send Message button', async ({ page, chatPage, roomPage }) => {
+  test.describe('Open conversation button', () => {
+    test('user profile dialog shows Open conversation button', async ({
+      page,
+      chatPage,
+      roomPage
+    }) => {
       const user = await createAndLoginTestUser(page);
       await chatPage.goto();
       await chatPage.enterRoom('general');
@@ -338,15 +345,16 @@ test.describe('User context menu', () => {
       // Open user profile from member list
       await roomPage.expectMemberVisible(user.login, { timeout: TIMEOUTS.UI_STANDARD });
       const memberButton = roomPage.memberList.getByRole('button', {
-        name: new RegExp(user.displayName)
+        name: `View profile of ${user.displayName}`,
+        exact: true
       });
       await memberButton.click();
 
       const profileDialog = page.getByRole('dialog', { name: 'User profile' });
       await expect(profileDialog).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
 
-      // Verify "Send Message" button is visible
-      await expect(profileDialog.getByRole('button', { name: 'Send Message' })).toBeVisible();
+      // Verify "Open conversation" button is visible
+      await expect(profileDialog.getByRole('button', { name: 'Open conversation' })).toBeVisible();
     });
   });
 });

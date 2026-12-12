@@ -3,24 +3,23 @@ package core
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"time"
+
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/assets"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/assets"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // UpdateUserAvatar uploads and sets an avatar for targetUserID after applying
 // the target-aware user and bot management authorization policy.
-func (c *ChattoCore) UpdateUserAvatar(ctx context.Context, actorID, targetUserID string, reader io.Reader) (*evtv1.User, error) {
+func (c *ChattoCore) UpdateUserAvatar(ctx context.Context, actorID, targetUserID string, reader io.Reader) (*readmodel.User, error) {
 	if _, err := c.requireCanManageUserIdentity(ctx, actorID, targetUserID); err != nil {
 		return nil, err
 	}
@@ -55,7 +54,7 @@ func (c *ChattoCore) UpdateUserAvatar(ctx context.Context, actorID, targetUserID
 
 // ClearUserAvatar removes the target user's avatar after applying the same
 // authorization policy as UpdateUserAvatar. The operation is idempotent.
-func (c *ChattoCore) ClearUserAvatar(ctx context.Context, actorID, targetUserID string) (*evtv1.User, error) {
+func (c *ChattoCore) ClearUserAvatar(ctx context.Context, actorID, targetUserID string) (*readmodel.User, error) {
 	if _, err := c.requireCanManageUserIdentity(ctx, actorID, targetUserID); err != nil {
 		return nil, err
 	}
@@ -77,7 +76,7 @@ func (c *ChattoCore) ClearUserAvatar(ctx context.Context, actorID, targetUserID 
 	return c.GetUser(ctx, targetUserID)
 }
 
-func (c *ChattoCore) requireCanManageUserIdentity(ctx context.Context, actorID, targetUserID string) (*evtv1.User, error) {
+func (c *ChattoCore) requireCanManageUserIdentity(ctx context.Context, actorID, targetUserID string) (*readmodel.User, error) {
 	if actorID == "" {
 		return nil, ErrNotAuthenticated
 	}
@@ -94,12 +93,8 @@ func (c *ChattoCore) requireCanManageUserIdentity(ctx context.Context, actorID, 
 	if actorID == targetUserID {
 		return target, nil
 	}
-	actor, err := c.GetUser(ctx, actorID)
-	if err != nil {
+	if _, err := c.GetUser(ctx, actorID); err != nil {
 		return nil, err
-	}
-	if actor.GetIsBot() {
-		return nil, ErrPermissionDenied
 	}
 	canManageAccounts, err := c.CanManageUserAccounts(ctx, actorID)
 	if err != nil {
@@ -131,49 +126,47 @@ func (c *ChattoCore) requireCanManageUserIdentity(ctx context.Context, actorID, 
 func (c *ChattoCore) appendManagedAvatarEvent(ctx context.Context, actorID, targetUserID string, event *evtv1.Event, skipIfMissing bool) (*evtv1.AssetRecord, bool, error) {
 	filter := evtstream.UserAggregate(targetUserID).AllEventsFilter()
 	subject := evtstream.UserAggregate(targetUserID).SubjectFor(event)
-	for attempt := 0; attempt < maxUserMutationRetries; attempt++ {
+	type avatarCommit struct {
+		previous *evtv1.AssetRecord
+		appended bool
+	}
+	commit, err := retryOnConflict(ctx, "avatar mutation", nil, func(int) (avatarCommit, error) {
 		filterSeq, err := c.EventPublisher.LastSubjectSeq(ctx, filter)
 		if err != nil {
-			return nil, false, fmt.Errorf("read user OCC filter seq: %w", err)
+			return avatarCommit{}, fmt.Errorf("read user OCC filter seq: %w", err)
 		}
 		if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(filter, filterSeq)); err != nil {
-			return nil, false, fmt.Errorf("wait for user projection: %w", err)
+			return avatarCommit{}, fmt.Errorf("wait for user projection: %w", err)
 		}
-		if err := c.userModel.waitForUserAuthCurrent(ctx, "avatar mutation"); err != nil {
-			return nil, false, fmt.Errorf("wait for user auth projection: %w", err)
-		}
+		// The command reads only the Users and RBAC state, not the User Auth
+		// projection, so it does not wait for that projection.
 		if err := c.authorizeAtStableInputs(ctx, func() error {
 			_, authorizeErr := c.requireCanManageUserIdentity(ctx, actorID, targetUserID)
 			return authorizeErr
 		}); err != nil {
-			return nil, false, err
+			return avatarCommit{}, stopRetry(err)
 		}
 		previous, _ := c.GetUserAvatar(ctx, targetUserID)
 		if skipIfMissing && previous == nil {
-			return nil, false, nil
+			return avatarCommit{}, nil
 		}
 		seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{
-			Subject: subject, Event: event, HasOCC: true, ExpectedSeq: filterSeq, FilterSubject: filter,
+			Subject: subject,
+			Event:   event,
+			Expect:  events.ExpectFilterSeq(filter, filterSeq),
 		}})
-		if err == nil {
-			if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(subject, seqs[0])); err != nil {
-				return previous, true, fmt.Errorf("wait for user projection: %w", err)
-			}
-			return previous, true, nil
+		if err != nil {
+			return avatarCommit{}, err
 		}
-		if !errors.Is(err, events.ErrConflict) {
-			return nil, false, err
+		if err := c.userModel.waitForUsers(ctx, events.SubjectPosition(subject, seqs[0])); err != nil {
+			return avatarCommit{previous: previous, appended: true}, fmt.Errorf("wait for user projection: %w", err)
 		}
-		select {
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
-		}
-	}
-	return nil, false, fmt.Errorf("avatar mutation OCC retry exhausted after %d attempts: %w", maxUserMutationRetries, events.ErrConflict)
+		return avatarCommit{previous: previous, appended: true}, nil
+	})
+	return commit.previous, commit.appended, err
 }
 
-// UploadUserAvatar processes an image (resizes to 256x256 max, converts to WebP),
+// UploadUserAvatar processes an image (resizes to 512x512 max, converts to WebP),
 // uploads it to the object store (NATS or S3), and returns the asset reference.
 // If the user already has an avatar, the old one is deleted after successful upload.
 func (c *ChattoCore) UploadUserAvatar(ctx context.Context, userID string, reader io.Reader) (*evtv1.AssetRecord, error) {
@@ -234,7 +227,7 @@ func (c *ChattoCore) storeUserAvatarAsset(ctx context.Context, userID string, re
 		asset.Storage = &evtv1.AssetRecord_S3{
 			S3: &evtv1.S3Asset{
 				Key:    assetID,
-				Bucket: proto.String(c.s3Client.Bucket()),
+				Bucket: new(c.s3Client.Bucket()),
 			},
 		}
 		c.logger.Info("Uploaded avatar to S3", "user_id", userID, "asset_id", assetID, "size", len(webpData))

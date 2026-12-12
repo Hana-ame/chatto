@@ -9,32 +9,17 @@ Chatto can expose a small tool catalog through the Model Context
 Protocol (MCP). The optional MCP integration uses the same public HTTP server,
 OAuth implementation, and version as the rest of Chatto.
 
-The experimental integration supports MCP `2026-07-28` and these tools:
-
-| Tool | Result or action |
-| --- | --- |
-| `get_server_info` | Identify the connected server and get its effective name, canonical public URL, connected MCP URL, and Chatto version. |
-| `get_current_user` | Get the account ID, display name, and account type for this connection. |
-| `list_rooms` | List a bounded page of visible rooms and get the exact visible-room count. |
-| `list_room_messages` | List a bounded page of messages in a joined room on the connected server. |
-| `post_message` | Post one root text message in a joined room on the connected server. |
-| `join_room` | Join one visible channel room on the connected server. |
-| `leave_room` | Leave one joined channel room on the connected server. |
-
-The tools apply the same RBAC, membership, validation, and visibility rules as
-the public Chatto API. `post_message` is not idempotent. An agent must not retry
-it when the first result is uncertain.
-
-The MCP instructions tell an agent host to use these tools as the source of
-truth for Chatto application data on the connected server. They tell the host
-to use the advertised server title to distinguish the connection from other
-Chatto connections. They also tell the host not to infer rooms or messages
-from Kubernetes, deployment, DNS, or repository configuration. The host still
-decides which available tool it calls.
+The endpoint supports stateless MCP `2026-07-28`. Hosts that start with
+`initialize` cannot connect. See the [MCP Reference](/reference/mcp/) for tools,
+search arguments, response schemas, and retry rules.
 
 <Aside type="caution">
   MCP access can expose private Chatto data to an agent host. Enable it only
   for hosts that you trust. Treat tool results as untrusted user content.
+  Your browser connects to Chatto for consent. Chatto fetches the client's
+  metadata document; its host receives Chatto's IP address. Your agent host
+  receives the tool results and can send them to its model provider. Check
+  that host's data policy before you grant access.
 </Aside>
 
 ## Enable MCP
@@ -56,23 +41,59 @@ origin does not work on another origin. The authorization server always uses
 the canonical `webserver.url` origin as its issuer. Bot API keys work on each
 configured endpoint. A reverse proxy needs no separate MCP upstream.
 
+## Request limits
+
+Each account has its own request allowance, so one caller cannot use the
+allowance of another account. Credentials that have not authenticated on a
+replica yet share a safety ceiling, and callers on one client network share the
+limit for tokens that do not authenticate. Each replica applies these limits
+separately:
+
+| Caller | Limit |
+| --- | --- |
+| Authenticated account | 20 requests per second, burst 40, across all of its credentials. At most 8 requests at the same time. |
+| A credential that has not authenticated on this replica yet | 20 requests per second, burst 40. |
+| All such credentials together | 200 requests per second, burst 400. |
+| Requests without a token, per client network | 5 requests per second, burst 20. |
+| Requests without a token, all together | 20 requests per second, burst 40. |
+| Tokens that do not authenticate, per client network | 10, then 1 more each 5 seconds. After that, no caller on that network can present tokens until the allowance refills. |
+| Requests with new credentials that wait for verification, per client network | At most 10 at the same time. |
+
+A client network is one IPv4 address or one IPv6 `/64` prefix. Behind a
+reverse proxy, set `webserver.trusted_proxies` so Chatto sees each client
+address. Without it, all callers share the address of the proxy. A rejected
+request gets HTTP `429` with `Retry-After`.
+
 ## Authenticate an agent host
 
 Human users authorize an MCP client through OAuth Authorization Code with S256
 PKCE. Chatto resolves the client's Client ID Metadata Document (CIMD), shows
-the exact `chatto:rooms:read`, `chatto:rooms:write`,
-`chatto:messages:read`, and `chatto:messages:write` scopes on the consent page,
-and issues an access token bound to the exact MCP resource in the request. A
+the requested scope capabilities on the consent page, and issues an access
+token bound to the exact MCP resource and approved scopes. A
 first-party Chatto bearer token without this resource and grant cannot use
 MCP.
 
-A native agent host can register an HTTP callback on `127.0.0.1`, `[::1]`,
-`localhost`, or one concrete `.localhost` hostname, even when Chatto is on a
-remote server. Its CIMD document must set `application_type` to `native` and
-must list the callback without a wildcard. Chatto shows the local callback
-origin and asks for consent on every authorization. Literal loopback IP
-callbacks can select a runtime port; named localhost callbacks must use their
-registered port.
+Request only the scopes your host needs. Chatto accepts any nonempty subset
+of these scopes. A write scope does not include read access.
+
+| Scope | Tools |
+| --- | --- |
+| `chatto:rooms:read` | `list_rooms` |
+| `chatto:rooms:write` | `join_room`, `leave_room` |
+| `chatto:messages:read` | `list_room_messages`, `get_message`, `search_messages` (when search is enabled) |
+| `chatto:messages:write` | `post_message`, `send_direct_message`, `update_message`, `delete_message`, `add_reaction`, `remove_reaction` |
+| `chatto:profile:read` | `get_user` |
+
+Any valid grant also permits discovery, `get_server_info`, and
+`get_current_user`. `tools/list` shows only the tools covered by your grant.
+Initial discovery requests room-read access, so the default grant has three
+tools. A host that needs message reads or writes must request those scopes.
+Additional scopes require fresh consent. Refresh keeps the approved scope
+set; the token response reports it in `scope`. Existing full grants still work.
+
+Native hosts must publish client metadata with `application_type: native` and
+an exact callback. Runtime callback ports require literal loopback IP addresses.
+Named localhost callbacks must use the registered port.
 
 An unattended integration can send a current bot API key as its bearer token.
 The bot acts as its own account. Its explicit permission allowlist and its
@@ -83,28 +104,62 @@ owner's current permission ceiling still apply. See [Bot Accounts](/guides/integ
 1. Give your agent host the public Chatto URL with the `/mcp` path.
 2. Let the host read protected-resource and authorization-server metadata.
 3. Complete the Chatto consent screen when the host opens it.
-4. Confirm that the host discovers the seven tools in the table above.
+4. Confirm that the host discovers the tools covered by your grant.
 5. Ask the host to identify the server. Confirm that it reports the expected
    name and public URL.
 6. Ask the host to identify the connected account and list its visible rooms.
-7. In a test room, ask the host to join, post a unique test message, read the
-   message, and leave.
+7. To test all tools, approve all four scopes. In a test room, ask the host
+   to join, post a unique test message, read the message, and leave.
 
 </Steps>
 
+### Codex CLI
+
+The setup below was tested with Codex CLI `0.160.1`:
+
+```sh
+codex mcp add chatto --url https://chat.example.com/mcp
+codex mcp login chatto --oauth-client-registration cimd
+```
+
+Complete sign-in and consent in the browser. Then start Codex and use the
+identity and room checks above. Codex identifies itself with its public CIMD
+document. You do not need a client secret or a first-party Chatto token.
+
+To grant all available tools, request all five scopes explicitly:
+
+```sh
+codex mcp login chatto --oauth-client-registration cimd \
+  --scopes chatto:rooms:read,chatto:rooms:write,chatto:messages:read,chatto:messages:write,chatto:profile:read
+```
+
+For a diagnostic client, see [MCP Inspector](/reference/mcp/#mcp-inspector).
+
+## Troubleshoot connection failures
+
+| Failure | Action |
+| --- | --- |
+| `/mcp` returns `404` | Enable `[mcp].enabled` and check the public URL and reverse proxy. |
+| `initialize` returns method not found | Use a host with stateless `2026-07-28` support. In Inspector, select the modern protocol era. |
+| Consent rejects `redirect_uri` | Check the client's CIMD document. Runtime ports require a native client and a literal loopback IP callback. Named localhost callbacks must match exactly. |
+| A request returns `429` | Wait for `Retry-After`. If many callers share a proxy, check `webserver.trusted_proxies`. See [Request limits](#request-limits). |
+| A tool request returns `401` | Authorize the exact MCP URL again. Check grant expiry, client blocking, and the valid MCP scopes. A first-party token or a grant for another origin cannot be used. |
+| A tool is absent or returns `403 insufficient_scope` | Request its scope in a new OAuth consent flow. The Bearer challenge identifies the required scope. Keep any existing scopes that the host still needs. |
+| `search_messages` is absent with message-read access | Ask the operator to check that search is enabled on the server. |
+| Inspector `--use-stored-auth` reports `no_stored_token` | Use `--stored-auth-only`. This Inspector version can fail to load its stored credentials through the older flag. |
+
+Claude Code `2.1.291` fails callback validation with its current CIMD document.
+That document omits `application_type: native`, while the client requests a
+callback with a runtime port. Use another tested host until the client and its
+metadata document agree. Do not disable callback validation.
+
 ## Understand permission failures
 
-An MCP call can succeed only when both the MCP OAuth grant and the normal
-Chatto authorization permit it. The current OAuth flow grants the complete
-tester scope set. RBAC and room membership can still reject one operation or
-target.
-
-Chatto returns a failed operation as an MCP tool error. When Chatto can confirm
-that an RBAC permission is missing, the error contains `permission_denied` and
-the permission name, such as `room.join` or `message.post`. An agent can report
-that name and ask the human driver to contact an administrator. Chatto uses a
-generic error for room policy denials and hidden resources so it does not
-disclose private state.
+An operation needs both the relevant OAuth scope and normal Chatto permissions
+and room membership. A scope error requires fresh consent; an account permission
+error requires a change to that account's access. A bot also needs its owner's
+current authority. See the [MCP error reference](/reference/mcp/#understand-permission-failures)
+for response fields and retry rules.
 
 ## Disable access
 
@@ -112,6 +167,12 @@ Set `[mcp].enabled = false` and restart Chatto to remove the MCP routes. You
 can also block an OAuth client in Server Admin or rotate a bot API key. These
 actions invalidate the related authority without changing other Chatto
 clients.
+
+Removing Chatto from an agent host or deleting its local credentials does not
+guarantee that its server-side grant is revoked. Ask a server administrator to
+block that OAuth client when you must terminate its access. A revoked grant
+or blocked client cannot start another MCP request or refresh its credential,
+also when the request reaches another Chatto replica.
 
 The network MCP server does not expose the Operator API, bootstrap, password
 reset, account management, or server management. Use the local Operator API

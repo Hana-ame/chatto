@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Ayuda",
     "toggle_sidebar": "Alternar barra lateral",
     "notifications": "Notificaciones",
     "open_quick_switcher": "Abrir conmutador rápido",
-    "quick_switcher_shortcut": "Conmutador rápido (Cmd+K)",
     "realtime_paused": "Actualizaciones en tiempo real pausadas. Reconectando...",
     "update_available": "Una nueva versión está disponible",
     "reload": "Recargar",
-    "sign_out": "Cerrar sesión",
     "close": "Cerrar",
     "auth_status": {
       "origin_title": "La sesión expiró",
@@ -65,12 +64,14 @@
       "loading": "Cargando..."
     },
     "image_modal": {
+      "open_larger": "Ampliar",
       "previous": "Imagen anterior",
       "next": "Siguiente imagen",
       "fallback_alt": "Imagen",
       "zoom_in": "Acercar",
       "zoom_out": "Alejar",
       "fit": "Ajustar",
+      "pause_animation": "Pausar animación",
       "details": "Detalles",
       "file_type": "Tipo de archivo"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Cargando...",
       "empty": "No hay coincidencias",
-      "clear": "Borrar"
+      "clear": "Borrar",
+      "remove": "Quitar a {label}"
     },
     "expiry": {
       "24h": "24 horas",
@@ -93,8 +95,7 @@
       "error_future": "El vencimiento debe ser en el futuro."
     },
     "form": {
-      "required": "Requerido",
-      "max_bytes": "Máximo {max} bytes; algunos caracteres usan más de un byte."
+      "required": "Requerido"
     },
     "dates": {
       "today": "Hoy",

@@ -9,9 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 func TestNewUserModelWiresDependencies(t *testing.T) {
@@ -58,7 +58,7 @@ func TestUserModelOwnsProfileAndAuthenticationReads(t *testing.T) {
 	require.NoError(t, users.Apply(account, 2))
 	require.NoError(t, auth.Apply(account, 2))
 
-	encryptedEmail, err := encryptUserPIIStringWithContentKey(
+	encryptedEmail, err := encryptUserPIIStringWithDEK(
 		contentKey,
 		"E2",
 		"U1",
@@ -197,6 +197,8 @@ func TestUserModelPreservesPIIFailuresAndShreddedReferences(t *testing.T) {
 	), 2))
 
 	users.dekResolver.keyWrapper = staticProjectionKeyWrapper{unwrapErr: errors.New("KMS unavailable")}
+	// The process cache still has the key. Drop it, as its lifetime does.
+	users.dekResolver.ForgetUser("U1")
 	user, ok, err := model.user(context.Background(), "U1")
 	require.ErrorContains(t, err, "KMS unavailable")
 	require.False(t, ok)
@@ -223,7 +225,7 @@ func TestUserModelPreservesPIIFailuresAndShreddedReferences(t *testing.T) {
 func TestUserModelWaitForContentKeysProjectsDEKGenerated(t *testing.T) {
 	harness := newTestEventHarness(t)
 	contentKeys := NewContentKeyProjection()
-	contentKeysProjector := harness.projector(contentKeys)
+	contentKeysProjector := testProjector(harness, contentKeys)
 	startTestProjector(t, contentKeysProjector)
 	service := newTestUserModel(t, harness.publisher, nil, nil, nil, nil, contentKeys, contentKeysProjector)
 	ctx := testContext(t)
@@ -263,7 +265,7 @@ func TestUserModelWaitForContentKeysProjectsDEKGenerated(t *testing.T) {
 func TestUserModelWaitForUsersProjectsUserAvatar(t *testing.T) {
 	harness := newTestEventHarness(t)
 	users := NewUserProjection(nil, nil)
-	usersProjector := harness.projector(users)
+	usersProjector := testProjector(harness, users)
 	startTestProjector(t, usersProjector)
 	service := newTestUserModel(t, harness.publisher, users, usersProjector, users.AuthProjection(), nil, nil, nil)
 	ctx := testContext(t)
@@ -299,10 +301,10 @@ func TestUserModelWaitForUsersProjectsUserAvatar(t *testing.T) {
 func TestUserModelCurrentWaitsUsePublisherTail(t *testing.T) {
 	harness := newTestEventHarness(t)
 	users := NewUserProjection(nil, nil)
-	usersProjector := harness.projector(users)
+	usersProjector := testProjector(harness, users)
 	startTestProjector(t, usersProjector)
 	contentKeys := NewContentKeyProjection()
-	contentKeysProjector := harness.projector(contentKeys)
+	contentKeysProjector := testProjector(harness, contentKeys)
 	startTestProjector(t, contentKeysProjector)
 	service := newTestUserModel(t, harness.publisher, users, usersProjector, users.AuthProjection(), nil, contentKeys, contentKeysProjector)
 	ctx := testContext(t)

@@ -5,14 +5,24 @@ import (
 	"net/http"
 	"net/url"
 
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/sessions"
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/sessions"
 )
 
-// mountAccount registers the account overview and grant/session management.
+// accountPageData contains only the records needed by the selected account section.
+type accountPageData struct {
+	accountID, email                                                  string
+	profile                                                           accounts.Profile
+	authorizationGrants                                               []authorizations.Grant
+	passwordChanged, emailChanged, profileUpdated, notificationFailed bool
+	appRevoked, appMissing                                            bool
+}
+
+// mountAccount registers the account overview and connected-app management.
 func mountAccount(mux *http.ServeMux, deps Dependencies, publicOrigin *url.URL) {
-	mux.HandleFunc("GET /account", func(w http.ResponseWriter, r *http.Request) {
-		account, token, err := authenticatedAccountAndToken(r, deps, true)
+	accountHandler := func(w http.ResponseWriter, r *http.Request) {
+		account, err := authenticatedAccount(r, deps)
 		if errors.Is(err, sessions.ErrNotFound) {
 			clearSessionCookie(w, deps.SecureCookies)
 			redirect(w, r, "/login")
@@ -27,13 +37,9 @@ func mountAccount(mux *http.ServeMux, deps Dependencies, publicOrigin *url.URL) 
 			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		browserSessions, err := deps.Sessions.List(r.Context(), account.ID, token)
-		if errors.Is(err, sessions.ErrNotFound) {
-			clearSessionCookie(w, deps.SecureCookies)
-			redirect(w, r, "/login")
-			return
-		} else if err != nil {
-			http.Error(w, "browser sessions unavailable", http.StatusServiceUnavailable)
+		profile, err := deps.Accounts.Profile(r.Context(), account.ID)
+		if err != nil {
+			http.Error(w, "profile unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		var authorizationGrants []authorizations.Grant
@@ -46,22 +52,25 @@ func mountAccount(mux *http.ServeMux, deps Dependencies, publicOrigin *url.URL) 
 		}
 		emailChanged := r.URL.Query().Get("email_changed") == "1"
 		passwordChanged := r.URL.Query().Get("password_changed") == "1"
-		render(w, r, http.StatusOK, accountPage(
-			account.ID,
-			email,
-			browserSessions,
-			authorizationGrants,
-			passwordChanged,
-			emailChanged,
-			r.URL.Query().Get("profile_updated") == "1",
-			emailChanged && r.URL.Query().Get("email_notice_failed") == "1",
-			r.URL.Query().Get("session_revoked") == "1",
-			r.URL.Query().Get("other_sessions_revoked") == "1",
-			r.URL.Query().Get("session_missing") == "1",
-			r.URL.Query().Get("app_revoked") == "1",
-			r.URL.Query().Get("app_missing") == "1",
-		))
-	})
+		render(w, r, http.StatusOK, accountPage(accountPageData{
+			accountID: account.ID, email: email, profile: profile,
+			authorizationGrants: authorizationGrants,
+			passwordChanged:     passwordChanged, emailChanged: emailChanged,
+			profileUpdated:     r.URL.Query().Get("profile_updated") == "1",
+			notificationFailed: emailChanged && r.URL.Query().Get("email_notice_failed") == "1",
+			appRevoked:         r.URL.Query().Get("app_revoked") == "1",
+			appMissing:         r.URL.Query().Get("app_missing") == "1",
+		}))
+	}
+	mux.HandleFunc("GET /account", accountHandler)
+	// The account page replaced the Security, Sessions, and Connected apps
+	// sections. Browser sessions show only in Administration. Keep old links
+	// and bookmarks working.
+	for _, path := range []string{"/account/security", "/account/sessions", "/account/apps"} {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+			redirect(w, r, "/account")
+		})
+	}
 	mux.HandleFunc("POST /account/authorizations/revoke", func(w http.ResponseWriter, r *http.Request) {
 		if deps.Authorizations == nil {
 			http.Error(w, "authorized app management unavailable", http.StatusServiceUnavailable)
@@ -93,67 +102,5 @@ func mountAccount(mux *http.ServeMux, deps Dependencies, publicOrigin *url.URL) 
 		default:
 			redirect(w, r, "/account?app_revoked=1")
 		}
-	})
-	mux.HandleFunc("POST /account/sessions/revoke", func(w http.ResponseWriter, r *http.Request) {
-		if deps.Sessions == nil {
-			http.Error(w, "browser session management unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !guardFormRequest(w, r, publicOrigin, 16<<10) {
-			return
-		}
-		account, token, err := authenticatedAccountAndToken(r, deps, true)
-		if errors.Is(err, sessions.ErrNotFound) {
-			clearSessionCookie(w, deps.SecureCookies)
-			redirect(w, r, "/login")
-			return
-		}
-		if err != nil {
-			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "invalid form", http.StatusBadRequest)
-			return
-		}
-		err = deps.Sessions.RevokeSession(r.Context(), account.ID, r.FormValue("session_id"), token)
-		switch {
-		case errors.Is(err, sessions.ErrNotFound):
-			redirect(w, r, "/account?session_missing=1")
-		case errors.Is(err, sessions.ErrCurrentSession):
-			http.Error(w, "use sign out to end this browser session", http.StatusUnprocessableEntity)
-		case err != nil:
-			http.Error(w, "browser session management unavailable", http.StatusServiceUnavailable)
-		default:
-			redirect(w, r, "/account?session_revoked=1")
-		}
-	})
-	mux.HandleFunc("POST /account/sessions/revoke-others", func(w http.ResponseWriter, r *http.Request) {
-		if deps.Sessions == nil {
-			http.Error(w, "browser session management unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !guardFormRequest(w, r, publicOrigin, 16<<10) {
-			return
-		}
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "invalid form", http.StatusBadRequest)
-			return
-		}
-		account, token, err := authenticatedAccountAndToken(r, deps, true)
-		if errors.Is(err, sessions.ErrNotFound) {
-			clearSessionCookie(w, deps.SecureCookies)
-			redirect(w, r, "/login")
-			return
-		}
-		if err != nil {
-			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if _, err := deps.Sessions.RevokeOtherSessions(r.Context(), account.ID, token); err != nil {
-			http.Error(w, "browser session management unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		redirect(w, r, "/account?other_sessions_revoked=1")
 	})
 }

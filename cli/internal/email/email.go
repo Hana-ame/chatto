@@ -3,13 +3,18 @@ package email
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	netmail "net/mail"
+	"strings"
+	"time"
 
 	"github.com/wneessen/go-mail"
 
-	"hmans.de/chatto/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/config"
 )
 
 // ErrEmailDisabled is returned when no transactional email transport is enabled.
@@ -18,11 +23,36 @@ var ErrEmailDisabled = errors.New("email delivery is not enabled")
 // ErrSMTPDisabled is retained for compatibility with SMTP sender callers.
 var ErrSMTPDisabled = ErrEmailDisabled
 
-// Message represents an email message to be sent.
+// Message is a rendered email that a transport sends.
 type Message struct {
+	To string
+	// FromName is the display name for the sender. Transports use it only when
+	// the configured sender address has no display name.
+	FromName string
+	Subject  string
+	// Body is the plain-text part. Every message has one.
+	Body string
+	// HTMLBody is an optional HTML alternative to Body.
+	HTMLBody string
+}
+
+// Delivery is a transactional email that the queue accepts.
+type Delivery struct {
 	To      string
-	Subject string
-	Body    string
+	Content Content
+	// Locale is the language of the email, as a supported locale such as
+	// "de-DE" (see i18n.Catalog.Match). Empty selects the base language.
+	Locale string
+	// ExpiresAt is the last time the email may be sent, normally the expiry of
+	// the code or link that it carries.
+	ExpiresAt time.Time
+}
+
+// Queue accepts transactional email for asynchronous delivery. A nil error
+// means that the queue stored the email, not that a transport sent it.
+type Queue interface {
+	Enqueue(ctx context.Context, delivery Delivery) error
+	IsEnabled() bool
 }
 
 // Sender is the interface for sending emails. Implemented by Mailer.
@@ -69,14 +99,22 @@ func (m *Mailer) SendContext(ctx context.Context, msg Message) error {
 	// Create the message
 	message := mail.NewMsg()
 	// Address parse errors repeat the address, so do not wrap them.
-	if err := message.From(m.config.From); err != nil {
+	from, err := senderAddress(m.config.From, msg.FromName)
+	if err != nil {
 		return errors.New("invalid from address")
 	}
+	// Pass the parsed address. FromFormat formats and parses again, which
+	// fails for a display name that contains a quote or a backslash.
+	message.SetAddrHeaderFromMailAddress(mail.HeaderFrom, from)
 	if err := message.To(msg.To); err != nil {
 		return errors.New("invalid to address")
 	}
+	setMessageID(message)
 	message.Subject(msg.Subject)
 	message.SetBodyString(mail.TypeTextPlain, msg.Body)
+	if msg.HTMLBody != "" {
+		message.AddAlternativeString(mail.TypeTextHTML, msg.HTMLBody)
+	}
 
 	// Build client options
 	opts := mailOptions(m.config)
@@ -104,6 +142,62 @@ func (m *Mailer) SendContext(ctx context.Context, msg Message) error {
 	}
 
 	return nil
+}
+
+// senderAddress parses the configured sender. When the configured value has no
+// display name, it uses fallbackName, so that recipients see the server name
+// instead of a bare address.
+func senderAddress(configured, fallbackName string) (*netmail.Address, error) {
+	from, err := netmail.ParseAddress(configured)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(from.Name) == "" {
+		from.Name = strings.TrimSpace(fallbackName)
+	}
+	return from, nil
+}
+
+// setMessageID sets a Message-ID that uses the domain of the sender address.
+// Without it, go-mail uses the machine hostname. In containers, that is
+// usually a container ID without a dot, and some receivers, such as Gmail,
+// reject the message. If the sender has no usable ASCII domain, go-mail keeps
+// its default.
+func setMessageID(message *mail.Msg) {
+	sender, err := message.GetSender(false)
+	if err != nil {
+		return
+	}
+	// go-mail returns the address in angle brackets.
+	domain := messageIDDomain(strings.Trim(sender, "<>"))
+	if domain == "" {
+		return
+	}
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return
+	}
+	message.SetMessageIDWithValue(hex.EncodeToString(random) + "@" + domain)
+}
+
+// messageIDDomain returns the lowercase domain of an address, or "" when the
+// domain is missing or contains characters that a Message-ID cannot contain.
+func messageIDDomain(address string) string {
+	at := strings.LastIndexByte(address, '@')
+	if at < 0 {
+		return ""
+	}
+	domain := strings.ToLower(strings.TrimSuffix(address[at+1:], "."))
+	if domain == "" || strings.HasPrefix(domain, "[") {
+		return ""
+	}
+	for i := 0; i < len(domain); i++ {
+		c := domain[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.') {
+			return ""
+		}
+	}
+	return domain
 }
 
 // redactSendError removes the recipient addresses, message ID, and SMTP server

@@ -1,6 +1,6 @@
 ---
 title: Server Operations
-description: Day-to-day operations for Chatto operators, including diagnostics, metrics, backups, upgrades, recovery, and community badges.
+description: Day-to-day operations for Chatto operators, including diagnostics, metrics, upgrades, and recovery.
 ---
 
 import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
@@ -18,11 +18,74 @@ backups, and know which tool repairs an account or a deployment.
 | Operator CLI | Local recovery and bootstrap over a Unix socket. |
 | Backups | Disaster recovery, migration tests, and upgrade safety. |
 
+### Room data
+
+Chatto currently has no supported operation to delete a room's event or message
+data. Archiving only hides a room from active room lists. It does not erase the
+room's data. Deleting and recreating a room is not a supported way to clear its
+data. Do not rely on creating a new room with the same name.
+
+Account deletion has specific cleanup behavior. See
+[Encryption at Rest and Data Erasure](/guides/operations/security/#encryption-and-data-erasure)
+for the data that account deletion removes or makes unreadable, and the event
+metadata that remains.
+
+## Check configuration
+
+Before deployment, run the check with the same environment as the server:
+
+```sh
+chatto config check --config /etc/chatto/chatto.toml
+```
+
+The command returns a nonzero exit status for unknown or deprecated TOML keys
+or `CHATTO_` environment names. It then checks decoding and normal configuration
+validation. It does not start the server or contact external services. A successful
+check does not test network access, credentials with a provider, or storage access.
+
+The check includes nested tables, repeated provider tables, fixed ENV names, and
+indexed provider and development bootstrap ENV names. Indexes must start at `0`
+and have no gaps. Names outside `CHATTO_` are ignored. Run the check in the server
+environment: development-task or test variables with that prefix are not server
+configuration and are reported as unknown.
+
+Diagnostics show key names and migration instructions, never setting values.
+Syntax, decoding, and value-validation errors omit details that could contain
+secrets or personal data. Check required fields and value formats in the
+[configuration reference](/reference/environment-variables/) if you get a value
+error.
+
+Without `--config`, the command uses `chatto.toml` in the current directory.
+If that file is absent, it checks ENV-only configuration. An explicitly selected
+file must exist.
+
+Normal startup keeps its upgrade-compatible loading policy. It still ignores
+unknown TOML keys and ordinary unknown ENV names. Supported aliases still work,
+but the explicit check rejects them so you can migrate before deployment:
+
+| Old setting | Action |
+| --- | --- |
+| `livekit.instance_id`, `CHATTO_LIVEKIT_INSTANCE_ID` | Use `livekit.server_id`, `CHATTO_LIVEKIT_SERVER_ID`. |
+| `bootstrap.instance` | Use `bootstrap.server`. |
+| `bootstrap.users[].instance_role` | Use `bootstrap.users[].server_role`. |
+| `CHATTO_AUTH_OIDC_*` | Use the [indexed provider variables](/reference/environment-variables/#authentication). |
+| `operator_api.socket_mode`, `CHATTO_OPERATOR_API_SOCKET_MODE` | Remove the setting. The socket always uses mode `0600`. |
+| `livekit.webhook_url`, `CHATTO_LIVEKIT_WEBHOOK_URL` | Remove the unused setting. Set `webhook.urls` in LiveKit. |
+| `auth.providers[].provider_options` | Remove the unused setting. Use documented provider fields. |
+
+Email OTP codes use a `30m` default in generated, omitted-setting, and ENV-only
+configuration. Explicit TOML values remain valid, and
+`CHATTO_AUTH_EMAIL_OTP_TTL` overrides them.
+
 ## Admin Dashboard
 
 Owners and administrators use the admin UI for daily operations. Their
-permissions control which pages they see. The **System** tab shows health
-data, such as background workers and asset cleanup.
+permissions control which pages they see. The **System** page has tabs. The
+Overview tab starts with a health summary. It shows a lost broker connection,
+failed or stalled projections, stalled background workers, and JetStream usage
+near an account limit. The Streams, Projections, Workers, and LiveKit tabs show the
+details. Some checks link to the tab with their details. A dot on a tab shows a
+warning or a problem.
 
 The system pages show operational metadata, not message content. This is an
 application boundary. A person who controls the process, the storage, and the
@@ -33,7 +96,7 @@ keys can read more. See [Security & Privacy](/guides/operations/security/#encryp
 Each server process creates its own NATS consumers to keep local read models.
 Their names start with `projection-`. Chatto deletes them at shutdown. After a
 crash, NATS removes them after five minutes without activity. Do not delete
-named durable consumers, such as `chatto-asset-cleanup-v1`. They keep
+named durable consumers, such as `chatto-effect-handoff-v2`. They keep
 unfinished background work across restarts.
 
 ## Metrics
@@ -67,6 +130,172 @@ CHATTO_METRICS_PATH=/metrics
 Keep the metrics listener private. Enable `metrics.pprof` only while you
 profile, and only on localhost or a trusted internal network.
 
+### Projection and search freshness
+
+A projection is stalled when events wait and the projection commits no
+progress for five minutes. An idle projection that has applied all events is
+not stalled. A slow replay that still commits is not stalled. Chatto logs a
+warning when a projection stalls and an info message when it recovers.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `chatto_projection_stalled` | Gauge | `projection` |
+| `chatto_projection_pending_seconds` | Gauge | `projection` |
+| `chatto_projection_current_operation_seconds` | Gauge | `projection`, `operation` |
+| `chatto_projection_last_commit_timestamp_seconds` | Gauge | `projection` |
+| `chatto_projection_last_commit_duration_seconds` | Gauge | `projection` |
+| `chatto_search_provider_status_up` | Gauge | none |
+| `chatto_search_provider_state` | Gauge | `state` |
+| `chatto_search_provider_index_freshness` | Gauge | `freshness` |
+| `chatto_search_provider_stalled` | Gauge | none |
+| `chatto_search_provider_lag_events` | Gauge | none |
+| `chatto_search_provider_pending_seconds` | Gauge | none |
+| `chatto_search_provider_current_operation_seconds` | Gauge | none |
+| `chatto_search_provider_query_probe_consecutive_failures` | Gauge | none |
+| `chatto_search_provider_query_probe_in_flight_seconds` | Gauge | none |
+
+The `chatto_projection_*` metrics describe the projections of the replica that
+you scrape. The `chatto_search_provider_*` metrics describe the search provider
+that answered the status request of the scrape. When you run more than one
+search provider, each scrape can describe a different provider. A stalled
+search provider reports the `degraded` state. It continues to answer queries,
+but results can miss recent messages. The `query_probe` metrics show the
+provider's regular test query. They are absent until the provider completes
+its initial indexing.
+
+For example, this query selects stalled projections and search indexes:
+
+```promql
+chatto_projection_stalled == 1 or chatto_search_provider_stalled == 1
+```
+
+### Rate limits
+
+`chatto_rate_limit_decisions_total` counts the decisions of Chatto's rate
+limits in the replica that you scrape. It is a counter with the labels
+`bucket` and `result`. The result is `allowed`, `denied`, or `error`. An
+`error` means that the limit could not read or write its state in NATS, and
+the request failed. The labels contain no user data.
+
+| Bucket | Limits |
+| ------ | ------ |
+| `auth.network` | Authentication requests of one client network when `CHATTO_AUTH_REQUEST_RATE_LIMIT_ENABLED=true` |
+| `auth.login_attempt_network` | Password logins of one login name or email address from one client network |
+| `auth.login_attempt` | Password logins of one login name or email address from all networks |
+| `push.test_notification` | Test push notifications of one account |
+
+Many denials can show an attack or a client that retries too fast. Many
+denials of `auth.network` for ordinary users can also show that
+`webserver.trusted_proxies` is not set, so all users share the address of the
+proxy. For example, this query shows the denials per bucket over five minutes:
+
+```promql
+sum by (bucket) (increase(chatto_rate_limit_decisions_total{result="denied"}[5m]))
+```
+
+### Alert rules
+
+Chatto supplies Prometheus alerting rules for search and projections in
+[`examples/prometheus/chatto-alerts.yml`](https://github.com/chattocorp/chatto/blob/main/examples/prometheus/chatto-alerts.yml).
+Use the file from the release tag of your server, because older servers do
+not export all metrics. Load it in `prometheus.yml`:
+
+```yaml
+rule_files:
+  - chatto-alerts.yml
+
+scrape_configs:
+  - job_name: chatto
+    static_configs:
+      - targets: ["chatto.internal.example.com:9090"]
+  # Only for a separate search provider with its health listener enabled.
+  - job_name: chatto-search-provider
+    static_configs:
+      - targets: ["search.internal.example.com:9091"]
+```
+
+Scrape every server process. Each process asks the search provider for its
+status during each scrape. When `chatto run` includes the search provider, its
+metrics listener also serves the `chatto_search_query_probe_*`,
+`chatto_search_provider_serving`, and `chatto_search_index_write_age_seconds`
+metrics of that provider. To scrape a separate search provider, see
+[Monitor a separate provider](/guides/operations/search/#monitor-a-separate-provider).
+Send the alerts to your notification system with Alertmanager. All server
+processes ask the same search providers, so one search problem can fire an
+alert for each process. Group alerts by `alertname` in Alertmanager to get one
+notification.
+
+| Alert | Severity | Meaning | Action |
+| --- | --- | --- | --- |
+| `ChattoSearchQueriesFailing` | critical | For 2 minutes, the search provider failed its test query or reported that it is unavailable. Members cannot search. | Look for `stage=query_probe_failed` in the provider logs. Collect diagnostics before you restart the provider. If the index is damaged, [recover the search index](/guides/operations/search/#rebuild-the-search-index). |
+| `ChattoSearchProviderAbsent` | critical | For 2 minutes, no search provider answered the status request. Members cannot search. | Make sure that a provider runs and connects to the same NATS server. |
+| `ChattoSearchProviderProbeFailing` | warning | For 2 minutes, the search provider of this process failed its test query. It does not answer queries. Other providers can answer them. | Do the same steps as for `ChattoSearchQueriesFailing` on this provider. |
+| `ChattoSearchIndexStalled` | warning | For 5 minutes, the search index had events to index but committed no progress. Search results do not include new messages. | Collect the goroutine stacks of the provider. Then restart it. If the stall occurs again, [recover the search index](/guides/operations/search/#rebuild-the-search-index). |
+| `ChattoProjectionStalled` | warning | For 5 minutes, a projection of this server process had events to apply but committed no progress. The process shows data that is out of date. | Look for the stall warning in the logs of the process. Collect goroutine stacks with `metrics.pprof`, then restart the process. |
+
+The rules do not fire while an index rebuild or a projection replay commits
+progress, however slow it is. They also do not fire for an idle index or
+projection that has applied all events. Search is not available during an
+initial index rebuild. The rules do not report this time.
+
+The provider and the projections mark a stall after 5 minutes without
+progress. Thus, the stall alerts have no additional delay. The server sets
+this 5-minute value. The rule file cannot make it shorter. In your copy of the
+file, you can change the `for` delays, the 10-second probe age, the 300-second
+index write age, and the severities.
+
+With one provider, a failed test query fires `ChattoSearchQueriesFailing` and
+`ChattoSearchProviderProbeFailing` together. The rules add only the `severity`
+label. The other labels come from the scraped series. They contain no user
+data.
+
+### Projection snapshots
+
+Use these metrics to check snapshot restore, publication, and cleanup. The
+metrics listener reports each replica separately. Counters reset on restart.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `chatto_projection_snapshot_restore_info` | Gauge | `projection`, `source`, `reason` |
+| `chatto_projection_snapshot_publications_total` | Counter | `projection`, `backend`, `result` |
+| `chatto_projection_snapshot_publication_duration_seconds` | Histogram | `projection`, `backend` |
+| `chatto_projection_snapshot_last_publication_timestamp_seconds` | Gauge | `projection`, `backend` |
+| `chatto_projection_snapshot_cleanup_runs_total` | Counter | `backend`, `result` |
+| `chatto_projection_snapshot_cleanup_deleted_objects_total` | Counter | `backend` |
+| `chatto_projection_snapshot_cleanup_deleted_bytes_total` | Counter | `backend` |
+| `chatto_projection_snapshot_cleanup_last_success_timestamp_seconds` | Gauge | `backend` |
+
+The restore gauge has value `1` after initial replay completes. Its `source`
+is `current`, `previous`, or `cold`. Its `reason` is `none`, `disabled`,
+`missing`, `rejected`, or `unavailable`. `disabled` also applies to projections
+that always use cold replay. For `previous`, the reason describes why the
+current generation was not used. If both generations fail, `unavailable`
+takes precedence over `rejected`, and `rejected` over `missing`.
+
+Compare the restore result with `chatto_projection_startup_duration_seconds`
+and `chatto_projection_startup_messages` for the same replica and projection.
+The duration and message count describe that process's initial replay.
+
+Publication and cleanup results are `success` or `error`. A skipped publication
+or a lease held by another replica does not count as an attempt. Publication
+duration includes capture, encoding, and storage work for completed attempts,
+including failures. Cleanup deletion counters include work completed before a
+cleanup failure. NATS uses Object Store TTL, so these cleanup metrics measure
+Chatto's S3 cleanup only.
+
+Operation metrics are absent until the first completed attempt. Success
+timestamps are absent until this replica completes successful work. They do
+not advance when another replica publishes or cleans up. To check the latest
+observed success across replicas, take the maximum timestamp within one server
+deployment. A restarted replica does not retain its previous timestamps.
+
+For example, this query selects replicas that used cold replay because snapshot
+storage was unavailable:
+
+```promql
+chatto_projection_snapshot_restore_info{source="cold",reason="unavailable"} == 1
+```
+
 ## Exporter
 
 The exporter gives metrics for the full deployment. On a single process, run
@@ -84,24 +313,32 @@ With more than one replica, enable the embedded exporter on one replica only.
 Alternatively, run `chatto exporter` as a separate process against external
 NATS or the TCP listener of embedded NATS.
 
+### Snapshot storage totals
+
+For S3 storage, the exporter reports
+`chatto_projection_snapshot_storage_objects` and
+`chatto_projection_snapshot_storage_bytes`. Both have `backend="s3"` and a
+`scope` label: `current`, `non_current`, or `all_versions`. These scopes refer
+to S3 object versions, not the current and previous snapshot generations.
+Object counts for `all_versions` include delete markers; markers add no bytes.
+
+The totals cover the private snapshot namespace under the configured S3 path
+prefix, including old contracts and encryption epochs. They exclude assets.
+The exporter counts keys without downloading or decrypting objects. These
+listings are periodic; totals can change while a listing is in progress.
+
+`chatto_projection_snapshot_storage_refresh_success{backend="s3"}` is `1`
+only when the latest inventory completed. It is `0` before the first inventory
+or after a failure; snapshot totals are absent in those cases. Use
+`chatto_s3_bucket_last_refresh_timestamp_seconds` and
+`chatto_s3_bucket_refresh_duration_seconds` to check the shared inventory's
+attempt time and duration. Reading metrics does not start an S3 listing.
+
 ## Backups
 
-A live server must have backups:
-
-1. Schedule encrypted backups.
-2. Decide whether your backups include the encryption keys.
-3. Keep backup archives away from the Chatto data directory.
-4. Test a restore before you rely on a backup.
-5. Set the backup retention to agree with your account deletion policy.
-
-For a small server, the simplest reliable backup includes the keys:
-
-```bash
-chatto backup -c chatto.toml --encrypt --include-keys
-```
-
-Export the keys separately only when you want different retention and
-recovery procedures for them. See [Backup & Restore](/guides/operations/backup-restore/).
+Schedule encrypted backups, keep them away from the server's data volume, and
+test restores. See [Backup & Restore](/guides/operations/backup-restore/) for
+key exports, S3 assets, retention, and disaster recovery.
 
 ## Message Search Provider
 
@@ -159,46 +396,6 @@ To operate more than one replica, see
 
 ## Community Badges
 
-Chatto can publish [Shields.io](https://shields.io) badges with the number of
-members online and registered. Use them in a README or on a website. Badges
-are off by default, because they make the size and activity of your community
-public.
-
-<Tabs>
-<TabItem label="TOML">
-
-```toml
-[webserver.shields]
-enabled = true
-```
-
-</TabItem>
-<TabItem label="Environment">
-
-```bash
-CHATTO_WEBSERVER_SHIELDS_ENABLED=true
-```
-
-</TabItem>
-</Tabs>
-
-Add the badges with Markdown image syntax:
-
-```md
-![Chatto online](https://chat.example.com/.well-known/chatto/shields/online.png)
-![Chatto registered](https://chat.example.com/.well-known/chatto/shields/registered.png)
-```
-
-`online.png` counts users who are Online, Away, or Do Not Disturb.
-`registered.png` counts verified accounts. Chatto redirects these URLs to
-Shields.io. Shields.io then reads the public JSON endpoints `online.json` and
-`registered.json` from the same path on your server.
-
-If your Markdown host does not follow image redirects, link to Shields.io
-directly:
-
-```md
-![Chatto online](https://img.shields.io/endpoint?url=https%3A%2F%2Fchat.example.com%2F.well-known%2Fchatto%2Fshields%2Fonline.json)
-```
-
-You cannot change the labels or colors.
+Public badges expose the server's registered and online member counts. They are
+off by default. Enable them only if you intend to publish this activity. See the
+[Shields configuration reference](/reference/environment-variables/#shields).

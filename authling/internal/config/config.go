@@ -4,38 +4,61 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"hmans.de/chatto/pkg/appconfig"
+	"github.com/chattocorp/chatto/pkg/appconfig"
 )
 
 const (
 	DefaultPath                           = "authling.toml"
 	DefaultPasswordMinimumLength          = 10
 	DefaultSigningKeyRotationIntervalDays = 90
+	// DefaultProfilePictureMaxUploadBytes is the default upload size limit.
+	DefaultProfilePictureMaxUploadBytes = 5 << 20
+	// MaxProfilePictureUploadBytes is the highest configurable upload limit.
+	MaxProfilePictureUploadBytes = 20 << 20
 )
 
 // Config is Authling's canonical process configuration.
 type Config struct {
-	Site           SiteConfig           `toml:"site"`
-	HTTP           HTTPConfig           `toml:"http"`
-	Authentication AuthenticationConfig `toml:"authentication"`
-	OIDC           OIDCConfig           `toml:"oidc"`
-	NATS           NATSConfig           `toml:"nats"`
-	SMTP           SMTPConfig           `toml:"smtp"`
+	Bootstrap       BootstrapConfig       `toml:"bootstrap"`
+	Administration  AdministrationConfig  `toml:"administration"`
+	Site            SiteConfig            `toml:"site"`
+	HTTP            HTTPConfig            `toml:"http"`
+	Authentication  AuthenticationConfig  `toml:"authentication"`
+	OIDC            OIDCConfig            `toml:"oidc"`
+	ProfilePictures ProfilePicturesConfig `toml:"profile_pictures"`
+	NATS            NATSConfig            `toml:"nats"`
+	SMTP            SMTPConfig            `toml:"smtp"`
+}
+
+// BootstrapConfig enables the fixed development fixtures only in bootstrap-tag
+// builds. Release builds reject attempts to enable it through TOML or ENV.
+type BootstrapConfig struct {
+	Enabled bool `toml:"enabled" env:"AUTHLING_BOOTSTRAP_ENABLED"`
+}
+
+// AdministrationConfig grants operator-managed access independently of stored
+// administrator flags. Changes require a restart on every replica.
+type AdministrationConfig struct {
+	AdminEmails []string `toml:"admin_emails" env:"AUTHLING_ADMIN_EMAILS"`
 }
 
 // SiteConfig contains operator-controlled display text, independent of issuer identity.
 type SiteConfig struct {
 	// Name is the public service name, not the software name.
 	Name string `toml:"name" env:"AUTHLING_SITE_NAME"`
-	// Description is optional plain text for the home page and page metadata.
+	// Description is optional plain text for page metadata.
 	Description string `toml:"description" env:"AUTHLING_SITE_DESCRIPTION"`
+	// Introduction is optional plain text above the sign-in form.
+	Introduction string `toml:"introduction" env:"AUTHLING_SITE_INTRODUCTION"`
 }
 
 // Resolve trims display text and defaults the name to the configured public
@@ -43,6 +66,7 @@ type SiteConfig struct {
 func (c SiteConfig) Resolve(publicURL string) SiteConfig {
 	c.Name = strings.TrimSpace(c.Name)
 	c.Description = strings.TrimSpace(c.Description)
+	c.Introduction = strings.TrimSpace(c.Introduction)
 	if c.Name == "" {
 		if parsed, err := url.Parse(publicURL); err == nil {
 			c.Name = parsed.Hostname()
@@ -54,12 +78,39 @@ func (c SiteConfig) Resolve(publicURL string) SiteConfig {
 	return c
 }
 
+// Validate checks display text before it enters page metadata or email headers.
+func (c SiteConfig) Validate() error {
+	for _, field := range []struct {
+		name, value string
+		limit       int
+	}{
+		{"site.name", c.Name, 120}, {"site.description", c.Description, 500},
+		{"site.introduction", c.Introduction, 500},
+	} {
+		if !utf8.ValidString(field.value) || utf8.RuneCountInString(field.value) > field.limit || strings.ContainsFunc(field.value, unicode.IsControl) {
+			return fmt.Errorf("%s must be valid single-line text within its length limit", field.name)
+		}
+	}
+	return nil
+}
+
 // OIDCConfig controls Authling's OpenID Provider and conventional clients.
 // Registration-less CIMD clients require explicit operator opt-in.
 type OIDCConfig struct {
+	// Resources registers API audiences. CIMD admission is opt-in for each resource.
+	Resources []OIDCResourceConfig `toml:"resources"`
+	// Refresh lifetimes use days; zero selects the documented default.
+	RefreshTokenLifetimeDays int `toml:"refresh_token_lifetime_days" env:"AUTHLING_OIDC_REFRESH_TOKEN_LIFETIME_DAYS"`
+	RefreshTokenIdleDays     int `toml:"refresh_token_idle_days" env:"AUTHLING_OIDC_REFRESH_TOKEN_IDLE_DAYS"`
+	// RefreshTokenReuseGrace is a Go duration from "0s" (disabled) to "60s".
+	// An empty value selects the documented default of 10 seconds.
+	RefreshTokenReuseGrace string `toml:"refresh_token_reuse_grace" env:"AUTHLING_OIDC_REFRESH_TOKEN_REUSE_GRACE"`
 	// AllowUnregisteredClients permits clients not declared in operator configuration.
-	// It defaults to false. Currently, admission uses HTTPS CIMD discovery.
-	AllowUnregisteredClients       bool               `toml:"allow_unregistered_clients" env:"AUTHLING_OIDC_ALLOW_UNREGISTERED_CLIENTS"`
+	// It defaults to false. It enables CIMD discovery and localhost client IDs.
+	AllowUnregisteredClients bool `toml:"allow_unregistered_clients" env:"AUTHLING_OIDC_ALLOW_UNREGISTERED_CLIENTS"`
+	// CIMDAllowEmail permits CIMD clients to request the email scope. It
+	// defaults to false: CIMD clients cannot receive email addresses.
+	CIMDAllowEmail                 bool               `toml:"cimd_allow_email" env:"AUTHLING_OIDC_CIMD_ALLOW_EMAIL"`
 	Clients                        []OIDCClientConfig `toml:"clients"`
 	CIMDTrustedPrivateHosts        []string           `toml:"cimd_trusted_private_hosts" env:"AUTHLING_OIDC_CIMD_TRUSTED_PRIVATE_HOSTS"`
 	CIMDTrustedLoopbackHosts       []string           `toml:"cimd_trusted_loopback_hosts" env:"AUTHLING_OIDC_CIMD_TRUSTED_LOOPBACK_HOSTS"`
@@ -80,12 +131,26 @@ func (c OIDCConfig) SigningKeyRotationInterval() time.Duration {
 // secret creates a public client; a non-empty secret enables client_secret_basic
 // and client_secret_post.
 type OIDCClientConfig struct {
-	ID           string   `toml:"id"`
-	Name         string   `toml:"name"`
-	Secret       string   `toml:"secret"`
-	RedirectURIs []string `toml:"redirect_uris"`
+	// AllowRefreshTokens defaults to true for configured clients.
+	AllowRefreshTokens *bool `toml:"allow_refresh_tokens"`
+	// Resources is the exact allowlist of API audiences this client can request.
+	Resources []string `toml:"resources"`
+	// AccessTokenClaims maps a resource in Resources to the identity scopes
+	// ("email", "profile") whose claims its access tokens carry. Claims are
+	// released only when the user also granted that scope. Access tokens for
+	// other resources carry no identity claims.
+	AccessTokenClaims map[string][]string `toml:"access_token_claims"`
+	ID                string              `toml:"id"`
+	Name              string              `toml:"name"`
+	Secret            string              `toml:"secret"`
+	RedirectURIs      []string            `toml:"redirect_uris"`
 	// RequirePKCE defaults to true. Only clients with a secret may set it to false.
 	RequirePKCE *bool `toml:"require_pkce"`
+	// FirstParty marks a client that the operator runs as part of the same
+	// service. Authorization records a grant for its requested scopes and
+	// resource without the consent screen, unless the request uses
+	// prompt=consent. Only configured clients can be first-party.
+	FirstParty bool `toml:"first_party"`
 }
 
 // TrustedPrivateCIMDHosts returns normalized hostnames whose CIMD documents
@@ -126,6 +191,24 @@ func (c AuthenticationConfig) PasswordMinimumLengthOrDefault() int {
 		return DefaultPasswordMinimumLength
 	}
 	return c.PasswordMinimumLength
+}
+
+// ProfilePicturesConfig limits profile-picture uploads and storage.
+type ProfilePicturesConfig struct {
+	// MaxUploadBytes limits the size of one uploaded file. Zero selects
+	// DefaultProfilePictureMaxUploadBytes.
+	MaxUploadBytes int64 `toml:"max_upload_bytes" env:"AUTHLING_PROFILE_PICTURES_MAX_UPLOAD_BYTES"`
+	// StoreMaxBytes limits the total size of the AUTHLING_PROFILE_PICTURES
+	// object store. Zero means no limit. Uploads fail when the store is full.
+	StoreMaxBytes int64 `toml:"store_max_bytes" env:"AUTHLING_PROFILE_PICTURES_STORE_MAX_BYTES"`
+}
+
+// MaxUploadBytesOrDefault returns the effective upload size limit.
+func (c ProfilePicturesConfig) MaxUploadBytesOrDefault() int64 {
+	if c.MaxUploadBytes == 0 {
+		return DefaultProfilePictureMaxUploadBytes
+	}
+	return c.MaxUploadBytes
 }
 
 // SMTPTLSPolicy controls SMTP transport encryption.
@@ -276,18 +359,28 @@ func (c *Config) applyDefaults() {
 // Validate checks that Authling has exactly one usable NATS deployment mode.
 func (c Config) Validate() error {
 	var problems []string
-	for _, field := range []struct {
-		name, value string
-		limit       int
-	}{
-		{"site.name", c.Site.Name, 120}, {"site.description", c.Site.Description, 500},
-	} {
-		if !utf8.ValidString(field.value) || utf8.RuneCountInString(field.value) > field.limit || strings.ContainsFunc(field.value, unicode.IsControl) {
-			problems = append(problems, field.name+" must be valid single-line text within its length limit")
+	if c.Bootstrap.Enabled && !bootstrapAvailable {
+		problems = append(problems, "bootstrap.enabled requires a development build with the bootstrap tag")
+	}
+	for _, raw := range c.Administration.AdminEmails {
+		value := strings.TrimSpace(raw)
+		address, err := mail.ParseAddress(value)
+		if err != nil || address.Address != value || strings.ContainsAny(value, "\r\n") {
+			problems = append(problems, "administration.admin_emails must contain plain email addresses")
+			break
 		}
+	}
+	if err := c.Site.Validate(); err != nil {
+		problems = append(problems, err.Error())
 	}
 	if days := c.OIDC.SigningKeyRotationIntervalDays; days < 0 || days > 3650 {
 		problems = append(problems, "oidc.signing_key_rotation_interval_days must be between 1 and 3650 when set")
+	}
+	if limit := c.ProfilePictures.MaxUploadBytesOrDefault(); limit < 1024 || limit > MaxProfilePictureUploadBytes {
+		problems = append(problems, "profile_pictures.max_upload_bytes must be between 1024 and 20971520")
+	}
+	if c.ProfilePictures.StoreMaxBytes < 0 {
+		problems = append(problems, "profile_pictures.store_max_bytes must be zero (no limit) or positive")
 	}
 	if minimum := c.Authentication.PasswordMinimumLengthOrDefault(); minimum < 8 || minimum > 128 {
 		problems = append(problems, "authentication.password_minimum_length must be between 8 and 128")
@@ -312,8 +405,58 @@ func (c Config) Validate() error {
 		problems = append(problems, "http.public_url must be an absolute HTTP(S) origin without credentials, paths, queries, or fragments")
 	} else if publicURL.Scheme == "http" {
 		bindHost, _, bindErr := net.SplitHostPort(c.HTTP.BindAddressOrDefault())
-		if bindErr != nil || !isLoopbackHost(bindHost) || !isLoopbackHost(publicURL.Hostname()) {
+		if bindErr != nil || !IsLoopbackHost(bindHost) || !IsLoopbackHost(publicURL.Hostname()) {
 			problems = append(problems, "http.public_url may use plain HTTP only when both the public URL and listener are loopback")
+		}
+	}
+	if c.OIDC.RefreshTokenLifetimeDays < 0 || c.OIDC.RefreshTokenLifetimeDays > 365 || c.OIDC.RefreshTokenIdleDays < 0 || c.OIDC.RefreshTokenIdleDays > 365 || c.OIDC.RefreshIdleLifetime() > c.OIDC.RefreshLifetime() {
+		problems = append(problems, "oidc refresh lifetimes must be 1 to 365 days with idle lifetime no greater than total lifetime")
+	}
+	if _, err := c.OIDC.parseRefreshReuseGrace(); err != nil {
+		problems = append(problems, "oidc.refresh_token_reuse_grace must be a duration from 0s to 60s")
+	}
+	// A resource must not be the issuer or one of its endpoints, such as
+	// UserInfo; a token for it would then pass that endpoint's audience check.
+	resourceCollides := func(resource string) bool {
+		issuer := strings.TrimSuffix(c.HTTP.PublicURLOrDefault(), "/")
+		if trimmed := strings.TrimSuffix(resource, "/"); trimmed == issuer || strings.HasPrefix(trimmed, issuer+"/") {
+			return true
+		}
+		for _, client := range c.OIDC.Clients {
+			if resource == client.ID {
+				return true
+			}
+		}
+		return false
+	}
+	resources := map[string]bool{}
+	for _, resource := range c.OIDC.Resources {
+		if !ValidResource(resource.URI, strings.HasPrefix(c.HTTP.PublicURLOrDefault(), "http://")) || resources[resource.URI] || resourceCollides(resource.URI) {
+			problems = append(problems, "oidc.resources must contain unique valid resource URIs")
+		}
+		resources[resource.URI] = true
+	}
+	for _, client := range c.OIDC.Clients {
+		for resource, scopes := range client.AccessTokenClaims {
+			seen := map[string]bool{}
+			for _, scope := range scopes {
+				if scope != "email" && scope != "profile" || seen[scope] {
+					problems = append(problems, "oidc client access_token_claims must list email or profile once each")
+				}
+				seen[scope] = true
+			}
+			if !slices.Contains(client.Resources, resource) {
+				problems = append(problems, "oidc client access_token_claims must name resources of the same client")
+			}
+		}
+	}
+	for _, client := range c.OIDC.Clients {
+		seen := map[string]bool{}
+		for _, resource := range client.Resources {
+			if !ValidResource(resource, strings.HasPrefix(c.HTTP.PublicURLOrDefault(), "http://")) || seen[resource] || resourceCollides(resource) {
+				problems = append(problems, "oidc client resources must contain unique valid resource URIs")
+			}
+			seen[resource] = true
 		}
 	}
 	seenClients := make(map[string]struct{}, len(c.OIDC.Clients))
@@ -350,8 +493,8 @@ func (c Config) Validate() error {
 				continue
 			}
 			seenRedirects[redirect] = struct{}{}
-			if !validOIDCRedirectURI(redirect, publicURL) {
-				problems = append(problems, field+".redirect_uris must contain absolute HTTPS URIs, or loopback HTTP URIs for loopback development")
+			if !validOIDCRedirectURI(redirect) {
+				problems = append(problems, field+".redirect_uris must contain absolute HTTPS URIs or HTTP URIs on a loopback host")
 			}
 		}
 	}
@@ -427,15 +570,19 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func validOIDCRedirectURI(raw string, issuer *url.URL) bool {
+// validOIDCRedirectURI reports whether a configured client may register raw.
+// HTTPS URIs are valid on any host. Plain-HTTP URIs are valid only on a
+// loopback host, whatever the issuer is: RFC 8252 section 7.3 permits HTTP for
+// loopback redirects because the response never leaves the user's machine.
+// The provider matches redirect URIs exactly. Only a URI on a loopback IP
+// literal matches on any port (RFC 8252 section 7.3), not one on localhost.
+// CIMD clients have their own, stricter rule in the oidcprovider package.
+func validOIDCRedirectURI(raw string) bool {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
 		return false
 	}
-	if parsed.Scheme == "https" {
-		return true
-	}
-	return parsed.Scheme == "http" && issuer != nil && isLoopbackHost(issuer.Hostname()) && isLoopbackHost(parsed.Hostname())
+	return parsed.Scheme == "https" || parsed.Scheme == "http" && IsLoopbackHost(parsed.Hostname())
 }
 
 func validConventionalClientID(value string) bool {
@@ -450,12 +597,12 @@ func validConventionalClientID(value string) bool {
 	return true
 }
 
-// isLoopbackHost reports whether host is a loopback IP address, localhost, or
+// IsLoopbackHost reports whether host is a loopback IP address, localhost, or
 // a well-formed name beneath the special-use .localhost domain. RFC 6761
 // reserves .localhost names for loopback, and browsers resolve them without
 // DNS. Named loopback hosts give concurrent local development stacks separate
 // cookie scopes while keeping plain HTTP restricted to the local machine.
-func isLoopbackHost(host string) bool {
+func IsLoopbackHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if host == "localhost" {
 		return true
@@ -487,4 +634,57 @@ func validNATSScheme(scheme string) bool {
 	default:
 		return false
 	}
+}
+
+// OIDCResourceConfig registers an exact resource identifier without fetching it.
+type OIDCResourceConfig struct {
+	URI       string `toml:"uri"`
+	AllowCIMD bool   `toml:"allow_cimd"`
+}
+
+// RefreshLifetime bounds the complete family, including all rotated credentials.
+func (c OIDCConfig) RefreshLifetime() time.Duration {
+	days := c.RefreshTokenLifetimeDays
+	if days == 0 {
+		days = 30
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
+// RefreshIdleLifetime bounds time between successful refreshes.
+func (c OIDCConfig) RefreshIdleLifetime() time.Duration {
+	days := c.RefreshTokenIdleDays
+	if days == 0 {
+		days = 7
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
+// RefreshReuseGrace is the time after a rotation in which the previous refresh
+// token can repeat that rotation once. Zero disables the grace period.
+// Validation rejects invalid values; an invalid value here selects zero.
+func (c OIDCConfig) RefreshReuseGrace() time.Duration {
+	grace, err := c.parseRefreshReuseGrace()
+	if err != nil {
+		return 0
+	}
+	return grace
+}
+
+func (c OIDCConfig) parseRefreshReuseGrace() (time.Duration, error) {
+	if strings.TrimSpace(c.RefreshTokenReuseGrace) == "" {
+		return 10 * time.Second, nil
+	}
+	grace, err := time.ParseDuration(strings.TrimSpace(c.RefreshTokenReuseGrace))
+	if err != nil || grace < 0 || grace > time.Minute {
+		return 0, fmt.Errorf("invalid refresh reuse grace")
+	}
+	return grace, nil
+}
+
+// ValidResource permits absolute HTTPS identifiers and loopback development HTTP.
+// Queries and fragments are excluded to keep secrets and personal data out of identifiers.
+func ValidResource(raw string, development bool) bool {
+	u, err := url.Parse(raw)
+	return err == nil && len(raw) <= 2048 && u.Hostname() != "" && u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" && !strings.Contains(raw, "#") && (u.Scheme == "https" || development && u.Scheme == "http" && IsLoopbackHost(u.Hostname()))
 }

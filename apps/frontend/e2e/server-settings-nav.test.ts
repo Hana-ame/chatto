@@ -1,7 +1,6 @@
 import { expect, type Page } from '@playwright/test';
 import { test } from './setup';
 import {
-  activatePrivilegedMode,
   createAndLoginTestUser,
   grantPermission,
   logoutCurrentUser,
@@ -96,7 +95,7 @@ test.describe('Server Admin Navigation Permissions', () => {
       await serverAdminPage.expectSettingsLinkVisible();
     });
 
-    test('regular member enters Settings through Appearance', async ({ serverAdminPage }) => {
+    test('regular member enters Settings through Overview', async ({ serverAdminPage }) => {
       const { page } = serverAdminPage;
 
       // Create admin user and load the primary server
@@ -111,12 +110,13 @@ test.describe('Server Admin Navigation Permissions', () => {
       await page.goto(routes.chat);
       await expect(page.getByRole('heading', { name: server.name })).toBeVisible();
 
-      // Fresh servers grant bot.create to everyone, so Bots is this member's
-      // only Server Configuration page. Settings still starts at Appearance.
+      // Bots stays available to every signed-in human for owned bots, so it is
+      // this member's only Server Configuration page. Settings still starts at
+      // Overview.
       await serverAdminPage.expectSettingsLinkVisible();
       await serverAdminPage.settingsLink.click();
-      await page.waitForURL(routes.settingsAppearance);
-      await expect(page.getByRole('heading', { name: 'Appearance' })).toBeVisible();
+      await page.waitForURL(routes.settingsOverview);
+      await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
       await serverAdminPage.expectBotsNavVisible();
       await serverAdminPage.expectGeneralNavNotVisible();
     });
@@ -263,7 +263,6 @@ test.describe('Server Admin Navigation Permissions', () => {
       const member = await createSecondTestUser(page);
       await logoutUser(page);
       await loginUser(page, member.login, member.password);
-      await activatePrivilegedMode(page);
       // Navigate directly to roles page using the roles page object
       await serverRolesPage.gotoRolesList(server.id);
 
@@ -313,7 +312,6 @@ test.describe('Server Admin Navigation Permissions', () => {
       const member = await createSecondTestUser(page);
       await logoutUser(page);
       await loginUser(page, member.login, member.password);
-      await activatePrivilegedMode(page);
       // Navigate to the concrete section unlocked by role.manage
       await page.goto(routes.serverAdminPermissions);
 

@@ -2,10 +2,11 @@ package connectapi
 
 import (
 	"context"
+	"slices"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 func (s *messageService) AddReaction(ctx context.Context, req *connect.Request[apiv1.AddReactionRequest]) (*connect.Response[apiv1.AddReactionResponse], error) {
@@ -75,7 +76,7 @@ func (s *messageService) reactionSummary(ctx context.Context, viewerID, roomID, 
 		return &apiv1.MessageReaction{
 			Emoji:          summary.Emoji,
 			Count:          int32(len(summary.UserIDs)),
-			HasReacted:     containsString(summary.UserIDs, viewerID),
+			HasReacted:     slices.Contains(summary.UserIDs, viewerID),
 			PreviewUserIds: userIDs,
 		}
 	}

@@ -82,8 +82,8 @@
 
 <Story name="All tokens" asChild>
   <p class="mb-6 max-w-prose text-sm text-muted">
-    Semantic color tokens defined in <code class="font-mono">src/app.css</code>. Switch the Theme
-    toolbar above to compare light vs dark.
+    Semantic color tokens defined in <code class="font-mono">src/styles/themes.css</code>. Switch
+    the Theme toolbar above to compare light vs dark.
   </p>
 
   <section class="mb-8">
@@ -172,6 +172,25 @@
       <div class="text-muted">text-muted</div>
     </div>
   </div>
+</Story>
+
+{#snippet subduedMetadata()}
+  <div class="space-y-4 bg-background p-4">
+    <p class="flex gap-4 text-text">
+      Normal text <span class="text-subdued">Inherited metadata</span>
+    </p>
+    <p class="flex gap-4 text-muted">
+      Muted text <span class="text-subdued">#general · 12:30</span>
+    </p>
+  </div>
+{/snippet}
+
+<Story name="Subdued metadata" globals={{ theme: 'light' }} asChild>
+  {@render subduedMetadata()}
+</Story>
+
+<Story name="Subdued metadata dark" globals={{ theme: 'dark' }} asChild>
+  {@render subduedMetadata()}
 </Story>
 
 <Story name="Semantic + opacity tints" asChild>

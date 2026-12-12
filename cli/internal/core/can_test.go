@@ -329,7 +329,7 @@ func TestCanHelpers(t *testing.T) {
 		{"CanAssignRoles", func() (bool, error) { return core.CanAssignRoles(ctx, creator.Id) }, true},
 		{"CanCreateRoom", func() (bool, error) { return core.CanCreateRoom(ctx, creator.Id, KindChannel, "") }, true},
 		{"CanManageAnyRoom", func() (bool, error) { return core.CanManageAnyRoom(ctx, creator.Id) }, true},
-		{"CanJoinRoom", func() (bool, error) { return core.CanJoinRoom(ctx, creator.Id, KindChannel) }, true},
+		{"CanJoinRoom", func() (bool, error) { return core.authorization.CanJoinRoom(ctx, creator.Id, KindChannel) }, true},
 	}
 
 	t.Run("admin has all permissions", func(t *testing.T) {
@@ -353,7 +353,7 @@ func TestCanHelpers(t *testing.T) {
 		expect bool
 	}{
 		// Default member permissions (should be true)
-		{"CanJoinRoom", func() (bool, error) { return core.CanJoinRoom(ctx, member.Id, KindChannel) }, true},
+		{"CanJoinRoom", func() (bool, error) { return core.authorization.CanJoinRoom(ctx, member.Id, KindChannel) }, true},
 
 		// Admin/elevated permissions (should be false) - room.create is opt-in
 		{"CanCreateRoom", func() (bool, error) { return core.CanCreateRoom(ctx, member.Id, KindChannel, "") }, false},
@@ -463,7 +463,7 @@ func TestCanHelpers_RevokedMemberPermission(t *testing.T) {
 		}
 
 		// Member should no longer have CanJoinRoom
-		can, err := core.CanJoinRoom(ctx, member.Id, KindChannel)
+		can, err := core.authorization.CanJoinRoom(ctx, member.Id, KindChannel)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -472,7 +472,7 @@ func TestCanHelpers_RevokedMemberPermission(t *testing.T) {
 		}
 
 		// Admin should still have it
-		can, err = core.CanJoinRoom(ctx, creator.Id, KindChannel)
+		can, err = core.authorization.CanJoinRoom(ctx, creator.Id, KindChannel)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -502,7 +502,7 @@ func TestCanHelpers_RoomOverrides(t *testing.T) {
 		t.Fatalf("failed to create member: %v", err)
 	}
 	t.Run("CanPostMessage respects room-level denial", func(t *testing.T) {
-		// Ensure space grants message.post
+		// Ensure the server grants message.post
 		core.GrantServerPermission(ctx, SystemActorID, RoleEveryone, PermMessagePost)
 
 		// Deny at room level
@@ -524,7 +524,7 @@ func TestCanHelpers_RoomOverrides(t *testing.T) {
 		if err := core.DenyRoomPermission(ctx, SystemActorID, room.Id, RoleEveryone, PermMessagePost); err != nil {
 			t.Fatal(err)
 		}
-		// Ensure space grants message.post-in-thread
+		// Ensure the server grants message.post-in-thread
 		core.GrantServerPermission(ctx, SystemActorID, RoleEveryone, PermMessagePostInThread)
 
 		// Deny at room level
@@ -544,7 +544,7 @@ func TestCanHelpers_RoomOverrides(t *testing.T) {
 	})
 
 	t.Run("CanReactToMessage respects room-level grant", func(t *testing.T) {
-		// Clear message.react from everyone at space level
+		// Clear message.react from everyone at server level
 		core.ClearServerPermissionState(ctx, SystemActorID, RoleEveryone, PermMessageReact)
 
 		// Grant at room level

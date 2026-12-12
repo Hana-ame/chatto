@@ -6,6 +6,7 @@ import {
   type EventConnectionPage,
   type RoomTimelineAPI
 } from '../../api/roomTimeline.js';
+import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
 import { Timestamp } from '@bufbuild/protobuf';
 import {
   RoomMessagePosted,
@@ -15,7 +16,11 @@ import {
 import { Message } from '@chatto/api-types/api/v1/message_types_pb';
 import { TimelineEventKind, type TimelineEventView } from '../../timeline/timelineEvents.js';
 import { RoomThreadingMode } from '../../util/roomThreading.js';
-import { MessagesStore } from './MessagesStore.js';
+import {
+  FOLLOWING_WINDOW_RETAINED,
+  FOLLOWING_WINDOW_TRIM_THRESHOLD,
+  MessagesStore
+} from './MessagesStore.js';
 import { Code, ConnectError, StaleResponseError } from '../../api/connect.js';
 
 /** A jump result that shows the target event. */
@@ -390,6 +395,53 @@ function timelineFromFixtures(fake: FakeQueryClient): RoomTimelineAPI {
 }
 
 describe('MessagesStore — room lifecycle ownership', () => {
+  it('applies a shared summary without overwriting content edits or newer summaries', async () => {
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1' },
+      fakeTimelineAPI()
+    );
+    await settle();
+    const row = threadMessageEvent('root');
+    const root = { ...row, event: { ...row.event, threadExists: true, replyCount: 2 } };
+    store.ingestEvent(root);
+    const first = store.captureThreadSummaries().get('root')!;
+    const second = store.captureThreadSummaries().get('root')!;
+    // A content edit must neither block the summary nor be undone by its read.
+    store.events = [{ ...root, event: { ...root.event, body: 'edited while reading' } }];
+    second({ ...root, event: { ...root.event, replyCount: 0 } });
+    first({ ...root, event: { ...root.event, replyCount: 1 } });
+    expect(store.getEventById('root')?.event).toMatchObject({
+      replyCount: 0,
+      body: 'edited while reading'
+    });
+    store.dispose();
+  });
+
+  it.each(['reset', 'dispose', 'access loss'])(
+    'discards a late thread summary after %s',
+    async (boundary) => {
+      const store = new MessagesStore(
+        new FakeQueryClient() as unknown as ServerConnection,
+        () => null,
+        { roomId: 'room-1' },
+        fakeTimelineAPI()
+      );
+      await settle();
+      const row = threadMessageEvent('root');
+      const root = { ...row, event: { ...row.event, threadExists: true, replyCount: 2 } };
+      store.ingestEvent(root);
+      const apply = store.captureThreadSummaries().get('root')!;
+      if (boundary === 'reset') store.resetProjectionState();
+      else if (boundary === 'dispose') store.dispose();
+      else store.clearForAccessRevocation();
+      apply({ ...root, event: { ...root.event, replyCount: 0 } });
+      expect(store.getEventById('root')?.event).not.toMatchObject({ replyCount: 0 });
+      store.dispose();
+    }
+  );
+
   it('preserves a shared message update when an older initial page arrives', async () => {
     const pending = deferred<EventConnectionPage>();
     const store = new MessagesStore(
@@ -400,7 +452,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
     );
     const row = threadMessageEvent('m1');
     const edited = { ...row, event: { ...row.event, body: 'edited' } };
-    store.captureMessageReconciliation()('m1', edited, true);
+    store.captureMessageReconciliation(new Set(['m1']))('m1', edited, true);
     pending.resolve(pageFromEvent(row));
     await vi.waitFor(() => expect(store.isInitialLoading).toBe(false));
     expect(store.getEventById('m1')?.event).toMatchObject({ body: 'edited' });
@@ -417,10 +469,30 @@ describe('MessagesStore — room lifecycle ownership', () => {
     await settle();
     const row = threadMessageEvent('m1');
     store.ingestEvent(row);
-    const apply = store.captureMessageReconciliation();
+    const apply = store.captureMessageReconciliation(new Set(['m1']));
     store.events = [{ ...row, event: { ...row.event, body: 'newer' } }];
     apply('m1', { ...row, event: { ...row.event, body: 'older' } }, false);
     expect(store.getEventById('m1')?.event).toMatchObject({ body: 'newer' });
+    store.dispose();
+  });
+
+  it('fingerprints only the reconciled rows', async () => {
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1' },
+      fakeTimelineAPI()
+    );
+    await settle();
+    const row = threadMessageEvent('m1');
+    const toJSON = vi.fn(() => ({}));
+    const unrelated = Object.assign(threadMessageEvent('m2'), { toJSON });
+    store.ingestEvent(row);
+    store.ingestEvent(unrelated);
+    const apply = store.captureMessageReconciliation(new Set(['m1']));
+    apply('m1', { ...row, event: { ...row.event, body: 'edited' } }, false);
+    expect(store.getEventById('m1')?.event).toMatchObject({ body: 'edited' });
+    expect(toJSON).not.toHaveBeenCalled();
     store.dispose();
   });
 
@@ -477,17 +549,69 @@ describe('MessagesStore — room lifecycle ownership', () => {
     store.dispose();
   });
 
+  it('makes the messages of a deleted user tombstones, also for later rows', () => {
+    const fake = new FakeQueryClient();
+    const store = new MessagesStore(
+      fake as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1' },
+      timelineFromFixtures(fake)
+    );
+    const authored = (id: string, actorId: string) => {
+      const message = threadMessageEvent(id);
+      return {
+        ...message,
+        actorId,
+        actor: { id: actorId, displayName: actorId },
+        event: { ...message.event, body: `text of ${id}` }
+      } as never;
+    };
+    store.events = [authored('m1', 'deleted-user'), authored('m2', 'remaining-user')];
+
+    store.scrubUserReferences('deleted-user');
+
+    const deleted = store.getEventById('m1')?.event as { body: unknown; deletedAt: unknown };
+    expect(deleted.body).toBeNull();
+    expect(deleted.deletedAt).toEqual(expect.any(String));
+    expect(store.getEventById('m2')?.event).toMatchObject({ body: 'text of m2' });
+    expect(
+      (store.getEventById('m2')?.event as { deletedAt?: unknown }).deletedAt ?? null
+    ).toBeNull();
+
+    // A read that started before the deletion must not restore the content.
+    store.ingestEvent(authored('m3', 'deleted-user'));
+    expect(store.getEventById('m3')?.event).toMatchObject({ body: null });
+    expect(JSON.stringify(store.events)).not.toContain('text of m1');
+    expect(JSON.stringify(store.events)).not.toContain('text of m3');
+    store.dispose();
+  });
+
   it('scrubs deleted-user render data from off-window preview events', async () => {
     const preview = threadMessageEvent('preview');
     const deletedUserPreview = {
       ...preview,
       actorId: 'deleted-user',
-      actor: { id: 'deleted-user', displayName: 'Alice' },
+      actor: {
+        id: 'deleted-user',
+        login: 'alice',
+        displayName: 'Alice',
+        presenceStatus: PresenceStatus.OFFLINE
+      },
       event: {
         ...preview.event,
         threadParticipants: [
-          { id: 'deleted-user', displayName: 'Alice' },
-          { id: 'remaining-user', displayName: 'Bob' }
+          {
+            id: 'deleted-user',
+            login: 'alice',
+            displayName: 'Alice',
+            presenceStatus: PresenceStatus.OFFLINE
+          },
+          {
+            id: 'remaining-user',
+            login: 'bob',
+            displayName: 'Bob',
+            presenceStatus: PresenceStatus.OFFLINE
+          }
         ],
         reactions: [
           {
@@ -503,7 +627,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
       }
     };
     const timeline = fakeTimelineAPI({
-      getRoomEventsAround: vi.fn(async () => pageFromEvent(deletedUserPreview))
+      getMessage: vi.fn(async () => deletedUserPreview)
     });
     const store = new MessagesStore(
       new FakeQueryClient() as unknown as ServerConnection,
@@ -533,10 +657,10 @@ describe('MessagesStore — room lifecycle ownership', () => {
   });
 
   it('rejects an in-flight preview captured before deleted-user scrubbing', async () => {
-    type AroundPage = Awaited<ReturnType<RoomTimelineAPI['getRoomEventsAround']>>;
-    const pendingRead = deferred<AroundPage>();
+    type PreviewMessage = Awaited<ReturnType<RoomTimelineAPI['getMessage']>>;
+    const pendingRead = deferred<PreviewMessage>();
     const timeline = fakeTimelineAPI({
-      getRoomEventsAround: vi.fn(() => pendingRead.promise)
+      getMessage: vi.fn(() => pendingRead.promise)
     });
     const store = new MessagesStore(
       new FakeQueryClient() as unknown as ServerConnection,
@@ -548,13 +672,16 @@ describe('MessagesStore — room lifecycle ownership', () => {
 
     const loading = store.ensureEvent('preview');
     store.scrubUserReferences('deleted-user');
-    pendingRead.resolve(
-      pageFromEvent({
-        ...threadMessageEvent('preview'),
-        actorId: 'deleted-user',
-        actor: { id: 'deleted-user', displayName: 'Alice' }
-      })
-    );
+    pendingRead.resolve({
+      ...threadMessageEvent('preview'),
+      actorId: 'deleted-user',
+      actor: {
+        id: 'deleted-user',
+        login: 'alice',
+        displayName: 'Alice',
+        presenceStatus: PresenceStatus.OFFLINE
+      }
+    });
     await loading;
 
     expect(store.getEventById('preview')).toBeUndefined();
@@ -576,7 +703,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
       users: [deletedReactionUser]
     });
     const timeline = fakeTimelineAPI({
-      getRoomEventsAround: vi.fn(async () => pageFromEvent(previewEvent))
+      getMessage: vi.fn(async () => previewEvent)
     });
     const store = new MessagesStore(
       new FakeQueryClient() as unknown as ServerConnection,
@@ -828,6 +955,9 @@ describe('MessagesStore — room lifecycle ownership', () => {
 
     await settle();
     await store.jumpToMessage('historical-target');
+    store.cancelPendingHistoricalJump();
+    expect(getRoomEvents).toHaveBeenCalledOnce();
+    expect(store.rootEvents.map((event) => event.id)).toEqual(['historical-target']);
     await expect(store.restoreLatestWindow()).resolves.toBe(true);
 
     expect(getRoomEvents).toHaveBeenCalledTimes(2);
@@ -890,7 +1020,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
     await settle();
 
     const jumping = store.jumpToMessage('historical-target');
-    await expect(store.restoreLatestWindow()).resolves.toBe(false);
+    store.cancelPendingHistoricalJump();
     around.resolve({
       events: [threadMessageEvent('historical-target') as never],
       startCursor: 'tl:historical',
@@ -1267,7 +1397,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
     store.dispose();
   });
 
-  it('lets a replacement refresh complete loading after a projection reset', async () => {
+  it('refreshes the reloaded window after a projection reset', async () => {
     type RoomPage = Awaited<ReturnType<RoomTimelineAPI['getRoomEvents']>>;
     const resetRead = deferred<RoomPage>();
     const getRoomEvents = vi
@@ -1285,15 +1415,18 @@ describe('MessagesStore — room lifecycle ownership', () => {
 
     store.resetProjectionState();
     const hydration = store.hydrateRealtimeProjection('opaque-reset-cursor', () => true);
-    await store.refreshCurrentWindow();
-
-    expect(store.isInitialLoading).toBe(false);
-    expect(store.rootEvents.map((event) => event.id)).toEqual(['replacement']);
-
-    resetRead.resolve(pageFromEvent(threadMessageEvent('stale-reset')));
-    await hydration;
+    // The refresh waits for the reload instead of superseding it.
+    const refresh = store.refreshCurrentWindow();
     await settle();
-    expect(store.rootEvents.map((event) => event.id)).toEqual(['replacement']);
+    expect(store.isInitialLoading).toBe(true);
+    expect(getRoomEvents).toHaveBeenCalledTimes(2);
+
+    resetRead.resolve(pageFromEvent(threadMessageEvent('reloaded')));
+    await expect(hydration).resolves.toBe(true);
+    await refresh;
+    expect(store.isInitialLoading).toBe(false);
+    // A room refresh merges its latest page into the reloaded window.
+    expect(store.rootEvents.map((event) => event.id).sort()).toEqual(['reloaded', 'replacement']);
     store.dispose();
   });
 
@@ -1787,14 +1920,14 @@ describe('MessagesStore — room lifecycle ownership', () => {
     store.dispose();
   });
 
-  it('releases initial-load ownership when a refresh supersedes it', async () => {
+  it('keeps initial-load ownership while a refresh waits for the first read', async () => {
     const fake = new FakeQueryClient();
     type RoomPage = Awaited<ReturnType<RoomTimelineAPI['getRoomEvents']>>;
-    const unresolvedInitial = new Promise<RoomPage>(() => {});
+    const initial = deferred<RoomPage>();
     const timeline = fakeTimelineAPI({
       getRoomEvents: vi
         .fn()
-        .mockReturnValueOnce(unresolvedInitial)
+        .mockReturnValueOnce(initial.promise)
         .mockResolvedValueOnce({
           events: [threadMessageEvent('refreshed') as never],
           startCursor: 'tl:refreshed',
@@ -1811,10 +1944,16 @@ describe('MessagesStore — room lifecycle ownership', () => {
     );
     expect(store.isInitialLoading).toBe(true);
 
-    await store.refreshCurrentWindow();
+    const refresh = store.refreshCurrentWindow();
+    await settle();
+    expect(store.isInitialLoading).toBe(true);
+    expect(store.isCurrent).toBe(false);
 
-    expect(store.rootEvents.map((event) => event.id)).toEqual(['refreshed']);
+    initial.resolve(pageFromEvent(threadMessageEvent('initial')));
+    await refresh;
+    expect(store.rootEvents.map((event) => event.id).sort()).toEqual(['initial', 'refreshed']);
     expect(store.isInitialLoading).toBe(false);
+    expect(store.isCurrent).toBe(true);
     store.dispose();
   });
 
@@ -1915,6 +2054,145 @@ describe('MessagesStore — room lifecycle ownership', () => {
     store.dispose();
   });
 
+  it('keeps an unopened thread reply in the preview cache without changing the room timeline', async () => {
+    const target = threadMessageEvent('target', 'root');
+    const timeline = fakeTimelineAPI({ getMessage: vi.fn(async () => target) });
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1' },
+      timeline
+    );
+    await settle();
+    const echo = threadMessageEvent('echo');
+    store.events = [
+      {
+        ...echo,
+        event: {
+          ...echo.event,
+          echoOfEventId: 'reply',
+          echoFromThreadRootEventId: 'root',
+          inReplyTo: 'target'
+        }
+      }
+    ];
+
+    await Promise.all([store.ensureEvent('target'), store.ensureEvent('target')]);
+    await store.ensureEvent('target');
+
+    expect(store.getEventById('target')).toEqual(target);
+    expect(store.events.map((event) => event.id)).toEqual(['echo']);
+    expect(timeline.getMessage).toHaveBeenCalledExactlyOnceWith({
+      roomId: 'room-1',
+      eventId: 'target'
+    });
+    expect(timeline.getRoomEventsAround).not.toHaveBeenCalled();
+    expect(timeline.getThreadEvents).not.toHaveBeenCalled();
+    expect(timeline.getThreadEventsAround).not.toHaveBeenCalled();
+    store.dispose();
+  });
+
+  it('caches an absent preview without adding a timeline row', async () => {
+    const timeline = fakeTimelineAPI();
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1' },
+      timeline
+    );
+    await settle();
+    await store.ensureEvent('missing');
+    await store.ensureEvent('missing');
+    expect(store.getEventById('missing')).toBeNull();
+    expect(store.events).toEqual([]);
+    expect(timeline.getMessage).toHaveBeenCalledOnce();
+    store.dispose();
+  });
+
+  describe.each([Code.NotFound, Code.PermissionDenied])('unavailable preview (%s)', (code) => {
+    it('caches an unavailable preview without logging and fetches again after reset', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const target = threadMessageEvent('target', 'root');
+      const getMessage = vi
+        .fn<RoomTimelineAPI['getMessage']>()
+        .mockRejectedValue(new ConnectError('Unavailable target', code));
+      const store = new MessagesStore(
+        new FakeQueryClient() as unknown as ServerConnection,
+        () => null,
+        { roomId: 'room-1' },
+        fakeTimelineAPI({ getMessage })
+      );
+      try {
+        await settle();
+        await Promise.all([store.ensureEvent('target'), store.ensureEvent('target')]);
+        await store.ensureEvent('target');
+
+        expect(getMessage).toHaveBeenCalledOnce();
+        expect(store.getEventById('target')).toBeNull();
+        expect(store.events).toEqual([]);
+        expect(errorSpy).not.toHaveBeenCalled();
+
+        store.resetProjectionState();
+        getMessage.mockResolvedValue(target);
+        await store.ensureEvent('target');
+
+        expect(getMessage).toHaveBeenCalledTimes(2);
+        expect(store.getEventById('target')).toEqual(target);
+        expect(store.events).toEqual([]);
+      } finally {
+        store.dispose();
+        errorSpy.mockRestore();
+      }
+    });
+
+    it.each(['reset', 'revocation', 'replacement'] as const)(
+      'discards an unavailable preview response after %s',
+      async (boundary) => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const pendingRead = deferred<TimelineEventView | null>();
+        const target = threadMessageEvent('target', 'root');
+        const getMessage = vi
+          .fn<RoomTimelineAPI['getMessage']>()
+          .mockImplementationOnce(() => pendingRead.promise)
+          .mockResolvedValue(target);
+        const store = new MessagesStore(
+          new FakeQueryClient() as unknown as ServerConnection,
+          () => null,
+          { roomId: 'room-1' },
+          fakeTimelineAPI({ getMessage })
+        );
+        try {
+          await settle();
+          const loading = store.ensureEvent('target');
+          if (boundary === 'revocation') store.clearForAccessRevocation();
+          else store.resetProjectionState();
+          if (boundary === 'replacement') await store.ensureEvent('target');
+
+          pendingRead.reject(new ConnectError('Unavailable target', code));
+          await loading;
+
+          expect(errorSpy).not.toHaveBeenCalled();
+          if (boundary === 'replacement') {
+            expect(store.getEventById('target')).toEqual(target);
+          } else {
+            expect(store.getEventById('target')).toBeUndefined();
+            if (boundary === 'revocation') {
+              expect(store.ensureEvent('target')).toBeUndefined();
+              expect(getMessage).toHaveBeenCalledOnce();
+              store.restoreAfterAccessGrant();
+            }
+            await store.ensureEvent('target');
+            expect(store.getEventById('target')).toEqual(target);
+          }
+          expect(getMessage).toHaveBeenCalledTimes(2);
+        } finally {
+          store.dispose();
+          errorSpy.mockRestore();
+        }
+      }
+    );
+  });
+
   it('deduplicates concurrent off-window event fetches', async () => {
     const target = threadMessageEvent('target');
     const fake = new FakeQueryClient([
@@ -1945,14 +2223,14 @@ describe('MessagesStore — room lifecycle ownership', () => {
   });
 
   it('rejects an in-flight preview from before reset without losing its replacement request', async () => {
-    type AroundPage = Awaited<ReturnType<RoomTimelineAPI['getRoomEventsAround']>>;
-    const staleRead = deferred<AroundPage>();
-    const replacementRead = deferred<AroundPage>();
-    const getRoomEventsAround = vi
-      .fn<RoomTimelineAPI['getRoomEventsAround']>()
+    type PreviewMessage = Awaited<ReturnType<RoomTimelineAPI['getMessage']>>;
+    const staleRead = deferred<PreviewMessage>();
+    const replacementRead = deferred<PreviewMessage>();
+    const getMessage = vi
+      .fn<RoomTimelineAPI['getMessage']>()
       .mockImplementationOnce(() => staleRead.promise)
       .mockImplementationOnce(() => replacementRead.promise);
-    const timeline = fakeTimelineAPI({ getRoomEventsAround });
+    const timeline = fakeTimelineAPI({ getMessage });
     const store = new MessagesStore(
       new FakeQueryClient() as unknown as ServerConnection,
       () => null,
@@ -1964,28 +2242,24 @@ describe('MessagesStore — room lifecycle ownership', () => {
     const stale = store.ensureEvent('preview');
     store.resetProjectionState();
     const replacement = store.ensureEvent('preview');
-    staleRead.resolve(pageFromEvent(threadMessageEvent('preview')));
+    staleRead.resolve(threadMessageEvent('preview'));
     await stale;
 
     expect(store.getEventById('preview')).toBeUndefined();
     expect(store.ensureEvent('preview')).toBe(replacement);
 
-    replacementRead.resolve(
-      pageFromEvent({ ...threadMessageEvent('preview'), actorId: 'current' })
-    );
+    replacementRead.resolve({ ...threadMessageEvent('preview'), actorId: 'current' });
     await replacement;
     expect(store.getEventById('preview')).toMatchObject({ id: 'preview', actorId: 'current' });
-    expect(getRoomEventsAround).toHaveBeenCalledTimes(2);
+    expect(getMessage).toHaveBeenCalledTimes(2);
     store.dispose();
   });
 
   it('rejects an in-flight preview after access revocation and blocks new preview reads', async () => {
-    type AroundPage = Awaited<ReturnType<RoomTimelineAPI['getRoomEventsAround']>>;
-    const revokedRead = deferred<AroundPage>();
-    const getRoomEventsAround = vi.fn<RoomTimelineAPI['getRoomEventsAround']>(
-      () => revokedRead.promise
-    );
-    const timeline = fakeTimelineAPI({ getRoomEventsAround });
+    type PreviewMessage = Awaited<ReturnType<RoomTimelineAPI['getMessage']>>;
+    const revokedRead = deferred<PreviewMessage>();
+    const getMessage = vi.fn<RoomTimelineAPI['getMessage']>(() => revokedRead.promise);
+    const timeline = fakeTimelineAPI({ getMessage });
     const store = new MessagesStore(
       new FakeQueryClient() as unknown as ServerConnection,
       () => null,
@@ -1997,19 +2271,19 @@ describe('MessagesStore — room lifecycle ownership', () => {
     const loading = store.ensureEvent('preview');
     store.clearForAccessRevocation();
     expect(store.ensureEvent('another-preview')).toBeUndefined();
-    revokedRead.resolve(pageFromEvent(threadMessageEvent('preview')));
+    revokedRead.resolve(threadMessageEvent('preview'));
     await loading;
 
     expect(store.getEventById('preview')).toBeUndefined();
-    expect(getRoomEventsAround).toHaveBeenCalledOnce();
+    expect(getMessage).toHaveBeenCalledOnce();
     store.dispose();
   });
 
   it('rejects an in-flight preview after its message is deleted', async () => {
-    type AroundPage = Awaited<ReturnType<RoomTimelineAPI['getRoomEventsAround']>>;
-    const pendingRead = deferred<AroundPage>();
+    type PreviewMessage = Awaited<ReturnType<RoomTimelineAPI['getMessage']>>;
+    const pendingRead = deferred<PreviewMessage>();
     const timeline = fakeTimelineAPI({
-      getRoomEventsAround: vi.fn(() => pendingRead.promise)
+      getMessage: vi.fn(() => pendingRead.promise)
     });
     const store = new MessagesStore(
       new FakeQueryClient() as unknown as ServerConnection,
@@ -2021,7 +2295,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
 
     const loading = store.ensureEvent('preview');
     store.upsertRoomProjectionEvent('room-1', deletedTimelineEvent('preview'), undefined);
-    pendingRead.resolve(pageFromEvent(threadMessageEvent('preview')));
+    pendingRead.resolve(threadMessageEvent('preview'));
     await loading;
 
     expect(store.getEventById('preview')).toBeUndefined();
@@ -2062,8 +2336,8 @@ describe('MessagesStore — room lifecycle ownership', () => {
       event: { ...threadMessageEvent('echo').event, echoOfEventId: 'original' }
     };
     const timeline = fakeTimelineAPI({
-      getRoomEventsAround: vi.fn(async ({ eventId }) =>
-        pageFromEvent(eventId === 'echo' ? linkedEcho : threadMessageEvent(eventId))
+      getMessage: vi.fn(async ({ eventId }) =>
+        eventId === 'echo' ? linkedEcho : threadMessageEvent(eventId)
       )
     });
     const store = new MessagesStore(
@@ -2594,7 +2868,7 @@ describe('MessagesStore — room lifecycle ownership', () => {
   it('patches and rolls back optimistic reactions in the preview cache', async () => {
     const fake = new FakeQueryClient();
     const timeline = fakeTimelineAPI({
-      getRoomEventsAround: vi.fn(async () => pageFromEvent(messageWithReaction('preview', 'heart')))
+      getMessage: vi.fn(async () => messageWithReaction('preview', 'heart'))
     });
     const store = new MessagesStore(
       fake as unknown as ServerConnection,
@@ -2830,6 +3104,45 @@ describe('MessagesStore — room lifecycle ownership', () => {
     expect(store.rootEvents[0].event).toMatchObject({ replyCount: 1 });
     store.dispose();
   });
+
+  it.each(['other', 'root', 'deleted-root'])(
+    'includes only the reply author when the first live reply arrives: %s',
+    async (author) => {
+      const store = new MessagesStore(
+        new FakeQueryClient() as unknown as ServerConnection,
+        () => null,
+        { roomId: 'room-1' },
+        fakeTimelineAPI()
+      );
+      await settle();
+      const rootActor = {
+        id: 'root',
+        login: 'root',
+        displayName: 'Root',
+        presenceStatus: PresenceStatus.OFFLINE,
+        deleted: author === 'deleted-root'
+      };
+      store.ingestEvent({ ...threadMessageEvent('t1'), actorId: 'root', actor: rootActor });
+      const replyActor = {
+        id: author === 'root' ? 'root' : 'other',
+        login: 'reply',
+        displayName: 'Reply',
+        presenceStatus: PresenceStatus.OFFLINE
+      };
+      const reply = {
+        ...threadMessageEvent('r1', 't1'),
+        actorId: replyActor.id,
+        actor: replyActor
+      };
+      store.ingestEvent(reply);
+      store.ingestEvent(reply);
+      expect(store.rootEvents[0].event).toMatchObject({
+        replyCount: 1,
+        threadParticipants: [replyActor]
+      });
+      store.dispose();
+    }
+  );
 
   it('soft-refreshes the latest room window without entering initial loading', async () => {
     const fake = new FakeQueryClient([
@@ -3213,7 +3526,10 @@ describe('MessagesStore — room lifecycle ownership', () => {
         actor: null,
         actorResolution: deleted ? 'deleted' : 'unavailable'
       });
-      expect(store.events[0]?.event).toMatchObject({ body: threadMessageEvent('m3').event.body });
+      // The content of a deleted author is discarded, also when a late read returns it.
+      expect(store.events[0]?.event).toMatchObject({
+        body: deleted ? null : threadMessageEvent('m3').event.body
+      });
       store.dispose();
     }
   );
@@ -3528,6 +3844,139 @@ describe('MessagesStore — room lifecycle ownership', () => {
       limit: 50
     });
     expect(fake.queryMock).not.toHaveBeenCalled();
+    store.dispose();
+  });
+
+  it.each(['reconciliation', 'refresh'] as const)(
+    'updates the thread deadline when %s replaces a live preview',
+    async (path) => {
+      const preview = threadMessageEvent('reply', 'root');
+      const deadline = '2026-10-15T12:00:30.000Z';
+      const hydrated = {
+        ...preview,
+        event: { ...preview.event, threadSlowModeNextPostAt: deadline }
+      };
+      const timeline = fakeTimelineAPI({
+        getThreadEvents: vi.fn(async () => ({
+          events: [],
+          hasOlder: false,
+          hasNewer: false,
+          threadSlowModeNextPostAt: null
+        })),
+        getMessage: vi.fn(async () => hydrated)
+      });
+      const store = new MessagesStore(
+        new FakeQueryClient() as unknown as ServerConnection,
+        () => null,
+        { roomId: 'room-1', threadRootEventId: 'root' },
+        timeline
+      );
+      try {
+        await settle();
+        store.ingestEvent(preview);
+        expect(store.threadSlowModeNextPostAt).toBeNull();
+        if (path === 'reconciliation') {
+          store.captureMessageReconciliation(new Set(['reply']))('reply', hydrated, true);
+        } else {
+          await store.refreshPostedMessage('reply');
+        }
+        expect(store.events.filter((row) => row.id === 'reply')).toHaveLength(1);
+        expect(store.threadSlowModeNextPostAt).toBe(deadline);
+      } finally {
+        store.dispose();
+      }
+    }
+  );
+
+  it('keeps thread deadlines independent and clears them on access loss', async () => {
+    const fake = new FakeQueryClient();
+    const deadlines: Record<string, string | null> = { a: '2026-10-15T12:00:30.000Z', b: null };
+    const timeline = fakeTimelineAPI({
+      getThreadEvents: vi.fn(async ({ threadRootEventId }) => ({
+        events: [],
+        hasOlder: false,
+        hasNewer: false,
+        threadSlowModeNextPostAt: deadlines[threadRootEventId]
+      }))
+    });
+    const a = new MessagesStore(
+      fake as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1', threadRootEventId: 'a' },
+      timeline
+    );
+    const b = new MessagesStore(
+      fake as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1', threadRootEventId: 'b' },
+      timeline
+    );
+    await settle();
+    expect(a.threadSlowModeNextPostAt).toBe(deadlines.a);
+    expect(b.threadSlowModeNextPostAt).toBeNull();
+    a.ingestEvent(threadMessageEvent('preview', 'a') as never);
+    expect(a.threadSlowModeNextPostAt).toBe(deadlines.a);
+    a.upsertRoomProjectionEvent(
+      'room-1',
+      new RoomTimelineEvent({
+        id: 'other-reply',
+        event: {
+          case: 'messagePosted',
+          value: new RoomMessagePosted({
+            message: new Message({
+              id: 'other-reply',
+              roomId: 'room-1',
+              threadRootEventId: 'b',
+              viewerState: { canReplyInThread: true }
+            })
+          })
+        }
+      }),
+      undefined
+    );
+    expect(a.threadSlowModeNextPostAt).toBe(deadlines.a);
+    deadlines.a = null;
+    await a.refreshCurrentWindow();
+    expect(a.threadSlowModeNextPostAt).toBeNull();
+    a.clearForAccessRevocation();
+    expect(a.threadSlowModeNextPostAt).toBeUndefined();
+    a.dispose();
+    b.dispose();
+  });
+
+  it('keeps a live thread deadline when an older window response arrives', async () => {
+    const timeline = fakeTimelineAPI({
+      getThreadEvents: vi.fn(async () => ({
+        events: [],
+        hasOlder: false,
+        hasNewer: false,
+        threadSlowModeNextPostAt: null
+      }))
+    });
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1', threadRootEventId: 'root' },
+      timeline
+    );
+    await settle();
+    let resolve!: (page: EventConnectionPage) => void;
+    timeline.getThreadEvents = vi.fn(
+      () =>
+        new Promise<EventConnectionPage>((done) => {
+          resolve = done;
+        })
+    );
+    const refreshing = store.refreshCurrentWindow();
+    const reply = threadMessageEvent('reply', 'root');
+    const deadline = '2026-10-15T12:00:30.000Z';
+    store.ingestEvent({
+      ...reply,
+      event: { ...reply.event, threadSlowModeNextPostAt: deadline }
+    } as never);
+    resolve({ events: [], hasOlder: false, hasNewer: false, threadSlowModeNextPostAt: null });
+    await refreshing;
+    expect(store.threadSlowModeNextPostAt).toBe(deadline);
     store.dispose();
   });
 
@@ -4461,6 +4910,431 @@ describe('MessagesStore — reactive updates', () => {
     await settle();
     expect(runs.at(-1)?.map((row) => row.split(':')[0])).toEqual(['m1', 'm2']);
     stop();
+    store.dispose();
+  });
+});
+
+describe('MessagesStore — load errors and current windows', () => {
+  const threadPage = (...ids: string[]) => ({
+    events: ids.map((id) => threadMessageEvent(id, id === 't1' ? null : 't1') as never),
+    startCursor: 'tl:start',
+    endCursor: 'tl:end',
+    hasOlder: false,
+    hasNewer: false
+  });
+
+  function threadStore(
+    getThreadEvents: RoomTimelineAPI['getThreadEvents'],
+    overrides: Partial<RoomTimelineAPI> = {}
+  ) {
+    const timeline = fakeTimelineAPI({ getThreadEvents, ...overrides });
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1', threadRootEventId: 't1' },
+      timeline
+    );
+    return { store, timeline };
+  }
+
+  /** Record every value of `isCurrent` that an observer sees. */
+  function observeCurrent(store: MessagesStore) {
+    const values: boolean[] = [];
+    const stop = effect(() => {
+      values.push(store.isCurrent);
+    });
+    return { values, stop };
+  }
+
+  it('is current after the first read succeeds', async () => {
+    const { store } = threadStore(vi.fn(async () => threadPage('t1', 'r1')));
+    expect(store.isCurrent).toBe(false);
+    await settle();
+    expect(store.isCurrent).toBe(true);
+    expect(store.loadError).toBeNull();
+    store.dispose();
+  });
+
+  it('reports a failed first read and reads again on restoreLatestWindow', async () => {
+    const failure = new Error('offline');
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(threadPage('t1', 'r1'));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { store } = threadStore(getThreadEvents);
+    const { values, stop } = observeCurrent(store);
+    await settle();
+
+    expect(store.loadError).toBe(failure);
+    expect(store.isCurrent).toBe(false);
+    expect(store.isInitialLoading).toBe(false);
+    expect(values).not.toContain(true);
+
+    await expect(store.restoreLatestWindow()).resolves.toBe(true);
+    expect(store.loadError).toBeNull();
+    expect(store.isCurrent).toBe(true);
+    expect(store.threadEvents.map((event) => event.id)).toEqual(['t1', 'r1']);
+    expect(getThreadEvents).toHaveBeenCalledTimes(2);
+    stop();
+    error.mockRestore();
+    store.dispose();
+  });
+
+  it('clears a failed read when a jump replaces the window', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { store } = threadStore(vi.fn().mockRejectedValue(new Error('offline')), {
+      getThreadEventsAround: vi.fn(async () => threadPage('t1', 'r1'))
+    });
+    await settle();
+    expect(store.loadError).not.toBeNull();
+
+    await expect(store.jumpToMessage('r1')).resolves.toMatchObject({ status: 'loaded' });
+    expect(store.loadError).toBeNull();
+    expect(store.isCurrent).toBe(true);
+    error.mockRestore();
+    store.dispose();
+  });
+
+  it('reports a missing thread root as a load error', async () => {
+    const missing = new ConnectError('missing', Code.NotFound);
+    const { store } = threadStore(vi.fn().mockRejectedValue(missing));
+    await settle();
+    expect(store.loadError).toBe(missing);
+    expect(store.isCurrent).toBe(false);
+    store.dispose();
+  });
+
+  it('is not current while a reconnect reload keeps retained rows visible', async () => {
+    const reload = deferred<EventConnectionPage>();
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValueOnce(threadPage('t1', 'r1'))
+      .mockReturnValueOnce(reload.promise);
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+
+    const hydrated = store.hydrateRealtimeProjection('cursor', () => true);
+    expect(store.isInitialLoading).toBe(false);
+    expect(store.events).not.toHaveLength(0);
+    expect(store.isCurrent).toBe(false);
+
+    reload.resolve(threadPage('t1', 'r1', 'r2'));
+    await expect(hydrated).resolves.toBe(true);
+    expect(store.isCurrent).toBe(true);
+    store.dispose();
+  });
+
+  it('reports a failed reconnect reload instead of an empty, current window', async () => {
+    const failure = new Error('offline');
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValueOnce(threadPage('t1', 'r1'))
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(threadPage('t1', 'r1', 'r2'));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+    const { values, stop } = observeCurrent(store);
+
+    store.resetProjectionState();
+    await expect(store.hydrateRealtimeProjection('cursor', () => true)).rejects.toBe(failure);
+    expect(store.events).toHaveLength(0);
+    expect(store.loadError).toBe(failure);
+    expect(store.isCurrent).toBe(false);
+    expect(values.slice(1)).not.toContain(true);
+
+    await expect(store.restoreLatestWindow()).resolves.toBe(true);
+    expect(store.isCurrent).toBe(true);
+    expect(store.threadEvents.map((event) => event.id)).toEqual(['t1', 'r1', 'r2']);
+    stop();
+    error.mockRestore();
+    store.dispose();
+  });
+
+  it('is current again when a reconnect reload succeeds after it failed', async () => {
+    const failure = new Error('offline');
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValueOnce(threadPage('t1', 'r1'))
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(threadPage('t1', 'r1', 'r2'));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+
+    // A later snapshot keeps the retained window and reloads it without a reset.
+    await expect(store.hydrateRealtimeProjection('cursor-1', () => true, true)).rejects.toBe(
+      failure
+    );
+    expect(store.isCurrent).toBe(false);
+    await expect(store.hydrateRealtimeProjection('cursor-2', () => true, true)).resolves.toBe(true);
+    expect(store.loadError).toBeNull();
+    expect(store.isCurrent).toBe(true);
+    error.mockRestore();
+    store.dispose();
+  });
+
+  it('is not current after access loss and reports a failed reload after access returns', async () => {
+    const failure = new Error('offline');
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValueOnce(threadPage('t1', 'r1'))
+      .mockRejectedValueOnce(failure);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+    const { values, stop } = observeCurrent(store);
+
+    store.clearForAccessRevocation();
+    expect(store.isCurrent).toBe(false);
+    expect(store.loadError).toMatchObject({ code: Code.PermissionDenied });
+
+    store.restoreAfterAccessGrant();
+    expect(store.isCurrent).toBe(false);
+    await settle();
+    expect(store.loadError).toBe(failure);
+    expect(store.isCurrent).toBe(false);
+    expect(values.slice(1)).not.toContain(true);
+    stop();
+    error.mockRestore();
+    store.dispose();
+  });
+
+  it('a window refresh waits for a pending first read', async () => {
+    const first = deferred<EventConnectionPage>();
+    const getThreadEventsAround = vi
+      .fn<RoomTimelineAPI['getThreadEventsAround']>()
+      .mockRejectedValue(new ConnectError('missing', Code.NotFound));
+    const { store } = threadStore(vi.fn().mockReturnValueOnce(first.promise), {
+      getThreadEventsAround
+    });
+    const refreshed = store.refreshCurrentWindow('join-event');
+    await settle();
+    expect(store.isCurrent).toBe(false);
+    expect(store.isInitialLoading).toBe(true);
+    expect(getThreadEventsAround).not.toHaveBeenCalled();
+
+    first.resolve(threadPage('t1', 'r1'));
+    await refreshed;
+    expect(getThreadEventsAround).toHaveBeenCalledOnce();
+    expect(store.isCurrent).toBe(true);
+    expect(store.threadEvents.map((event) => event.id)).toEqual(['t1', 'r1']);
+    store.dispose();
+  });
+
+  it('a failed window refresh after the first read keeps the window current', async () => {
+    const first = deferred<EventConnectionPage>();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { store } = threadStore(vi.fn().mockReturnValueOnce(first.promise), {
+      getThreadEventsAround: vi.fn().mockRejectedValue(new Error('offline'))
+    });
+    const refreshed = store.refreshCurrentWindow('t1');
+    first.resolve(threadPage('t1', 'r1'));
+    await refreshed;
+    expect(store.isCurrent).toBe(true);
+    expect(store.threadEvents.map((event) => event.id)).toEqual(['t1', 'r1']);
+    error.mockRestore();
+    store.dispose();
+  });
+
+  it('a window refresh does not supersede a reconnect reload', async () => {
+    const reload = deferred<EventConnectionPage>();
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValueOnce(threadPage('t1', 'r1'))
+      .mockReturnValueOnce(reload.promise)
+      .mockResolvedValue(threadPage('t1', 'r1', 'r2'));
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+
+    store.resetProjectionState();
+    const hydrated = store.hydrateRealtimeProjection('cursor', () => true);
+    const refreshed = store.refreshCurrentWindow(null, false, 'later-cursor');
+    await settle();
+    expect(store.isCurrent).toBe(false);
+    expect(getThreadEvents).toHaveBeenCalledTimes(2);
+
+    reload.resolve(threadPage('t1', 'r1'));
+    await expect(hydrated).resolves.toBe(true);
+    await refreshed;
+    // Each read keeps its own cursor requirement.
+    expect(getThreadEvents).toHaveBeenLastCalledWith(
+      expect.objectContaining({ minimumCursor: 'later-cursor' })
+    );
+    expect(store.isCurrent).toBe(true);
+    expect(store.threadEvents.map((event) => event.id)).toEqual(['t1', 'r1', 'r2']);
+    store.dispose();
+  });
+
+  it('skips a window refresh while a reset waits for its reload', async () => {
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValue(threadPage('t1', 'r1'));
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+
+    store.resetProjectionState();
+    await expect(store.refreshCurrentWindow(null)).resolves.toMatchObject({ refreshed: false });
+    expect(getThreadEvents).toHaveBeenCalledOnce();
+    expect(store.isCurrent).toBe(false);
+    store.dispose();
+  });
+
+  it('skips a window refresh when the pending read result is rejected', async () => {
+    const getThreadEvents = vi
+      .fn<RoomTimelineAPI['getThreadEvents']>()
+      .mockResolvedValue(threadPage('t1', 'r1'));
+    const { store } = threadStore(getThreadEvents);
+    await settle();
+
+    store.resetProjectionState();
+    const hydrated = store.hydrateRealtimeProjection('cursor', () => false);
+    await expect(store.refreshCurrentWindow(null)).resolves.toMatchObject({ refreshed: false });
+    await expect(hydrated).resolves.toBe(false);
+    expect(getThreadEvents).toHaveBeenCalledTimes(2);
+    expect(store.isCurrent).toBe(false);
+    store.dispose();
+  });
+
+  it('is disposed and never current after dispose', async () => {
+    const { store } = threadStore(vi.fn(async () => threadPage('t1')));
+    await settle();
+    expect(store.isDisposed).toBe(false);
+    store.dispose();
+    expect(store.isDisposed).toBe(true);
+    expect(store.isCurrent).toBe(false);
+  });
+});
+
+describe('MessagesStore — following window trim', () => {
+  const threshold = FOLLOWING_WINDOW_TRIM_THRESHOLD;
+  const retained = FOLLOWING_WINDOW_RETAINED;
+  /** The first message that a trim after `threshold + 1` messages keeps. */
+  const firstKept = threshold + 2 - retained;
+
+  const message = (n: number, inReplyTo: string | null = null) => {
+    const row = threadMessageEvent(`m${n}`);
+    return { ...row, event: { ...row.event, inReplyTo } } as unknown as TimelineEventView;
+  };
+  const ids = (events: readonly TimelineEventView[]) => events.map((event) => event.id);
+
+  async function followingStore(overrides: Partial<RoomTimelineAPI> = {}) {
+    const timeline = fakeTimelineAPI(overrides);
+    const store = new MessagesStore(
+      new FakeQueryClient() as unknown as ServerConnection,
+      () => null,
+      { roomId: 'room-1' },
+      timeline
+    );
+    await settle();
+    return { store, timeline };
+  }
+
+  function ingest(store: MessagesStore, from: number, to: number) {
+    for (let n = from; n <= to; n++) store.ingestEvent(message(n));
+  }
+
+  it('drops the oldest rows when a following window grows past the threshold', async () => {
+    const { store } = await followingStore();
+    ingest(store, 1, threshold);
+    expect(store.events).toHaveLength(threshold);
+    expect(store.hasReachedStart).toBe(true);
+
+    ingest(store, threshold + 1, threshold + 1);
+    expect(store.events).toHaveLength(retained);
+    expect(store.events[0]?.id).toBe(`m${firstKept}`);
+    expect(store.hasReachedStart).toBe(false);
+    store.dispose();
+  });
+
+  it('keeps every row while the view shows older events', async () => {
+    const { store } = await followingStore();
+    ingest(store, 1, 10);
+    expect(store.setAnchor('m5')).toBe(true);
+    ingest(store, 11, threshold + 1);
+    expect(store.events).toHaveLength(threshold + 1);
+    store.dispose();
+  });
+
+  it('keeps dropped reply targets as previews', async () => {
+    const { store, timeline } = await followingStore();
+    ingest(store, 1, threshold);
+    store.ingestEvent(message(threshold + 1, 'm1'));
+    expect(store.events.some((event) => event.id === 'm1')).toBe(false);
+    expect(store.getEventById('m1')?.id).toBe('m1');
+    expect(store.ensureEvent('m1')).toBeUndefined();
+    expect(timeline.getMessage).not.toHaveBeenCalled();
+    store.dispose();
+  });
+
+  it('reads around the oldest kept message, then pages with that cursor', async () => {
+    const around = vi.fn<RoomTimelineAPI['getRoomEventsAround']>(async () => ({
+      events: [firstKept - 2, firstKept - 1, firstKept, firstKept + 1].map((n) => message(n)),
+      startCursor: 'cursor:older',
+      endCursor: null,
+      hasOlder: true,
+      hasNewer: true
+    }));
+    const { store, timeline } = await followingStore({ getRoomEventsAround: around });
+    ingest(store, 1, threshold + 1);
+
+    await store.loadMore();
+    expect(around).toHaveBeenCalledWith(expect.objectContaining({ eventId: `m${firstKept}` }));
+    expect(ids(store.events.slice(0, 3))).toEqual([
+      `m${firstKept - 2}`,
+      `m${firstKept - 1}`,
+      `m${firstKept}`
+    ]);
+    expect(store.events).toHaveLength(retained + 2);
+    expect(store.hasReachedStart).toBe(false);
+
+    await store.loadMore();
+    expect(around).toHaveBeenCalledOnce();
+    expect(timeline.getRoomEvents).toHaveBeenLastCalledWith(
+      expect.objectContaining({ before: 'cursor:older' })
+    );
+    store.dispose();
+  });
+
+  it('anchors on the next kept message when the oldest one is gone', async () => {
+    const around = vi
+      .fn<RoomTimelineAPI['getRoomEventsAround']>()
+      .mockRejectedValueOnce(new ConnectError('gone', Code.NotFound))
+      .mockResolvedValueOnce({
+        events: [message(firstKept - 1), message(firstKept + 1)],
+        startCursor: 'cursor:older',
+        endCursor: null,
+        hasOlder: false,
+        hasNewer: true
+      });
+    const { store } = await followingStore({ getRoomEventsAround: around });
+    ingest(store, 1, threshold + 1);
+
+    await store.loadMore();
+    expect(around).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ eventId: `m${firstKept + 1}` })
+    );
+    expect(store.events[0]?.id).toBe(`m${firstKept - 1}`);
+    expect(store.hasReachedStart).toBe(true);
+    store.dispose();
+  });
+
+  it('forgets the trim when a reset replaces the window', async () => {
+    const { store, timeline } = await followingStore();
+    ingest(store, 1, threshold + 1);
+    vi.mocked(timeline.getRoomEvents).mockResolvedValueOnce({
+      events: [message(900)],
+      startCursor: 'cursor:latest',
+      endCursor: null,
+      hasOlder: true,
+      hasNewer: false
+    });
+    await store.hydrateRealtimeProjection('cursor', () => true, true);
+    await settle();
+    await store.loadMore();
+    expect(timeline.getRoomEventsAround).not.toHaveBeenCalled();
     store.dispose();
   });
 });

@@ -1,14 +1,24 @@
 import '../../app.css';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
+import { userEvent } from 'vitest/browser';
 import type { LinkPreviewView } from '@chatto/client/timeline/linkPreviews';
 import LinkPreviewCard from './LinkPreviewCard.svelte';
 
 const navigation = vi.hoisted(() => ({
-  pushState: vi.fn()
+  pushState: vi.fn(),
+  goto: vi.fn()
 }));
 
 vi.mock('$app/navigation', () => navigation);
+vi.mock('$lib/client', async () => ({
+  ...(await import('$lib/test-utils/clientMock')).clientMockDefaults,
+  serverRegistry: {
+    servers: [{ id: 'remote', url: 'https://bar.com' }],
+    isOriginServer: () => false,
+    getServer: () => ({ id: 'remote', url: 'https://bar.com' })
+  }
+}));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -49,6 +59,105 @@ async function menuButton(label: string): Promise<HTMLButtonElement> {
 }
 
 describe('LinkPreviewCard', () => {
+  it('keeps overlay actions clear of text in a preview without an image', () => {
+    const { container } = render(LinkPreviewCard, {
+      preview: preview({
+        url: 'https://bar.com/chat/-/overview',
+        siteName: 'A very long site name that would run under the actions',
+        title: 'Overview'
+      }),
+      canDelete: true
+    });
+    const card = container.querySelector<HTMLAnchorElement>('[data-testid="link-preview-card"]')!;
+    container.querySelector<HTMLButtonElement>('[aria-label="Delete preview"]')!.focus();
+    const actions = container.querySelector('.preview-actions')!.getBoundingClientRect();
+    const text = card.querySelector('span')!.getBoundingClientRect();
+    expect(text.right).toBeLessThanOrEqual(actions.left);
+    const link = card.getBoundingClientRect();
+    const target = document.elementFromPoint(link.left + 12, link.top + 12) as HTMLElement;
+    expect(target.closest('a')).toBe(card);
+    target.click();
+    expect(navigation.goto).toHaveBeenCalledWith('/chat/bar.com/overview');
+  });
+
+  // Hover styles need a hover pointer; CI's headless browser has none.
+  it.skipIf(!matchMedia('(any-hover: hover) and (any-pointer: fine)').matches)(
+    'shows preview actions with a mouse only on hover or keyboard focus',
+    async () => {
+      const { container } = render(LinkPreviewCard, {
+        preview: preview({
+          title: 'Example',
+          imageUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACw='
+        }),
+        canDelete: true
+      });
+      const card = container.querySelector<HTMLElement>('[data-testid="link-preview-card"]')!;
+      const actions = container.querySelector<HTMLElement>('.preview-actions')!;
+      const opacity = () => getComputedStyle(actions).opacity;
+      await userEvent.unhover(card);
+      await expect.poll(opacity).toBe('0');
+      await userEvent.hover(card);
+      await expect.poll(opacity).toBe('1');
+      await userEvent.unhover(card);
+      await expect.poll(opacity).toBe('0');
+      // Keyboard focus reveals the actions without a pointer.
+      card.focus();
+      await userEvent.tab();
+      expect(document.activeElement?.getAttribute('aria-label')).toBe('Delete preview');
+      await expect.poll(opacity).toBe('1');
+    }
+  );
+
+  it('dismisses from the toolbar without activating the preview link', () => {
+    const onDismiss = vi.fn();
+    const { container } = render(LinkPreviewCard, {
+      preview: preview({ title: 'Example' }),
+      onDismiss
+    });
+    const button = container.querySelector<HTMLButtonElement>('[aria-label="Dismiss preview"]')!;
+    expect(button.closest('a')).toBeNull();
+    expect(button.closest('.preview-actions')).not.toBeNull();
+    button.click();
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(navigation.goto).not.toHaveBeenCalled();
+  });
+
+  it('rewrites Chatto links embedded in social previews', () => {
+    const { container } = render(LinkPreviewCard, {
+      props: {
+        preview: preview({
+          socialPost: {
+            provider: 'mastodon',
+            text: 'Read more',
+            images: [],
+            externalLink: { url: 'https://bar.com/chat/-/search?q=hello', title: 'Search' }
+          }
+        })
+      }
+    });
+    const anchor = container.querySelector<HTMLAnchorElement>(
+      '[href="/chat/bar.com/search?q=hello"]'
+    )!;
+    expect(anchor).not.toBeNull();
+    anchor.click();
+    expect(navigation.goto).toHaveBeenCalledWith('/chat/bar.com/search?q=hello');
+  });
+  it('uses local routing for both preview clicks and Open link', async () => {
+    const { container } = render(LinkPreviewCard, {
+      props: {
+        preview: preview({ url: 'https://bar.com/chat/-/overview', title: 'Overview' }),
+        canDelete: true
+      }
+    });
+    const card = container.querySelector<HTMLAnchorElement>('[data-testid="link-preview-card"]')!;
+    expect(card.getAttribute('href')).toBe('/chat/bar.com/overview');
+    card.click();
+    expect(navigation.goto).toHaveBeenCalledWith('/chat/bar.com/overview');
+    navigation.goto.mockClear();
+    openContextMenu(container, '[data-testid="link-preview-card"]');
+    (await menuButton('Open link')).click();
+    expect(navigation.goto).toHaveBeenCalledWith('/chat/bar.com/overview');
+  });
   it('renders nothing when no metadata is available', () => {
     const { container } = render(LinkPreviewCard, {
       props: { preview: preview() }
@@ -167,6 +276,47 @@ describe('LinkPreviewCard', () => {
     expect(container.querySelector('iframe')).not.toBeNull();
   });
 
+  it('upgrades stored generic Vimeo previews and follows URL changes', async () => {
+    const { container, rerender } = render(LinkPreviewCard, {
+      preview: preview({
+        url: 'https://player.vimeo.com/video/76979871?h=abc123def0&autoplay=1',
+        title: 'A Vimeo video'
+      })
+    });
+    const player = container.querySelector('iframe')!;
+    expect(player).not.toBeNull();
+    expect(player.title).toBe('A Vimeo video');
+    expect(player.src).toBe('https://player.vimeo.com/video/76979871?h=abc123def0&dnt=1');
+    expect(player.loading).toBe('lazy');
+    expect(container.querySelector('[data-testid="link-preview-card"]')).toBeNull();
+
+    await rerender({
+      preview: preview({ url: 'https://vimeo.com/12345678', title: 'Next video' })
+    });
+    expect(container.querySelector('iframe')?.src).toBe(
+      'https://player.vimeo.com/video/12345678?dnt=1'
+    );
+    expect(container.querySelector('iframe')?.title).toBe('Next video');
+
+    await rerender({
+      preview: preview({ url: 'https://vimeo.com/staff', title: 'Vimeo profile' })
+    });
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.querySelector('[data-testid="link-preview-card"]')?.textContent).toContain(
+      'Vimeo profile'
+    );
+  });
+
+  it('dismisses Vimeo from the shared toolbar', () => {
+    const onDismiss = vi.fn();
+    const { container } = render(LinkPreviewCard, {
+      preview: preview({ url: 'https://vimeo.com/76979871' }),
+      onDismiss
+    });
+    container.querySelector<HTMLButtonElement>('[aria-label="Dismiss preview"]')!.click();
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
   it('owns context-menu actions for every preview renderer', async () => {
     const open = vi.spyOn(window, 'open').mockImplementation(() => null);
     const sharedProps = {
@@ -205,6 +355,28 @@ describe('LinkPreviewCard', () => {
         roomId: 'room-1',
         eventId: 'event-1',
         previewUrl: 'https://youtube.example/watch?v=abc123'
+      }
+    });
+
+    await rerender({
+      preview: preview({ url: 'https://vimeo.com/76979871', title: 'Vimeo video' }),
+      ...sharedProps
+    });
+    openContextMenu(container, '[data-testid="vimeo-embed"]');
+    (await menuButton('Open link')).click();
+    expect(open).toHaveBeenLastCalledWith(
+      'https://vimeo.com/76979871',
+      '_blank',
+      'noopener,noreferrer'
+    );
+    container.querySelector<HTMLButtonElement>('[aria-label="Delete preview"]')!.click();
+    expect(navigation.pushState).toHaveBeenLastCalledWith('', {
+      modal: {
+        type: 'deleteLinkPreview',
+        serverId: 'remote',
+        roomId: 'room-1',
+        eventId: 'event-1',
+        previewUrl: 'https://vimeo.com/76979871'
       }
     });
 
@@ -402,5 +574,81 @@ describe('LinkPreviewCard', () => {
     });
     expect(card?.textContent).toContain('Another sensitive topic');
     expect(card?.textContent).not.toContain('A different hidden post');
+  });
+});
+
+describe('media previews', () => {
+  const gif = {
+    url: '/assets/server/public/Aoriginalgif01',
+    width: 320,
+    height: 240,
+    animated: true,
+    contentType: 'image/gif',
+    videoUrl: null
+  };
+
+  it('shows the stored image inline instead of a card', async () => {
+    const { container } = render(LinkPreviewCard, {
+      preview: preview({ url: 'https://example.com/cat.gif', embedType: 'media', media: gif })
+    });
+
+    const frame = container.querySelector('[data-testid="link-preview-media"]');
+    expect(frame).not.toBeNull();
+    expect(frame?.getAttribute('style')).toContain('--preview-media-ratio: 320 / 240');
+    expect(frame?.querySelector('img')?.getAttribute('src')).toBe(gif.url);
+    expect(container.querySelector('[data-testid="link-preview-card"]')).toBeNull();
+  });
+
+  it('opens the stored media in the file viewer instead of the original link', async () => {
+    const screen = render(LinkPreviewCard, {
+      preview: preview({
+        url: 'https://example.com/media/cat%20dance.gif',
+        title: 'Cat dance',
+        embedType: 'media',
+        media: { ...gif, videoUrl: '/assets/server/public/Aconvertedmp41' }
+      })
+    });
+
+    await screen.getByRole('button', { name: 'View Cat dance' }).click();
+    expect(navigation.pushState).toHaveBeenCalledWith('', {
+      modal: {
+        type: 'imageViewer',
+        src: gif.url,
+        videoUrl: '/assets/server/public/Aconvertedmp41',
+        filename: 'cat dance.gif',
+        contentType: 'image/gif',
+        alt: 'Cat dance'
+      }
+    });
+  });
+
+  it('plays the converted MP4 as a muted loop', async () => {
+    const { container } = render(LinkPreviewCard, {
+      preview: preview({
+        url: 'https://example.com/cat.gif',
+        embedType: 'media',
+        media: { ...gif, videoUrl: '/assets/server/public/Aconvertedmp41' }
+      })
+    });
+
+    const video = container.querySelector<HTMLVideoElement>('video[data-autoloop]');
+    expect(video).not.toBeNull();
+    expect(video?.muted).toBe(true);
+    expect(video?.loop).toBe(true);
+    expect(video?.querySelector('source')?.getAttribute('src')).toBe(
+      '/assets/server/public/Aconvertedmp41'
+    );
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('dismisses a media preview in the composer', async () => {
+    const onDismiss = vi.fn();
+    const screen = render(LinkPreviewCard, {
+      preview: preview({ url: 'https://example.com/cat.gif', embedType: 'media', media: gif }),
+      onDismiss
+    });
+
+    await screen.getByRole('button', { name: 'Dismiss preview' }).click();
+    expect(onDismiss).toHaveBeenCalledOnce();
   });
 });

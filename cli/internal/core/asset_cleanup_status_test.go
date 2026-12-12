@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"hmans.de/chatto/internal/config"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 )
 
 func TestAssetCleanupAdminStatusUsesSharedDurableConsumer(t *testing.T) {
@@ -24,19 +24,29 @@ func TestAssetCleanupAdminStatusUsesSharedDurableConsumer(t *testing.T) {
 	}
 
 	appendAssetDeletionTestEvent(t, ctx, workerCore, &evtv1.AssetDeletedEvent{AssetId: "A-status"})
-	status, err := readerCore.assetModel.AdminCleanupStatus(ctx)
-	if err != nil {
-		t.Fatalf("AdminCleanupStatus pending: %v", err)
-	}
-	if status.Health != AssetCleanupHealthRetrying || status.PendingCount != 1 || status.LatestDeletionSeq == 0 {
-		t.Fatalf("pending status = %+v", status)
-	}
+	// JetStream counts a stored message for a consumer a short time after it
+	// acknowledges the publish. Wait for the count; do not read it one time.
+	var status AssetCleanupAdminStatus
+	waitForRecoveryTest(t, 5*time.Second, func() bool {
+		status, err = readerCore.assetModel.AdminCleanupStatus(ctx)
+		return err == nil && status.Health == AssetCleanupHealthRetrying && status.PendingCount == 1 && status.LatestDeletionSeq != 0
+	}, "pending asset cleanup status")
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- workerCore.assetModel.Run(workerCtx) }()
-	// Start the worker before its projection. The deletion must remain pending
-	// until the projection has replayed through the delivery's stream sequence.
+	go func() { done <- runWithEffectJobs(workerCtx, workerCore, workerCore.runEffectHandoff) }()
+	// Start the worker before its projection. The handoff consumer hands the
+	// deletion to the job queue, but the cleanup job cannot finish until the
+	// projection has replayed through the deletion. The status must count the
+	// unfinished job, not only the source handoff.
+	waitForRecoveryTest(t, 5*time.Second, func() bool {
+		info, err := workerCore.effectHandoffConsumer.Info(ctx)
+		return err == nil && info.NumPending == 0 && info.NumAckPending == 0
+	}, "asset cleanup source handoff")
+	status, err = readerCore.assetModel.AdminCleanupStatus(ctx)
+	if err != nil || status.Health != AssetCleanupHealthRetrying || status.PendingCount != 1 {
+		t.Fatalf("status after handoff = %+v, %v; want one pending cleanup job", status, err)
+	}
 	startAssetProjectionForCleanupTest(t, workerCore.assetModel)
 	waitForRecoveryTest(t, 5*time.Second, func() bool {
 		status, err = readerCore.assetModel.AdminCleanupStatus(ctx)
@@ -50,7 +60,7 @@ func TestAssetCleanupAdminStatusUsesSharedDurableConsumer(t *testing.T) {
 
 func TestAssetCleanupAdminStatusUnavailableWithoutConsumer(t *testing.T) {
 	core, _ := setupTestCore(t)
-	core.assetModel.cleanupConsumer = nil
+	core.effectHandoffConsumer = nil
 	status, err := core.assetModel.AdminCleanupStatus(testContext(t))
 	if err == nil || status.Health != AssetCleanupHealthUnavailable {
 		t.Fatalf("status, error = %+v, %v; want unavailable", status, err)

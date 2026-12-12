@@ -6,14 +6,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/parallel"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"golang.org/x/sync/errgroup"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/parallel"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 type serverService struct {
@@ -39,7 +41,7 @@ func (s *serverService) GetMotd(ctx context.Context, _ *connect.Request[apiv1.Ge
 	resp := &apiv1.GetMotdResponse{}
 	motd := serverMOTD(s.api)
 	if motd != "" {
-		resp.Motd = stringPtr(motd)
+		resp.Motd = new(motd)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -54,22 +56,18 @@ func (s *serverService) GetRuntimeConfig(ctx context.Context, _ *connect.Request
 
 func serverRuntimeConfig(api *API) *apiv1.ServerRuntimeConfig {
 	maxUploadSize := api.core.AssetsConfig().MaxUploadSize
-	maxVideoUploadSize := maxUploadSize
-	if api.config.Video.Enabled {
-		maxVideoUploadSize = int64(api.config.Video.MaxUploadSizeOrDefault())
-	}
 	runtime := &apiv1.ServerRuntimeConfig{
 		PushNotificationsEnabled: api.config.Push.IsConfigured(),
 		VideoProcessingEnabled:   api.config.Video.Enabled,
 		MaxUploadSize:            maxUploadSize,
-		MaxVideoUploadSize:       maxVideoUploadSize,
+		MaxVideoUploadSize:       maxUploadSize,
 		MessageEditWindowSeconds: int32(core.MessageEditWindow / time.Second),
 	}
 	if api.config.Push.IsConfigured() {
-		runtime.VapidPublicKey = stringPtr(api.config.Push.VAPIDPublicKey)
+		runtime.VapidPublicKey = new(api.config.Push.VAPIDPublicKey)
 	}
 	if api.config.LiveKit.IsConfigured() {
-		runtime.LivekitUrl = stringPtr(api.config.LiveKit.URL)
+		runtime.LivekitUrl = new(api.config.LiveKit.URL)
 	}
 	return runtime
 }
@@ -105,11 +103,20 @@ func (s *serverService) UpdateServerConfig(ctx context.Context, req *connect.Req
 		return nil, err
 	}
 
+	var admission *evtv1.RegistrationAdmission
+	if update := req.Msg.GetRegistration(); update != nil && update.Admission != nil {
+		value := evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_OPEN
+		if update.GetAdmission() == apiv1.AccountCreationPolicy_ACCOUNT_CREATION_POLICY_INVITE_ONLY {
+			value = evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY
+		}
+		admission = &value
+	}
 	cfg, err := s.api.core.UpdateServerConfig(ctx, caller.UserID, core.ServerConfigUpdateInput{
-		ServerName:     req.Msg.ServerName,
-		Description:    req.Msg.Description,
-		MOTD:           req.Msg.Motd,
-		WelcomeMessage: req.Msg.WelcomeMessage,
+		RegistrationAdmission: admission,
+		ServerName:            req.Msg.ServerName,
+		Description:           req.Msg.Description,
+		MOTD:                  req.Msg.Motd,
+		WelcomeMessage:        req.Msg.WelcomeMessage,
 	})
 	if err != nil {
 		return nil, err
@@ -308,9 +315,10 @@ func adminNeighbor(neighbor core.Neighbor) *adminv1.Neighbor {
 
 func adminServerConfig(cfg *configv1.ServerConfig) *adminv1.ServerConfig {
 	if cfg == nil {
-		return &adminv1.ServerConfig{}
+		cfg = &configv1.ServerConfig{}
 	}
 	return &adminv1.ServerConfig{
+		Registration:   &adminv1.RegistrationSettings{Admission: apiAccountCreationPolicy(cfg.GetRegistrationAdmission())},
 		ServerName:     cfg.GetServerName(),
 		Description:    cfg.GetDescription(),
 		Motd:           cfg.GetMotd(),
@@ -327,8 +335,8 @@ func serverMOTD(api *API) string {
 
 func (a *API) serverViewerState(ctx context.Context, userID string) (*apiv1.ServerViewerPermissions, *apiv1.ServerViewerState, error) {
 	var (
-		hasUnreadRooms   bool
-		permissionGrants []*apiv1.PermissionGrant
+		hasUnreadRooms bool
+		permissions    *apiv1.ServerViewerPermissions
 	)
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.Go(func() error {
@@ -338,29 +346,31 @@ func (a *API) serverViewerState(ctx context.Context, userID string) (*apiv1.Serv
 	})
 	group.Go(func() error {
 		var err error
-		permissionGrants, err = parallel.Map(
-			groupCtx,
-			maxConnectAPIHydrationConcurrency,
-			core.AllPermissions(),
-			func(ctx context.Context, _ int, meta core.PermissionMetadata) (*apiv1.PermissionGrant, error) {
-				granted, err := a.core.HasUserPermissionViaRoles(ctx, userID, meta.Permission)
-				if err != nil {
-					return nil, err
-				}
-				return &apiv1.PermissionGrant{
-					Permission: string(meta.Permission),
-					Granted:    granted,
-				}, nil
-			},
-		)
+		permissions, err = a.serverViewerPermissions(groupCtx, userID)
 		return err
 	})
 	if err := group.Wait(); err != nil {
 		return nil, nil, err
 	}
 
-	permissions := &apiv1.ServerViewerPermissions{Permissions: permissionGrants}
 	return permissions, &apiv1.ServerViewerState{HasUnreadRooms: hasUnreadRooms}, nil
+}
+
+// serverViewerPermissions reads effective server grants without unrelated viewer state.
+func (a *API) serverViewerPermissions(ctx context.Context, userID string) (*apiv1.ServerViewerPermissions, error) {
+	permissions := core.AllPermissions()
+	grants := make([]*apiv1.PermissionGrant, 0, len(permissions))
+	for _, meta := range permissions {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		granted, err := a.core.HasUserPermissionViaRoles(ctx, userID, meta.Permission)
+		if err != nil {
+			return nil, err
+		}
+		grants = append(grants, &apiv1.PermissionGrant{Permission: string(meta.Permission), Granted: granted})
+	}
+	return &apiv1.ServerViewerPermissions{Permissions: grants}, nil
 }
 
 func (a *API) viewerHasUnreadRooms(ctx context.Context, userID string) (bool, error) {
@@ -369,7 +379,7 @@ func (a *API) viewerHasUnreadRooms(ctx context.Context, userID string) (bool, er
 		return false, err
 	}
 	var found atomic.Bool
-	_, err = parallel.Map(ctx, maxConnectAPIHydrationConcurrency, rooms, func(ctx context.Context, _ int, room *evtv1.Room) (struct{}, error) {
+	_, err = parallel.Map(ctx, maxConnectAPIHydrationConcurrency, rooms, func(ctx context.Context, _ int, room *readmodel.Room) (struct{}, error) {
 		if found.Load() {
 			return struct{}{}, nil
 		}

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
 import {
   NotificationStore,
@@ -143,6 +143,28 @@ describe('notificationAttentionForThread', () => {
       NotificationAttentionLevel.UNSPECIFIED
     );
   });
+
+  it('ignores an Important reaction when choosing the thread row marker', () => {
+    const reply = {
+      ...mention('reply'),
+      threadRootId: 'root-1',
+      signalKind: NotificationSignalKind.REPLY,
+      attentionLevel: NotificationAttentionLevel.AMBIENT
+    };
+    const reaction = {
+      ...reply,
+      id: 'reaction',
+      signalKind: NotificationSignalKind.REACTION,
+      attentionLevel: NotificationAttentionLevel.IMPORTANT
+    };
+
+    expect(notificationAttentionForThread([reaction], 'r1', 'root-1')).toBe(
+      NotificationAttentionLevel.UNSPECIFIED
+    );
+    expect(notificationAttentionForThread([reaction, reply], 'r1', 'root-1')).toBe(
+      NotificationAttentionLevel.AMBIENT
+    );
+  });
 });
 
 describe('NotificationStore', () => {
@@ -187,6 +209,103 @@ describe('NotificationStore', () => {
 
     await expect(marking).resolves.toBe(false);
     expect(store.occurrences[0]?.actor).toBeNull();
+  });
+
+  it('allows only the active invitation through a revoked room boundary, including paginated lookup', async () => {
+    const invitation = {
+      ...mention('invite'),
+      signalKind: NotificationSignalKind.ROOM_INVITATION,
+      invitationId: 'active-invite',
+      eventId: '',
+      threadRootId: null
+    };
+    const staleInvite = { ...invitation, id: 'old', invitationId: 'old-invite' };
+    const api = makeAPI({ notifications: page([mention('message'), staleInvite, invitation]) });
+    const store = new NotificationStore(api);
+    store.clearRoom('r1', 'active-invite');
+    await store.fetch();
+    expect(store.occurrences.map((item) => item.id)).toEqual(['invite']);
+    expect(store.roomUnreadCounts).toEqual({ r1: 1 });
+    expect(store.revokedRoomIds.has('r1')).toBe(true);
+    expect((await store.fetchRoomNotification('r1')).notification?.id).toBe('invite');
+    store.clearRoom('r1', 'active-invite');
+    expect(store.occurrences.map((item) => item.id)).toEqual(['invite']);
+    store.clearRoom('r1');
+    expect(store.occurrences).toEqual([]);
+    expect(store.roomUnreadCounts).toEqual({});
+    await store.fetch();
+    expect(store.occurrences).toEqual([]);
+  });
+
+  it('does not revive a read invitation badge from stale message counts', () => {
+    const invitation = {
+      ...mention('invite'),
+      signalKind: NotificationSignalKind.ROOM_INVITATION,
+      invitationId: 'active-invite',
+      eventId: '',
+      unread: false
+    };
+    const store = new NotificationStore(makeAPI());
+    store.clearRoom('r1', 'active-invite');
+    store.replaceOccurrenceProjection(
+      notificationPage(page([invitation, mention('stale-message')]))
+    );
+    expect(store.roomUnreadCounts).toEqual({});
+    expect(store.roomImportantUnreadCounts).toEqual({});
+    expect(store.occurrences.map((item) => item.id)).toEqual(['invite']);
+  });
+
+  it('restores an off-page invitation badge when its optimistic read fails', async () => {
+    const invitation = {
+      ...mention('invite'),
+      signalKind: NotificationSignalKind.ROOM_INVITATION,
+      invitationId: 'active-invite',
+      eventId: ''
+    };
+    const firstPage = notificationPage(
+      page(
+        Array.from({ length: 50 }, (_, index) => ({
+          ...mention(`other-${index}`),
+          room: { id: 'r2', name: 'Other room' }
+        })),
+        51
+      )
+    );
+    firstPage.roomUnreadCounts.r1 = 1;
+    firstPage.roomImportantUnreadCounts.r1 = 1;
+    firstPage.hasMore = true;
+    const api = makeAPI();
+    api.listNotificationOccurrences.mockResolvedValue(firstPage);
+    const mutation = deferred<NotificationOccurrenceItem>();
+    api.markNotificationRead.mockReturnValueOnce(mutation.promise);
+    const store = new NotificationStore(api);
+    store.clearRoom('r1', 'active-invite');
+    store.replaceOccurrenceProjection(notificationPage(page([invitation])));
+    const reading = store.markRead('invite');
+    expect(store.roomUnreadCounts.r1).toBeUndefined();
+    // Directory updates must not turn this optimistic local read into authority.
+    store.clearRoom('r1', 'active-invite');
+    mutation.reject(new Error('offline'));
+    await expect(reading).resolves.toBe(false);
+    expect(store.occurrences.some((item) => item.id === 'invite')).toBe(false);
+    expect(store.roomUnreadCounts.r1).toBe(1);
+    expect(store.roomImportantUnreadCounts.r1).toBe(1);
+    expect(store.unreadNotificationCount).toBe(51);
+  });
+
+  it('removes invitation-only authority on a projection reset', async () => {
+    const invitation = {
+      ...mention('invite'),
+      signalKind: NotificationSignalKind.ROOM_INVITATION,
+      invitationId: 'active-invite',
+      eventId: ''
+    };
+    const store = new NotificationStore(makeAPI({ notifications: page([invitation]) }));
+    store.clearRoom('r1', 'active-invite');
+    store.resetProjectionState();
+    await store.fetch();
+    expect(store.occurrences).toEqual([]);
+    expect(store.roomUnreadCounts).toEqual({});
   });
 
   it('clears room notification payloads at an authorization boundary', () => {
@@ -1346,5 +1465,87 @@ describe('native push reconciliation', () => {
     store.replaceOccurrenceProjection(notificationPage(page([mention('new')])));
     read.resolve(notificationPage(page([])));
     expect(await pending).toEqual(new Set());
+  });
+});
+
+describe('notification fallback freshness and retained alert evidence', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reuses a recent projection read, then recovers a missed hint when its age limit expires', async () => {
+    vi.useFakeTimers();
+    const api = makeAPI();
+    const store = new NotificationStore(api);
+    store.replaceOccurrenceProjection(notificationPage(page([mention('one')])));
+    await store.reconcile(60_000);
+    expect(api.listNotificationOccurrences).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    await store.reconcile(60_000);
+    expect(api.listNotificationOccurrences).toHaveBeenCalledOnce();
+    await store.reconcile();
+    expect(api.listNotificationOccurrences).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares overlapping fallback reads and allows immediate retries after failure', async () => {
+    const api = makeAPI();
+    const store = new NotificationStore(api);
+    const read = deferred<NotificationOccurrencePage>();
+    api.listNotificationOccurrences.mockReturnValueOnce(read.promise);
+    const first = store.reconcile(60_000);
+    const second = store.reconcile(60_000);
+    expect(api.listNotificationOccurrences).toHaveBeenCalledOnce();
+    read.reject(new Error('offline'));
+    await Promise.all([first, second]);
+    await store.reconcile(60_000);
+    expect(api.listNotificationOccurrences).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not reuse a read invalidated by a projection reset', async () => {
+    const api = makeAPI();
+    const store = new NotificationStore(api);
+    const read = deferred<NotificationOccurrencePage>();
+    api.listNotificationOccurrences.mockReturnValueOnce(read.promise);
+    const stale = store.reconcile(60_000);
+    store.resetProjectionState();
+    await store.reconcile(60_000);
+    expect(api.listNotificationOccurrences).toHaveBeenCalledTimes(2);
+    read.resolve(notificationPage(page([mention('stale')])));
+    await stale;
+    expect(store.occurrences).toEqual([]);
+  });
+
+  it('keeps missing IDs on partial pages and clears them only with authoritative evidence', () => {
+    const store = new NotificationStore(makeAPI());
+    expect(store.knownHandledNotificationIds(['older'])).toEqual(new Set());
+    const partial = { ...notificationPage(page([mention('newer')])), hasMore: true };
+    store.replaceOccurrenceProjection(partial);
+    expect(store.knownHandledNotificationIds(['older', 'newer'])).toEqual(new Set());
+    store.replaceOccurrenceProjection({
+      ...partial,
+      occurrences: [{ ...mention('newer'), unread: false }]
+    });
+    expect(store.knownHandledNotificationIds(['older', 'newer'])).toEqual(new Set(['newer']));
+    store.replaceOccurrenceProjection({ ...partial, occurrences: [], unreadCount: 0 });
+    expect(store.knownHandledNotificationIds(['older'])).toEqual(new Set(['older']));
+    store.resetProjectionState();
+    expect(store.knownHandledNotificationIds(['older'])).toEqual(new Set());
+    store.replaceOccurrenceProjection(notificationPage(page([])));
+    expect(store.knownHandledNotificationIds(['older'])).toEqual(new Set(['older']));
+  });
+
+  it('does not treat optimistic deletion as confirmed handling', async () => {
+    const api = makeAPI();
+    const store = new NotificationStore(api);
+    store.replaceOccurrenceProjection(notificationPage(page([mention('one')])));
+    const deletion = deferred<number>();
+    api.batchDeleteNotificationOccurrences.mockReturnValueOnce(deletion.promise);
+    const pending = store.deleteOccurrences(['one']);
+    expect(store.knownHandledNotificationIds(['one'])).toEqual(new Set());
+    deletion.resolve(1);
+    await pending;
+    expect(store.knownHandledNotificationIds(['one'])).toEqual(new Set(['one']));
+    await store.reconcile(60_000);
+    expect(api.listNotificationOccurrences).toHaveBeenCalledOnce();
   });
 });

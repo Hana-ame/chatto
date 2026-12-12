@@ -6,19 +6,22 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	realtimev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	realtimev1 "hmans.de/chatto/internal/pb/chatto/realtime/v1"
 )
 
 const (
@@ -233,6 +236,16 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 
 	if credentialOK && (credential.Kind == authctx.RuntimeCredentialKindCookieSession || credential.Kind == authctx.RuntimeCredentialKindBearerToken) {
 		credentialCheckDone := make(chan struct{})
+		accountAccessInvalidated, stopAccountAccessWatch, err := s.watchRealtimeAccountAccess(ctx, credential.UserID)
+		if err != nil {
+			if errors.Is(err, core.ErrNotAuthenticated) {
+				terminateRealtimeForCredentialRevocation(cancel, writeFrame, func() { _ = conn.Close() })
+			} else {
+				writeClose(realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, "authentication service temporarily unavailable", true, time.Second)
+			}
+			return
+		}
+		defer stopAccountAccessWatch()
 		credentialCheckEvery := realtimeCredentialCheckInterval
 		if s.realtimeCredentialCheckEvery > 0 {
 			credentialCheckEvery = s.realtimeCredentialCheckEvery
@@ -243,12 +256,14 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 			defer ticker.Stop()
 			for {
 				select {
+				case <-accountAccessInvalidated:
+					terminateRealtimeForCredentialRevocation(cancel, writeFrame, func() { _ = conn.Close() })
+					return
 				case <-ticker.C:
-					privilegedUntil, err := s.revalidateRealtimeCredential(ctx)
+					selectionChanged, err := s.revalidateRealtimeCredential(ctx)
 					if err == nil {
-						now := time.Now()
-						if now.Before(credential.PrivilegedModeExpiresAt) && !now.Before(privilegedUntil) {
-							// Another connection of this session ended privileged mode.
+						if selectionChanged {
+							// Another connection ended or changed this session’s activation.
 							// Reconnect so fan-out stops using the privileged state.
 							terminateRealtimeForPrivilegedModeExpiry(cancel, writeFrame, closePrivilegedModeExpired)
 							return
@@ -339,7 +354,8 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 		}()
 	}
 
-	if _, err := s.revalidateRealtimeCredential(ctx); err != nil {
+	selectionChanged, err := s.revalidateRealtimeCredential(ctx)
+	if err != nil {
 		if errors.Is(err, core.ErrNotAuthenticated) {
 			writeClose(realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_AUTHENTICATION_REQUIRED, "authentication required", false, 0)
 			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "authentication required"), time.Now().Add(time.Second))
@@ -349,26 +365,24 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "temporarily unavailable"), time.Now().Add(time.Second))
 		return
 	}
+	if selectionChanged {
+		terminateRealtimeForPrivilegedModeExpiry(cancel, writeFrame, closePrivilegedModeExpired)
+		return
+	}
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return
 	}
 	resumeCursor := strings.TrimSpace(subscribe.GetResumeCursor())
-	cursorAtBoundary, err := s.core.RealtimeCursorAtCurrentBoundary(ctx, user.Id, resumeCursor)
-	if err != nil {
-		writeClose(realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, "realtime replay is temporarily unavailable", true, time.Second)
-		return
-	}
-	// A cursorless snapshot or live-only start cannot request history.
-	// Bound it by catch-up concurrency and timeout. Reserve the per-user rate
-	// budget for explicit stale-cursor replay attempts, including cursor reuse.
-	meteredReplay := resumeCursor != "" && !cursorAtBoundary
-	releaseCatchUp, admissionErr := s.realtimeCatchUps.acquire(user.Id, meteredReplay)
-	if admissionErr != nil {
+	rejectCatchUp := func(admissionErr *realtimeCatchUpAdmissionError) {
 		s.metrics.realtimeCatchUpRejected(admissionErr.code)
-		_ = writeFrame(&realtimev1.RealtimeServerFrame{Frame: &realtimev1.RealtimeServerFrame_Close{
-			Close: &realtimev1.RealtimeClose{Code: realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, Message: "realtime catch-up capacity is temporarily unavailable", Reconnect: true, RetryAfter: durationpb.New(admissionErr.retryAfter)},
-		}})
+		writeClose(realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, "realtime catch-up capacity is temporarily unavailable", true, admissionErr.retryAfter)
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, admissionErr.code), time.Now().Add(time.Second))
+	}
+	// Every catch-up uses the general budget and concurrency limits. The plan
+	// charges the additional replay budget at its exact boundary, before scanning.
+	releaseCatchUp, admissionErr := s.realtimeCatchUps.acquire(user.Id)
+	if admissionErr != nil {
+		rejectCatchUp(admissionErr)
 		return
 	}
 	s.metrics.realtimeCatchUpStarted()
@@ -412,8 +426,17 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "subscribe failed"), time.Now().Add(time.Second))
 		return
 	}
-	replayPlan, err := s.core.PlanRealtimeReplay(catchUpCtx, user.Id, subscribe.GetResumeCursor())
+	replayPlan, err := s.core.PlanRealtimeReplay(catchUpCtx, user.Id, resumeCursor, func() error {
+		if admissionErr := s.realtimeCatchUps.consumeReplayToken(user.Id); admissionErr != nil {
+			return admissionErr
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.As(err, &admissionErr) {
+			rejectCatchUp(admissionErr)
+			return
+		}
 		if errors.Is(catchUpCtx.Err(), context.DeadlineExceeded) {
 			failCatchUp("Realtime replay planning timed out", err)
 			return
@@ -422,17 +445,6 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 		writeClose(code, message, code == realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, time.Second)
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "replay unavailable"), time.Now().Add(time.Second))
 		return
-	}
-	if resumeCursor != "" && !meteredReplay && replayPlan.HadSequenceGap {
-		// EVT advanced after the current-boundary check. Charge the newly-real
-		// replay gap before emitting subscribed, snapshot, or event frames.
-		if chargeErr := s.realtimeCatchUps.consumeReplayToken(user.Id); chargeErr != nil {
-			s.metrics.realtimeCatchUpRejected(chargeErr.code)
-			_ = writeFrame(&realtimev1.RealtimeServerFrame{Frame: &realtimev1.RealtimeServerFrame_Close{
-				Close: &realtimev1.RealtimeClose{Code: realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, Message: "realtime catch-up capacity is temporarily unavailable", Reconnect: true, RetryAfter: durationpb.New(chargeErr.retryAfter)},
-			}})
-			return
-		}
 	}
 
 	boundaryCursor := replayPlan.BoundaryCursor
@@ -499,9 +511,7 @@ func (s *HTTPServer) serveRealtimeWebSocket(parent context.Context, conn *websoc
 			return
 		case event, ok := <-events:
 			if !ok {
-				_ = writeFrame(&realtimev1.RealtimeServerFrame{Frame: &realtimev1.RealtimeServerFrame_Close{
-					Close: &realtimev1.RealtimeClose{Code: realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, Message: "event stream closed", Reconnect: true, RetryAfter: durationpb.New(time.Second)},
-				}})
+				closeRealtimeForEventStream(ctx, writeFrame)
 				return
 			}
 			if event.DeliverySeq() > 0 && event.DeliverySeq() <= boundarySequence {
@@ -571,6 +581,19 @@ func realtimeReplayClose(err error) (code realtimev1.RealtimeCloseCode, message 
 
 func shouldCompressRealtimeFrame(compressionEnabled bool, payloadBytes int) bool {
 	return compressionEnabled && payloadBytes >= realtimeCompressionMinBytes
+}
+
+// closeRealtimeForEventStream reports an unexpected stream failure. Credential
+// watchers cancel the context before writing their specific close frame. That
+// cancellation also closes the event stream, and select can choose either ready
+// channel. Leave the close frame to the watcher when cancellation caused it.
+func closeRealtimeForEventStream(ctx context.Context, writeFrame func(*realtimev1.RealtimeServerFrame) error) {
+	if ctx.Err() != nil {
+		return
+	}
+	_ = writeFrame(&realtimev1.RealtimeServerFrame{Frame: &realtimev1.RealtimeServerFrame_Close{
+		Close: &realtimev1.RealtimeClose{Code: realtimev1.RealtimeCloseCode_REALTIME_CLOSE_CODE_TEMPORARILY_UNAVAILABLE, Message: "event stream closed", Reconnect: true, RetryAfter: durationpb.New(time.Second)},
+	}})
 }
 
 func realtimeCredentialDeadline(credential authctx.RuntimeCredential, cookieTTL time.Duration) (time.Time, bool) {
@@ -744,7 +767,7 @@ func (s *HTTPServer) watchRealtimeClient(ctx context.Context, cancel context.Can
 	}
 }
 
-func (s *HTTPServer) realtimeAuthenticatedUser(ctx context.Context, subscribe *realtimev1.RealtimeSubscribe) (context.Context, *evtv1.User, error) {
+func (s *HTTPServer) realtimeAuthenticatedUser(ctx context.Context, subscribe *realtimev1.RealtimeSubscribe) (context.Context, *readmodel.User, error) {
 	if token := strings.TrimSpace(subscribe.GetBearerToken()); token != "" {
 		credential, ok, err := s.bearerPresentedCredential(ctx, token)
 		if err != nil {
@@ -766,46 +789,69 @@ func (s *HTTPServer) realtimeAuthenticatedUser(ctx context.Context, subscribe *r
 	return ctx, nil, core.ErrNotAuthenticated
 }
 
-// revalidateRealtimeCredential checks the exact runtime credential that
-// authorized the socket. It closes the upgrade-to-subscribe gap and bounds
-// access when a live revocation signal is lost. It returns the credential's
-// current privileged-mode deadline, which another connection of the same
-// session can change.
-func (s *HTTPServer) revalidateRealtimeCredential(ctx context.Context) (time.Time, error) {
+// watchRealtimeAccountAccess registers before validating the credential again.
+// A completed deactivate/reactivate cycle before registration must still reject
+// the old credential; a transition after registration closes the watch.
+func (s *HTTPServer) watchRealtimeAccountAccess(ctx context.Context, userID string) (<-chan struct{}, func(), error) {
+	invalidated, stop := s.core.WatchAccountAccessInvalidated(userID)
+	if _, err := s.revalidateRealtimeCredential(ctx); err != nil {
+		stop()
+		return nil, nil, err
+	}
+	return invalidated, stop, nil
+}
+
+// revalidateRealtimeCredential checks the credential that authorized the socket and
+// reports whether the socket must reconnect to discard stale elevated authority.
+//
+// Connection setup and the periodic timer call it. It uses the same auth
+// generation check as request validation, so it sends no request to the
+// stream leader for each socket. On a replica that is behind, a socket can
+// thus start with a revoked credential inside the auth generation check
+// window, and can stay open for one timer interval plus one window after a
+// revocation (ADR-127 section 5).
+func (s *HTTPServer) revalidateRealtimeCredential(ctx context.Context) (bool, error) {
 	credential, ok := authctx.CredentialForContext(ctx)
 	if !ok {
-		return time.Time{}, core.ErrNotAuthenticated
+		return false, core.ErrNotAuthenticated
+	}
+	// An inactive socket has no elevated authority to withdraw. Selections are
+	// sorted at activation; the deadline alone can be shared by two activations
+	// that both end at session expiry.
+	changed := func(deadline time.Time, roles []string) bool {
+		return time.Now().Before(credential.PrivilegedModeExpiresAt) &&
+			(!credential.PrivilegedModeExpiresAt.Equal(deadline) || !slices.Equal(credential.PrivilegedRoles, roles))
 	}
 	switch credential.Kind {
 	case authctx.RuntimeCredentialKindCookieSession:
 		record, err := s.core.ValidateCookieCredential(ctx, credential.Handle)
 		if err != nil {
 			if errors.Is(err, core.ErrCookieSessionNotFound) {
-				return time.Time{}, core.ErrNotAuthenticated
+				return false, core.ErrNotAuthenticated
 			}
-			return time.Time{}, err
+			return false, err
 		}
 		if record.GetUserId() != credential.UserID {
-			return time.Time{}, core.ErrNotAuthenticated
+			return false, core.ErrNotAuthenticated
 		}
 		if record.GetPrivilegedModeExpiresAt() == nil {
-			return time.Time{}, nil
+			return changed(time.Time{}, nil), nil
 		}
-		return record.GetPrivilegedModeExpiresAt().AsTime(), nil
+		return changed(record.GetPrivilegedModeExpiresAt().AsTime(), record.PrivilegedRoles), nil
 	case authctx.RuntimeCredentialKindBearerToken:
 		validated, err := s.core.ValidatePublicBearerCredential(ctx, credential.Handle)
 		if err != nil {
 			if errors.Is(err, core.ErrAuthTokenNotFound) {
-				return time.Time{}, core.ErrNotAuthenticated
+				return false, core.ErrNotAuthenticated
 			}
-			return time.Time{}, err
+			return false, err
 		}
 		if validated.UserID != credential.UserID {
-			return time.Time{}, core.ErrNotAuthenticated
+			return false, core.ErrNotAuthenticated
 		}
-		return validated.PrivilegedModeExpiresAt, nil
+		return changed(validated.PrivilegedModeExpiresAt, validated.PrivilegedRoles), nil
 	}
-	return credential.PrivilegedModeExpiresAt, nil
+	return false, nil
 }
 
 func (s *HTTPServer) realtimeServerFrameForEvent(ctx context.Context, viewerID string, event core.EventEnvelope) (*realtimev1.RealtimeServerFrame, error) {
@@ -864,7 +910,13 @@ func (s *HTTPServer) publicRealtimeEvent(ctx context.Context, viewerID string, e
 			return nil, core.ErrPermissionDenied
 		}
 	}
-	projected, err := s.projectViewerRealtimeEvent(ctx, viewerID, durable)
+	var projected *realtimev1.RealtimeEvent
+	var err error
+	if durable.GetMessagePosted() != nil {
+		projected, err = s.viewerMessagePostedEvent(ctx, viewerID, event)
+	} else {
+		projected, err = s.projectViewerRealtimeEvent(ctx, viewerID, durable)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -898,26 +950,6 @@ func (s *HTTPServer) publicRealtimeEvent(ctx context.Context, viewerID string, e
 			value.AssetDeleted.MessageEventId = messageID
 		}
 	}
-	if durable != nil && durable.GetMessagePosted() != nil {
-		post, err := s.core.HydrateMessagePost(ctx, durable)
-		if err != nil {
-			return nil, err
-		}
-		projected.GetMessagePosted().InReplyTo = post.GetInReplyTo()
-		projected.GetMessagePosted().Mentions = realtimeMentions(viewerID, post.GetMentions())
-		body, err := s.core.GetFullMessageBody(ctx, durable.GetId())
-		if err != nil {
-			return nil, fmt.Errorf("resolve realtime event plaintext: %w", err)
-		}
-		kind, err := s.core.FindRoomKind(ctx, durable.GetMessagePosted().GetRoomId())
-		if err != nil {
-			return nil, fmt.Errorf("resolve realtime room kind: %w", err)
-		}
-		projected.GetMessagePosted().RoomKind = realtimeRoomKind(core.ProtoKindForRoomKind(kind))
-		if body != nil {
-			projected.GetMessagePosted().BodyPlaintext = proto.String(body.Body)
-		}
-	}
 	if sequence := event.DeliverySeq(); sequence > 0 {
 		cursor, err := s.core.RealtimeCursorForSequence(viewerID, sequence)
 		if err != nil {
@@ -926,6 +958,91 @@ func (s *HTTPServer) publicRealtimeEvent(ctx context.Context, viewerID string, e
 		projected.Cursor = &cursor
 	}
 	return projected, nil
+}
+
+// sharedMessagePost is the viewer-independent public mapping of one message
+// post. It is computed once per envelope and shared by all connections that
+// get the envelope. Do not change it after it is stored.
+//
+// Privacy: the value holds the decrypted body and the hydrated mention rows in
+// process memory only, until no session queue or connection refers to the
+// envelope. Session queue limits (myEventsSubscriberBuffer,
+// myEventsSubscriberByteLimit) and realtimeWriteTimeout bound this time for a
+// slow session. After an edit, a retraction, or a key-shredding request, a
+// viewer does not get the cached body, but the body stays in memory until the
+// envelope is released. The maintainer accepted this retention; see the
+// 2026-11-28 amendment of ADR-049.
+type sharedMessagePost struct {
+	// event is the complete public event without a resume cursor. Its mentions
+	// have includes_viewer set to false for all targets.
+	event *realtimev1.RealtimeEvent
+	// mentions are the hydrated stored mention rows. Each viewer gets its own
+	// public mentions from these rows.
+	mentions []*evtv1.MessageMention
+	// bodyVersion is the body version read before the body lookup. A viewer
+	// whose mapping runs after an edit, a retraction, or a key-shredding
+	// request does not use the shared body.
+	bodyVersion core.MessageBodyVersion
+}
+
+// viewerMessagePostedEvent returns the public message-post event for one
+// viewer. The hub already authorized the viewer for the event. The body
+// lookup, echo hydration, and room-kind lookup do not depend on the viewer,
+// so they run once per envelope. The viewer gets a copy of the shared event
+// with its own mention flags. The caller adds the resume cursor.
+func (s *HTTPServer) viewerMessagePostedEvent(ctx context.Context, viewerID string, event core.EventEnvelope) (*realtimev1.RealtimeEvent, error) {
+	value, err := event.SharedRealtimeMapping(func() (any, error) {
+		return s.mapSharedMessagePost(ctx, event.EVTEvent())
+	})
+	if err != nil {
+		return nil, err
+	}
+	shared := value.(*sharedMessagePost)
+	if shared != nil && s.core.CurrentMessageBodyVersion(event.EVTEvent().GetId()) != shared.bodyVersion {
+		// The body changed after the shared mapping. Map this viewer again,
+		// so that it never gets a body that was retracted or shredded.
+		if shared, err = s.mapSharedMessagePost(ctx, event.EVTEvent()); err != nil {
+			return nil, err
+		}
+	}
+	if shared == nil {
+		return nil, nil
+	}
+	projected := proto.CloneOf(shared.event)
+	projected.GetMessagePosted().Mentions = realtimeMentions(viewerID, shared.mentions)
+	return projected, nil
+}
+
+// mapSharedMessagePost maps a message post without a viewer. Put each new
+// viewer-independent field of the public message post here. A field that
+// depends on the viewer must not go into the shared event; set it in
+// viewerMessagePostedEvent.
+func (s *HTTPServer) mapSharedMessagePost(ctx context.Context, durable *evtv1.Event) (*sharedMessagePost, error) {
+	projected := projectRealtimeEvent("", durable)
+	if projected == nil {
+		return nil, nil
+	}
+	post, err := s.core.HydrateMessagePost(ctx, durable)
+	if err != nil {
+		return nil, err
+	}
+	message := projected.GetMessagePosted()
+	message.InReplyTo = post.GetInReplyTo()
+	message.Mentions = realtimeMentions("", post.GetMentions())
+	bodyVersion := s.core.CurrentMessageBodyVersion(durable.GetId())
+	body, err := s.core.GetFullMessageBody(ctx, durable.GetId())
+	if err != nil {
+		return nil, fmt.Errorf("resolve realtime event plaintext: %w", err)
+	}
+	kind, err := s.core.FindRoomKind(ctx, durable.GetMessagePosted().GetRoomId())
+	if err != nil {
+		return nil, fmt.Errorf("resolve realtime room kind: %w", err)
+	}
+	message.RoomKind = connectapi.APIRoomKind(core.ProtoKindForRoomKind(kind))
+	if body != nil {
+		message.BodyPlaintext = new(body.Body)
+	}
+	return &sharedMessagePost{event: projected, mentions: post.GetMentions(), bodyVersion: bodyVersion}, nil
 }
 
 // projectViewerRealtimeEvent maps one durable fact to its public semantic
@@ -953,7 +1070,7 @@ func (s *HTTPServer) projectViewerRealtimeEvent(ctx context.Context, viewerID st
 	base := func() *realtimev1.RealtimeEvent {
 		result := &realtimev1.RealtimeEvent{Id: event.GetId(), CreatedAt: event.GetCreatedAt()}
 		if event.GetActorId() != "" {
-			result.ActorId = proto.String(event.GetActorId())
+			result.ActorId = new(event.GetActorId())
 		}
 		return result
 	}
@@ -1030,7 +1147,7 @@ func (s *HTTPServer) projectViewerRealtimeEvent(ctx context.Context, viewerID st
 			return nil, nil
 		}
 		result := base()
-		result.ActorId = proto.String(userID)
+		result.ActorId = new(userID)
 		result.Event = &realtimev1.RealtimeEvent_UserJoinedRoom{UserJoinedRoom: &realtimev1.UserJoinedRoomEvent{RoomId: roomID}}
 		return result, nil
 	case *evtv1.Event_ThreadFollowed:

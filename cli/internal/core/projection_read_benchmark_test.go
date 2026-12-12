@@ -6,7 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // projectionReadBenchmarkQueries holds request-shaped inputs sampled from a
@@ -117,7 +117,7 @@ func BenchmarkProjectionReadsFromStore(b *testing.B) {
 	b.Run("threads/ThreadMetadata", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := range b.N {
-			threads.ThreadMetadata(queries.threadRoots[i%len(queries.threadRoots)])
+			threads.ThreadMetadata(queries.threadRoots[i%len(queries.threadRoots)], "")
 		}
 	})
 	b.Run("reactions/Reactions", func(b *testing.B) {

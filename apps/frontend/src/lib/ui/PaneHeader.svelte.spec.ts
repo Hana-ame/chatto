@@ -15,6 +15,29 @@ const collapsedActions = createRawSnippet(() => ({
 }));
 
 describe('PaneHeader responsive actions', () => {
+  it.each([false, true])('sizes back links and buttons for touch=%s', async (touch) => {
+    await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: touch });
+    try {
+      const link = render(PaneHeader, { props: { title: 'Settings', backHref: '#' } });
+      const button = render(PaneHeader, { props: { title: 'Thread', onBack: () => {} } });
+      for (const width of [320, 1280]) {
+        await page.viewport(width, 800);
+        for (const control of [
+          link.getByRole('link', { name: 'Back' }),
+          button.getByRole('button', { name: 'Back' })
+        ]) {
+          await expect.element(control).toHaveStyle({
+            width: touch ? '44px' : '40px',
+            height: touch ? '44px' : '40px'
+          });
+        }
+      }
+    } finally {
+      await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await page.viewport(1280, 720);
+    }
+  });
+
   it('reclaims only opted-in header space on mobile and restores it on close', async () => {
     await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: true });
     await page.viewport(390, 800);
@@ -65,16 +88,19 @@ describe('PaneHeader responsive actions', () => {
     await expect.element(toggle).toHaveFocus();
   });
 
-  it('uses pane width and keeps important actions out of the wide toolbar', async () => {
+  it.each([
+    [true, 32],
+    ['wide', 48]
+  ] as const)('uses the pane width for collapseActions=%s', async (collapseActions, cutoff) => {
     const { container, getByRole } = render(PaneHeader, {
-      props: { title: 'General', collapseActions: true, actions, collapsedActions }
+      props: { title: 'General', collapseActions, actions, collapsedActions }
     });
-    container.style.width = '600px';
+    container.style.width = cutoff + 'rem';
     await expect.element(getByRole('button', { name: 'Members' })).toBeVisible();
     await expect.element(q(container, '[aria-controls]')).not.toBeVisible();
     await expect.element(q(container, '[data-testid="active-call"]')).not.toBeVisible();
 
-    container.style.width = '390px';
+    container.style.width = `calc(${cutoff}rem - 1px)`;
     await expect.element(getByRole('button', { name: 'Pane actions' })).toBeVisible();
     await expect.element(q(container, '[data-testid="members"]')).not.toBeVisible();
     await expect.element(getByRole('button', { name: 'Active call' })).toBeVisible();

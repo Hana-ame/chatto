@@ -7,8 +7,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // errTimelineEntryCorrupt identifies a stored event that does not match its
@@ -20,7 +20,9 @@ type timelineEventReader interface {
 }
 
 // RoomTimelineHydrator loads complete room events and message bodies from EVT
-// for compact Room Timeline projection references.
+// for compact Room Timeline projection references. It reads outside the apply
+// barrier and validates the stored identity and routing metadata before it
+// returns a payload.
 type RoomTimelineHydrator struct {
 	reader timelineEventReader
 }

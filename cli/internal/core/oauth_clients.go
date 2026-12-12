@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 var (
@@ -19,6 +19,11 @@ var (
 	errOAuthClientMutationRetryExhausted = errors.New("OAuth client mutation OCC retry exhausted")
 )
 
+// OAuthClientModel owns the records of successful OAuth client authorizations
+// and the administrative default, trusted, and blocked policy. Authorization
+// checks read the projection and fail closed. A block notifies the active
+// realtime connections of that client on every replica and removes its OAuth
+// tokens.
 type OAuthClientModel struct {
 	projection events.ProjectionHandle[*OAuthClientProjection]
 }
@@ -112,7 +117,7 @@ func (c *ChattoCore) createOAuthClientAuthorizationCode(ctx context.Context, aut
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		cleanupErr := c.storage.runtimeStateKV.Delete(cleanupCtx, c.authCodeKey(code))
-		if cleanupErr != nil && !errors.Is(cleanupErr, jetstream.ErrKeyNotFound) && !errors.Is(cleanupErr, jetstream.ErrKeyDeleted) {
+		if cleanupErr != nil && !errors.Is(cleanupErr, jetstream.ErrKeyNotFound) {
 			return "", fmt.Errorf("record OAuth client authorization: %w; discard authorization code: %v", err, cleanupErr)
 		}
 		return "", err
@@ -146,7 +151,7 @@ func (c *ChattoCore) appendOAuthClientAuthorization(ctx context.Context, actorID
 		return events.StreamPosition{}, ErrInvalidArgument
 	}
 	agg := evtstream.OAuthClientAggregate(clientID)
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		seq, err := c.EventPublisher.LastSubjectSeq(ctx, agg.AllEventsFilter())
 		if err != nil {
 			return events.StreamPosition{}, err
@@ -165,7 +170,7 @@ func (c *ChattoCore) appendOAuthClientAuthorization(ctx context.Context, actorID
 				RedirectOrigin: origin, Source: source,
 			},
 		}})
-		published, err := c.EventPublisher.AppendAtFilter(ctx, agg.SubjectFor(event), event, agg.AllEventsFilter(), seq)
+		published, err := c.EventPublisher.AppendAt(ctx, agg.SubjectFor(event), event, events.ExpectFilterSeq(agg.AllEventsFilter(), seq))
 		if errors.Is(err, events.ErrConflict) {
 			continue
 		}
@@ -210,7 +215,7 @@ func (c *ChattoCore) UpdateOAuthClientPolicy(ctx context.Context, actorID, clien
 	}
 	clientID = strings.TrimSpace(clientID)
 	agg := evtstream.OAuthClientAggregate(clientID)
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		seq, err := c.EventPublisher.LastSubjectSeq(ctx, agg.AllEventsFilter())
 		if err != nil {
 			return OAuthClientState{}, err
@@ -231,7 +236,7 @@ func (c *ChattoCore) UpdateOAuthClientPolicy(ctx context.Context, actorID, clien
 		event := newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_OauthClientPolicyChanged{
 			OauthClientPolicyChanged: &evtv1.OAuthClientPolicyChangedEvent{ClientId: clientID, Policy: policy},
 		}})
-		published, err := c.EventPublisher.AppendAtFilter(ctx, agg.SubjectFor(event), event, agg.AllEventsFilter(), seq)
+		published, err := c.EventPublisher.AppendAt(ctx, agg.SubjectFor(event), event, events.ExpectFilterSeq(agg.AllEventsFilter(), seq))
 		if errors.Is(err, events.ErrConflict) {
 			continue
 		}

@@ -9,7 +9,7 @@ When `clickable` is set, each row links to the member's Server Admin page.
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { resolve } from '$app/paths';
   import { serverIdToSegment } from '$lib/navigation';
-  import { CopyId, LoadingFog, DataTable } from '$lib/ui';
+  import { CopyId, LoadingDots, DataTable } from '$lib/ui';
   import { m } from '$lib/i18n/messages';
 
   type User = {
@@ -24,8 +24,7 @@ When `clickable` is set, each row links to the member's Server Admin page.
     users,
     loading = false,
     clickable = true,
-    emptyMessage = m('admin.users.empty'),
-    totalCount = users.length,
+    emptyMessage = m('common.no_users'),
     hasMore = false,
     loadingMore = false,
     onLoadMore,
@@ -35,8 +34,6 @@ When `clickable` is set, each row links to the member's Server Admin page.
     loading?: boolean;
     clickable?: boolean;
     emptyMessage?: string;
-    /** Total matching users, including pages not yet loaded. */
-    totalCount?: number;
     hasMore?: boolean;
     loadingMore?: boolean;
     onLoadMore?: () => void | Promise<void>;
@@ -54,7 +51,7 @@ When `clickable` is set, each row links to the member's Server Admin page.
 </script>
 
 {#if loading}
-  <LoadingFog class="m-5 h-32" label={m('admin.users.loading')} />
+  <LoadingDots class="m-5 h-32" label={m('admin.users.loading')} />
 {:else}
   <DataTable
     items={users}
@@ -82,8 +79,4 @@ When `clickable` is set, each row links to the member's Server Admin page.
       <td class="px-4 py-3 text-muted"><CopyId value={user.id} /></td>
     {/snippet}
   </DataTable>
-
-  <div class="px-5 py-3 text-sm text-muted">
-    {m('admin.members.showing', { shown: users.length, total: totalCount })}
-  </div>
 {/if}

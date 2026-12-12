@@ -7,7 +7,7 @@ const sourceRoot = resolve(frontendRoot, 'src');
 const appCssPath = resolve(sourceRoot, 'app.css');
 
 // Each allowlisted <style> block must open with a comment that explains why
-// Tailwind or a semantic utility from src/app.css is insufficient.
+// Tailwind or a semantic utility from the design-system stylesheets is insufficient.
 const styleBlockAllowlist = new Set([
   'src/lib/components/chat/FullscreenVideoOverlay.svelte',
   'src/lib/components/chat/VideoPlayer.svelte',
@@ -15,13 +15,15 @@ const styleBlockAllowlist = new Set([
   'src/lib/ui/AppHeader.svelte',
   'src/lib/ui/ModalSurface.svelte',
   'src/lib/ui/Dialog.svelte',
-  'src/lib/ui/toast/ToastContainer.svelte'
+  'src/lib/ui/toast/ToastContainer.svelte',
+  'src/lib/components/settings/SettingsCardArtwork.svelte',
+  'src/lib/components/settings/SettingsDestinationArtwork.svelte'
 ]);
 
 // These components own specialized native-dialog behavior. Standard task
 // dialogs must use Dialog, FormDialog, or ConfirmDialog instead.
 const nativeDialogAllowlist = new Set([
-  'src/lib/components/QuickSwitcher.svelte',
+  'src/lib/ui/PaletteDialog.svelte',
   'src/lib/ui/ModalSurface.svelte',
   'src/routes/chat/ModalContainerConfirmDialogMock.svelte',
   'src/routes/chat/ModalContainerDialogMock.svelte',
@@ -29,6 +31,10 @@ const nativeDialogAllowlist = new Set([
 ]);
 
 const checks = [
+  {
+    description: 'retired embed frame; use preview-frame, preview-content, and preview-thumbnail',
+    pattern: /\bembed-frame\b/g
+  },
   {
     description: 'bare transition utilities; name the transitioned properties',
     pattern: /(?:^|\s)transition(?:-all)?(?:\s|$)/g
@@ -52,6 +58,10 @@ const checks = [
     description:
       'physical corner utility does not exist; use rounded-ss, rounded-se, rounded-es, or rounded-ee',
     pattern: /(?<![\w-])rounded-(?:ts|te|bs|be)(?:-[\w.[\]]+)?(?![\w-])/g
+  },
+  {
+    description: 'arbitrary inherited radius; use rounded-inherit',
+    pattern: /(?<![\w-])rounded-\[inherit\]/g
   },
   {
     description: 'important cursor override; use a disabled: or state variant',
@@ -150,12 +160,66 @@ async function sourceFiles(directory) {
 }
 
 const failures = [];
-const appCss = await readFile(appCssPath, 'utf8');
+// src/app.css imports the design-system stylesheets in src/styles/. Inline
+// them in import order so the checks below see the complete stylesheet.
+const appCss = await inlineLocalImports(appCssPath);
+
+/** Returns a stylesheet with its relative `@import` rules replaced by the imported files. */
+async function inlineLocalImports(path) {
+  const css = await readFile(path, 'utf8');
+  const parts = [];
+  let last = 0;
+  for (const match of css.matchAll(/^@import\s+['"](\.{1,2}\/[^'"]+)['"];$/gm)) {
+    parts.push(css.slice(last, match.index));
+    parts.push(await inlineLocalImports(resolve(path, '..', match[1])));
+    last = match.index + match[0].length;
+  }
+  parts.push(css.slice(last));
+  return parts.join('');
+}
+
+// These variants must compose the Inset Frame, not grow independent surface recipes.
+const insetConsumers = {
+  menu: 'inset-frame',
+  'preview-frame': 'inset-frame',
+  'menu-section': 'inset-content',
+  'menu-section-sm': 'inset-content',
+  'panel-inset': 'inset-content',
+  'preview-content': 'inset-content'
+};
+for (const [consumer, primitive] of Object.entries(insetConsumers)) {
+  const body = appCss.match(new RegExp(`@utility ${consumer} \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? '';
+  const applied = [...body.matchAll(/@apply\s+([^;]+);/g)].flatMap((match) =>
+    match[1].trim().split(/\s+/)
+  );
+  if (!applied.includes(primitive)) {
+    failures.push(`src/app.css: ${consumer} must compose ${primitive}`);
+  }
+  if (
+    applied.some((token) =>
+      /^(?:rounded(?:-|$)|border(?:-|$)|bg-|floating-(?:frame|inset)$)/.test(token)
+    )
+  ) {
+    failures.push(`src/app.css: ${consumer} must inherit its surface recipe from ${primitive}`);
+  }
+}
+
+// Stylesheets apply rounded-inherit instead of repeating its declaration.
+// base.css defines the utility, so it is the one exception.
+for (const match of appCss.matchAll(/(?<![\w-])border-radius:\s*inherit/g)) {
+  const before = appCss.slice(0, match.index);
+  if (/@utility rounded-inherit \{[^}]*$/.test(before)) continue;
+  failures.push(`src/app.css: raw border-radius: inherit; use @apply rounded-inherit`);
+}
+
 const unusedStyleAllowlistEntries = new Set(styleBlockAllowlist);
 
 // Tailwind silently ignores color utilities whose token does not exist, so a
 // typo or a token from another design system renders nothing. Accept only the
-// --color-* tokens that src/app.css defines, plus CSS keywords.
+// --color-* tokens and named utilities that src/app.css defines, plus CSS keywords.
+const semanticUtilities = new Set(
+  [...appCss.matchAll(/@utility\s+([a-z][a-z0-9-]*)\s*\{/g)].map((match) => match[1])
+);
 const colorTokens = new Set([
   ...[...appCss.matchAll(/--color-([a-z0-9-]+)\s*:/g)].map((match) => match[1]),
   'white',
@@ -302,12 +366,17 @@ for (const file of await svelteFiles(sourceRoot)) {
   if (!isTestSupportFile(path)) {
     for (const match of utilitySource.matchAll(colorUtility)) {
       const [, prefix, name] = match;
-      if (colorTokens.has(name) || nonColorSuffixes[prefix].test(name) || paletteName.test(name)) {
+      if (
+        semanticUtilities.has(`${prefix}-${name}`) ||
+        colorTokens.has(name) ||
+        nonColorSuffixes[prefix].test(name) ||
+        paletteName.test(name)
+      ) {
         continue;
       }
       const line = utilitySource.slice(0, match.index).split('\n').length;
       failures.push(
-        `${path}:${line}: unknown color token; use a --color-* token from src/app.css (${match[0].trim()})`
+        `${path}:${line}: unknown color token or utility; use a --color-* token or named utility from src/app.css (${match[0].trim()})`
       );
     }
   }

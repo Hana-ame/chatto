@@ -1,13 +1,11 @@
 package evtstream
 
 import (
-	"context"
-
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // Projection is Chatto's core-event specialization of the codec-neutral
@@ -39,26 +37,15 @@ type PreparedProjectionPointer[T any] interface {
 // SequencedEvent pairs one decoded EVT event with its stable stream sequence.
 type SequencedEvent = events.SequencedEventOf[*evtv1.Event]
 
-// NewProjector binds a Chatto core-event projection to the generic ordered
-// projector lifecycle.
-func NewProjector(
-	js jetstream.JetStream,
-	stream jetstream.Stream,
-	projection Projection,
-	logger events.Logger,
-) *events.Projector {
-	return events.NewDecodedProjector(js, stream, projection, decodeEvent, logger)
-}
-
 // NewProjectionHandle constructs a typed Chatto projection handle and its
 // owning projector.
 func NewProjectionHandle[T any, P ProjectionPointer[T]](
 	js jetstream.JetStream,
 	stream jetstream.Stream,
 	projection P,
-	logger events.Logger,
-) events.ProjectionHandle[P] {
-	return events.NewDecodedProjectionHandle(js, stream, projection, decodeEvent, logger)
+	opts events.ProjectorOptions,
+) (events.ProjectionHandle[P], error) {
+	return events.NewDecodedProjectionHandle(js, stream, projection, decodeEvent, opts)
 }
 
 // NewPreparedProjectionHandle constructs a typed prepared projection handle
@@ -67,17 +54,18 @@ func NewPreparedProjectionHandle[T any, P PreparedProjectionPointer[T]](
 	js jetstream.JetStream,
 	stream jetstream.Stream,
 	projection P,
-	logger events.Logger,
-) events.ProjectionHandle[P] {
-	return events.NewDecodedPreparedProjectionHandle(js, stream, projection, decodeEvent, logger)
+	opts events.ProjectorOptions,
+) (events.ProjectionHandle[P], error) {
+	return events.NewDecodedPreparedProjectionHandle(js, stream, projection, decodeEvent, opts)
 }
 
-// BindProjectionHandle joins a Chatto projection to an already-configured
-// projector while verifying that the projector owns the same projection.
+// BindProjectionHandle joins a Chatto projection to the projector that owns
+// it, such as the ServerContentView projector for one of its components. It
+// panics when the projector owns a different projection.
 func BindProjectionHandle[T any, P ProjectionPointer[T]](
 	projection P,
 	projector *events.Projector,
-) (events.ProjectionHandle[P], error) {
+) events.ProjectionHandle[P] {
 	return events.BindDecodedProjectionHandle[T, *evtv1.Event](projection, projector)
 }
 
@@ -87,24 +75,4 @@ func decodeEvent(data []byte) (events.DecodedEvent[*evtv1.Event], error) {
 		return events.DecodedEvent[*evtv1.Event]{}, err
 	}
 	return events.DecodedEvent[*evtv1.Event]{Event: &event, ID: event.GetId()}, nil
-}
-
-// AppendEventuallyAndWait publishes an append-only fact on its aggregate
-// subject and waits until projector has applied it. Use it only for facts whose
-// exact encoded payload remains safe after an intervening write.
-func (p *Publisher) AppendEventuallyAndWait(
-	ctx context.Context,
-	projector *events.Projector,
-	aggregate Aggregate,
-	event *evtv1.Event,
-) (uint64, error) {
-	subject := aggregate.SubjectFor(event)
-	sequence, err := p.AppendEventually(ctx, subject, event)
-	if err != nil {
-		return 0, err
-	}
-	if err := projector.WaitFor(ctx, events.SubjectPosition(subject, sequence)); err != nil {
-		return sequence, err
-	}
-	return sequence, nil
 }

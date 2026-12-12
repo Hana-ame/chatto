@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
 )
 
 type operatorAssetService struct {
@@ -14,16 +14,16 @@ type operatorAssetService struct {
 }
 
 func (s *operatorAssetService) CreateUpload(ctx context.Context, req *connect.Request[operatorv1.CreateUploadRequest]) (*connect.Response[operatorv1.CreateUploadResponse], error) {
-	contentType := strings.TrimSpace(req.Msg.GetContentType())
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
+	// Canonicalize before the video check so that a type such as "Video/MP4"
+	// cannot bypass it.
+	contentType, _ := core.CanonicalContentType(req.Msg.GetContentType())
 	if !s.api.config.Video.Enabled && strings.HasPrefix(contentType, "video/") {
 		return nil, invalidArgument("video uploads are disabled on this server")
 	}
 	upload, err := s.api.core.AssetUploads().CreateUpload(ctx, core.AssetUploadCreateInput{
 		ActorID:     req.Msg.GetAuthorId(),
 		Operator:    true,
+		Historical:  req.Msg.GetHistorical(),
 		RoomID:      req.Msg.GetRoomId(),
 		Filename:    req.Msg.GetFilename(),
 		ContentType: contentType,

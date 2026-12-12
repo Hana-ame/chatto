@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	logv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/log/v1"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
-	logv1 "hmans.de/chatto/internal/pb/chatto/core/log/v1"
 )
 
 // logToken accepts opaque identifiers, never NATS wildcard or delimiter syntax.
@@ -29,6 +30,17 @@ func botWebhookLogFilter(botID, webhookID string) string {
 	return "log.bot_webhook." + botID + "." + webhookID + ".delivery_failed.*"
 }
 
+// botWebhookLogReason maps a failure category to one that the webhook failure
+// log accepts. Queue categories such as "attempts_exhausted" or
+// "invalid_payload" become "internal_error", so the failure is still recorded.
+func botWebhookLogReason(reason string) string {
+	switch reason {
+	case "internal_error", "expired", "invalid_request", "http_error", "transport_error":
+		return reason
+	}
+	return "internal_error"
+}
+
 // operationalLogSubject defines the persisted routing contract for each payload.
 // New producers add a typed branch here instead of supplying arbitrary subjects.
 func operationalLogSubject(entry *logv1.Entry) (string, error) {
@@ -36,9 +48,7 @@ func operationalLogSubject(entry *logv1.Entry) (string, error) {
 	if failure == nil || !logToken(entry.GetId()) || !logToken(failure.GetBotUserId()) || !logToken(failure.GetWebhookId()) {
 		return "", invalidArgument("invalid operational log entry")
 	}
-	switch failure.GetReason() {
-	case "internal_error", "expired", "invalid_request", "http_error", "transport_error":
-	default:
+	if botWebhookLogReason(failure.GetReason()) != failure.GetReason() {
 		return "", invalidArgument("invalid webhook failure category")
 	}
 	return strings.TrimSuffix(botWebhookLogFilter(failure.GetBotUserId(), failure.GetWebhookId()), "*") + entry.GetId(), nil
@@ -59,11 +69,10 @@ func (c *ChattoCore) appendOperationalLog(ctx context.Context, entry *logv1.Entr
 		return err
 	}
 	_, err = c.js.Publish(ctx, subject, data, jetstream.WithExpectLastSequencePerSubject(0))
+	// ErrKeyExists matches only the committed-record conflict. A replicated
+	// stream reports a conflict with a write in progress as another code; that
+	// write can still fail, so it does not prove the record is stored.
 	if errors.Is(err, jetstream.ErrKeyExists) {
-		return nil
-	}
-	var apiErr *jetstream.APIError
-	if errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence {
 		return nil
 	}
 	return err
@@ -110,7 +119,7 @@ func (c *ChattoCore) ListBotWebhookFailures(ctx context.Context, actorID, botID,
 	if _, err := c.readBotOutboundWebhook(ctx, actorID, botID, webhookID); err != nil {
 		return nil, err
 	}
-	info, err := c.storage.logStream.Info(ctx)
+	info, err := currentStreamInfo(ctx, c.js, natsresources.Log)
 	if err != nil {
 		return nil, err
 	}

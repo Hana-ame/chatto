@@ -10,6 +10,7 @@ block in the DOM until it finishes.
 <script lang="ts">
   import { FadeScale, PillButtonGroup } from '$lib/ui';
   import { m } from '$lib/i18n/messages';
+  import { usesAppleShortcutModifier } from '$lib/utils/platformShortcuts';
   import type {
     ComposerEditorApi,
     ComposerFormattingCommand,
@@ -41,7 +42,10 @@ block in the DOM until it finishes.
     [
       { command: 'bold', icon: 'icon-[mdi--format-bold]' },
       { command: 'italic', icon: 'icon-[mdi--format-italic]' },
-      { command: 'inlineCode', icon: 'icon-[mdi--code-tags]' }
+      { command: 'underline', icon: 'icon-[mdi--format-underline]' },
+      { command: 'strikethrough', icon: 'icon-[mdi--format-strikethrough]' },
+      { command: 'inlineCode', icon: 'icon-[mdi--code-tags]' },
+      { command: 'footnote', icon: 'icon-[mdi--format-superscript]' }
     ],
     [
       { command: 'heading', icon: 'icon-[mdi--format-header-2]' },
@@ -60,6 +64,10 @@ block in the DOM until it finishes.
         return m('composer.format.bold');
       case 'italic':
         return m('composer.format.italic');
+      case 'underline':
+        return m('composer.format.underline');
+      case 'strikethrough':
+        return m('composer.format.strikethrough');
       case 'inlineCode':
         return m('composer.format.inline_code');
       case 'heading':
@@ -72,6 +80,8 @@ block in the DOM until it finishes.
         return m('composer.format.blockquote');
       case 'codeBlock':
         return m('composer.format.code_block');
+      case 'footnote':
+        return m('composer.format.footnote');
     }
   }
 </script>
@@ -86,19 +96,26 @@ block in the DOM until it finishes.
         compact
         gaps={false}
         label={m('composer.formatting_options')}
-        class="w-max shrink-0 mobile-presentation:pill-button-group-touch"
+        class="pill-button-group-touch w-max shrink-0 rounded-xl"
       >
         {#each formattingControls as control (control.command)}
           {@const label = formattingLabel(control.command)}
-          {@const active = formattingState[control.command]}
+          {@const active =
+            control.command === 'footnote' ? undefined : formattingState[control.command]}
           <button
             type="button"
             onpointerdown={(event) => event.preventDefault()}
             onclick={() => editorApi?.toggleFormatting(control.command)}
-            disabled={inputDisabled || !editorApi}
+            disabled={inputDisabled ||
+              !editorApi ||
+              (control.command === 'footnote' &&
+                (formattingState.codeBlock || formattingState.inlineCode))}
             aria-label={label}
             aria-pressed={active}
-            title={label}
+            aria-keyshortcuts={control.command === 'underline' ? 'Control+u Meta+u' : undefined}
+            title={control.command === 'underline'
+              ? `${label} (${usesAppleShortcutModifier() ? '⌘U' : 'Ctrl+U'})`
+              : label}
             class="pill-button"
           >
             <span aria-hidden="true" class={['iconify', control.icon]}></span>

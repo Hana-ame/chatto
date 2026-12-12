@@ -51,6 +51,65 @@ export class BotInfo extends Message<BotInfo> {
 }
 
 /**
+ * A public identity that the server associates with a user through a verification method.
+ * The server operator vouches for the association, including links the operator establishes.
+ * Each (method, value) pair occurs once per profile. Clients can display unfamiliar methods.
+ *
+ * @generated from message chatto.api.v1.VerifiedIdentity
+ */
+export class VerifiedIdentity extends Message<VerifiedIdentity> {
+  /**
+   * Stable, extensible verification method key, for example "atproto".
+   *
+   * @generated from field: string method = 1;
+   */
+  method = "";
+
+  /**
+   * Human-readable name of the method, for example "AT Protocol".
+   *
+   * @generated from field: string method_label = 2;
+   */
+  methodLabel = "";
+
+  /**
+   * Public identity text for display, for example an AT Protocol handle without @.
+   *
+   * @generated from field: string value = 3;
+   */
+  value = "";
+
+  constructor(data?: PartialMessage<VerifiedIdentity>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.VerifiedIdentity";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "method", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "method_label", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "value", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): VerifiedIdentity {
+    return new VerifiedIdentity().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): VerifiedIdentity {
+    return new VerifiedIdentity().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): VerifiedIdentity {
+    return new VerifiedIdentity().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: VerifiedIdentity | PlainMessage<VerifiedIdentity> | undefined, b: VerifiedIdentity | PlainMessage<VerifiedIdentity> | undefined): boolean {
+    return proto3.util.equals(VerifiedIdentity, a, b);
+  }
+}
+
+/**
  * Public user fields.
  *
  * @generated from message chatto.api.v1.User
@@ -85,7 +144,7 @@ export class User extends Message<User> {
   deleted = false;
 
   /**
-   * Avatar image URL, when available.
+   * Avatar image URL for list and message sizes, when available.
    *
    * @generated from field: optional string avatar_url = 5;
    */
@@ -128,6 +187,21 @@ export class User extends Message<User> {
    */
   bot?: BotInfo;
 
+  /**
+   * True while the account cannot use this server. Data is retained and access can be restored.
+   *
+   * @generated from field: bool deactivated = 12;
+   */
+  deactivated = false;
+
+  /**
+   * Larger avatar image URL for profile views, up to 512 px square. Set
+   * with avatar_url; older servers omit it, so fall back to avatar_url.
+   *
+   * @generated from field: optional string avatar_url_large = 13;
+   */
+  avatarUrlLarge?: string;
+
   constructor(data?: PartialMessage<User>) {
     super();
     proto3.util.initPartial(data, this);
@@ -146,6 +220,8 @@ export class User extends Message<User> {
     { no: 9, name: "bio", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
     { no: 10, name: "timezone", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
     { no: 11, name: "bot", kind: "message", T: BotInfo },
+    { no: 12, name: "deactivated", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 13, name: "avatar_url_large", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): User {

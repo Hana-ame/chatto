@@ -14,17 +14,28 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/config"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 const (
-	renewableSessionKeyPrefix  = "renewable_session."
-	refreshTokenPrefix         = "cht_RT_"
+	renewableSessionKeyPrefix = "renewable_session."
+	refreshTokenPrefix        = "cht_RT_"
+	// resourceRefreshTokenPrefix marks refresh credentials that are bound to
+	// an OAuth resource. They also use a different MAC purpose, so a general
+	// bearer parser rejects them.
 	resourceRefreshTokenPrefix = "cht_RRT_"
 	accessTokenPrefix          = "cht_AT"
 	refreshRecoveryClockSkew   = time.Minute
+	// generationUseGrace is the time after an access token's issue during
+	// which its use does not mark the generation as used. Browsers write
+	// device storage to disk in batches, a few seconds after a script stores
+	// a value. A client that uses a new pair at once and is then ended by the
+	// operating system can restart with the previous pair. Inside this grace
+	// the server still treats that previous pair as a lost response.
+	generationUseGrace = 30 * time.Second
 )
 
 var refreshRequestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -52,6 +63,9 @@ type BearerSessionCredentials struct {
 	AccessTokenExpiresAt time.Time
 	// SessionExpiresAt is the end of the current renewable-session window.
 	SessionExpiresAt time.Time
+	// Scopes is a detached copy of the exact OAuth grant for these credentials.
+	// First-party sessions have no OAuth scopes.
+	Scopes []string
 }
 
 // RenewableSession is the latest-value authority stored in RUNTIME_STATE for
@@ -72,11 +86,22 @@ type RenewableSession struct {
 	// LastRefreshRequestVerifier is a purpose-separated HMAC of the show-once
 	// recovery nonce. The raw nonce must not enter runtime state or backups.
 	LastRefreshRequestVerifier string    `json:"last_refresh_request_verifier,omitempty"`
-	LastRotatedAt              time.Time `json:"last_rotated_at,omitempty"`
-	FreshAuthAt                time.Time `json:"fresh_auth_at,omitempty"`
-	FreshAuthMethod            string    `json:"fresh_auth_method,omitempty"`
-	FreshAuthSource            string    `json:"fresh_auth_source,omitempty"`
-	PrivilegedModeExpiresAt    time.Time `json:"privileged_mode_expires_at,omitempty"`
+	LastRotatedAt              time.Time `json:"last_rotated_at,omitzero"`
+	// UsedGeneration is the highest generation that a client has shown it
+	// holds: its access token passed validation, or its refresh token rotated
+	// successfully. No client used a generation newer than a stale refresh
+	// generation at or above this value, so that client lost the rotation
+	// responses, and refresh rotates again instead of revoking. Nil means that the record predates
+	// this tracking, or that a replica without it rewrote the record; refresh
+	// then treats every stale generation outside exact recovery as reuse.
+	UsedGeneration  *uint64   `json:"used_generation,omitempty"`
+	FreshAuthAt     time.Time `json:"fresh_auth_at,omitzero"`
+	FreshAuthMethod string    `json:"fresh_auth_method,omitempty"`
+	FreshAuthSource string    `json:"fresh_auth_source,omitempty"`
+	// A separate storage field keeps older replicas from treating a partial
+	// selection as permission to activate every role.
+	PrivilegedModeExpiresAt time.Time `json:"selected_roles_expire_at,omitzero"`
+	PrivilegedRoles         []string  `json:"privileged_roles,omitempty"`
 }
 
 func (c *ChattoCore) bearerAccessTokenTTL() time.Duration {
@@ -149,11 +174,6 @@ func (c *ChattoCore) refreshTokenForGeneration(sessionID string, generation uint
 	}
 	signature := base64.RawURLEncoding.EncodeToString(c.credentialMAC(purpose, sessionID, generation))
 	return prefix + sessionID + "." + strconv.FormatUint(generation, 10) + "." + signature
-}
-
-func (c *ChattoCore) parseRefreshToken(token string) (string, uint64, bool) {
-	sessionID, generation, _, ok := c.parseRefreshTokenDetails(token)
-	return sessionID, generation, ok
 }
 
 func (c *ChattoCore) parseRefreshTokenDetails(token string) (string, uint64, bool, bool) {
@@ -288,7 +308,7 @@ func (c *ChattoCore) createBearerSessionForGrant(ctx context.Context, userID, cl
 		return BearerSessionCredentials{}, fmt.Errorf("marshal renewable session: %w", err)
 	}
 	sessionKey := c.renewableSessionKey(sessionID)
-	if _, err := c.storage.runtimeStateKV.Create(ctx, sessionKey, value, jetstream.KeyTTL(session.ExpiresAt.Sub(now))); err != nil {
+	if _, err := c.storage.runtimeStateKV.Create(ctx, sessionKey, value, jetstream.KeyTTL(runtimeStateRetention(session.ExpiresAt.Sub(now)))); err != nil {
 		return BearerSessionCredentials{}, fmt.Errorf("store renewable session: %w", err)
 	}
 	credentials := c.credentialsForGeneration(sessionID, session, now)
@@ -310,6 +330,7 @@ func (c *ChattoCore) credentialsForGeneration(sessionID string, session Renewabl
 		RefreshToken:         c.refreshTokenForGeneration(sessionID, session.CurrentGeneration, renewableSessionIsResourceBound(session)),
 		AccessTokenExpiresAt: c.bearerAccessExpiresAt(session, issuedAt),
 		SessionExpiresAt:     session.ExpiresAt,
+		Scopes:               append([]string(nil), session.Scopes...),
 	}
 }
 
@@ -347,8 +368,8 @@ func (c *ChattoCore) createAccessTokenRecord(ctx context.Context, sessionID stri
 	if err != nil {
 		return fmt.Errorf("marshal bearer access token: %w", err)
 	}
-	if _, err := c.storage.runtimeStateKV.Create(ctx, c.authTokenKey(token), value, jetstream.KeyTTL(ttl)); err != nil {
-		if !errors.Is(err, jetstream.ErrKeyExists) {
+	if _, err := c.storage.runtimeStateKV.Create(ctx, c.authTokenKey(token), value, jetstream.KeyTTL(runtimeStateRetention(ttl))); err != nil {
+		if !jetstreamutil.IsSequenceConflict(err) {
 			return fmt.Errorf("store bearer access token: %w", err)
 		}
 		entry, getErr := c.storage.runtimeStateKV.Get(ctx, c.authTokenKey(token))
@@ -401,7 +422,8 @@ func (c *ChattoCore) validateRenewableSession(ctx context.Context, sessionID str
 }
 
 // validateRenewableSessionWith applies expiry, OAuth client policy, and auth
-// generation to the session that read returns.
+// generation to the session that read returns. A fast read permits the fast
+// auth generation check; an authoritative read requires the strict check.
 func (c *ChattoCore) validateRenewableSessionWith(ctx context.Context, sessionID string, now time.Time, read credentialRead) (RenewableSession, jetstream.KeyValueEntry, error) {
 	session, entry, err := c.loadRenewableSessionWith(ctx, sessionID, read)
 	if err != nil {
@@ -423,7 +445,7 @@ func (c *ChattoCore) validateRenewableSessionWith(ctx context.Context, sessionID
 			return RenewableSession{}, nil, err
 		}
 	}
-	if err := c.RequireAuthenticationAllowed(ctx, session.UserID, session.AuthGeneration); err != nil {
+	if err := c.requireAuthenticationAllowed(ctx, session.UserID, session.AuthGeneration, authGenerationCheckFor(read)); err != nil {
 		if errors.Is(err, ErrAuthenticationRevoked) {
 			return reject()
 		}
@@ -450,7 +472,7 @@ func (c *ChattoCore) refreshBearerSessionAt(ctx context.Context, refreshToken, r
 	}
 	requestVerifier := c.refreshRequestVerifier(requestID)
 
-	for attempt := 0; attempt < 8; attempt++ {
+	for range 8 {
 		session, entry, err := c.validateRenewableSession(ctx, sessionID, now)
 		if err != nil {
 			return BearerSessionCredentials{}, err
@@ -462,6 +484,7 @@ func (c *ChattoCore) refreshBearerSessionAt(ctx context.Context, refreshToken, r
 			return BearerSessionCredentials{}, ErrRefreshTokenNotFound
 		}
 
+		lostResponse := false
 		if presentedGeneration != session.CurrentGeneration {
 			if presentedGeneration+1 == session.CurrentGeneration &&
 				refreshRequestVerifierMatches(session.LastRefreshRequestVerifier, requestVerifier) &&
@@ -477,16 +500,26 @@ func (c *ChattoCore) refreshBearerSessionAt(ctx context.Context, refreshToken, r
 					return c.credentialsForGeneration(sessionID, session, session.LastRotatedAt), nil
 				}
 			}
-			if err := c.revokeRenewableSession(ctx, sessionID, "refresh_token_reuse"); err != nil {
-				return BearerSessionCredentials{}, err
+			// No newer generation was ever used, so the client did not receive
+			// the newer rotations. This happens when a mobile browser suspends
+			// or ends the page after the server committed a rotation, or loses
+			// the stored response before it reaches disk. Rotate again from
+			// the current generation. The previous newer pair stays unused;
+			// whichever pair a client uses first makes the other one stale.
+			lostResponse = presentedGeneration < session.CurrentGeneration &&
+				session.UsedGeneration != nil && *session.UsedGeneration <= presentedGeneration
+			if !lostResponse {
+				if err := c.revokeRenewableSession(ctx, sessionID, "refresh_token_reuse"); err != nil {
+					return BearerSessionCredentials{}, err
+				}
+				return BearerSessionCredentials{}, ErrRefreshTokenReused
 			}
-			return BearerSessionCredentials{}, ErrRefreshTokenReused
-		}
-		if refreshRequestVerifierMatches(session.LastRefreshRequestVerifier, requestVerifier) {
+		} else if refreshRequestVerifierMatches(session.LastRefreshRequestVerifier, requestVerifier) {
 			return BearerSessionCredentials{}, ErrRefreshRequestIDInvalid
 		}
 
 		next := session
+		next.UsedGeneration = maxUsedGeneration(session.UsedGeneration, presentedGeneration)
 		next.CurrentGeneration++
 		next.LastRefreshRequestVerifier = requestVerifier
 		next.LastRotatedAt = now
@@ -502,7 +535,7 @@ func (c *ChattoCore) refreshBearerSessionAt(ctx context.Context, refreshToken, r
 			return BearerSessionCredentials{}, ErrRefreshTokenNotFound
 		}
 		if _, err := c.updateRuntimeStateUntil(ctx, c.renewableSessionKey(sessionID), value, entry.Revision(), next.ExpiresAt, now); err != nil {
-			if isRuntimeStateRevisionConflict(err) {
+			if jetstreamutil.IsSequenceConflict(err) {
 				continue
 			}
 			return BearerSessionCredentials{}, fmt.Errorf("rotate renewable session: %w", err)
@@ -513,18 +546,69 @@ func (c *ChattoCore) refreshBearerSessionAt(ctx context.Context, refreshToken, r
 		if err := c.createAccessTokenRecord(ctx, sessionID, next, now, now); err != nil {
 			return BearerSessionCredentials{}, err
 		}
-		confirmed, _, err := c.validateRenewableSession(ctx, sessionID, now)
-		if err != nil {
+		// Check for revocation after publishing the access record. Another
+		// replica can commit a later rotation while this generation is still valid.
+		if _, _, err := c.validateRenewableSession(ctx, sessionID, now); err != nil {
 			return BearerSessionCredentials{}, err
 		}
-		if confirmed.CurrentGeneration != next.CurrentGeneration ||
-			!refreshRequestVerifierMatches(confirmed.LastRefreshRequestVerifier, requestVerifier) ||
-			!confirmed.LastRotatedAt.Equal(now) {
-			return BearerSessionCredentials{}, ErrRefreshTokenNotFound
+		if lostResponse {
+			c.logger.Info("Rotated bearer session again after a lost refresh response")
 		}
 		return c.credentialsForGeneration(sessionID, next, now), nil
 	}
 	return BearerSessionCredentials{}, fmt.Errorf("rotate renewable session: too much contention")
+}
+
+// maxUsedGeneration returns a new used-generation marker that includes
+// generation. It never lowers an existing marker.
+func maxUsedGeneration(used *uint64, generation uint64) *uint64 {
+	if used != nil && *used >= generation {
+		generation = *used
+	}
+	return &generation
+}
+
+// markRenewableSessionGenerationUsed records that a client used the access
+// token of generation, issued at issuedAt. A use inside generationUseGrace
+// does not count yet; a later use of the same token records it. Access-token
+// validation calls it with a session from
+// a possibly lagging replica, so it writes only when that copy does not show
+// the mark yet, and then decides again through the stream leader. Refresh
+// relies on the mark to tell a lost rotation response from a copied refresh
+// credential, so a failed write fails the request instead of being ignored.
+func (c *ChattoCore) markRenewableSessionGenerationUsed(ctx context.Context, sessionID string, observed RenewableSession, generation uint64, issuedAt, now time.Time) error {
+	if observed.UsedGeneration != nil && *observed.UsedGeneration >= generation {
+		return nil
+	}
+	grace := generationUseGrace
+	if c.generationUseGraceOverride != nil {
+		grace = *c.generationUseGraceOverride
+	}
+	if now.Sub(issuedAt) < grace {
+		return nil
+	}
+	for range 8 {
+		session, entry, err := c.validateRenewableSession(ctx, sessionID, now)
+		if err != nil {
+			return err
+		}
+		if session.UsedGeneration != nil && *session.UsedGeneration >= generation {
+			return nil
+		}
+		session.UsedGeneration = maxUsedGeneration(session.UsedGeneration, generation)
+		value, err := json.Marshal(session)
+		if err != nil {
+			return fmt.Errorf("marshal used renewable session: %w", err)
+		}
+		if _, err := c.updateRuntimeStateUntil(ctx, c.renewableSessionKey(sessionID), value, entry.Revision(), session.ExpiresAt, now); err != nil {
+			if jetstreamutil.IsSequenceConflict(err) {
+				continue
+			}
+			return fmt.Errorf("mark renewable session generation used: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("mark renewable session generation used: too much contention")
 }
 
 func (c *ChattoCore) revokeRenewableSession(ctx context.Context, sessionID, reason string) error {
@@ -592,7 +676,7 @@ func (c *ChattoCore) markRenewableSessionFresh(ctx context.Context, sessionID, m
 	if sessionID == "" {
 		return ErrAuthTokenNotFound
 	}
-	for attempt := 0; attempt < 8; attempt++ {
+	for range 8 {
 		session, entry, err := c.validateRenewableSession(ctx, sessionID, now)
 		if err != nil {
 			if errors.Is(err, ErrRefreshTokenNotFound) {
@@ -614,7 +698,7 @@ func (c *ChattoCore) markRenewableSessionFresh(ctx context.Context, sessionID, m
 			return ErrAuthTokenNotFound
 		}
 		if _, err := c.updateRuntimeStateUntil(ctx, c.renewableSessionKey(sessionID), value, entry.Revision(), session.ExpiresAt, now); err != nil {
-			if isRuntimeStateRevisionConflict(err) {
+			if jetstreamutil.IsSequenceConflict(err) {
 				continue
 			}
 			return fmt.Errorf("mark renewable session fresh: %w", err)

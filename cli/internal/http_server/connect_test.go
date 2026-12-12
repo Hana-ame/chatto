@@ -16,8 +16,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
 	"connectrpc.com/grpcreflect"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1/adminv1connect"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1/apiv1connect"
+	authv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1/authv1connect"
+	discoveryv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1/discoveryv1connect"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1/operatorv1connect"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http2"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -25,21 +41,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	"hmans.de/chatto/internal/pb/chatto/admin/v1/adminv1connect"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	"hmans.de/chatto/internal/pb/chatto/api/v1/apiv1connect"
-	authv1 "hmans.de/chatto/internal/pb/chatto/auth/v1"
-	"hmans.de/chatto/internal/pb/chatto/auth/v1/authv1connect"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	discoveryv1 "hmans.de/chatto/internal/pb/chatto/discovery/v1"
-	"hmans.de/chatto/internal/pb/chatto/discovery/v1/discoveryv1connect"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
-	"hmans.de/chatto/internal/pb/chatto/operator/v1/operatorv1connect"
 )
 
 func setupConnectTestServer(t *testing.T, authConfig config.AuthConfig) (*HTTPServer, *httptest.Server) {
@@ -140,6 +141,15 @@ func TestConnectOperatorAPISeparation(t *testing.T) {
 		operatorClient := operatorv1connect.NewOperatorUserServiceClient(publicTS.Client(), publicTS.URL+connectAPIPrefix)
 		if _, err := operatorClient.ListUsers(context.Background(), connect.NewRequest(&operatorv1.ListUsersRequest{})); connect.CodeOf(err) != connect.CodeUnimplemented {
 			t.Fatalf("OperatorUserService on public server err = %v, want unimplemented", err)
+		}
+		if _, err := operatorClient.ListUserExternalIdentities(context.Background(), connect.NewRequest(&operatorv1.ListUserExternalIdentitiesRequest{UserId: "user"})); connect.CodeOf(err) != connect.CodeUnimplemented {
+			t.Fatalf("operator identity list on public server err = %v, want unimplemented", err)
+		}
+		if _, err := operatorClient.LinkUserExternalIdentity(context.Background(), connect.NewRequest(&operatorv1.LinkUserExternalIdentityRequest{UserId: "user", ProviderId: "provider", Subject: "subject"})); connect.CodeOf(err) != connect.CodeUnimplemented {
+			t.Fatalf("operator identity link on public server err = %v, want unimplemented", err)
+		}
+		if _, err := operatorClient.UnlinkUserExternalIdentity(context.Background(), connect.NewRequest(&operatorv1.UnlinkUserExternalIdentityRequest{UserId: "user", SubjectHash: "hash"})); connect.CodeOf(err) != connect.CodeUnimplemented {
+			t.Fatalf("operator identity unlink on public server err = %v, want unimplemented", err)
 		}
 		roomClient := operatorv1connect.NewOperatorRoomServiceClient(publicTS.Client(), publicTS.URL+connectAPIPrefix)
 		if _, err := roomClient.ListRooms(context.Background(), connect.NewRequest(&operatorv1.ListRoomsRequest{})); connect.CodeOf(err) != connect.CodeUnimplemented {
@@ -487,100 +497,131 @@ func TestConnectServerDiscoveryServiceGetServer(t *testing.T) {
 }
 
 func TestConnectServerDiscoveryServiceGetServerGET(t *testing.T) {
-	_, ts := setupConnectTestServer(t, config.AuthConfig{})
+	s := setupHTTPServerTestServer(t, config.AuthConfig{})
+	s.router.Use(s.corsMiddleware())
+	s.setupConnectAPI()
+	ts := httptest.NewServer(s.router)
+	t.Cleanup(ts.Close)
 	procedureURL := ts.URL + connectAPIPrefix + discoveryv1connect.ServerDiscoveryServiceGetServerProcedure
 
-	t.Run("serves and revalidates JSON", func(t *testing.T) {
-		query := url.Values{"connect": {"v1"}, "encoding": {"json"}, "message": {"{}"}}
-		req, err := http.NewRequest(http.MethodGet, procedureURL+"?"+query.Encode(), nil)
-		if err != nil {
-			t.Fatalf("new GET request: %v", err)
-		}
-		req.Header.Set("Origin", "https://client.example.com")
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			t.Fatalf("GET discovery: %v", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
-		}
-		if got := resp.Header.Get("Cache-Control"); got != "public, no-cache" {
-			t.Fatalf("Cache-Control = %q, want %q", got, "public, no-cache")
-		}
-		etag := resp.Header.Get("ETag")
-		if len(etag) != 66 || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
-			t.Fatalf("ETag = %q, want quoted SHA-256", etag)
-		}
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("read JSON response: %v", err)
-		}
-		var msg discoveryv1.GetServerResponse
-		if err := protojson.Unmarshal(data, &msg); err != nil {
-			t.Fatalf("unmarshal JSON response: %v", err)
-		}
-		if msg.GetProfile().GetName() != "Chatto" {
-			t.Fatalf("profile name = %q, want Chatto", msg.GetProfile().GetName())
-		}
+	for _, endpoint := range []string{
+		procedureURL + "?connect=v1&encoding=json&message=%7B%7D",
+		procedureURL + "?connect=v1&encoding=json",
+		procedureURL + "?connect=v1&encoding=json&base64=1",
+		ts.URL + serverDiscoveryWellKnownPath,
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+			if err != nil {
+				t.Fatalf("new GET request: %v", err)
+			}
+			req.Header.Set("Origin", "https://client.example.com")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET discovery: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+				t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "public, no-cache" {
+				t.Fatalf("Cache-Control = %q, want %q", got, "public, no-cache")
+			}
+			etag := resp.Header.Get("ETag")
+			if len(etag) != 66 || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
+				t.Fatalf("ETag = %q, want quoted SHA-256", etag)
+			}
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read JSON response: %v", err)
+			}
+			var msg discoveryv1.GetServerResponse
+			if err := protojson.Unmarshal(data, &msg); err != nil {
+				t.Fatalf("unmarshal JSON response: %v", err)
+			}
+			if msg.GetProfile().GetName() != "Chatto" {
+				t.Fatalf("profile name = %q, want Chatto", msg.GetProfile().GetName())
+			}
 
-		conditionalReq, err := http.NewRequest(http.MethodGet, procedureURL+"?"+query.Encode(), nil)
-		if err != nil {
-			t.Fatalf("new conditional GET request: %v", err)
-		}
-		conditionalReq.Header.Set("Origin", "https://client.example.com")
-		conditionalReq.Header.Set("If-None-Match", `"stale", W/`+etag)
-		conditionalResp, err := ts.Client().Do(conditionalReq)
-		if err != nil {
-			t.Fatalf("conditional GET discovery: %v", err)
-		}
-		defer conditionalResp.Body.Close()
-		if conditionalResp.StatusCode != http.StatusNotModified {
-			t.Fatalf("conditional status = %d, want 304", conditionalResp.StatusCode)
-		}
-		if got := conditionalResp.Header.Get("ETag"); got != etag {
-			t.Fatalf("conditional ETag = %q, want %q", got, etag)
-		}
-		if got := conditionalResp.Header.Values("ETag"); len(got) != 1 {
-			t.Fatalf("conditional ETag values = %q, want one value", got)
-		}
-		if got := conditionalResp.Header.Get("Cache-Control"); got != "public, no-cache" {
-			t.Fatalf("conditional Cache-Control = %q, want %q", got, "public, no-cache")
-		}
-		conditionalBody, err := io.ReadAll(conditionalResp.Body)
-		if err != nil {
-			t.Fatalf("read conditional response: %v", err)
-		}
-		if len(conditionalBody) != 0 {
-			t.Fatalf("conditional body = %q, want empty", conditionalBody)
-		}
-	})
+			conditionalReq, err := http.NewRequest(http.MethodGet, endpoint, nil)
+			if err != nil {
+				t.Fatalf("new conditional GET request: %v", err)
+			}
+			conditionalReq.Header.Set("Origin", "https://client.example.com")
+			conditionalReq.Header.Set("If-None-Match", `"stale", W/`+etag)
+			conditionalResp, err := ts.Client().Do(conditionalReq)
+			if err != nil {
+				t.Fatalf("conditional GET discovery: %v", err)
+			}
+			defer conditionalResp.Body.Close()
+			if conditionalResp.StatusCode != http.StatusNotModified {
+				t.Fatalf("conditional status = %d, want 304", conditionalResp.StatusCode)
+			}
+			if got := conditionalResp.Header.Get("ETag"); got != etag {
+				t.Fatalf("conditional ETag = %q, want %q", got, etag)
+			}
+			if got := conditionalResp.Header.Values("ETag"); len(got) != 1 {
+				t.Fatalf("conditional ETag values = %q, want one value", got)
+			}
+			if got := conditionalResp.Header.Get("Cache-Control"); got != "public, no-cache" {
+				t.Fatalf("conditional Cache-Control = %q, want %q", got, "public, no-cache")
+			}
+			conditionalBody, err := io.ReadAll(conditionalResp.Body)
+			if err != nil {
+				t.Fatalf("read conditional response: %v", err)
+			}
+			if len(conditionalBody) != 0 {
+				t.Fatalf("conditional body = %q, want empty", conditionalBody)
+			}
+		})
+	}
 
-	t.Run("serves protobuf", func(t *testing.T) {
-		query := url.Values{"base64": {"1"}, "connect": {"v1"}, "encoding": {"proto"}, "message": {""}}
-		resp, err := ts.Client().Get(procedureURL + "?" + query.Encode())
-		if err != nil {
-			t.Fatalf("GET protobuf discovery: %v", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
-		}
-		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/proto") {
-			t.Fatalf("Content-Type = %q, want application/proto", ct)
-		}
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("read protobuf response: %v", err)
-		}
-		var msg discoveryv1.GetServerResponse
-		if err := proto.Unmarshal(data, &msg); err != nil {
-			t.Fatalf("unmarshal protobuf response: %v", err)
-		}
-		if msg.GetProfile().GetName() != "Chatto" {
-			t.Fatalf("profile name = %q, want Chatto", msg.GetProfile().GetName())
-		}
-	})
+	for _, query := range []string{"base64=1&connect=v1&encoding=proto&message=", "base64=1&connect=v1&encoding=proto"} {
+		t.Run(query, func(t *testing.T) {
+			resp, err := ts.Client().Get(procedureURL + "?" + query)
+			if err != nil {
+				t.Fatalf("GET protobuf discovery: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/proto") {
+				t.Fatalf("Content-Type = %q, want application/proto", ct)
+			}
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read protobuf response: %v", err)
+			}
+			var msg discoveryv1.GetServerResponse
+			if err := proto.Unmarshal(data, &msg); err != nil {
+				t.Fatalf("unmarshal protobuf response: %v", err)
+			}
+			if msg.GetProfile().GetName() != "Chatto" {
+				t.Fatalf("profile name = %q, want Chatto", msg.GetProfile().GetName())
+			}
+		})
+	}
+
+	for _, query := range []string{
+		"connect=v1&encoding=json&message=",
+		"connect=v1&encoding=json&message=broken",
+		"connect=v1&encoding=json&compression=gzip",
+	} {
+		t.Run("rejects "+query, func(t *testing.T) {
+			resp, err := ts.Client().Get(procedureURL + "?" + query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+		})
+	}
 
 	t.Run("POST remains uncached", func(t *testing.T) {
 		client := discoveryv1connect.NewServerDiscoveryServiceClient(ts.Client(), ts.URL+connectAPIPrefix)
@@ -595,6 +636,27 @@ func TestConnectServerDiscoveryServiceGetServerGET(t *testing.T) {
 			t.Fatalf("POST Cache-Control = %q, want empty", got)
 		}
 	})
+
+	t.Run("omitted message does not bypass authentication", func(t *testing.T) {
+		resp, err := ts.Client().Get(ts.URL + connectAPIPrefix + apiv1connect.MyAccountServiceListVerifiedEmailsProcedure + "?connect=v1&encoding=json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", resp.StatusCode)
+		}
+	})
+}
+
+func TestEmptyConnectGETMessagePreservesMethodSafety(t *testing.T) {
+	_, handler := apiv1connect.NewServerServiceHandler(apiv1connect.UnimplementedServerServiceHandler{})
+	request := httptest.NewRequest(http.MethodGet, apiv1connect.ServerServiceGetMotdProcedure+"?connect=v1&encoding=json", nil)
+	response := httptest.NewRecorder()
+	withEmptyConnectGETMessage(handler).ServeHTTP(response, request)
+	if response.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", response.Code)
+	}
 }
 
 func TestConnectReflection(t *testing.T) {
@@ -614,15 +676,20 @@ func TestConnectReflection(t *testing.T) {
 	for _, name := range names {
 		nameSet[name] = true
 	}
-	for _, want := range []protoreflect.FullName{
-		protoreflect.FullName(discoveryv1connect.ServerDiscoveryServiceName),
-		protoreflect.FullName(apiv1connect.RoomServiceName),
-		protoreflect.FullName(adminv1connect.AdminDiagnosticsServiceName),
-		protoreflect.FullName(adminv1connect.AdminInviteLinkServiceName),
-	} {
+	// Reflection lists every Chatto service that the public listener mounts.
+	mounted := 0
+	for _, handler := range connectapi.New(nil, config.ChattoConfig{}, "test").Handlers() {
+		want := protoreflect.FullName(strings.Trim(handler.ServicePath, "/"))
+		if !strings.HasPrefix(string(want), "chatto.") {
+			continue
+		}
+		mounted++
 		if !nameSet[want] {
 			t.Fatalf("reflection services = %v, missing %s", names, want)
 		}
+	}
+	if mounted == 0 {
+		t.Fatal("no mounted Chatto services found")
 	}
 
 	files, err := stream.FileContainingSymbol(protoreflect.FullName(discoveryv1connect.ServerDiscoveryServiceName))
@@ -937,7 +1004,7 @@ func TestAuthenticateConnectRequest(t *testing.T) {
 	})
 
 	t.Run("returns narrow Connect caller", func(t *testing.T) {
-		info, err := authenticateConnectRequest(authctx.WithUser(context.Background(), &evtv1.User{
+		info, err := authenticateConnectRequest(authctx.WithUser(context.Background(), &readmodel.User{
 			Id:          "user-123",
 			Login:       "should-not-leak",
 			DisplayName: "Should Not Leak",
@@ -985,6 +1052,7 @@ func TestBearerPresentedCredentialAuthenticatesBotAPIKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, s.core, owner.GetId())
 	bot, err := s.core.CreateBot(ctx, owner.GetId(), "http_bot", "HTTP Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1034,6 +1102,7 @@ func TestConnectBotAPIKeyAuthenticatesPublicAPIRequests(t *testing.T) {
 		DisplayName: "API Request Bot",
 	})
 	createReq.Header().Set("Authorization", "Bearer "+ownerToken)
+	allowBotCreation(t, ctx, s.core, owner.GetId())
 	created, err := botClient.CreateBot(ctx, createReq)
 	if err != nil {
 		t.Fatalf("CreateBot over Connect: %v", err)
@@ -1060,8 +1129,19 @@ func TestConnectBotAPIKeyAuthenticatesPublicAPIRequests(t *testing.T) {
 
 	listReq := connect.NewRequest(&apiv1.ListBotsRequest{})
 	listReq.Header().Set("Authorization", "Bearer "+apiKey)
-	if _, err := botClient.ListBots(ctx, listReq); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("ListBots with bot API key code = %v, want failed precondition", connect.CodeOf(err))
+	listed, err := botClient.ListBots(ctx, listReq)
+	if err != nil || len(listed.Msg.GetBots()) != 0 {
+		t.Fatalf("ungranted bot ListBots: err=%v, want empty list", err)
+	}
+	if err := s.core.GrantUserPermission(ctx, core.SystemActorID, owner.GetId(), core.PermBotManage); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.core.SetUserPermissionState(ctx, owner.GetId(), bot.GetId(), core.PermissionTargetScope{Kind: core.MatrixScopeServer}, core.PermBotManage, core.PermissionStateAllow); err != nil {
+		t.Fatal(err)
+	}
+	listed, err = botClient.ListBots(ctx, listReq)
+	if err != nil || len(listed.Msg.GetBots()) != 1 {
+		t.Fatalf("granted bot ListBots: err=%v, want one bot", err)
 	}
 
 	createKeyReq := connect.NewRequest(&apiv1.CreateBotApiKeyRequest{BotUserId: bot.GetId(), Name: "Replacement"})
@@ -1196,7 +1276,7 @@ func TestConnectAPIReportsCredentialUserLookupFailureAsUnavailable(t *testing.T)
 		return err
 	}
 
-	s.credentialUserLookup = func(context.Context, string) (*evtv1.User, error) {
+	s.credentialUserLookup = func(context.Context, string) (*readmodel.User, error) {
 		return nil, errors.New("key store unavailable")
 	}
 	if err := getViewer(); connect.CodeOf(err) != connect.CodeUnavailable {

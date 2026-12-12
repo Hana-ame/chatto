@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,12 +21,12 @@ import (
 	bolt "go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/dekstore"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/dekstore"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
@@ -90,9 +91,7 @@ func (b *projectionBatch) makeDEKsMutable() {
 		return
 	}
 	deks := make(map[string]*evtv1.UserDEKGeneratedEvent, len(b.deks))
-	for key, dek := range b.deks {
-		deks[key] = dek
-	}
+	maps.Copy(deks, b.deks)
 	b.deks = deks
 	b.deksMutable = true
 }
@@ -117,6 +116,8 @@ type Projection struct {
 	commitBatch func(*blevesearch.Batch) error
 	// syncPathOverride injects filesystem sync failures in rebuild tests.
 	syncPathOverride func(string) error
+	// diagnostics is readable without mu; see indexDiagnostics.
+	diagnostics indexDiagnostics
 }
 
 func NewProjection(directory string, languageCodes []string, keyWrapper kms.KeyWrapper, legacyKeys kms.LegacyKeyProvider, dekStore dekstore.Reader, logger *log.Logger) (*Projection, error) {
@@ -173,8 +174,19 @@ func (p *Projection) Subjects() []string {
 func (p *Projection) CheckpointContractID() string { return p.contractID }
 
 // StartupBatchSize selects the number of ordered replay events committed with
-// one Bleve transaction. Live events still commit individually through Apply.
+// one Bleve transaction.
 func (*Projection) StartupBatchSize() int { return startupReplayBatchSize }
+
+// LiveBatchSize bounds each atomic live index and checkpoint commit.
+func (*Projection) LiveBatchSize() int { return 256 }
+
+// LiveBatchMaxDelay bounds buffering latency when traffic is sparse.
+func (*Projection) LiveBatchMaxDelay() time.Duration { return 10 * time.Millisecond }
+
+// ApplyLiveBatch uses the same ordered transaction as startup replay.
+func (p *Projection) ApplyLiveBatch(items []evtstream.SequencedEvent) error {
+	return p.applyBatch(items)
+}
 
 func (p *Projection) Apply(event *evtv1.Event, seq uint64) error {
 	return p.applyBatch([]evtstream.SequencedEvent{{Event: event, Sequence: seq}})
@@ -190,10 +202,14 @@ func (p *Projection) applyBatch(items []evtstream.SequencedEvent) error {
 	if len(items) == 0 {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	firstSequence := items[0].Sequence
 	lastSequence := items[len(items)-1].Sequence
+	p.diagnostics.beginWrite(indexWriteStageLockWait, len(items), firstSequence, lastSequence)
+	var committedSequence uint64
+	defer func() { p.diagnostics.endWrite(committedSequence) }()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.diagnostics.setWriteStage(indexWriteStagePrepare)
 	applyTimer := time.AfterFunc(slowIndexOperation, func() {
 		p.logger.Warn("Search index operation is slow",
 			"stage", "event_preparation_or_commit",
@@ -245,6 +261,7 @@ func (p *Projection) applyBatch(items []evtstream.SequencedEvent) error {
 	if p.commitBatch != nil {
 		commitBatch = p.commitBatch
 	}
+	p.diagnostics.setWriteStage(indexWriteStageCommit)
 	commitTimer := time.AfterFunc(slowIndexOperation, func() {
 		p.logger.Warn("Search index operation is slow",
 			"stage", "bleve_batch_commit",
@@ -262,6 +279,7 @@ func (p *Projection) applyBatch(items []evtstream.SequencedEvent) error {
 		p.deks = batch.deks
 	}
 	p.checkpoint = record
+	committedSequence = lastSequence
 	return nil
 }
 
@@ -408,10 +426,13 @@ func (p *Projection) RestoreCheckpoint(_ context.Context, request events.Project
 	}
 	p.deks = deks
 	p.checkpoint = record
+	p.diagnostics.setCheckpoint(record.CutoffSequence)
 	return events.ProjectionCheckpoint{CutoffSequence: record.CutoffSequence}, nil
 }
 
 func (p *Projection) ResetCheckpoint(ctx context.Context, request events.ProjectionCheckpointRequest) error {
+	p.diagnostics.beginWrite(indexWriteStageReset, 0, 0, 0)
+	defer p.diagnostics.endWrite(0)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := ctx.Err(); err != nil {

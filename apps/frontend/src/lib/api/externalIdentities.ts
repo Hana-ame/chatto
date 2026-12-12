@@ -1,5 +1,6 @@
 import { createChattoClient, type ConnectAPIConfig } from '@chatto/client/api/connect';
 import { browserCookieAuthenticationHeaders } from '@chatto/client/auth/authenticationMode';
+import { type UsernameChoiceAvailability } from '@chatto/client/api/actionAvailability';
 import { ExternalIdentityAuthService } from '@chatto/api-types/chatto/auth/v1/external_identity_auth_connect';
 import {
   ExternalIdentityFlowKind,
@@ -7,6 +8,7 @@ import {
 } from '@chatto/api-types/chatto/auth/v1/external_identity_auth_pb';
 import { MyAccountService } from '@chatto/api-types/api/v1/account_connect';
 import {
+  type DisconnectEligibility,
   type ExternalIdentityProvider as APIExternalIdentityProvider,
   type LinkedExternalIdentity as APILinkedExternalIdentity
 } from '@chatto/api-types/api/v1/external_identities_pb';
@@ -23,9 +25,14 @@ export type PendingExternalIdentityInfo = {
   providerLabel: string;
   verifiedEmail: string | null;
   loginHint: string;
+  chooseUsername?: UsernameChoiceAvailability;
   displayNameHint: string;
   boundUserId: string | null;
   redirectPath: string | null;
+  /** A new identity needs admission before it can create an account. */
+  invitationRequired: boolean;
+  /** Same-origin URL of the provider avatar preview, which the server serves. */
+  avatarUrl: string | null;
 };
 
 export type LinkedExternalIdentityInfo = {
@@ -33,6 +40,13 @@ export type LinkedExternalIdentityInfo = {
   providerType: string;
   providerLabel: string;
   subjectHash: string;
+  /** Listing-time eligibility; unspecified on older servers. */
+  disconnectEligibility: DisconnectEligibility;
+  /**
+   * Name of the linked account at the provider, such as an AT Protocol handle
+   * without @. Null when the server cannot resolve one, and on older servers.
+   */
+  accountLabel: string | null;
 };
 
 export type ExternalIdentityProviderInfo = {
@@ -43,6 +57,8 @@ export type ExternalIdentityProviderInfo = {
   linkUrl: string;
   linked: boolean;
   linkedIdentitySubjectHash: string | null;
+  /** The user can confirm a recent sign-in with this provider. False on older servers. */
+  reverificationAvailable: boolean;
 };
 
 export type ExternalIdentityList = {
@@ -145,9 +161,12 @@ function pendingIdentity(pending?: APIPendingExternalIdentity): PendingExternalI
     providerLabel: pending.providerLabel,
     verifiedEmail: pending.verifiedEmail || null,
     loginHint: pending.loginHint,
+    chooseUsername: pending.chooseUsername,
     displayNameHint: pending.displayNameHint,
     boundUserId: pending.boundUserId || null,
-    redirectPath: pending.redirectPath || null
+    redirectPath: pending.redirectPath || null,
+    invitationRequired: pending.invitationRequired,
+    avatarUrl: pending.avatarUrl || null
   };
 }
 
@@ -166,7 +185,8 @@ function externalIdentityProvider(
     loginUrl: resolveServerUrl(metadata.loginUrl, baseUrl),
     linkUrl: resolveServerUrl(provider.linkUrl, baseUrl),
     linked: provider.linked,
-    linkedIdentitySubjectHash: provider.linkedIdentitySubjectHash || null
+    linkedIdentitySubjectHash: provider.linkedIdentitySubjectHash || null,
+    reverificationAvailable: provider.reverificationAvailable
   };
 }
 
@@ -186,7 +206,9 @@ function linkedIdentity(identity?: APILinkedExternalIdentity): LinkedExternalIde
     providerId: identity.providerId,
     providerType: identity.providerType,
     providerLabel: identity.providerLabel,
-    subjectHash: identity.subjectHash
+    subjectHash: identity.subjectHash,
+    disconnectEligibility: identity.disconnectEligibility,
+    accountLabel: identity.accountLabel || null
   };
 }
 

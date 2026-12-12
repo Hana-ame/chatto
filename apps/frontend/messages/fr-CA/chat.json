@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Ouvrir un brouillon dans…",
+      "title": "Partager dans Chatto",
+      "unavailable": "Ce contenu est indisponible. Partagez-le à nouveau depuis l’autre application.",
+      "no_rooms": "Aucun salon disponible. Connectez-vous à un serveur avec un salon où vous pouvez publier."
+    },
     "privileged_mode": {
       "enable": "Activer le mode privilégié",
       "disable": "Désactiver le mode privilégié",
+      "select_roles": "Choisissez les rôles à activer pendant 15 minutes.",
       "confirmation": "Pendant 15 minutes, ceci active les autorisations supplémentaires qui te sont attribuées sur ce serveur."
     },
     "notifications": {
+      "all_notifications": "Toutes les notifications",
+      "all_types": "Tous les types",
+      "filter_status": "Statut",
+      "filter_type": "Type",
+      "reactions": "Réactions",
+      "replies": "Réponses",
+      "mentions": "Mentions",
+      "next_unread_source": "Accéder à la prochaine source non lue",
+      "no_unread": "Aucune notification non lue",
       "title": "Notifications",
       "subtitle": "Voici les nouveautés",
-      "list_title": "Activité récente",
       "clear_read": "Effacer les notifications lues",
       "empty_title": "Aucune notification",
       "empty_body": "Vous êtes tous rattrapés !",
@@ -19,24 +34,43 @@
       "unread": "Non lu",
       "activity": "Nouvelle activité",
       "summary": {
-        "direct_message": "{actor} vous a envoyé un message direct.",
-        "reaction": "{actor} a réagi avec « {emoji} » à votre message dans {channel}.",
-        "reaction_group": "{actor} et d’autres personnes ont réagi avec « {emoji} » à votre message dans {channel}.",
-        "reply": "{actor} a répondu à votre message.",
-        "mention": "{actor} vous a mentionné.",
-        "followed_thread": "{actor} a répondu dans un fil que vous suivez.",
-        "new_message": "{actor} a publié un nouveau message.",
-        "activity": "{actor} vous a envoyé une notification."
+        "direct_message": "{actor} vous a envoyé un message direct",
+        "reaction": "{actor} a réagi avec {emoji} à votre message",
+        "reaction_group": "{actor} et d’autres personnes ont réagi avec {emoji} à votre message",
+        "reply": "{actor} a répondu à votre message",
+        "mention": "{actor} vous a mentionné",
+        "followed_thread": "{actor} a répondu dans un fil que vous suivez",
+        "new_message": "{actor} a publié un nouveau message",
+        "activity": "{actor} vous a envoyé une notification",
+        "incoming_call": "{actor} a lancé un appel",
+        "room_invitation": "{actor} vous a invité dans un salon"
       }
     },
-    "sign_out": {
-      "title": "Se déconnecter",
-      "current_server": "Serveur actuel",
-      "all_servers": "Tous les serveurs",
-      "description": "Déconnectez-vous uniquement du serveur sélectionné ou déconnectez tous les serveurs de ce client."
-    },
     "overview": {
-      "title": "Aperçu"
+      "title": "Aperçu",
+      "welcome_title": "Bienvenue",
+      "happening_now": "En ce moment",
+      "call_participants_count": {
+        "one": "{count} personne dans l’appel",
+        "other": "{count} personnes dans l’appel"
+      },
+      "catch_up": "À rattraper",
+      "catch_up_unread": "Messages non lus",
+      "neighbors": "Voisins",
+      "open_neighbor": "Ouvrir {server}",
+      "view_neighbor": "Trouver {server} dans le répertoire des serveurs",
+      "setup": {
+        "title": "Terminez la configuration de votre serveur",
+        "missing": "Il manque encore : {items}.",
+        "edit_profile": "Modifier le profil du serveur",
+        "hide": "Masquer le rappel de configuration",
+        "items": {
+          "logo": "logo",
+          "banner": "bannière",
+          "description": "description",
+          "welcome_message": "message de bienvenue"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Retourner au serveur",
@@ -44,22 +78,50 @@
       "administration": "Administration du serveur"
     },
     "user_menu": {
+      "edit_profile": "Modifier le profil",
       "profile": "Profil de l'utilisateur",
-      "send_message": "Envoyer un message",
+      "send_message": "Ouvrir la conversation",
       "view_profile": "Voir le profil",
       "profile_requires_direct_message": "Un message direct est requis pour voir ce profil.",
       "manage_bot": "Gérer le bot",
       "view_in_admin": "Voir dans l’administration du serveur",
       "copy_user_id": "Copier l’identifiant de l’utilisateur"
     },
+    "server_info": {
+      "title": "Informations du serveur",
+      "details": "Détails du serveur"
+    },
+    "compatibility": {
+      "older_frontend": "Votre application ne prend pas en charge toutes les fonctionnalités de ce serveur",
+      "frontend_upgrade": "Vous utilisez la version {version} de l’application. Mettez-la à jour ou demandez à l’administrateur du serveur qui la fournit de le faire. L’accès aux fonctionnalités dépend aussi des paramètres du serveur et de vos autorisations.",
+      "frontend_requires": "Nécessite la version {version} de l’application ou une version ultérieure",
+      "title": "Compatibilité",
+      "view": "Voir la compatibilité",
+      "limited": "Version du serveur plus ancienne",
+      "supported": "Aucun problème de compatibilité connu",
+      "affected": "Fonctionnalités concernées",
+      "requires": "Nécessite la version {version} ou ultérieure",
+      "thread_views_title": "Les vues des fils sont partiellement prises en charge",
+      "thread_views_description": "Les fils suivis et ceux que vous avez démarrés peuvent ne pas être affichés séparément sur ce serveur.",
+      "independent_slow_mode_title": "Le mode lent indépendant est indisponible",
+      "independent_slow_mode_description": "Ce serveur utilise un délai commun pour les messages du canal et les réponses dans les fils.",
+      "upgrade": "Pour une prise en charge complète, demandez à l’administrateur du serveur de passer à la version {version} ou ultérieure.",
+      "background_jobs_title": "Les tâches en arrière-plan sont indisponibles",
+      "background_jobs_description": "Ce serveur ne peut pas afficher ni relancer les tâches en arrière-plan dans les paramètres du serveur.",
+      "shield_role_selection_title": "Sélection des rôles en mode privilégié",
+      "shield_role_selection_description": "Ce serveur active tous les privilèges disponibles ensemble."
+    },
     "server_gutter": {
+      "move_up": "Déplacer vers le haut",
+      "move_down": "Déplacer vers le bas",
       "add_server": "Ajouter un serveur",
-      "log_in": "Se connecter à ce serveur",
-      "sign_out": "Se déconnecter de ce serveur",
+      "log_in": "Se connecter au serveur",
+      "sign_out": "Se déconnecter du serveur",
       "version": "Version {version}",
       "unreachable": "Serveur inaccessible",
       "connection_unavailable": "Connexion indisponible",
-      "compatibility_server_too_old": "Ce serveur doit être mis à niveau vers Chatto 0.5 ou une version plus récente avant que cette application puisse se connecter.",
+      "protocol_unsupported": "Ce serveur ne prend pas en charge le protocole temps réel utilisé par cette application.",
+      "compatibility_server_too_old": "Ce serveur doit être mis à niveau vers Chatto {version} ou une version plus récente avant que cette application puisse se connecter.",
       "compatibility_unknown": "Cette application ne peut pas déterminer la compatibilité à partir de la version du serveur.",
       "go_to_notifications_count": {
         "one": "Accéder à {count} notification",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} notification",
         "other": "{count} notifications"
-      }
+      },
+      "sign_out_this_device": "Cet appareil",
+      "sign_out_all_devices": "Tous les appareils et applications",
+      "sign_out_this_prompt": "Seule cette session prendra fin. Vos autres appareils et applications resteront connectés.",
+      "sign_out_failed": "Impossible de vous déconnecter de ce serveur. Réessayez.",
+      "sign_out_all_auth_required": "Reconnectez-vous pour déconnecter les autres appareils et applications.",
+      "sign_out_all_prompt": "Vous serez déconnecté de ce serveur sur cet appareil et sur tous les autres appareils et applications."
     },
     "server_unavailable": {
       "too_old_title": "Mise à niveau du serveur requise",
@@ -88,9 +156,16 @@
       "body": "Connectez-vous pour lire et envoyer des messages sur ce serveur."
     },
     "threads": {
-      "title": "Mes discussions",
-      "subtitle": "Les sujets que vous suivez",
-      "list_title": "Discussions suivies",
+      "sort_label": "Trier les fils",
+      "sort_activity": "Activité",
+      "sort_created": "Âge",
+      "tab_started": "Les miens",
+      "tab_followed": "Suivis",
+      "tab_label": "Vue des fils",
+      "empty_mine_title": "Aucun fil créé par vous",
+      "empty_mine_body": "Les fils que vous créez et suivez apparaîtront ici.",
+      "title": "Sujets",
+      "subtitle": "Nouvelle activité dans vos sujets",
       "filter_label": "Filtrer les fils de discussion",
       "filter_all": "Tous",
       "filter_unread": "Pas lu",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Identités vérifiées",
       "title": "Profil",
       "fallback_title": "Profil",
       "not_found": "Utilisateur introuvable",
       "bot": "Bot",
-      "local_time": "Heure locale : {time} ({zone})",
+      "local_time": "Heure locale : {time}",
       "permissions": {
         "title": "Ce qu’il peut faire",
         "empty": "Aucune autorisation active n’est visible pour toi.",
@@ -138,7 +214,40 @@
         "manage_messages": "Gérer les messages"
       },
       "owned_by": "Propriétaire",
-      "open_card": "Ouvrir la carte de profil de {name}"
+      "time_offset": {
+        "ahead": "{offset} d'avance sur vous",
+        "behind": "{offset} de retard sur vous",
+        "same": "Même heure que vous"
+      },
+      "member_since": "Membre depuis le {date}",
+      "roles": "Rôles",
+      "details": "Détails",
+      "actions": "Actions"
+    },
+    "management_nav": {
+      "general": "Général",
+      "neighbors": "Voisins",
+      "members": "Membres",
+      "rooms": "Chambres",
+      "moderation": "Modération",
+      "roles": "Rôles",
+      "permissions": "Autorisations",
+      "security": "Sécurité",
+      "event_log": "Journal des événements",
+      "system": "Système",
+      "back_to_server": "Retourner au serveur",
+      "invites": "Invitations",
+      "registration": "Inscription",
+      "jobs": "Tâches"
+    },
+    "owner_welcome": {
+      "title": "Votre serveur est prêt",
+      "intro": "Vous êtes le propriétaire de ce serveur. Pour protéger votre compte, vos autorisations de propriétaire restent désactivées pendant l’utilisation normale.",
+      "shield_active": "Le mode privilégié est actif pendant les 15 prochaines minutes : vous pouvez configurer votre serveur dès maintenant. Pour le réactiver plus tard, utilisez le bouton en forme de bouclier à côté de votre nom.",
+      "shield_inactive": "Pour configurer votre serveur, activez le mode privilégié avec le bouton en forme de bouclier à côté de votre nom. Il reste actif pendant 15 minutes.",
+      "shield_failed": "Le mode privilégié n’a pas pu être activé.",
+      "next_steps": "Prochaines étapes",
+      "continue_setup": "Poursuivre la configuration"
     }
   }
 }

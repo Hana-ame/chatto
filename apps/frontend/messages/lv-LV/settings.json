@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Eksperimenti",
+      "title": "Eksperimentālās funkcijas",
+      "new_message_header": "Jauna ziņojuma galvene"
+    },
+    "desktop": {
+      "title": "Atjauninājumi",
+      "subtitle": "Šīs instalācijas atjauninājumi",
+      "updates": "Lietotnes atjauninājumi",
+      "unavailable": "Šajā instalācijā automātiskie atjauninājumi nav pieejami.",
+      "version": "Instalētā versija: {version}",
+      "ready_link": "Atjauninājums gatavs",
+      "restart_warning": "Restartēšana beidz aktīvos zvanus un ekrāna kopīgošanu.",
+      "restart": "Restartēt, lai atjauninātu",
+      "check": "Pārbaudīt atjauninājumus",
+      "preferences": "Atjauninājumu iestatījumi",
+      "automatic": "Automātiski pārbaudīt un lejupielādēt",
+      "channel": "Laidienu kanāls",
+      "stable": "Stabils",
+      "beta": "Beta",
+      "channel_help": "Automātiskie stabilie atjauninājumi tiek izplatīti 36 stundu laikā. Manuālās pārbaudes un Beta apiet šo aizkavi. Pāreja uz Stabils nekad neinstalē vecāku versiju.",
+      "privacy": "Atjauninājumi sazinās ar GitHub, kas saņem jūsu IP adresi un atjauninājumu pieprasījumus. Chatto nesūta konta vai pievienoto serveru informāciju.",
+      "status": {
+        "idle": "Gatavs pārbaudīt atjauninājumus.",
+        "checking": "Pārbauda atjauninājumus…",
+        "downloading": "Lejupielādē atjauninājumu…",
+        "ready": "Gatavs restartēšanai.",
+        "current": "Šajā kanālā nav jaunāka atjauninājuma.",
+        "error": "Atjaunināšanas darbība neizdevās. Mēģiniet vēlreiz.",
+        "changed": "Pieejamais laidiens ir mainījies. Pārbaudiet vēlreiz.",
+        "installing": "Sagatavo restartēšanu…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Pārvaldiet paroli, e-pasta adreses un pierakstīšanās metodes.",
+        "profile": "Atjauniniet savu vārdu, avatāru un profila informāciju.",
+        "time": "Izvēlieties, kā šis serveris attēlo datumus un laikus",
+        "notifications": "Konfigurējiet paziņojumu saņemšanas veidu",
+        "language": "Izvēlieties valodu un reģionālo formulējumu šai pārlūkprogrammai.",
+        "bots": "Izveidojiet API kontus un precīzi kontrolējiet, ko tie var darīt",
+        "general": "Servera identitāte, zīmols un ziņojumi",
+        "neighbors": "Popularizējiet draudzīgus Chatto serverus savā publiskajā katalogā",
+        "members": "Skatiet un pārvaldiet servera dalībniekus un viņu lomas",
+        "registration": "Nosakiet, kā jauni konti pievienojas šim serverim.",
+        "invitations": "Izveidojiet un pārvaldiet ielūgumu kodus.",
+        "rooms": "Izveidojiet, rediģējiet, kārtojiet un arhivējiet telpas",
+        "moderation": "Pārskatīt aktīvos telpu piekļuves apturējumus",
+        "roles": "Pārvaldiet lomas un to dalībniekus.",
+        "permissions": "Pārvaldiet servera mēroga lomu noklusējuma iestatījumus",
+        "security": "Reģistrēšanās ierobežojumi un konta aizsardzība",
+        "appearance": "Pielāgojiet lietotni ar krāsām, motīviem un attēlojuma opcijām.",
+        "composer": "Izvēlieties ziņojumu redaktoru un ziņojumu sūtīšanas veidu.",
+        "voice": "Iestatiet mikrofonu, skaļruņus un zvanu preferences.",
+        "system": "Pārbaudiet servera stāvokli, krātuvi un fona uzdevumus.",
+        "event_log": "Pārlūkojiet servera notikumus un izpētiet izmaiņas.",
+        "jobs": "Skatiet fona uzdevumus un atkārtojiet neizdevušos uzdevumus."
+      },
+      "title": "Pārskats",
+      "shield_active": "Privileģētais režīms ir aktīvs",
+      "shield_notice": "Lai izmantotu papildu atļaujas šajā serverī, aktivizējiet privileģēto režīmu ar vairoga pogu blakus savam vārdam."
+    },
     "nav": {
       "title": "Iestatījumi",
       "back_to_server": "Atpakaļ uz serveri",
@@ -31,7 +93,7 @@
         "drop_title": "Nometiet attēlu",
         "drop_subtitle": "Augšupielādējiet kā savu iemiesojumu",
         "alt": "Tavs iemiesojums",
-        "description": "Augšupielādējiet iemiesojumu. Attēlu izmērs tiks mainīts uz 256x256 pikseļiem.",
+        "description": "Augšupielādējiet iemiesojumu. Attēlu izmērs tiks mainīts uz 512x512 pikseļiem.",
         "uploading": "Notiek augšupielāde...",
         "upload": "Augšupielādējiet iemiesojumu",
         "change": "Mainīt Iemiesojumu",
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Tumšs",
           "description": "Izmantojiet tumšo interfeisu šajā pārlūkprogrammā"
+        }
+      },
+      "animations": {
+        "title": "Animācijas",
+        "automatic": {
+          "label": "Automātiski",
+          "description": "Ievērot sistēmas samazinātas kustības iestatījumu"
+        },
+        "enabled": {
+          "label": "Iespējotas",
+          "description": "Vienmēr rādīt animācijas"
+        },
+        "disabled": {
+          "label": "Atspējotas",
+          "description": "Rādīt izmaiņas bez animācijām"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Push paziņojumi",
         "not_supported": "Push paziņojumi šajā pārlūkprogrammā netiek atbalstīti.",
+        "server_unconfigured": "Push paziņojumi šajā serverī nav pieejami. Servera administrators tos nav konfigurējis.",
         "ios_home_screen_title": "Pievienojiet Chatto sākuma ekrānam",
         "ios_home_screen_description": "Atbalstītās iOS/iPadOS versijās sākuma ekrānam pievienojiet Chatto un atveriet to no lietotnes ikonas, lai iespējotu informatīvos paziņojumus.",
         "blocked_title": "Push paziņojumi ir bloķēti",
@@ -283,13 +361,6 @@
         "label": "Push paziņojumi šajā ierīcē",
         "description": "{device} · Attiecas uz visiem šīs ierīces serveriem.",
         "setup_failed": "Push paziņojumus neizdevās iestatīt: {reason}"
-      },
-      "push_prompt": {
-        "title": "Iespējot push paziņojumus",
-        "message": "Saņemiet paziņojumus par tiešajiem ziņojumiem, pieminējumiem un atbildēm arī tad, kad Chatto ir aizvērts.",
-        "enable": "Iespējot",
-        "enabled": "Push paziņojumi ir iespējoti",
-        "not_now": "Ne tagad"
       },
       "sound": {
         "title": "Paziņojuma skaņa",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Mantot",
           "off": "Izslēgts",
-          "badge": "Atzīme",
+          "badge": "Nelasīta satura punkts",
           "badge_hint": "Pievieno tikai neitrālu nelasīta satura punktu. Neizveido paziņojumu, neatskaņo skaņu un nesūta pašpiegādes paziņojumu.",
-          "notification": "Paziņojums",
+          "notification": "Paziņojums lietotnē",
           "push_notification": "Pašpiegādes paziņojums"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Sekotie pavedieni",
           "reaction": "Reakcijas uz jūsu ziņojumiem",
           "activity": "Aktivitāte",
+          "direct_call": "Tiešie zvani",
+          "room_call": "Istabu zvani",
           "room_invitation": "Uzaicinājumi uz telpām"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Ziņojumi, kuros izmantots @here, kad jūsu klātbūtnes statuss nav bezsaistē.",
           "all": "Ziņojumi ar @all telpā, kuras dalībnieks esat.",
           "followed_thread": "Jaunas atbildes pavedienos, kuriem sekojat.",
-          "reaction": "Reakcijas, ko citi dalībnieki pievieno jūsu ziņojumiem."
+          "reaction": "Reakcijas, ko citi dalībnieki pievieno jūsu ziņojumiem.",
+          "direct_call": "Zvani, kas sākti privātā sarunā.",
+          "room_call": "Zvani, kas sākti kanāla istabā.",
+          "room_invitation": "Uzaicinājumi pievienoties telpām."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Parole",
         "add_description": "Pievienojiet paroli, lai varētu tieši pierakstīties un atvienot savu pēdējo SSO nodrošinātāju.",
         "change_description": "Mainiet tiešās pierakstīšanās paroli.",
+        "sso_managed": "Jūs nevarat pievienot vai mainīt paroli, jo šis serveris izmanto vienoto pierakstīšanos (SSO). Pārvaldiet savus pierakstīšanās datus pie sava identitātes pakalpojumu sniedzēja.",
         "current_label": "Pašreizējā parole",
         "current_required": "Ievadiet savu pašreizējo paroli.",
         "add_button": "Pievienot paroli",
@@ -442,6 +519,9 @@
         "already_set": "Šim kontam jau ir parole."
       },
       "sso": {
+        "username_unavailable": "Nevar piešķirt pierakstīšanās pakalpojuma sniedzēja lietotājvārdu. Sazinies ar servera operatoru.",
+        "username_managed": "Tavu lietotājvārdu pārvalda pierakstīšanās pakalpojuma sniedzējs, un to šeit nevar mainīt.",
+        "unlink_disabled": "Servera operators neļauj atvienot šo pakalpojuma sniedzēju.",
         "popup_blocked": "Atļauj uznirstošos logus šai vietnei un mēģini saistīt vēlreiz.",
         "account_mismatch": "Pieraksties pareizajā kontā šajā serverī un sāc saistīšanu vēlreiz sākotnējā logā.",
         "provider_unavailable": "Šis pierakstīšanās pakalpojumu sniedzējs vairs nav pieejams.",
@@ -453,7 +533,19 @@
         "not_linked": "Nav saistīts",
         "link_button": "Saite",
         "link_failed": "Neizdevās saistīt pierakstīšanās nodrošinātāju",
+        "linked_close": "{provider} tagad ir saistīts. Jūs varat aizvērt šo logu.",
+        "link_confirm_body": "Pēc sasaistes jūs varat pierakstīties Chatto ar {provider}.",
+        "close_window": "Aizvērt logu",
         "fresh_auth_required": "Pirms cita pakalpojumu sniedzēja saistīšanas pierakstieties vēlreiz.",
+        "sso_fresh_auth_required": "Drošības nolūkos pirms pierakstīšanās metožu maiņas pierakstieties vēlreiz. Izrakstieties, pierakstieties ar savu pierakstīšanās nodrošinātāju un mēģiniet vēlreiz.",
+        "reverification_failed": "Chatto nevarēja apstiprināt jūsu pierakstīšanos. Mēģiniet vēlreiz.",
+        "reverification_mismatch": "Jūs pierakstījāties ar identitāti, kas pieder citam kontam. Izmantojiet identitāti, kas saistīta ar šo kontu.",
+        "reverify_modal": {
+          "title": "Apstipriniet, ka tas esat jūs",
+          "link_body": "Lai piesaistītu {provider}, Chatto vispirms jāapstiprina, ka tas esat jūs. Pierakstieties vēlreiz ar nodrošinātāju, kas jau ir saistīts ar šo kontu. Pēc tam Chatto turpinās ar {provider}.",
+          "disconnect_body": "Lai atsaistītu {provider}, Chatto vispirms jāapstiprina, ka tas esat jūs. Pierakstieties vēlreiz ar nodrošinātāju, kas jau ir saistīts ar šo kontu. Pēc tam varēsiet apstiprināt atsaistīšanu.",
+          "action": "Pierakstīties vēlreiz ar {provider}"
+        },
         "provider_unconfigured": "Pakalpojumu sniedzējs vairs nav konfigurēts",
         "disconnect_button": "Atvienot",
         "disconnecting": "Notiek atvienošana...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Pakalpojumu sniedzēju nevar atvienot",
-          "body": "{provider} ir jūsu vienīgā pierakstīšanās metode. Vispirms pievienojiet paroli vai piesaistiet citu pakalpojumu sniedzēju."
+          "body": "Pirms atvienojat {provider}, iestatiet citu šī servera atbalstītu pierakstīšanās metodi."
         },
         "fresh_auth_modal": {
-          "title": "Apstipriniet paroli",
-          "body": "Pirms {provider} saistīšanas ievadiet savu pašreizējo paroli.",
-          "action": "Turpināt"
+          "title": "Saistīt {provider}?",
+          "body": "Pēc saistīšanas varēsiet izmantot {provider}, lai pierakstītos Chatto. Lai turpinātu, ievadiet savu pašreizējo Chatto paroli.",
+          "password": "Chatto parole"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Apstipriniet paroli",
@@ -499,6 +591,8 @@
       "subtitle": "Izveidojiet API kontus un precīzi kontrolējiet, ko tie var darīt",
       "singular": "bot",
       "list_title": "Bot konti",
+      "deactivated": "Deaktivizēts",
+      "deactivated_notice": "Šis bots ir deaktivizēts. Serveris noraida tā API atslēgas un ienākošos tīmekļa āķus, līdz administrators to atkārtoti aktivizē.",
       "loading": "Notiek robotu ielāde...",
       "empty_title": "Vēl nav robotu",
       "empty_body": "Izveidojiet robotu, ja integrācijai ir nepieciešama sava identitāte un atļaujas.",

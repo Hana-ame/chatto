@@ -7,11 +7,11 @@
 package projectionv1
 
 import (
+	v1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	v11 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
-	v1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	v11 "hmans.de/chatto/internal/pb/chatto/core/notification/v1"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -988,7 +988,7 @@ func (x *ProjectionReplayGuardSnapshot) GetReplayComplete() bool {
 
 type RoomDirectoryProjectionSnapshot struct {
 	state           protoimpl.MessageState    `protogen:"open.v1"`
-	Rooms           []*v1.Room                `protobuf:"bytes,1,rep,name=rooms,proto3" json:"rooms,omitempty"`
+	Rooms           []*RoomSnapshot           `protobuf:"bytes,1,rep,name=rooms,proto3" json:"rooms,omitempty"`
 	Memberships     []*RoomMembershipSnapshot `protobuf:"bytes,2,rep,name=memberships,proto3" json:"memberships,omitempty"`
 	Bans            []*RoomBanSnapshot        `protobuf:"bytes,3,rep,name=bans,proto3" json:"bans,omitempty"`
 	CatalogSequence uint64                    `protobuf:"varint,4,opt,name=catalog_sequence,json=catalogSequence,proto3" json:"catalog_sequence,omitempty"`
@@ -1026,7 +1026,7 @@ func (*RoomDirectoryProjectionSnapshot) Descriptor() ([]byte, []int) {
 	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{13}
 }
 
-func (x *RoomDirectoryProjectionSnapshot) GetRooms() []*v1.Room {
+func (x *RoomDirectoryProjectionSnapshot) GetRooms() []*RoomSnapshot {
 	if x != nil {
 		return x.Rooms
 	}
@@ -1055,11 +1055,13 @@ func (x *RoomDirectoryProjectionSnapshot) GetCatalogSequence() uint64 {
 }
 
 type RoomMembershipSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	UserIds       []string               `protobuf:"bytes,2,rep,name=user_ids,json=userIds,proto3" json:"user_ids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	RoomId  string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	UserIds []string               `protobuf:"bytes,2,rep,name=user_ids,json=userIds,proto3" json:"user_ids,omitempty"`
+	// Exclusive EVT sequence per member with history restricted to their join.
+	HistoryFromJoin map[string]uint64 `protobuf:"bytes,3,rep,name=history_from_join,json=historyFromJoin,proto3" json:"history_from_join,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RoomMembershipSnapshot) Reset() {
@@ -1102,6 +1104,13 @@ func (x *RoomMembershipSnapshot) GetRoomId() string {
 func (x *RoomMembershipSnapshot) GetUserIds() []string {
 	if x != nil {
 		return x.UserIds
+	}
+	return nil
+}
+
+func (x *RoomMembershipSnapshot) GetHistoryFromJoin() map[string]uint64 {
+	if x != nil {
+		return x.HistoryFromJoin
 	}
 	return nil
 }
@@ -1260,7 +1269,7 @@ func (x *RoomGroupLayoutProjectionSnapshot) GetSequence() uint64 {
 
 type RoomGroupStateSnapshot struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Group         *v1.RoomGroup          `protobuf:"bytes,1,opt,name=group,proto3" json:"group,omitempty"`
+	Group         *RoomGroupSnapshot     `protobuf:"bytes,1,opt,name=group,proto3" json:"group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1295,7 +1304,7 @@ func (*RoomGroupStateSnapshot) Descriptor() ([]byte, []int) {
 	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{17}
 }
 
-func (x *RoomGroupStateSnapshot) GetGroup() *v1.RoomGroup {
+func (x *RoomGroupStateSnapshot) GetGroup() *RoomGroupSnapshot {
 	if x != nil {
 		return x.Group
 	}
@@ -2007,11 +2016,13 @@ func (x *CallRoomStateSnapshot) GetParticipants() []*CallParticipantSnapshot {
 }
 
 type CallSessionSnapshot struct {
-	state         protoimpl.MessageState        `protogen:"open.v1"`
-	CallId        string                        `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
-	E2EeKeyRef    string                        `protobuf:"bytes,2,opt,name=e2ee_key_ref,json=e2eeKeyRef,proto3" json:"e2ee_key_ref,omitempty"`
-	StartedAt     int64                         `protobuf:"varint,3,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
-	Source        v1.CallParticipantEventSource `protobuf:"varint,4,opt,name=source,proto3,enum=chatto.core.evt.v1.CallParticipantEventSource" json:"source,omitempty"`
+	state      protoimpl.MessageState        `protogen:"open.v1"`
+	CallId     string                        `protobuf:"bytes,1,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	E2EeKeyRef string                        `protobuf:"bytes,2,opt,name=e2ee_key_ref,json=e2eeKeyRef,proto3" json:"e2ee_key_ref,omitempty"`
+	StartedAt  int64                         `protobuf:"varint,3,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	Source     v1.CallParticipantEventSource `protobuf:"varint,4,opt,name=source,proto3,enum=chatto.core.evt.v1.CallParticipantEventSource" json:"source,omitempty"`
+	// Stream position used to check membership when the call started.
+	StartSequence uint64 `protobuf:"varint,6,opt,name=start_sequence,json=startSequence,proto3" json:"start_sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2072,6 +2083,13 @@ func (x *CallSessionSnapshot) GetSource() v1.CallParticipantEventSource {
 		return x.Source
 	}
 	return v1.CallParticipantEventSource(0)
+}
+
+func (x *CallSessionSnapshot) GetStartSequence() uint64 {
+	if x != nil {
+		return x.StartSequence
+	}
+	return 0
 }
 
 type CallParticipantSnapshot struct {
@@ -2204,7 +2222,7 @@ func (x *ContentKeyProjectionSnapshot) GetShreddedUserIds() []string {
 
 type RBACProjectionSnapshot struct {
 	state         protoimpl.MessageState         `protogen:"open.v1"`
-	Roles         []*v1.Role                     `protobuf:"bytes,1,rep,name=roles,proto3" json:"roles,omitempty"`
+	Roles         []*RoleSnapshot                `protobuf:"bytes,1,rep,name=roles,proto3" json:"roles,omitempty"`
 	Assignments   []*RBACAssignmentSnapshot      `protobuf:"bytes,2,rep,name=assignments,proto3" json:"assignments,omitempty"`
 	Decisions     []*RBACDecisionSnapshot        `protobuf:"bytes,3,rep,name=decisions,proto3" json:"decisions,omitempty"`
 	ReplayGuard   *ProjectionReplayGuardSnapshot `protobuf:"bytes,4,opt,name=replay_guard,json=replayGuard,proto3" json:"replay_guard,omitempty"`
@@ -2242,7 +2260,7 @@ func (*RBACProjectionSnapshot) Descriptor() ([]byte, []int) {
 	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{30}
 }
 
-func (x *RBACProjectionSnapshot) GetRoles() []*v1.Role {
+func (x *RBACProjectionSnapshot) GetRoles() []*RoleSnapshot {
 	if x != nil {
 		return x.Roles
 	}
@@ -2271,11 +2289,13 @@ func (x *RBACProjectionSnapshot) GetReplayGuard() *ProjectionReplayGuardSnapshot
 }
 
 type RBACAssignmentSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	RoleNames     []string               `protobuf:"bytes,2,rep,name=role_names,json=roleNames,proto3" json:"role_names,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	UserId    string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	RoleNames []string               `protobuf:"bytes,2,rep,name=role_names,json=roleNames,proto3" json:"role_names,omitempty"`
+	// Assignments that an external login provider owns, by role name.
+	ProviderAssignments []*RBACProviderAssignmentSnapshot `protobuf:"bytes,3,rep,name=provider_assignments,json=providerAssignments,proto3" json:"provider_assignments,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *RBACAssignmentSnapshot) Reset() {
@@ -2322,6 +2342,66 @@ func (x *RBACAssignmentSnapshot) GetRoleNames() []string {
 	return nil
 }
 
+func (x *RBACAssignmentSnapshot) GetProviderAssignments() []*RBACProviderAssignmentSnapshot {
+	if x != nil {
+		return x.ProviderAssignments
+	}
+	return nil
+}
+
+type RBACProviderAssignmentSnapshot struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	RoleName string                 `protobuf:"bytes,1,opt,name=role_name,json=roleName,proto3" json:"role_name,omitempty"`
+	// Identity issuer of the owning provider.
+	Issuer        string `protobuf:"bytes,2,opt,name=issuer,proto3" json:"issuer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RBACProviderAssignmentSnapshot) Reset() {
+	*x = RBACProviderAssignmentSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RBACProviderAssignmentSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RBACProviderAssignmentSnapshot) ProtoMessage() {}
+
+func (x *RBACProviderAssignmentSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RBACProviderAssignmentSnapshot.ProtoReflect.Descriptor instead.
+func (*RBACProviderAssignmentSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *RBACProviderAssignmentSnapshot) GetRoleName() string {
+	if x != nil {
+		return x.RoleName
+	}
+	return ""
+}
+
+func (x *RBACProviderAssignmentSnapshot) GetIssuer() string {
+	if x != nil {
+		return x.Issuer
+	}
+	return ""
+}
+
 type RBACDecisionSnapshot struct {
 	state         protoimpl.MessageState       `protogen:"open.v1"`
 	Scope         string                       `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"`
@@ -2336,7 +2416,7 @@ type RBACDecisionSnapshot struct {
 
 func (x *RBACDecisionSnapshot) Reset() {
 	*x = RBACDecisionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[32]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2348,7 +2428,7 @@ func (x *RBACDecisionSnapshot) String() string {
 func (*RBACDecisionSnapshot) ProtoMessage() {}
 
 func (x *RBACDecisionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[32]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2361,7 +2441,7 @@ func (x *RBACDecisionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RBACDecisionSnapshot.ProtoReflect.Descriptor instead.
 func (*RBACDecisionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{32}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *RBACDecisionSnapshot) GetScope() string {
@@ -2407,23 +2487,24 @@ func (x *RBACDecisionSnapshot) GetDecision() string {
 }
 
 type ConfigProjectionSnapshot struct {
-	state            protoimpl.MessageState    `protogen:"open.v1"`
-	ServerName       string                    `protobuf:"bytes,1,opt,name=server_name,json=serverName,proto3" json:"server_name,omitempty"`
-	Description      string                    `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
-	WelcomeMessage   string                    `protobuf:"bytes,3,opt,name=welcome_message,json=welcomeMessage,proto3" json:"welcome_message,omitempty"`
-	Motd             string                    `protobuf:"bytes,4,opt,name=motd,proto3" json:"motd,omitempty"`
-	BlockedUsernames *string                   `protobuf:"bytes,5,opt,name=blocked_usernames,json=blockedUsernames,proto3,oneof" json:"blocked_usernames,omitempty"`
-	Logo             *v1.AssetRecord           `protobuf:"bytes,6,opt,name=logo,proto3" json:"logo,omitempty"`
-	Banner           *v1.AssetRecord           `protobuf:"bytes,7,opt,name=banner,proto3" json:"banner,omitempty"`
-	Users            []*UserConfigSnapshot     `protobuf:"bytes,8,rep,name=users,proto3" json:"users,omitempty"`
-	Neighbors        []*ServerNeighborSnapshot `protobuf:"bytes,9,rep,name=neighbors,proto3" json:"neighbors,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state                 protoimpl.MessageState    `protogen:"open.v1"`
+	ServerName            string                    `protobuf:"bytes,1,opt,name=server_name,json=serverName,proto3" json:"server_name,omitempty"`
+	Description           string                    `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	WelcomeMessage        string                    `protobuf:"bytes,3,opt,name=welcome_message,json=welcomeMessage,proto3" json:"welcome_message,omitempty"`
+	Motd                  string                    `protobuf:"bytes,4,opt,name=motd,proto3" json:"motd,omitempty"`
+	BlockedUsernames      *string                   `protobuf:"bytes,5,opt,name=blocked_usernames,json=blockedUsernames,proto3,oneof" json:"blocked_usernames,omitempty"`
+	Logo                  *v1.AssetRecord           `protobuf:"bytes,6,opt,name=logo,proto3" json:"logo,omitempty"`
+	Banner                *v1.AssetRecord           `protobuf:"bytes,7,opt,name=banner,proto3" json:"banner,omitempty"`
+	Users                 []*UserConfigSnapshot     `protobuf:"bytes,8,rep,name=users,proto3" json:"users,omitempty"`
+	Neighbors             []*ServerNeighborSnapshot `protobuf:"bytes,9,rep,name=neighbors,proto3" json:"neighbors,omitempty"`
+	RegistrationAdmission v1.RegistrationAdmission  `protobuf:"varint,10,opt,name=registration_admission,json=registrationAdmission,proto3,enum=chatto.core.evt.v1.RegistrationAdmission" json:"registration_admission,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *ConfigProjectionSnapshot) Reset() {
 	*x = ConfigProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[33]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2435,7 +2516,7 @@ func (x *ConfigProjectionSnapshot) String() string {
 func (*ConfigProjectionSnapshot) ProtoMessage() {}
 
 func (x *ConfigProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[33]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2448,7 +2529,7 @@ func (x *ConfigProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*ConfigProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{33}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ConfigProjectionSnapshot) GetServerName() string {
@@ -2514,6 +2595,13 @@ func (x *ConfigProjectionSnapshot) GetNeighbors() []*ServerNeighborSnapshot {
 	return nil
 }
 
+func (x *ConfigProjectionSnapshot) GetRegistrationAdmission() v1.RegistrationAdmission {
+	if x != nil {
+		return x.RegistrationAdmission
+	}
+	return v1.RegistrationAdmission(0)
+}
+
 // Restorable state for one advertised server in the Neighbor directory.
 type ServerNeighborSnapshot struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
@@ -2531,7 +2619,7 @@ type ServerNeighborSnapshot struct {
 
 func (x *ServerNeighborSnapshot) Reset() {
 	*x = ServerNeighborSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[34]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2543,7 +2631,7 @@ func (x *ServerNeighborSnapshot) String() string {
 func (*ServerNeighborSnapshot) ProtoMessage() {}
 
 func (x *ServerNeighborSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[34]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2556,7 +2644,7 @@ func (x *ServerNeighborSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerNeighborSnapshot.ProtoReflect.Descriptor instead.
 func (*ServerNeighborSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{34}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ServerNeighborSnapshot) GetId() string {
@@ -2603,7 +2691,7 @@ type UserConfigSnapshot struct {
 
 func (x *UserConfigSnapshot) Reset() {
 	*x = UserConfigSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[35]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2615,7 +2703,7 @@ func (x *UserConfigSnapshot) String() string {
 func (*UserConfigSnapshot) ProtoMessage() {}
 
 func (x *UserConfigSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[35]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2628,7 +2716,7 @@ func (x *UserConfigSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserConfigSnapshot.ProtoReflect.Descriptor instead.
 func (*UserConfigSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{35}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *UserConfigSnapshot) GetUserId() string {
@@ -2690,7 +2778,7 @@ type RoomNotificationModesSnapshot struct {
 
 func (x *RoomNotificationModesSnapshot) Reset() {
 	*x = RoomNotificationModesSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[36]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2702,7 +2790,7 @@ func (x *RoomNotificationModesSnapshot) String() string {
 func (*RoomNotificationModesSnapshot) ProtoMessage() {}
 
 func (x *RoomNotificationModesSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[36]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2715,7 +2803,7 @@ func (x *RoomNotificationModesSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomNotificationModesSnapshot.ProtoReflect.Descriptor instead.
 func (*RoomNotificationModesSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{36}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *RoomNotificationModesSnapshot) GetRoomId() string {
@@ -2742,7 +2830,7 @@ type RoomGroupNotificationModesSnapshot struct {
 
 func (x *RoomGroupNotificationModesSnapshot) Reset() {
 	*x = RoomGroupNotificationModesSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[37]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2754,7 +2842,7 @@ func (x *RoomGroupNotificationModesSnapshot) String() string {
 func (*RoomGroupNotificationModesSnapshot) ProtoMessage() {}
 
 func (x *RoomGroupNotificationModesSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[37]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2767,7 +2855,7 @@ func (x *RoomGroupNotificationModesSnapshot) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use RoomGroupNotificationModesSnapshot.ProtoReflect.Descriptor instead.
 func (*RoomGroupNotificationModesSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{37}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *RoomGroupNotificationModesSnapshot) GetRoomGroupId() string {
@@ -2794,7 +2882,7 @@ type NotificationProjectionSnapshot struct {
 
 func (x *NotificationProjectionSnapshot) Reset() {
 	*x = NotificationProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[38]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2806,7 +2894,7 @@ func (x *NotificationProjectionSnapshot) String() string {
 func (*NotificationProjectionSnapshot) ProtoMessage() {}
 
 func (x *NotificationProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[38]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2819,7 +2907,7 @@ func (x *NotificationProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NotificationProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*NotificationProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{38}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *NotificationProjectionSnapshot) GetNotifications() []*v11.NotificationOccurrence {
@@ -2848,7 +2936,7 @@ type NotificationProjectionTombstone struct {
 
 func (x *NotificationProjectionTombstone) Reset() {
 	*x = NotificationProjectionTombstone{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[39]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2860,7 +2948,7 @@ func (x *NotificationProjectionTombstone) String() string {
 func (*NotificationProjectionTombstone) ProtoMessage() {}
 
 func (x *NotificationProjectionTombstone) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[39]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2873,7 +2961,7 @@ func (x *NotificationProjectionTombstone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NotificationProjectionTombstone.ProtoReflect.Descriptor instead.
 func (*NotificationProjectionTombstone) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{39}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *NotificationProjectionTombstone) GetNotificationId() string {
@@ -2919,7 +3007,7 @@ type AssetProjectionSnapshot struct {
 
 func (x *AssetProjectionSnapshot) Reset() {
 	*x = AssetProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[40]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2931,7 +3019,7 @@ func (x *AssetProjectionSnapshot) String() string {
 func (*AssetProjectionSnapshot) ProtoMessage() {}
 
 func (x *AssetProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[40]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2944,7 +3032,7 @@ func (x *AssetProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*AssetProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{40}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *AssetProjectionSnapshot) GetCreations() []*v1.AssetCreatedEvent {
@@ -3006,7 +3094,7 @@ type AssetChildrenSnapshot struct {
 
 func (x *AssetChildrenSnapshot) Reset() {
 	*x = AssetChildrenSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[41]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3018,7 +3106,7 @@ func (x *AssetChildrenSnapshot) String() string {
 func (*AssetChildrenSnapshot) ProtoMessage() {}
 
 func (x *AssetChildrenSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[41]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3031,7 +3119,7 @@ func (x *AssetChildrenSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetChildrenSnapshot.ProtoReflect.Descriptor instead.
 func (*AssetChildrenSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{41}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *AssetChildrenSnapshot) GetParentAssetId() string {
@@ -3060,7 +3148,7 @@ type AssetManifestSnapshot struct {
 
 func (x *AssetManifestSnapshot) Reset() {
 	*x = AssetManifestSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[42]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3072,7 +3160,7 @@ func (x *AssetManifestSnapshot) String() string {
 func (*AssetManifestSnapshot) ProtoMessage() {}
 
 func (x *AssetManifestSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[42]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3085,7 +3173,7 @@ func (x *AssetManifestSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetManifestSnapshot.ProtoReflect.Descriptor instead.
 func (*AssetManifestSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{42}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *AssetManifestSnapshot) GetAssetId() string {
@@ -3126,7 +3214,7 @@ type DeletedAssetSnapshot struct {
 
 func (x *DeletedAssetSnapshot) Reset() {
 	*x = DeletedAssetSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[43]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3138,7 +3226,7 @@ func (x *DeletedAssetSnapshot) String() string {
 func (*DeletedAssetSnapshot) ProtoMessage() {}
 
 func (x *DeletedAssetSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[43]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3151,7 +3239,7 @@ func (x *DeletedAssetSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeletedAssetSnapshot.ProtoReflect.Descriptor instead.
 func (*DeletedAssetSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{43}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *DeletedAssetSnapshot) GetAssetId() string {
@@ -3182,7 +3270,7 @@ type ReactionProjectionSnapshot struct {
 
 func (x *ReactionProjectionSnapshot) Reset() {
 	*x = ReactionProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[44]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3194,7 +3282,7 @@ func (x *ReactionProjectionSnapshot) String() string {
 func (*ReactionProjectionSnapshot) ProtoMessage() {}
 
 func (x *ReactionProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[44]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3207,7 +3295,7 @@ func (x *ReactionProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReactionProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*ReactionProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{44}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *ReactionProjectionSnapshot) GetMessages() []*MessageReactionsSnapshot {
@@ -3262,7 +3350,7 @@ type MessageReactionsSnapshot struct {
 
 func (x *MessageReactionsSnapshot) Reset() {
 	*x = MessageReactionsSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[45]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3274,7 +3362,7 @@ func (x *MessageReactionsSnapshot) String() string {
 func (*MessageReactionsSnapshot) ProtoMessage() {}
 
 func (x *MessageReactionsSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[45]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3287,7 +3375,7 @@ func (x *MessageReactionsSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageReactionsSnapshot.ProtoReflect.Descriptor instead.
 func (*MessageReactionsSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{45}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *MessageReactionsSnapshot) GetMessageEventId() string {
@@ -3314,7 +3402,7 @@ type EmojiReactionsSnapshot struct {
 
 func (x *EmojiReactionsSnapshot) Reset() {
 	*x = EmojiReactionsSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[46]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3326,7 +3414,7 @@ func (x *EmojiReactionsSnapshot) String() string {
 func (*EmojiReactionsSnapshot) ProtoMessage() {}
 
 func (x *EmojiReactionsSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[46]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3339,7 +3427,7 @@ func (x *EmojiReactionsSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmojiReactionsSnapshot.ProtoReflect.Descriptor instead.
 func (*EmojiReactionsSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{46}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *EmojiReactionsSnapshot) GetEmoji() string {
@@ -3367,7 +3455,7 @@ type UserReactionSnapshot struct {
 
 func (x *UserReactionSnapshot) Reset() {
 	*x = UserReactionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[47]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3379,7 +3467,7 @@ func (x *UserReactionSnapshot) String() string {
 func (*UserReactionSnapshot) ProtoMessage() {}
 
 func (x *UserReactionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[47]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3392,7 +3480,7 @@ func (x *UserReactionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserReactionSnapshot.ProtoReflect.Descriptor instead.
 func (*UserReactionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{47}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *UserReactionSnapshot) GetUserId() string {
@@ -3426,7 +3514,7 @@ type StringUint64Snapshot struct {
 
 func (x *StringUint64Snapshot) Reset() {
 	*x = StringUint64Snapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[48]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3438,7 +3526,7 @@ func (x *StringUint64Snapshot) String() string {
 func (*StringUint64Snapshot) ProtoMessage() {}
 
 func (x *StringUint64Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[48]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3451,7 +3539,7 @@ func (x *StringUint64Snapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StringUint64Snapshot.ProtoReflect.Descriptor instead.
 func (*StringUint64Snapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{48}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *StringUint64Snapshot) GetKey() string {
@@ -3478,7 +3566,7 @@ type StringStringSnapshot struct {
 
 func (x *StringStringSnapshot) Reset() {
 	*x = StringStringSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[49]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3490,7 +3578,7 @@ func (x *StringStringSnapshot) String() string {
 func (*StringStringSnapshot) ProtoMessage() {}
 
 func (x *StringStringSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[49]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3503,7 +3591,7 @@ func (x *StringStringSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StringStringSnapshot.ProtoReflect.Descriptor instead.
 func (*StringStringSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{49}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *StringStringSnapshot) GetKey() string {
@@ -3531,7 +3619,7 @@ type MentionablesProjectionSnapshot struct {
 
 func (x *MentionablesProjectionSnapshot) Reset() {
 	*x = MentionablesProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[50]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3543,7 +3631,7 @@ func (x *MentionablesProjectionSnapshot) String() string {
 func (*MentionablesProjectionSnapshot) ProtoMessage() {}
 
 func (x *MentionablesProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[50]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3556,7 +3644,7 @@ func (x *MentionablesProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MentionablesProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*MentionablesProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{50}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *MentionablesProjectionSnapshot) GetUserLoginSources() []*v1.Event {
@@ -3596,7 +3684,7 @@ type UserProfileProjectionSnapshot struct {
 
 func (x *UserProfileProjectionSnapshot) Reset() {
 	*x = UserProfileProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[51]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3608,7 +3696,7 @@ func (x *UserProfileProjectionSnapshot) String() string {
 func (*UserProfileProjectionSnapshot) ProtoMessage() {}
 
 func (x *UserProfileProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[51]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3621,7 +3709,7 @@ func (x *UserProfileProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserProfileProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*UserProfileProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{51}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *UserProfileProjectionSnapshot) GetUsers() []*ProjectedUserProfileSnapshot {
@@ -3662,7 +3750,7 @@ func (x *UserProfileProjectionSnapshot) GetEmailIndex() []*StringStringSnapshot 
 type ProjectedUserProfileSnapshot struct {
 	state          protoimpl.MessageState                `protogen:"open.v1"`
 	UserId         string                                `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	User           *v1.User                              `protobuf:"bytes,2,opt,name=user,proto3" json:"user,omitempty"`
+	User           *UserSnapshot                         `protobuf:"bytes,2,opt,name=user,proto3" json:"user,omitempty"`
 	Login          *ProjectedEncryptedUserStringSnapshot `protobuf:"bytes,3,opt,name=login,proto3" json:"login,omitempty"`
 	LoginHash      string                                `protobuf:"bytes,4,opt,name=login_hash,json=loginHash,proto3" json:"login_hash,omitempty"`
 	DisplayName    *ProjectedEncryptedUserStringSnapshot `protobuf:"bytes,5,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
@@ -3681,7 +3769,7 @@ type ProjectedUserProfileSnapshot struct {
 
 func (x *ProjectedUserProfileSnapshot) Reset() {
 	*x = ProjectedUserProfileSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[52]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3693,7 +3781,7 @@ func (x *ProjectedUserProfileSnapshot) String() string {
 func (*ProjectedUserProfileSnapshot) ProtoMessage() {}
 
 func (x *ProjectedUserProfileSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[52]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3706,7 +3794,7 @@ func (x *ProjectedUserProfileSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectedUserProfileSnapshot.ProtoReflect.Descriptor instead.
 func (*ProjectedUserProfileSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{52}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *ProjectedUserProfileSnapshot) GetUserId() string {
@@ -3716,7 +3804,7 @@ func (x *ProjectedUserProfileSnapshot) GetUserId() string {
 	return ""
 }
 
-func (x *ProjectedUserProfileSnapshot) GetUser() *v1.User {
+func (x *ProjectedUserProfileSnapshot) GetUser() *UserSnapshot {
 	if x != nil {
 		return x.User
 	}
@@ -3812,7 +3900,7 @@ type ProjectedEncryptedUserStringSnapshot struct {
 
 func (x *ProjectedEncryptedUserStringSnapshot) Reset() {
 	*x = ProjectedEncryptedUserStringSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[53]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3824,7 +3912,7 @@ func (x *ProjectedEncryptedUserStringSnapshot) String() string {
 func (*ProjectedEncryptedUserStringSnapshot) ProtoMessage() {}
 
 func (x *ProjectedEncryptedUserStringSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[53]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3837,7 +3925,7 @@ func (x *ProjectedEncryptedUserStringSnapshot) ProtoReflect() protoreflect.Messa
 
 // Deprecated: Use ProjectedEncryptedUserStringSnapshot.ProtoReflect.Descriptor instead.
 func (*ProjectedEncryptedUserStringSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{53}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ProjectedEncryptedUserStringSnapshot) GetEventId() string {
@@ -3879,7 +3967,7 @@ type ProjectedVerifiedEmailSnapshot struct {
 
 func (x *ProjectedVerifiedEmailSnapshot) Reset() {
 	*x = ProjectedVerifiedEmailSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[54]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3891,7 +3979,7 @@ func (x *ProjectedVerifiedEmailSnapshot) String() string {
 func (*ProjectedVerifiedEmailSnapshot) ProtoMessage() {}
 
 func (x *ProjectedVerifiedEmailSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[54]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3904,7 +3992,7 @@ func (x *ProjectedVerifiedEmailSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectedVerifiedEmailSnapshot.ProtoReflect.Descriptor instead.
 func (*ProjectedVerifiedEmailSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{54}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ProjectedVerifiedEmailSnapshot) GetDigest() string {
@@ -3946,7 +4034,7 @@ type RoomTimelineProjectionSnapshot struct {
 
 func (x *RoomTimelineProjectionSnapshot) Reset() {
 	*x = RoomTimelineProjectionSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[55]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3958,7 +4046,7 @@ func (x *RoomTimelineProjectionSnapshot) String() string {
 func (*RoomTimelineProjectionSnapshot) ProtoMessage() {}
 
 func (x *RoomTimelineProjectionSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[55]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3971,7 +4059,7 @@ func (x *RoomTimelineProjectionSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomTimelineProjectionSnapshot.ProtoReflect.Descriptor instead.
 func (*RoomTimelineProjectionSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{55}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RoomTimelineProjectionSnapshot) GetEntries() []*TimelineEntrySnapshot {
@@ -4057,7 +4145,7 @@ type PinnedMessageSnapshot struct {
 
 func (x *PinnedMessageSnapshot) Reset() {
 	*x = PinnedMessageSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[56]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4069,7 +4157,7 @@ func (x *PinnedMessageSnapshot) String() string {
 func (*PinnedMessageSnapshot) ProtoMessage() {}
 
 func (x *PinnedMessageSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[56]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4082,7 +4170,7 @@ func (x *PinnedMessageSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PinnedMessageSnapshot.ProtoReflect.Descriptor instead.
 func (*PinnedMessageSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{56}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *PinnedMessageSnapshot) GetPinEventId() string {
@@ -4125,7 +4213,7 @@ type LatestRoomPinSnapshot struct {
 
 func (x *LatestRoomPinSnapshot) Reset() {
 	*x = LatestRoomPinSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[57]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4137,7 +4225,7 @@ func (x *LatestRoomPinSnapshot) String() string {
 func (*LatestRoomPinSnapshot) ProtoMessage() {}
 
 func (x *LatestRoomPinSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[57]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4150,7 +4238,7 @@ func (x *LatestRoomPinSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LatestRoomPinSnapshot.ProtoReflect.Descriptor instead.
 func (*LatestRoomPinSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{57}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *LatestRoomPinSnapshot) GetRoomId() string {
@@ -4197,7 +4285,7 @@ type TimelineEntrySnapshot struct {
 
 func (x *TimelineEntrySnapshot) Reset() {
 	*x = TimelineEntrySnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[58]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4209,7 +4297,7 @@ func (x *TimelineEntrySnapshot) String() string {
 func (*TimelineEntrySnapshot) ProtoMessage() {}
 
 func (x *TimelineEntrySnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[58]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4222,7 +4310,7 @@ func (x *TimelineEntrySnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimelineEntrySnapshot.ProtoReflect.Descriptor instead.
 func (*TimelineEntrySnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{58}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *TimelineEntrySnapshot) GetStreamSequence() uint64 {
@@ -4320,7 +4408,7 @@ type TimelineBodySnapshot struct {
 
 func (x *TimelineBodySnapshot) Reset() {
 	*x = TimelineBodySnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[59]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4332,7 +4420,7 @@ func (x *TimelineBodySnapshot) String() string {
 func (*TimelineBodySnapshot) ProtoMessage() {}
 
 func (x *TimelineBodySnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[59]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4345,7 +4433,7 @@ func (x *TimelineBodySnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimelineBodySnapshot.ProtoReflect.Descriptor instead.
 func (*TimelineBodySnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{59}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *TimelineBodySnapshot) GetMessageEventId() string {
@@ -4407,7 +4495,7 @@ type StringTimestampSnapshot struct {
 
 func (x *StringTimestampSnapshot) Reset() {
 	*x = StringTimestampSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[60]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4419,7 +4507,7 @@ func (x *StringTimestampSnapshot) String() string {
 func (*StringTimestampSnapshot) ProtoMessage() {}
 
 func (x *StringTimestampSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[60]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4432,7 +4520,7 @@ func (x *StringTimestampSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StringTimestampSnapshot.ProtoReflect.Descriptor instead.
 func (*StringTimestampSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{60}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *StringTimestampSnapshot) GetKey() string {
@@ -4461,7 +4549,7 @@ type AssetMessageOwnerSnapshot struct {
 
 func (x *AssetMessageOwnerSnapshot) Reset() {
 	*x = AssetMessageOwnerSnapshot{}
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[61]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4473,7 +4561,7 @@ func (x *AssetMessageOwnerSnapshot) String() string {
 func (*AssetMessageOwnerSnapshot) ProtoMessage() {}
 
 func (x *AssetMessageOwnerSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[61]
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4486,7 +4574,7 @@ func (x *AssetMessageOwnerSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetMessageOwnerSnapshot.ProtoReflect.Descriptor instead.
 func (*AssetMessageOwnerSnapshot) Descriptor() ([]byte, []int) {
-	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{61}
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *AssetMessageOwnerSnapshot) GetAssetId() string {
@@ -4517,11 +4605,589 @@ func (x *AssetMessageOwnerSnapshot) GetAuthorId() string {
 	return ""
 }
 
+// RoomSnapshot stores room state for projection restore.
+type RoomSnapshot struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name        string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	Description string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
+	Archived    bool                   `protobuf:"varint,5,opt,name=archived,proto3" json:"archived,omitempty"`
+	// Canonical kind discriminator.
+	Kind v1.RoomKind `protobuf:"varint,8,opt,name=kind,proto3,enum=chatto.core.evt.v1.RoomKind" json:"kind,omitempty"`
+	// Universal channel rooms grant effective membership to every server member
+	// who is currently eligible to join the room. Explicit memberships are
+	// preserved separately so disabling universal restores the previous state.
+	Universal bool `protobuf:"varint,9,opt,name=universal,proto3" json:"universal,omitempty"`
+	// Minimum number of seconds a non-exempt member must wait between original
+	// message posts. Channel rooms only; zero disables slow mode.
+	SlowModeSeconds uint32 `protobuf:"varint,10,opt,name=slow_mode_seconds,json=slowModeSeconds,proto3" json:"slow_mode_seconds,omitempty"`
+	// Thread policy for channel rooms. See chatto.core.evt.v1.RoomThreadingMode for legacy and DM
+	// normalization rules.
+	ThreadingMode v1.RoomThreadingMode `protobuf:"varint,11,opt,name=threading_mode,json=threadingMode,proto3,enum=chatto.core.evt.v1.RoomThreadingMode" json:"threading_mode,omitempty"`
+	// Independent per-user thread interval. Absence in legacy records uses
+	// slow_mode_seconds; explicit zero disables thread slow mode.
+	ThreadSlowModeSeconds *uint32 `protobuf:"varint,12,opt,name=thread_slow_mode_seconds,json=threadSlowModeSeconds,proto3,oneof" json:"thread_slow_mode_seconds,omitempty"`
+	// Creation-event timestamp, retained by the room catalog and its snapshot.
+	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	// Separate room purpose retained by history interchange.
+	Purpose string `protobuf:"bytes,14,opt,name=purpose,proto3" json:"purpose,omitempty"`
+	// Member-only notice state. Never expose this through room discovery.
+	Notice *RoomNoticeSnapshot `protobuf:"bytes,15,opt,name=notice,proto3" json:"notice,omitempty"`
+	// Room-owned display setting. Membership facts remain available.
+	ShowMembershipEvents bool          `protobuf:"varint,16,opt,name=show_membership_events,json=showMembershipEvents,proto3" json:"show_membership_events,omitempty"`
+	Format               v1.RoomFormat `protobuf:"varint,18,opt,name=format,proto3,enum=chatto.core.evt.v1.RoomFormat" json:"format,omitempty"`
+	// Channel membership is explicit and self-service joins are disabled.
+	Private       bool `protobuf:"varint,17,opt,name=private,proto3" json:"private,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomSnapshot) Reset() {
+	*x = RoomSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[63]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomSnapshot) ProtoMessage() {}
+
+func (x *RoomSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[63]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomSnapshot.ProtoReflect.Descriptor instead.
+func (*RoomSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{63}
+}
+
+func (x *RoomSnapshot) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RoomSnapshot) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RoomSnapshot) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *RoomSnapshot) GetArchived() bool {
+	if x != nil {
+		return x.Archived
+	}
+	return false
+}
+
+func (x *RoomSnapshot) GetKind() v1.RoomKind {
+	if x != nil {
+		return x.Kind
+	}
+	return v1.RoomKind(0)
+}
+
+func (x *RoomSnapshot) GetUniversal() bool {
+	if x != nil {
+		return x.Universal
+	}
+	return false
+}
+
+func (x *RoomSnapshot) GetSlowModeSeconds() uint32 {
+	if x != nil {
+		return x.SlowModeSeconds
+	}
+	return 0
+}
+
+func (x *RoomSnapshot) GetThreadingMode() v1.RoomThreadingMode {
+	if x != nil {
+		return x.ThreadingMode
+	}
+	return v1.RoomThreadingMode(0)
+}
+
+func (x *RoomSnapshot) GetThreadSlowModeSeconds() uint32 {
+	if x != nil && x.ThreadSlowModeSeconds != nil {
+		return *x.ThreadSlowModeSeconds
+	}
+	return 0
+}
+
+func (x *RoomSnapshot) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *RoomSnapshot) GetPurpose() string {
+	if x != nil {
+		return x.Purpose
+	}
+	return ""
+}
+
+func (x *RoomSnapshot) GetNotice() *RoomNoticeSnapshot {
+	if x != nil {
+		return x.Notice
+	}
+	return nil
+}
+
+func (x *RoomSnapshot) GetShowMembershipEvents() bool {
+	if x != nil {
+		return x.ShowMembershipEvents
+	}
+	return false
+}
+
+func (x *RoomSnapshot) GetFormat() v1.RoomFormat {
+	if x != nil {
+		return x.Format
+	}
+	return v1.RoomFormat(0)
+}
+
+func (x *RoomSnapshot) GetPrivate() bool {
+	if x != nil {
+		return x.Private
+	}
+	return false
+}
+
+// RoomNoticeSnapshot stores room notice state for projection restore.
+type RoomNoticeSnapshot struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the latest notice-change event, including clear operations.
+	Version string `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	// ID of the last announcement event. Empty after clear.
+	PublicationId string `protobuf:"bytes,2,opt,name=publication_id,json=publicationId,proto3" json:"publication_id,omitempty"`
+	// Current Markdown source. Empty after clear.
+	Body string `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
+	// Source event time of the current publication; corrections preserve it.
+	PublishedAt   *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=published_at,json=publishedAt,proto3" json:"published_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomNoticeSnapshot) Reset() {
+	*x = RoomNoticeSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[64]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomNoticeSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomNoticeSnapshot) ProtoMessage() {}
+
+func (x *RoomNoticeSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[64]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomNoticeSnapshot.ProtoReflect.Descriptor instead.
+func (*RoomNoticeSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{64}
+}
+
+func (x *RoomNoticeSnapshot) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *RoomNoticeSnapshot) GetPublicationId() string {
+	if x != nil {
+		return x.PublicationId
+	}
+	return ""
+}
+
+func (x *RoomNoticeSnapshot) GetBody() string {
+	if x != nil {
+		return x.Body
+	}
+	return ""
+}
+
+func (x *RoomNoticeSnapshot) GetPublishedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PublishedAt
+	}
+	return nil
+}
+
+// UserSnapshot stores non-hydrated user state. Login, display name, and bio
+// exist only as encrypted values in ProjectedUserProfileSnapshot.
+type UserSnapshot struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Id           string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	CreatedAt    *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`          // When the user was created (null for users created before this field was added)
+	Deleted      bool                   `protobuf:"varint,5,opt,name=deleted,proto3" json:"deleted,omitempty"`                              // True for public tombstones representing deleted/unresolvable users.
+	CustomStatus *v1.CustomUserStatus   `protobuf:"bytes,6,opt,name=custom_status,json=customStatus,proto3" json:"custom_status,omitempty"` // Optional durable user-authored status, hidden after expires_at.
+	// True for an automated bot identity. False for human accounts, including
+	// historical accounts created before bot identities existed.
+	IsBot bool `protobuf:"varint,7,opt,name=is_bot,json=isBot,proto3" json:"is_bot,omitempty"`
+	// Human owner of this bot. Empty for human accounts.
+	BotOwnerUserId string `protobuf:"bytes,8,opt,name=bot_owner_user_id,json=botOwnerUserId,proto3" json:"bot_owner_user_id,omitempty"`
+	// Reversible account access state, retained across snapshot restore.
+	Deactivated   bool `protobuf:"varint,10,opt,name=deactivated,proto3" json:"deactivated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UserSnapshot) Reset() {
+	*x = UserSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[65]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UserSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UserSnapshot) ProtoMessage() {}
+
+func (x *UserSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[65]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UserSnapshot.ProtoReflect.Descriptor instead.
+func (*UserSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{65}
+}
+
+func (x *UserSnapshot) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *UserSnapshot) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *UserSnapshot) GetDeleted() bool {
+	if x != nil {
+		return x.Deleted
+	}
+	return false
+}
+
+func (x *UserSnapshot) GetCustomStatus() *v1.CustomUserStatus {
+	if x != nil {
+		return x.CustomStatus
+	}
+	return nil
+}
+
+func (x *UserSnapshot) GetIsBot() bool {
+	if x != nil {
+		return x.IsBot
+	}
+	return false
+}
+
+func (x *UserSnapshot) GetBotOwnerUserId() string {
+	if x != nil {
+		return x.BotOwnerUserId
+	}
+	return ""
+}
+
+func (x *UserSnapshot) GetDeactivated() bool {
+	if x != nil {
+		return x.Deactivated
+	}
+	return false
+}
+
+// RoleSnapshot stores role state for projection restore.
+type RoleSnapshot struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Name               string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                                  // Unique identifier, lowercase + dashes only, e.g., "owner", "moderator", "content-reviewer"
+	DisplayName        string                 `protobuf:"bytes,2,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"` // Human-readable name, e.g., "Owner", "Moderator", "Content Reviewer"
+	Description        string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
+	Position           int32                  `protobuf:"varint,4,opt,name=position,proto3" json:"position,omitempty"` // Display/order position; not an authorization rank.
+	RequiresShieldMode bool                   `protobuf:"varint,6,opt,name=requires_shield_mode,json=requiresShieldMode,proto3" json:"requires_shield_mode,omitempty"`
+	Pingable           bool                   `protobuf:"varint,5,opt,name=pingable,proto3" json:"pingable,omitempty"` // Whether messages can ping users assigned to this role.
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *RoleSnapshot) Reset() {
+	*x = RoleSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[66]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoleSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoleSnapshot) ProtoMessage() {}
+
+func (x *RoleSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[66]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoleSnapshot.ProtoReflect.Descriptor instead.
+func (*RoleSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{66}
+}
+
+func (x *RoleSnapshot) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RoleSnapshot) GetDisplayName() string {
+	if x != nil {
+		return x.DisplayName
+	}
+	return ""
+}
+
+func (x *RoleSnapshot) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *RoleSnapshot) GetPosition() int32 {
+	if x != nil {
+		return x.Position
+	}
+	return 0
+}
+
+func (x *RoleSnapshot) GetRequiresShieldMode() bool {
+	if x != nil {
+		return x.RequiresShieldMode
+	}
+	return false
+}
+
+func (x *RoleSnapshot) GetPingable() bool {
+	if x != nil {
+		return x.Pingable
+	}
+	return false
+}
+
+// RoomGroupSnapshot stores room group state for projection restore.
+type RoomGroupSnapshot struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`                          // NanoID for stable identity across renames
+	Name        string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`                      // Display name (e.g., "General", "Projects")
+	RoomIds     []string               `protobuf:"bytes,3,rep,name=room_ids,json=roomIds,proto3" json:"room_ids,omitempty"` // Ordered list of room IDs in this group
+	Description string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`        // Optional public group description
+	// Ordered mixed sidebar entries. ROOM entries reference Room records by ID;
+	// SIDEBAR_LINK entries reference payloads in sidebar_links by ID.
+	Entries []*v1.SidebarGroupEntry `protobuf:"bytes,5,rep,name=entries,proto3" json:"entries,omitempty"`
+	// Link payloads owned by this group. Kept separate from entries so reorders
+	// can move stable IDs without duplicating mutable label/URL data.
+	SidebarLinks  []*SidebarLinkSnapshot `protobuf:"bytes,6,rep,name=sidebar_links,json=sidebarLinks,proto3" json:"sidebar_links,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomGroupSnapshot) Reset() {
+	*x = RoomGroupSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[67]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomGroupSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomGroupSnapshot) ProtoMessage() {}
+
+func (x *RoomGroupSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[67]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomGroupSnapshot.ProtoReflect.Descriptor instead.
+func (*RoomGroupSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{67}
+}
+
+func (x *RoomGroupSnapshot) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RoomGroupSnapshot) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RoomGroupSnapshot) GetRoomIds() []string {
+	if x != nil {
+		return x.RoomIds
+	}
+	return nil
+}
+
+func (x *RoomGroupSnapshot) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *RoomGroupSnapshot) GetEntries() []*v1.SidebarGroupEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *RoomGroupSnapshot) GetSidebarLinks() []*SidebarLinkSnapshot {
+	if x != nil {
+		return x.SidebarLinks
+	}
+	return nil
+}
+
+// SidebarLinkSnapshot stores sidebar link state for projection restore.
+type SidebarLinkSnapshot struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`       // NanoID for stable identity across renames/moves
+	Label         string                 `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"` // Display label shown in the server sidebar
+	Url           string                 `protobuf:"bytes,3,opt,name=url,proto3" json:"url,omitempty"`     // Absolute http(s) URL or server-local path starting with /
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SidebarLinkSnapshot) Reset() {
+	*x = SidebarLinkSnapshot{}
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[68]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SidebarLinkSnapshot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SidebarLinkSnapshot) ProtoMessage() {}
+
+func (x *SidebarLinkSnapshot) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[68]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SidebarLinkSnapshot.ProtoReflect.Descriptor instead.
+func (*SidebarLinkSnapshot) Descriptor() ([]byte, []int) {
+	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP(), []int{68}
+}
+
+func (x *SidebarLinkSnapshot) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SidebarLinkSnapshot) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *SidebarLinkSnapshot) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
 var File_chatto_core_projection_v1_projection_snapshots_proto protoreflect.FileDescriptor
 
 const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\n" +
-	"4chatto/core/projection/v1/projection_snapshots.proto\x12\x19chatto.core.projection.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a%chatto/core/evt/v1/asset_events.proto\x1a\x1echatto/core/evt/v1/event.proto\x1a\x1fchatto/core/evt/v1/models.proto\x1a,chatto/core/evt/v1/notification_policy.proto\x1a.chatto/core/notification/v1/notification.proto\x1a$chatto/core/evt/v1/rbac_events.proto\x1a$chatto/core/evt/v1/room_events.proto\x1a$chatto/core/evt/v1/user_events.proto\x1a)chatto/core/evt/v1/user_preferences.proto\"\xd2\x03\n" +
+	"4chatto/core/projection/v1/projection_snapshots.proto\x12\x19chatto.core.projection.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a%chatto/core/evt/v1/asset_events.proto\x1a\x1echatto/core/evt/v1/event.proto\x1a%chatto/core/evt/v1/event_values.proto\x1a&chatto/core/evt/v1/config_events.proto\x1a,chatto/core/evt/v1/notification_policy.proto\x1a.chatto/core/notification/v1/notification.proto\x1a$chatto/core/evt/v1/rbac_events.proto\x1a$chatto/core/evt/v1/room_events.proto\x1a$chatto/core/evt/v1/user_events.proto\x1a)chatto/core/evt/v1/user_preferences.proto\"\xd2\x03\n" +
 	"\x1cProjectionSnapshotGeneration\x12#\n" +
 	"\rgeneration_id\x18\x01 \x01(\tR\fgenerationId\x12\x1f\n" +
 	"\vstream_name\x18\x02 \x01(\tR\n" +
@@ -4601,15 +5267,19 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\x10highest_sequence\x18\x01 \x01(\x04R\x0fhighestSequence\x12-\n" +
 	"\x12compatibility_mode\x18\x02 \x01(\bR\x11compatibilityMode\x12\x1b\n" +
 	"\tevent_ids\x18\x03 \x03(\tR\beventIds\x12'\n" +
-	"\x0freplay_complete\x18\x04 \x01(\bR\x0ereplayComplete\"\x91\x02\n" +
-	"\x1fRoomDirectoryProjectionSnapshot\x12.\n" +
-	"\x05rooms\x18\x01 \x03(\v2\x18.chatto.core.evt.v1.RoomR\x05rooms\x12S\n" +
+	"\x0freplay_complete\x18\x04 \x01(\bR\x0ereplayComplete\"\xa0\x02\n" +
+	"\x1fRoomDirectoryProjectionSnapshot\x12=\n" +
+	"\x05rooms\x18\x01 \x03(\v2'.chatto.core.projection.v1.RoomSnapshotR\x05rooms\x12S\n" +
 	"\vmemberships\x18\x02 \x03(\v21.chatto.core.projection.v1.RoomMembershipSnapshotR\vmemberships\x12>\n" +
 	"\x04bans\x18\x03 \x03(\v2*.chatto.core.projection.v1.RoomBanSnapshotR\x04bans\x12)\n" +
-	"\x10catalog_sequence\x18\x04 \x01(\x04R\x0fcatalogSequence\"L\n" +
+	"\x10catalog_sequence\x18\x04 \x01(\x04R\x0fcatalogSequence\"\x84\x02\n" +
 	"\x16RoomMembershipSnapshot\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12\x19\n" +
-	"\buser_ids\x18\x02 \x03(\tR\auserIds\"\x8f\x02\n" +
+	"\buser_ids\x18\x02 \x03(\tR\auserIds\x12r\n" +
+	"\x11history_from_join\x18\x03 \x03(\v2F.chatto.core.projection.v1.RoomMembershipSnapshot.HistoryFromJoinEntryR\x0fhistoryFromJoin\x1aB\n" +
+	"\x14HistoryFromJoinEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x8f\x02\n" +
 	"\x0fRoomBanSnapshot\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x17\n" +
 	"\aroom_id\x18\x02 \x01(\tR\x06roomId\x12\x17\n" +
@@ -4623,9 +5293,9 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"!RoomGroupLayoutProjectionSnapshot\x12I\n" +
 	"\x06groups\x18\x01 \x03(\v21.chatto.core.projection.v1.RoomGroupStateSnapshotR\x06groups\x12\x1b\n" +
 	"\tgroup_ids\x18\x02 \x03(\tR\bgroupIds\x12\x1a\n" +
-	"\bsequence\x18\x03 \x01(\x04R\bsequence\"M\n" +
-	"\x16RoomGroupStateSnapshot\x123\n" +
-	"\x05group\x18\x01 \x01(\v2\x1d.chatto.core.evt.v1.RoomGroupR\x05group\"\xc1\x05\n" +
+	"\bsequence\x18\x03 \x01(\x04R\bsequence\"\\\n" +
+	"\x16RoomGroupStateSnapshot\x12B\n" +
+	"\x05group\x18\x01 \x01(\v2,.chatto.core.projection.v1.RoomGroupSnapshotR\x05group\"\xc1\x05\n" +
 	"&NotificationDecisionProjectionSnapshot\x12a\n" +
 	"\x0eroom_directory\x18\x01 \x01(\v2:.chatto.core.projection.v1.RoomDirectoryProjectionSnapshotR\rroomDirectory\x12h\n" +
 	"\x11room_group_layout\x18\x02 \x01(\v2<.chatto.core.projection.v1.RoomGroupLayoutProjectionSnapshotR\x0froomGroupLayout\x12E\n" +
@@ -4682,14 +5352,15 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12\x1a\n" +
 	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12B\n" +
 	"\x04call\x18\x03 \x01(\v2..chatto.core.projection.v1.CallSessionSnapshotR\x04call\x12V\n" +
-	"\fparticipants\x18\x04 \x03(\v22.chatto.core.projection.v1.CallParticipantSnapshotR\fparticipants\"\xb7\x01\n" +
+	"\fparticipants\x18\x04 \x03(\v22.chatto.core.projection.v1.CallParticipantSnapshotR\fparticipants\"\xde\x01\n" +
 	"\x13CallSessionSnapshot\x12\x17\n" +
 	"\acall_id\x18\x01 \x01(\tR\x06callId\x12 \n" +
 	"\fe2ee_key_ref\x18\x02 \x01(\tR\n" +
 	"e2eeKeyRef\x12\x1d\n" +
 	"\n" +
 	"started_at\x18\x03 \x01(\x03R\tstartedAt\x12F\n" +
-	"\x06source\x18\x04 \x01(\x0e2..chatto.core.evt.v1.CallParticipantEventSourceR\x06source\"\xb0\x01\n" +
+	"\x06source\x18\x04 \x01(\x0e2..chatto.core.evt.v1.CallParticipantEventSourceR\x06source\x12%\n" +
+	"\x0estart_sequence\x18\x06 \x01(\x04R\rstartSequence\"\xb0\x01\n" +
 	"\x17CallParticipantSnapshot\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x17\n" +
 	"\acall_id\x18\x02 \x01(\tR\x06callId\x12\x1b\n" +
@@ -4698,16 +5369,20 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\x1cContentKeyProjectionSnapshot\x12=\n" +
 	"\x04keys\x18\x01 \x03(\v2).chatto.core.evt.v1.UserDEKGeneratedEventR\x04keys\x12[\n" +
 	"\freplay_guard\x18\x02 \x01(\v28.chatto.core.projection.v1.ProjectionReplayGuardSnapshotR\vreplayGuard\x12*\n" +
-	"\x11shredded_user_ids\x18\x03 \x03(\tR\x0fshreddedUserIds\"\xc9\x02\n" +
-	"\x16RBACProjectionSnapshot\x12.\n" +
-	"\x05roles\x18\x01 \x03(\v2\x18.chatto.core.evt.v1.RoleR\x05roles\x12S\n" +
+	"\x11shredded_user_ids\x18\x03 \x03(\tR\x0fshreddedUserIds\"\xd8\x02\n" +
+	"\x16RBACProjectionSnapshot\x12=\n" +
+	"\x05roles\x18\x01 \x03(\v2'.chatto.core.projection.v1.RoleSnapshotR\x05roles\x12S\n" +
 	"\vassignments\x18\x02 \x03(\v21.chatto.core.projection.v1.RBACAssignmentSnapshotR\vassignments\x12M\n" +
 	"\tdecisions\x18\x03 \x03(\v2/.chatto.core.projection.v1.RBACDecisionSnapshotR\tdecisions\x12[\n" +
-	"\freplay_guard\x18\x04 \x01(\v28.chatto.core.projection.v1.ProjectionReplayGuardSnapshotR\vreplayGuard\"P\n" +
+	"\freplay_guard\x18\x04 \x01(\v28.chatto.core.projection.v1.ProjectionReplayGuardSnapshotR\vreplayGuard\"\xbe\x01\n" +
 	"\x16RBACAssignmentSnapshot\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1d\n" +
 	"\n" +
-	"role_names\x18\x02 \x03(\tR\troleNames\"\xef\x01\n" +
+	"role_names\x18\x02 \x03(\tR\troleNames\x12l\n" +
+	"\x14provider_assignments\x18\x03 \x03(\v29.chatto.core.projection.v1.RBACProviderAssignmentSnapshotR\x13providerAssignments\"U\n" +
+	"\x1eRBACProviderAssignmentSnapshot\x12\x1b\n" +
+	"\trole_name\x18\x01 \x01(\tR\broleName\x12\x16\n" +
+	"\x06issuer\x18\x02 \x01(\tR\x06issuer\"\xef\x01\n" +
 	"\x14RBACDecisionSnapshot\x12\x14\n" +
 	"\x05scope\x18\x01 \x01(\tR\x05scope\x12\x19\n" +
 	"\bscope_id\x18\x02 \x01(\tR\ascopeId\x12P\n" +
@@ -4716,7 +5391,7 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\n" +
 	"permission\x18\x05 \x01(\tR\n" +
 	"permission\x12\x1a\n" +
-	"\bdecision\x18\x06 \x01(\tR\bdecision\"\xe6\x03\n" +
+	"\bdecision\x18\x06 \x01(\tR\bdecision\"\xc8\x04\n" +
 	"\x18ConfigProjectionSnapshot\x12\x1f\n" +
 	"\vserver_name\x18\x01 \x01(\tR\n" +
 	"serverName\x12 \n" +
@@ -4727,7 +5402,9 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\x04logo\x18\x06 \x01(\v2\x1f.chatto.core.evt.v1.AssetRecordR\x04logo\x127\n" +
 	"\x06banner\x18\a \x01(\v2\x1f.chatto.core.evt.v1.AssetRecordR\x06banner\x12C\n" +
 	"\x05users\x18\b \x03(\v2-.chatto.core.projection.v1.UserConfigSnapshotR\x05users\x12O\n" +
-	"\tneighbors\x18\t \x03(\v21.chatto.core.projection.v1.ServerNeighborSnapshotR\tneighborsB\x14\n" +
+	"\tneighbors\x18\t \x03(\v21.chatto.core.projection.v1.ServerNeighborSnapshotR\tneighbors\x12`\n" +
+	"\x16registration_admission\x18\n" +
+	" \x01(\x0e2).chatto.core.evt.v1.RegistrationAdmissionR\x15registrationAdmissionB\x14\n" +
 	"\x12_blocked_usernames\"\x82\x01\n" +
 	"\x16ServerNeighborSnapshot\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
@@ -4817,10 +5494,10 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\vlogin_index\x18\x04 \x03(\v2/.chatto.core.projection.v1.StringStringSnapshotR\n" +
 	"loginIndex\x12P\n" +
 	"\vemail_index\x18\x05 \x03(\v2/.chatto.core.projection.v1.StringStringSnapshotR\n" +
-	"emailIndex\"\xbe\x06\n" +
+	"emailIndex\"\xcd\x06\n" +
 	"\x1cProjectedUserProfileSnapshot\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\tR\x06userId\x12,\n" +
-	"\x04user\x18\x02 \x01(\v2\x18.chatto.core.evt.v1.UserR\x04user\x12U\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12;\n" +
+	"\x04user\x18\x02 \x01(\v2'.chatto.core.projection.v1.UserSnapshotR\x04user\x12U\n" +
 	"\x05login\x18\x03 \x01(\v2?.chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshotR\x05login\x12\x1d\n" +
 	"\n" +
 	"login_hash\x18\x04 \x01(\tR\tloginHash\x12b\n" +
@@ -4899,8 +5576,60 @@ const file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc = "" +
 	"\basset_id\x18\x01 \x01(\tR\aassetId\x12\x17\n" +
 	"\aroom_id\x18\x02 \x01(\tR\x06roomId\x12(\n" +
 	"\x10message_event_id\x18\x03 \x01(\tR\x0emessageEventId\x12\x1b\n" +
-	"\tauthor_id\x18\x04 \x01(\tR\bauthorIdB\x84\x02\n" +
-	"\x1dcom.chatto.core.projection.v1B\x18ProjectionSnapshotsProtoP\x01ZBhmans.de/chatto/internal/pb/chatto/core/projection/v1;projectionv1\xa2\x02\x03CCP\xaa\x02\x19Chatto.Core.Projection.V1\xca\x02\x19Chatto\\Core\\Projection\\V1\xe2\x02%Chatto\\Core\\Projection\\V1\\GPBMetadata\xea\x02\x1cChatto::Core::Projection::V1b\x06proto3"
+	"\tauthor_id\x18\x04 \x01(\tR\bauthorId\"\xb9\x05\n" +
+	"\fRoomSnapshot\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12 \n" +
+	"\vdescription\x18\x04 \x01(\tR\vdescription\x12\x1a\n" +
+	"\barchived\x18\x05 \x01(\bR\barchived\x120\n" +
+	"\x04kind\x18\b \x01(\x0e2\x1c.chatto.core.evt.v1.RoomKindR\x04kind\x12\x1c\n" +
+	"\tuniversal\x18\t \x01(\bR\tuniversal\x12*\n" +
+	"\x11slow_mode_seconds\x18\n" +
+	" \x01(\rR\x0fslowModeSeconds\x12L\n" +
+	"\x0ethreading_mode\x18\v \x01(\x0e2%.chatto.core.evt.v1.RoomThreadingModeR\rthreadingMode\x12<\n" +
+	"\x18thread_slow_mode_seconds\x18\f \x01(\rH\x00R\x15threadSlowModeSeconds\x88\x01\x01\x129\n" +
+	"\n" +
+	"created_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x18\n" +
+	"\apurpose\x18\x0e \x01(\tR\apurpose\x12E\n" +
+	"\x06notice\x18\x0f \x01(\v2-.chatto.core.projection.v1.RoomNoticeSnapshotR\x06notice\x124\n" +
+	"\x16show_membership_events\x18\x10 \x01(\bR\x14showMembershipEvents\x126\n" +
+	"\x06format\x18\x12 \x01(\x0e2\x1e.chatto.core.evt.v1.RoomFormatR\x06format\x12\x18\n" +
+	"\aprivate\x18\x11 \x01(\bR\aprivateB\x1b\n" +
+	"\x19_thread_slow_mode_seconds\"\xa8\x01\n" +
+	"\x12RoomNoticeSnapshot\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\tR\aversion\x12%\n" +
+	"\x0epublication_id\x18\x02 \x01(\tR\rpublicationId\x12\x12\n" +
+	"\x04body\x18\x03 \x01(\tR\x04body\x12=\n" +
+	"\fpublished_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\vpublishedAt\"\xa2\x02\n" +
+	"\fUserSnapshot\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x129\n" +
+	"\n" +
+	"created_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x18\n" +
+	"\adeleted\x18\x05 \x01(\bR\adeleted\x12I\n" +
+	"\rcustom_status\x18\x06 \x01(\v2$.chatto.core.evt.v1.CustomUserStatusR\fcustomStatus\x12\x15\n" +
+	"\x06is_bot\x18\a \x01(\bR\x05isBot\x12)\n" +
+	"\x11bot_owner_user_id\x18\b \x01(\tR\x0ebotOwnerUserId\x12 \n" +
+	"\vdeactivated\x18\n" +
+	" \x01(\bR\vdeactivated\"\xd1\x01\n" +
+	"\fRoleSnapshot\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12!\n" +
+	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12 \n" +
+	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x1a\n" +
+	"\bposition\x18\x04 \x01(\x05R\bposition\x120\n" +
+	"\x14requires_shield_mode\x18\x06 \x01(\bR\x12requiresShieldMode\x12\x1a\n" +
+	"\bpingable\x18\x05 \x01(\bR\bpingable\"\x8a\x02\n" +
+	"\x11RoomGroupSnapshot\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x19\n" +
+	"\broom_ids\x18\x03 \x03(\tR\aroomIds\x12 \n" +
+	"\vdescription\x18\x04 \x01(\tR\vdescription\x12?\n" +
+	"\aentries\x18\x05 \x03(\v2%.chatto.core.evt.v1.SidebarGroupEntryR\aentries\x12S\n" +
+	"\rsidebar_links\x18\x06 \x03(\v2..chatto.core.projection.v1.SidebarLinkSnapshotR\fsidebarLinks\"M\n" +
+	"\x13SidebarLinkSnapshot\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05label\x18\x02 \x01(\tR\x05label\x12\x10\n" +
+	"\x03url\x18\x03 \x01(\tR\x03urlB\x95\x02\n" +
+	"\x1dcom.chatto.core.projection.v1B\x18ProjectionSnapshotsProtoP\x01ZSgithub.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1;projectionv1\xa2\x02\x03CCP\xaa\x02\x19Chatto.Core.Projection.V1\xca\x02\x19Chatto\\Core\\Projection\\V1\xe2\x02%Chatto\\Core\\Projection\\V1\\GPBMetadata\xea\x02\x1cChatto::Core::Projection::V1b\x06proto3"
 
 var (
 	file_chatto_core_projection_v1_projection_snapshots_proto_rawDescOnce sync.Once
@@ -4914,7 +5643,7 @@ func file_chatto_core_projection_v1_projection_snapshots_proto_rawDescGZIP() []b
 	return file_chatto_core_projection_v1_projection_snapshots_proto_rawDescData
 }
 
-var file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes = make([]protoimpl.MessageInfo, 62)
+var file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes = make([]protoimpl.MessageInfo, 70)
 var file_chatto_core_projection_v1_projection_snapshots_proto_goTypes = []any{
 	(*ProjectionSnapshotGeneration)(nil),           // 0: chatto.core.projection.v1.ProjectionSnapshotGeneration
 	(*ProjectionSnapshotPointer)(nil),              // 1: chatto.core.projection.v1.ProjectionSnapshotPointer
@@ -4948,60 +5677,70 @@ var file_chatto_core_projection_v1_projection_snapshots_proto_goTypes = []any{
 	(*ContentKeyProjectionSnapshot)(nil),           // 29: chatto.core.projection.v1.ContentKeyProjectionSnapshot
 	(*RBACProjectionSnapshot)(nil),                 // 30: chatto.core.projection.v1.RBACProjectionSnapshot
 	(*RBACAssignmentSnapshot)(nil),                 // 31: chatto.core.projection.v1.RBACAssignmentSnapshot
-	(*RBACDecisionSnapshot)(nil),                   // 32: chatto.core.projection.v1.RBACDecisionSnapshot
-	(*ConfigProjectionSnapshot)(nil),               // 33: chatto.core.projection.v1.ConfigProjectionSnapshot
-	(*ServerNeighborSnapshot)(nil),                 // 34: chatto.core.projection.v1.ServerNeighborSnapshot
-	(*UserConfigSnapshot)(nil),                     // 35: chatto.core.projection.v1.UserConfigSnapshot
-	(*RoomNotificationModesSnapshot)(nil),          // 36: chatto.core.projection.v1.RoomNotificationModesSnapshot
-	(*RoomGroupNotificationModesSnapshot)(nil),     // 37: chatto.core.projection.v1.RoomGroupNotificationModesSnapshot
-	(*NotificationProjectionSnapshot)(nil),         // 38: chatto.core.projection.v1.NotificationProjectionSnapshot
-	(*NotificationProjectionTombstone)(nil),        // 39: chatto.core.projection.v1.NotificationProjectionTombstone
-	(*AssetProjectionSnapshot)(nil),                // 40: chatto.core.projection.v1.AssetProjectionSnapshot
-	(*AssetChildrenSnapshot)(nil),                  // 41: chatto.core.projection.v1.AssetChildrenSnapshot
-	(*AssetManifestSnapshot)(nil),                  // 42: chatto.core.projection.v1.AssetManifestSnapshot
-	(*DeletedAssetSnapshot)(nil),                   // 43: chatto.core.projection.v1.DeletedAssetSnapshot
-	(*ReactionProjectionSnapshot)(nil),             // 44: chatto.core.projection.v1.ReactionProjectionSnapshot
-	(*MessageReactionsSnapshot)(nil),               // 45: chatto.core.projection.v1.MessageReactionsSnapshot
-	(*EmojiReactionsSnapshot)(nil),                 // 46: chatto.core.projection.v1.EmojiReactionsSnapshot
-	(*UserReactionSnapshot)(nil),                   // 47: chatto.core.projection.v1.UserReactionSnapshot
-	(*StringUint64Snapshot)(nil),                   // 48: chatto.core.projection.v1.StringUint64Snapshot
-	(*StringStringSnapshot)(nil),                   // 49: chatto.core.projection.v1.StringStringSnapshot
-	(*MentionablesProjectionSnapshot)(nil),         // 50: chatto.core.projection.v1.MentionablesProjectionSnapshot
-	(*UserProfileProjectionSnapshot)(nil),          // 51: chatto.core.projection.v1.UserProfileProjectionSnapshot
-	(*ProjectedUserProfileSnapshot)(nil),           // 52: chatto.core.projection.v1.ProjectedUserProfileSnapshot
-	(*ProjectedEncryptedUserStringSnapshot)(nil),   // 53: chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
-	(*ProjectedVerifiedEmailSnapshot)(nil),         // 54: chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot
-	(*RoomTimelineProjectionSnapshot)(nil),         // 55: chatto.core.projection.v1.RoomTimelineProjectionSnapshot
-	(*PinnedMessageSnapshot)(nil),                  // 56: chatto.core.projection.v1.PinnedMessageSnapshot
-	(*LatestRoomPinSnapshot)(nil),                  // 57: chatto.core.projection.v1.LatestRoomPinSnapshot
-	(*TimelineEntrySnapshot)(nil),                  // 58: chatto.core.projection.v1.TimelineEntrySnapshot
-	(*TimelineBodySnapshot)(nil),                   // 59: chatto.core.projection.v1.TimelineBodySnapshot
-	(*StringTimestampSnapshot)(nil),                // 60: chatto.core.projection.v1.StringTimestampSnapshot
-	(*AssetMessageOwnerSnapshot)(nil),              // 61: chatto.core.projection.v1.AssetMessageOwnerSnapshot
-	(*timestamppb.Timestamp)(nil),                  // 62: google.protobuf.Timestamp
-	(*v1.Room)(nil),                                // 63: chatto.core.evt.v1.Room
-	(*v1.RoomGroup)(nil),                           // 64: chatto.core.evt.v1.RoomGroup
-	(v1.CallParticipantEventSource)(0),             // 65: chatto.core.evt.v1.CallParticipantEventSource
-	(*v1.UserDEKGeneratedEvent)(nil),               // 66: chatto.core.evt.v1.UserDEKGeneratedEvent
-	(*v1.Role)(nil),                                // 67: chatto.core.evt.v1.Role
-	(v1.RbacPermissionSubjectKind)(0),              // 68: chatto.core.evt.v1.RbacPermissionSubjectKind
-	(*v1.AssetRecord)(nil),                         // 69: chatto.core.evt.v1.AssetRecord
-	(v1.TimeFormat)(0),                             // 70: chatto.core.evt.v1.TimeFormat
-	(*v1.NotificationDeliveryModes)(nil),           // 71: chatto.core.evt.v1.NotificationDeliveryModes
-	(*v11.NotificationOccurrence)(nil),             // 72: chatto.core.notification.v1.NotificationOccurrence
-	(*v1.AssetCreatedEvent)(nil),                   // 73: chatto.core.evt.v1.AssetCreatedEvent
-	(*v1.AssetProcessingStartedEvent)(nil),         // 74: chatto.core.evt.v1.AssetProcessingStartedEvent
-	(*v1.AssetProcessingSucceededEvent)(nil),       // 75: chatto.core.evt.v1.AssetProcessingSucceededEvent
-	(*v1.AssetProcessingFailedEvent)(nil),          // 76: chatto.core.evt.v1.AssetProcessingFailedEvent
-	(*v1.Event)(nil),                               // 77: chatto.core.evt.v1.Event
-	(*v1.User)(nil),                                // 78: chatto.core.evt.v1.User
-	(*v1.ServerUserPreferences)(nil),               // 79: chatto.core.evt.v1.ServerUserPreferences
-	(*v1.EncryptedUserString)(nil),                 // 80: chatto.core.evt.v1.EncryptedUserString
+	(*RBACProviderAssignmentSnapshot)(nil),         // 32: chatto.core.projection.v1.RBACProviderAssignmentSnapshot
+	(*RBACDecisionSnapshot)(nil),                   // 33: chatto.core.projection.v1.RBACDecisionSnapshot
+	(*ConfigProjectionSnapshot)(nil),               // 34: chatto.core.projection.v1.ConfigProjectionSnapshot
+	(*ServerNeighborSnapshot)(nil),                 // 35: chatto.core.projection.v1.ServerNeighborSnapshot
+	(*UserConfigSnapshot)(nil),                     // 36: chatto.core.projection.v1.UserConfigSnapshot
+	(*RoomNotificationModesSnapshot)(nil),          // 37: chatto.core.projection.v1.RoomNotificationModesSnapshot
+	(*RoomGroupNotificationModesSnapshot)(nil),     // 38: chatto.core.projection.v1.RoomGroupNotificationModesSnapshot
+	(*NotificationProjectionSnapshot)(nil),         // 39: chatto.core.projection.v1.NotificationProjectionSnapshot
+	(*NotificationProjectionTombstone)(nil),        // 40: chatto.core.projection.v1.NotificationProjectionTombstone
+	(*AssetProjectionSnapshot)(nil),                // 41: chatto.core.projection.v1.AssetProjectionSnapshot
+	(*AssetChildrenSnapshot)(nil),                  // 42: chatto.core.projection.v1.AssetChildrenSnapshot
+	(*AssetManifestSnapshot)(nil),                  // 43: chatto.core.projection.v1.AssetManifestSnapshot
+	(*DeletedAssetSnapshot)(nil),                   // 44: chatto.core.projection.v1.DeletedAssetSnapshot
+	(*ReactionProjectionSnapshot)(nil),             // 45: chatto.core.projection.v1.ReactionProjectionSnapshot
+	(*MessageReactionsSnapshot)(nil),               // 46: chatto.core.projection.v1.MessageReactionsSnapshot
+	(*EmojiReactionsSnapshot)(nil),                 // 47: chatto.core.projection.v1.EmojiReactionsSnapshot
+	(*UserReactionSnapshot)(nil),                   // 48: chatto.core.projection.v1.UserReactionSnapshot
+	(*StringUint64Snapshot)(nil),                   // 49: chatto.core.projection.v1.StringUint64Snapshot
+	(*StringStringSnapshot)(nil),                   // 50: chatto.core.projection.v1.StringStringSnapshot
+	(*MentionablesProjectionSnapshot)(nil),         // 51: chatto.core.projection.v1.MentionablesProjectionSnapshot
+	(*UserProfileProjectionSnapshot)(nil),          // 52: chatto.core.projection.v1.UserProfileProjectionSnapshot
+	(*ProjectedUserProfileSnapshot)(nil),           // 53: chatto.core.projection.v1.ProjectedUserProfileSnapshot
+	(*ProjectedEncryptedUserStringSnapshot)(nil),   // 54: chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
+	(*ProjectedVerifiedEmailSnapshot)(nil),         // 55: chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot
+	(*RoomTimelineProjectionSnapshot)(nil),         // 56: chatto.core.projection.v1.RoomTimelineProjectionSnapshot
+	(*PinnedMessageSnapshot)(nil),                  // 57: chatto.core.projection.v1.PinnedMessageSnapshot
+	(*LatestRoomPinSnapshot)(nil),                  // 58: chatto.core.projection.v1.LatestRoomPinSnapshot
+	(*TimelineEntrySnapshot)(nil),                  // 59: chatto.core.projection.v1.TimelineEntrySnapshot
+	(*TimelineBodySnapshot)(nil),                   // 60: chatto.core.projection.v1.TimelineBodySnapshot
+	(*StringTimestampSnapshot)(nil),                // 61: chatto.core.projection.v1.StringTimestampSnapshot
+	(*AssetMessageOwnerSnapshot)(nil),              // 62: chatto.core.projection.v1.AssetMessageOwnerSnapshot
+	(*RoomSnapshot)(nil),                           // 63: chatto.core.projection.v1.RoomSnapshot
+	(*RoomNoticeSnapshot)(nil),                     // 64: chatto.core.projection.v1.RoomNoticeSnapshot
+	(*UserSnapshot)(nil),                           // 65: chatto.core.projection.v1.UserSnapshot
+	(*RoleSnapshot)(nil),                           // 66: chatto.core.projection.v1.RoleSnapshot
+	(*RoomGroupSnapshot)(nil),                      // 67: chatto.core.projection.v1.RoomGroupSnapshot
+	(*SidebarLinkSnapshot)(nil),                    // 68: chatto.core.projection.v1.SidebarLinkSnapshot
+	nil,                                            // 69: chatto.core.projection.v1.RoomMembershipSnapshot.HistoryFromJoinEntry
+	(*timestamppb.Timestamp)(nil),                  // 70: google.protobuf.Timestamp
+	(v1.CallParticipantEventSource)(0),             // 71: chatto.core.evt.v1.CallParticipantEventSource
+	(*v1.UserDEKGeneratedEvent)(nil),               // 72: chatto.core.evt.v1.UserDEKGeneratedEvent
+	(v1.RbacPermissionSubjectKind)(0),              // 73: chatto.core.evt.v1.RbacPermissionSubjectKind
+	(*v1.AssetRecord)(nil),                         // 74: chatto.core.evt.v1.AssetRecord
+	(v1.RegistrationAdmission)(0),                  // 75: chatto.core.evt.v1.RegistrationAdmission
+	(v1.TimeFormat)(0),                             // 76: chatto.core.evt.v1.TimeFormat
+	(*v1.NotificationDeliveryModes)(nil),           // 77: chatto.core.evt.v1.NotificationDeliveryModes
+	(*v11.NotificationOccurrence)(nil),             // 78: chatto.core.notification.v1.NotificationOccurrence
+	(*v1.AssetCreatedEvent)(nil),                   // 79: chatto.core.evt.v1.AssetCreatedEvent
+	(*v1.AssetProcessingStartedEvent)(nil),         // 80: chatto.core.evt.v1.AssetProcessingStartedEvent
+	(*v1.AssetProcessingSucceededEvent)(nil),       // 81: chatto.core.evt.v1.AssetProcessingSucceededEvent
+	(*v1.AssetProcessingFailedEvent)(nil),          // 82: chatto.core.evt.v1.AssetProcessingFailedEvent
+	(*v1.Event)(nil),                               // 83: chatto.core.evt.v1.Event
+	(*v1.ServerUserPreferences)(nil),               // 84: chatto.core.evt.v1.ServerUserPreferences
+	(*v1.EncryptedUserString)(nil),                 // 85: chatto.core.evt.v1.EncryptedUserString
+	(v1.RoomKind)(0),                               // 86: chatto.core.evt.v1.RoomKind
+	(v1.RoomThreadingMode)(0),                      // 87: chatto.core.evt.v1.RoomThreadingMode
+	(v1.RoomFormat)(0),                             // 88: chatto.core.evt.v1.RoomFormat
+	(*v1.CustomUserStatus)(nil),                    // 89: chatto.core.evt.v1.CustomUserStatus
+	(*v1.SidebarGroupEntry)(nil),                   // 90: chatto.core.evt.v1.SidebarGroupEntry
 }
 var file_chatto_core_projection_v1_projection_snapshots_proto_depIdxs = []int32{
-	62,  // 0: chatto.core.projection.v1.ProjectionSnapshotGeneration.created_at:type_name -> google.protobuf.Timestamp
-	62,  // 1: chatto.core.projection.v1.ProjectionSnapshotPointer.current_created_at:type_name -> google.protobuf.Timestamp
-	62,  // 2: chatto.core.projection.v1.ProjectionSnapshotPointer.previous_created_at:type_name -> google.protobuf.Timestamp
+	70,  // 0: chatto.core.projection.v1.ProjectionSnapshotGeneration.created_at:type_name -> google.protobuf.Timestamp
+	70,  // 1: chatto.core.projection.v1.ProjectionSnapshotPointer.current_created_at:type_name -> google.protobuf.Timestamp
+	70,  // 2: chatto.core.projection.v1.ProjectionSnapshotPointer.previous_created_at:type_name -> google.protobuf.Timestamp
 	3,   // 3: chatto.core.projection.v1.ProjectionSnapshotCohortManifest.components:type_name -> chatto.core.projection.v1.ProjectionSnapshotCohortComponent
 	4,   // 4: chatto.core.projection.v1.ProjectionSnapshotCohortComponent.parts:type_name -> chatto.core.projection.v1.ProjectionSnapshotCohortPart
 	6,   // 5: chatto.core.projection.v1.ThreadProjectionSnapshot.threads:type_name -> chatto.core.projection.v1.ThreadSnapshot
@@ -5012,101 +5751,114 @@ var file_chatto_core_projection_v1_projection_snapshots_proto_depIdxs = []int32{
 	11,  // 10: chatto.core.projection.v1.ThreadProjectionSnapshot.interactions:type_name -> chatto.core.projection.v1.ThreadInteractionSnapshot
 	14,  // 11: chatto.core.projection.v1.ThreadProjectionSnapshot.direct_message_rooms:type_name -> chatto.core.projection.v1.RoomMembershipSnapshot
 	7,   // 12: chatto.core.projection.v1.ThreadSnapshot.entries:type_name -> chatto.core.projection.v1.ThreadTimelineEntrySnapshot
-	62,  // 13: chatto.core.projection.v1.ThreadReplySnapshot.created_at:type_name -> google.protobuf.Timestamp
-	63,  // 14: chatto.core.projection.v1.RoomDirectoryProjectionSnapshot.rooms:type_name -> chatto.core.evt.v1.Room
+	70,  // 13: chatto.core.projection.v1.ThreadReplySnapshot.created_at:type_name -> google.protobuf.Timestamp
+	63,  // 14: chatto.core.projection.v1.RoomDirectoryProjectionSnapshot.rooms:type_name -> chatto.core.projection.v1.RoomSnapshot
 	14,  // 15: chatto.core.projection.v1.RoomDirectoryProjectionSnapshot.memberships:type_name -> chatto.core.projection.v1.RoomMembershipSnapshot
 	15,  // 16: chatto.core.projection.v1.RoomDirectoryProjectionSnapshot.bans:type_name -> chatto.core.projection.v1.RoomBanSnapshot
-	62,  // 17: chatto.core.projection.v1.RoomBanSnapshot.created_at:type_name -> google.protobuf.Timestamp
-	62,  // 18: chatto.core.projection.v1.RoomBanSnapshot.expires_at:type_name -> google.protobuf.Timestamp
-	17,  // 19: chatto.core.projection.v1.RoomGroupLayoutProjectionSnapshot.groups:type_name -> chatto.core.projection.v1.RoomGroupStateSnapshot
-	64,  // 20: chatto.core.projection.v1.RoomGroupStateSnapshot.group:type_name -> chatto.core.evt.v1.RoomGroup
-	13,  // 21: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.room_directory:type_name -> chatto.core.projection.v1.RoomDirectoryProjectionSnapshot
-	16,  // 22: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.room_group_layout:type_name -> chatto.core.projection.v1.RoomGroupLayoutProjectionSnapshot
-	30,  // 23: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.rbac:type_name -> chatto.core.projection.v1.RBACProjectionSnapshot
-	33,  // 24: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.config:type_name -> chatto.core.projection.v1.ConfigProjectionSnapshot
-	9,   // 25: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.thread_follows:type_name -> chatto.core.projection.v1.ThreadFollowSnapshot
-	24,  // 26: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.threads:type_name -> chatto.core.projection.v1.NotificationThreadStateSnapshot
-	19,  // 27: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.badge_sources:type_name -> chatto.core.projection.v1.NotificationBadgeSourcesSnapshot
-	20,  // 28: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.messages:type_name -> chatto.core.projection.v1.NotificationBadgeMessageSnapshot
-	21,  // 29: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.targets:type_name -> chatto.core.projection.v1.NotificationBadgeTargetSnapshot
-	22,  // 30: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.memberships:type_name -> chatto.core.projection.v1.NotificationBadgeSinceSnapshot
-	22,  // 31: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.accounts:type_name -> chatto.core.projection.v1.NotificationBadgeSinceSnapshot
-	22,  // 32: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.universal_rooms:type_name -> chatto.core.projection.v1.NotificationBadgeSinceSnapshot
-	23,  // 33: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.follows:type_name -> chatto.core.projection.v1.NotificationBadgeFollowSnapshot
-	26,  // 34: chatto.core.projection.v1.CallStateProjectionSnapshot.rooms:type_name -> chatto.core.projection.v1.CallRoomStateSnapshot
-	27,  // 35: chatto.core.projection.v1.CallRoomStateSnapshot.call:type_name -> chatto.core.projection.v1.CallSessionSnapshot
-	28,  // 36: chatto.core.projection.v1.CallRoomStateSnapshot.participants:type_name -> chatto.core.projection.v1.CallParticipantSnapshot
-	65,  // 37: chatto.core.projection.v1.CallSessionSnapshot.source:type_name -> chatto.core.evt.v1.CallParticipantEventSource
-	65,  // 38: chatto.core.projection.v1.CallParticipantSnapshot.source:type_name -> chatto.core.evt.v1.CallParticipantEventSource
-	66,  // 39: chatto.core.projection.v1.ContentKeyProjectionSnapshot.keys:type_name -> chatto.core.evt.v1.UserDEKGeneratedEvent
-	12,  // 40: chatto.core.projection.v1.ContentKeyProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
-	67,  // 41: chatto.core.projection.v1.RBACProjectionSnapshot.roles:type_name -> chatto.core.evt.v1.Role
-	31,  // 42: chatto.core.projection.v1.RBACProjectionSnapshot.assignments:type_name -> chatto.core.projection.v1.RBACAssignmentSnapshot
-	32,  // 43: chatto.core.projection.v1.RBACProjectionSnapshot.decisions:type_name -> chatto.core.projection.v1.RBACDecisionSnapshot
-	12,  // 44: chatto.core.projection.v1.RBACProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
-	68,  // 45: chatto.core.projection.v1.RBACDecisionSnapshot.subject_kind:type_name -> chatto.core.evt.v1.RbacPermissionSubjectKind
-	69,  // 46: chatto.core.projection.v1.ConfigProjectionSnapshot.logo:type_name -> chatto.core.evt.v1.AssetRecord
-	69,  // 47: chatto.core.projection.v1.ConfigProjectionSnapshot.banner:type_name -> chatto.core.evt.v1.AssetRecord
-	35,  // 48: chatto.core.projection.v1.ConfigProjectionSnapshot.users:type_name -> chatto.core.projection.v1.UserConfigSnapshot
-	34,  // 49: chatto.core.projection.v1.ConfigProjectionSnapshot.neighbors:type_name -> chatto.core.projection.v1.ServerNeighborSnapshot
-	70,  // 50: chatto.core.projection.v1.UserConfigSnapshot.time_format:type_name -> chatto.core.evt.v1.TimeFormat
-	71,  // 51: chatto.core.projection.v1.UserConfigSnapshot.server_notification_modes:type_name -> chatto.core.evt.v1.NotificationDeliveryModes
-	36,  // 52: chatto.core.projection.v1.UserConfigSnapshot.room_notification_modes:type_name -> chatto.core.projection.v1.RoomNotificationModesSnapshot
-	37,  // 53: chatto.core.projection.v1.UserConfigSnapshot.room_group_notification_modes:type_name -> chatto.core.projection.v1.RoomGroupNotificationModesSnapshot
-	71,  // 54: chatto.core.projection.v1.RoomNotificationModesSnapshot.modes:type_name -> chatto.core.evt.v1.NotificationDeliveryModes
-	71,  // 55: chatto.core.projection.v1.RoomGroupNotificationModesSnapshot.modes:type_name -> chatto.core.evt.v1.NotificationDeliveryModes
-	72,  // 56: chatto.core.projection.v1.NotificationProjectionSnapshot.notifications:type_name -> chatto.core.notification.v1.NotificationOccurrence
-	39,  // 57: chatto.core.projection.v1.NotificationProjectionSnapshot.tombstones:type_name -> chatto.core.projection.v1.NotificationProjectionTombstone
-	62,  // 58: chatto.core.projection.v1.NotificationProjectionTombstone.expires_at:type_name -> google.protobuf.Timestamp
-	73,  // 59: chatto.core.projection.v1.AssetProjectionSnapshot.creations:type_name -> chatto.core.evt.v1.AssetCreatedEvent
-	41,  // 60: chatto.core.projection.v1.AssetProjectionSnapshot.children:type_name -> chatto.core.projection.v1.AssetChildrenSnapshot
-	42,  // 61: chatto.core.projection.v1.AssetProjectionSnapshot.manifests:type_name -> chatto.core.projection.v1.AssetManifestSnapshot
-	43,  // 62: chatto.core.projection.v1.AssetProjectionSnapshot.deleted_assets:type_name -> chatto.core.projection.v1.DeletedAssetSnapshot
-	12,  // 63: chatto.core.projection.v1.AssetProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
-	61,  // 64: chatto.core.projection.v1.AssetProjectionSnapshot.message_owners:type_name -> chatto.core.projection.v1.AssetMessageOwnerSnapshot
-	74,  // 65: chatto.core.projection.v1.AssetManifestSnapshot.started:type_name -> chatto.core.evt.v1.AssetProcessingStartedEvent
-	75,  // 66: chatto.core.projection.v1.AssetManifestSnapshot.succeeded:type_name -> chatto.core.evt.v1.AssetProcessingSucceededEvent
-	76,  // 67: chatto.core.projection.v1.AssetManifestSnapshot.failed:type_name -> chatto.core.evt.v1.AssetProcessingFailedEvent
-	45,  // 68: chatto.core.projection.v1.ReactionProjectionSnapshot.messages:type_name -> chatto.core.projection.v1.MessageReactionsSnapshot
-	48,  // 69: chatto.core.projection.v1.ReactionProjectionSnapshot.room_sequences:type_name -> chatto.core.projection.v1.StringUint64Snapshot
-	49,  // 70: chatto.core.projection.v1.ReactionProjectionSnapshot.message_rooms:type_name -> chatto.core.projection.v1.StringStringSnapshot
-	49,  // 71: chatto.core.projection.v1.ReactionProjectionSnapshot.echo_originals:type_name -> chatto.core.projection.v1.StringStringSnapshot
-	49,  // 72: chatto.core.projection.v1.ReactionProjectionSnapshot.asset_rooms:type_name -> chatto.core.projection.v1.StringStringSnapshot
-	12,  // 73: chatto.core.projection.v1.ReactionProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
-	46,  // 74: chatto.core.projection.v1.MessageReactionsSnapshot.emojis:type_name -> chatto.core.projection.v1.EmojiReactionsSnapshot
-	47,  // 75: chatto.core.projection.v1.EmojiReactionsSnapshot.users:type_name -> chatto.core.projection.v1.UserReactionSnapshot
-	77,  // 76: chatto.core.projection.v1.MentionablesProjectionSnapshot.user_login_sources:type_name -> chatto.core.evt.v1.Event
-	66,  // 77: chatto.core.projection.v1.MentionablesProjectionSnapshot.keys:type_name -> chatto.core.evt.v1.UserDEKGeneratedEvent
-	52,  // 78: chatto.core.projection.v1.UserProfileProjectionSnapshot.users:type_name -> chatto.core.projection.v1.ProjectedUserProfileSnapshot
-	66,  // 79: chatto.core.projection.v1.UserProfileProjectionSnapshot.keys:type_name -> chatto.core.evt.v1.UserDEKGeneratedEvent
-	12,  // 80: chatto.core.projection.v1.UserProfileProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
-	49,  // 81: chatto.core.projection.v1.UserProfileProjectionSnapshot.login_index:type_name -> chatto.core.projection.v1.StringStringSnapshot
-	49,  // 82: chatto.core.projection.v1.UserProfileProjectionSnapshot.email_index:type_name -> chatto.core.projection.v1.StringStringSnapshot
-	78,  // 83: chatto.core.projection.v1.ProjectedUserProfileSnapshot.user:type_name -> chatto.core.evt.v1.User
-	53,  // 84: chatto.core.projection.v1.ProjectedUserProfileSnapshot.login:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
-	53,  // 85: chatto.core.projection.v1.ProjectedUserProfileSnapshot.display_name:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
-	69,  // 86: chatto.core.projection.v1.ProjectedUserProfileSnapshot.avatar:type_name -> chatto.core.evt.v1.AssetRecord
-	54,  // 87: chatto.core.projection.v1.ProjectedUserProfileSnapshot.verified_emails:type_name -> chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot
-	79,  // 88: chatto.core.projection.v1.ProjectedUserProfileSnapshot.preferences:type_name -> chatto.core.evt.v1.ServerUserPreferences
-	62,  // 89: chatto.core.projection.v1.ProjectedUserProfileSnapshot.login_changed_at:type_name -> google.protobuf.Timestamp
-	53,  // 90: chatto.core.projection.v1.ProjectedUserProfileSnapshot.bio:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
-	80,  // 91: chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot.encrypted:type_name -> chatto.core.evt.v1.EncryptedUserString
-	53,  // 92: chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot.value:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
-	62,  // 93: chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot.verified_at:type_name -> google.protobuf.Timestamp
-	58,  // 94: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.entries:type_name -> chatto.core.projection.v1.TimelineEntrySnapshot
-	59,  // 95: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.bodies:type_name -> chatto.core.projection.v1.TimelineBodySnapshot
-	60,  // 96: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.tombstoned_at:type_name -> chatto.core.projection.v1.StringTimestampSnapshot
-	60,  // 97: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.shredded_at:type_name -> chatto.core.projection.v1.StringTimestampSnapshot
-	12,  // 98: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
-	56,  // 99: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.pinned_messages:type_name -> chatto.core.projection.v1.PinnedMessageSnapshot
-	57,  // 100: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.latest_room_pins:type_name -> chatto.core.projection.v1.LatestRoomPinSnapshot
-	62,  // 101: chatto.core.projection.v1.TimelineEntrySnapshot.created_at:type_name -> google.protobuf.Timestamp
-	62,  // 102: chatto.core.projection.v1.StringTimestampSnapshot.value:type_name -> google.protobuf.Timestamp
-	103, // [103:103] is the sub-list for method output_type
-	103, // [103:103] is the sub-list for method input_type
-	103, // [103:103] is the sub-list for extension type_name
-	103, // [103:103] is the sub-list for extension extendee
-	0,   // [0:103] is the sub-list for field type_name
+	69,  // 17: chatto.core.projection.v1.RoomMembershipSnapshot.history_from_join:type_name -> chatto.core.projection.v1.RoomMembershipSnapshot.HistoryFromJoinEntry
+	70,  // 18: chatto.core.projection.v1.RoomBanSnapshot.created_at:type_name -> google.protobuf.Timestamp
+	70,  // 19: chatto.core.projection.v1.RoomBanSnapshot.expires_at:type_name -> google.protobuf.Timestamp
+	17,  // 20: chatto.core.projection.v1.RoomGroupLayoutProjectionSnapshot.groups:type_name -> chatto.core.projection.v1.RoomGroupStateSnapshot
+	67,  // 21: chatto.core.projection.v1.RoomGroupStateSnapshot.group:type_name -> chatto.core.projection.v1.RoomGroupSnapshot
+	13,  // 22: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.room_directory:type_name -> chatto.core.projection.v1.RoomDirectoryProjectionSnapshot
+	16,  // 23: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.room_group_layout:type_name -> chatto.core.projection.v1.RoomGroupLayoutProjectionSnapshot
+	30,  // 24: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.rbac:type_name -> chatto.core.projection.v1.RBACProjectionSnapshot
+	34,  // 25: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.config:type_name -> chatto.core.projection.v1.ConfigProjectionSnapshot
+	9,   // 26: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.thread_follows:type_name -> chatto.core.projection.v1.ThreadFollowSnapshot
+	24,  // 27: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.threads:type_name -> chatto.core.projection.v1.NotificationThreadStateSnapshot
+	19,  // 28: chatto.core.projection.v1.NotificationDecisionProjectionSnapshot.badge_sources:type_name -> chatto.core.projection.v1.NotificationBadgeSourcesSnapshot
+	20,  // 29: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.messages:type_name -> chatto.core.projection.v1.NotificationBadgeMessageSnapshot
+	21,  // 30: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.targets:type_name -> chatto.core.projection.v1.NotificationBadgeTargetSnapshot
+	22,  // 31: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.memberships:type_name -> chatto.core.projection.v1.NotificationBadgeSinceSnapshot
+	22,  // 32: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.accounts:type_name -> chatto.core.projection.v1.NotificationBadgeSinceSnapshot
+	22,  // 33: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.universal_rooms:type_name -> chatto.core.projection.v1.NotificationBadgeSinceSnapshot
+	23,  // 34: chatto.core.projection.v1.NotificationBadgeSourcesSnapshot.follows:type_name -> chatto.core.projection.v1.NotificationBadgeFollowSnapshot
+	26,  // 35: chatto.core.projection.v1.CallStateProjectionSnapshot.rooms:type_name -> chatto.core.projection.v1.CallRoomStateSnapshot
+	27,  // 36: chatto.core.projection.v1.CallRoomStateSnapshot.call:type_name -> chatto.core.projection.v1.CallSessionSnapshot
+	28,  // 37: chatto.core.projection.v1.CallRoomStateSnapshot.participants:type_name -> chatto.core.projection.v1.CallParticipantSnapshot
+	71,  // 38: chatto.core.projection.v1.CallSessionSnapshot.source:type_name -> chatto.core.evt.v1.CallParticipantEventSource
+	71,  // 39: chatto.core.projection.v1.CallParticipantSnapshot.source:type_name -> chatto.core.evt.v1.CallParticipantEventSource
+	72,  // 40: chatto.core.projection.v1.ContentKeyProjectionSnapshot.keys:type_name -> chatto.core.evt.v1.UserDEKGeneratedEvent
+	12,  // 41: chatto.core.projection.v1.ContentKeyProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
+	66,  // 42: chatto.core.projection.v1.RBACProjectionSnapshot.roles:type_name -> chatto.core.projection.v1.RoleSnapshot
+	31,  // 43: chatto.core.projection.v1.RBACProjectionSnapshot.assignments:type_name -> chatto.core.projection.v1.RBACAssignmentSnapshot
+	33,  // 44: chatto.core.projection.v1.RBACProjectionSnapshot.decisions:type_name -> chatto.core.projection.v1.RBACDecisionSnapshot
+	12,  // 45: chatto.core.projection.v1.RBACProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
+	32,  // 46: chatto.core.projection.v1.RBACAssignmentSnapshot.provider_assignments:type_name -> chatto.core.projection.v1.RBACProviderAssignmentSnapshot
+	73,  // 47: chatto.core.projection.v1.RBACDecisionSnapshot.subject_kind:type_name -> chatto.core.evt.v1.RbacPermissionSubjectKind
+	74,  // 48: chatto.core.projection.v1.ConfigProjectionSnapshot.logo:type_name -> chatto.core.evt.v1.AssetRecord
+	74,  // 49: chatto.core.projection.v1.ConfigProjectionSnapshot.banner:type_name -> chatto.core.evt.v1.AssetRecord
+	36,  // 50: chatto.core.projection.v1.ConfigProjectionSnapshot.users:type_name -> chatto.core.projection.v1.UserConfigSnapshot
+	35,  // 51: chatto.core.projection.v1.ConfigProjectionSnapshot.neighbors:type_name -> chatto.core.projection.v1.ServerNeighborSnapshot
+	75,  // 52: chatto.core.projection.v1.ConfigProjectionSnapshot.registration_admission:type_name -> chatto.core.evt.v1.RegistrationAdmission
+	76,  // 53: chatto.core.projection.v1.UserConfigSnapshot.time_format:type_name -> chatto.core.evt.v1.TimeFormat
+	77,  // 54: chatto.core.projection.v1.UserConfigSnapshot.server_notification_modes:type_name -> chatto.core.evt.v1.NotificationDeliveryModes
+	37,  // 55: chatto.core.projection.v1.UserConfigSnapshot.room_notification_modes:type_name -> chatto.core.projection.v1.RoomNotificationModesSnapshot
+	38,  // 56: chatto.core.projection.v1.UserConfigSnapshot.room_group_notification_modes:type_name -> chatto.core.projection.v1.RoomGroupNotificationModesSnapshot
+	77,  // 57: chatto.core.projection.v1.RoomNotificationModesSnapshot.modes:type_name -> chatto.core.evt.v1.NotificationDeliveryModes
+	77,  // 58: chatto.core.projection.v1.RoomGroupNotificationModesSnapshot.modes:type_name -> chatto.core.evt.v1.NotificationDeliveryModes
+	78,  // 59: chatto.core.projection.v1.NotificationProjectionSnapshot.notifications:type_name -> chatto.core.notification.v1.NotificationOccurrence
+	40,  // 60: chatto.core.projection.v1.NotificationProjectionSnapshot.tombstones:type_name -> chatto.core.projection.v1.NotificationProjectionTombstone
+	70,  // 61: chatto.core.projection.v1.NotificationProjectionTombstone.expires_at:type_name -> google.protobuf.Timestamp
+	79,  // 62: chatto.core.projection.v1.AssetProjectionSnapshot.creations:type_name -> chatto.core.evt.v1.AssetCreatedEvent
+	42,  // 63: chatto.core.projection.v1.AssetProjectionSnapshot.children:type_name -> chatto.core.projection.v1.AssetChildrenSnapshot
+	43,  // 64: chatto.core.projection.v1.AssetProjectionSnapshot.manifests:type_name -> chatto.core.projection.v1.AssetManifestSnapshot
+	44,  // 65: chatto.core.projection.v1.AssetProjectionSnapshot.deleted_assets:type_name -> chatto.core.projection.v1.DeletedAssetSnapshot
+	12,  // 66: chatto.core.projection.v1.AssetProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
+	62,  // 67: chatto.core.projection.v1.AssetProjectionSnapshot.message_owners:type_name -> chatto.core.projection.v1.AssetMessageOwnerSnapshot
+	80,  // 68: chatto.core.projection.v1.AssetManifestSnapshot.started:type_name -> chatto.core.evt.v1.AssetProcessingStartedEvent
+	81,  // 69: chatto.core.projection.v1.AssetManifestSnapshot.succeeded:type_name -> chatto.core.evt.v1.AssetProcessingSucceededEvent
+	82,  // 70: chatto.core.projection.v1.AssetManifestSnapshot.failed:type_name -> chatto.core.evt.v1.AssetProcessingFailedEvent
+	46,  // 71: chatto.core.projection.v1.ReactionProjectionSnapshot.messages:type_name -> chatto.core.projection.v1.MessageReactionsSnapshot
+	49,  // 72: chatto.core.projection.v1.ReactionProjectionSnapshot.room_sequences:type_name -> chatto.core.projection.v1.StringUint64Snapshot
+	50,  // 73: chatto.core.projection.v1.ReactionProjectionSnapshot.message_rooms:type_name -> chatto.core.projection.v1.StringStringSnapshot
+	50,  // 74: chatto.core.projection.v1.ReactionProjectionSnapshot.echo_originals:type_name -> chatto.core.projection.v1.StringStringSnapshot
+	50,  // 75: chatto.core.projection.v1.ReactionProjectionSnapshot.asset_rooms:type_name -> chatto.core.projection.v1.StringStringSnapshot
+	12,  // 76: chatto.core.projection.v1.ReactionProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
+	47,  // 77: chatto.core.projection.v1.MessageReactionsSnapshot.emojis:type_name -> chatto.core.projection.v1.EmojiReactionsSnapshot
+	48,  // 78: chatto.core.projection.v1.EmojiReactionsSnapshot.users:type_name -> chatto.core.projection.v1.UserReactionSnapshot
+	83,  // 79: chatto.core.projection.v1.MentionablesProjectionSnapshot.user_login_sources:type_name -> chatto.core.evt.v1.Event
+	72,  // 80: chatto.core.projection.v1.MentionablesProjectionSnapshot.keys:type_name -> chatto.core.evt.v1.UserDEKGeneratedEvent
+	53,  // 81: chatto.core.projection.v1.UserProfileProjectionSnapshot.users:type_name -> chatto.core.projection.v1.ProjectedUserProfileSnapshot
+	72,  // 82: chatto.core.projection.v1.UserProfileProjectionSnapshot.keys:type_name -> chatto.core.evt.v1.UserDEKGeneratedEvent
+	12,  // 83: chatto.core.projection.v1.UserProfileProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
+	50,  // 84: chatto.core.projection.v1.UserProfileProjectionSnapshot.login_index:type_name -> chatto.core.projection.v1.StringStringSnapshot
+	50,  // 85: chatto.core.projection.v1.UserProfileProjectionSnapshot.email_index:type_name -> chatto.core.projection.v1.StringStringSnapshot
+	65,  // 86: chatto.core.projection.v1.ProjectedUserProfileSnapshot.user:type_name -> chatto.core.projection.v1.UserSnapshot
+	54,  // 87: chatto.core.projection.v1.ProjectedUserProfileSnapshot.login:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
+	54,  // 88: chatto.core.projection.v1.ProjectedUserProfileSnapshot.display_name:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
+	74,  // 89: chatto.core.projection.v1.ProjectedUserProfileSnapshot.avatar:type_name -> chatto.core.evt.v1.AssetRecord
+	55,  // 90: chatto.core.projection.v1.ProjectedUserProfileSnapshot.verified_emails:type_name -> chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot
+	84,  // 91: chatto.core.projection.v1.ProjectedUserProfileSnapshot.preferences:type_name -> chatto.core.evt.v1.ServerUserPreferences
+	70,  // 92: chatto.core.projection.v1.ProjectedUserProfileSnapshot.login_changed_at:type_name -> google.protobuf.Timestamp
+	54,  // 93: chatto.core.projection.v1.ProjectedUserProfileSnapshot.bio:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
+	85,  // 94: chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot.encrypted:type_name -> chatto.core.evt.v1.EncryptedUserString
+	54,  // 95: chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot.value:type_name -> chatto.core.projection.v1.ProjectedEncryptedUserStringSnapshot
+	70,  // 96: chatto.core.projection.v1.ProjectedVerifiedEmailSnapshot.verified_at:type_name -> google.protobuf.Timestamp
+	59,  // 97: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.entries:type_name -> chatto.core.projection.v1.TimelineEntrySnapshot
+	60,  // 98: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.bodies:type_name -> chatto.core.projection.v1.TimelineBodySnapshot
+	61,  // 99: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.tombstoned_at:type_name -> chatto.core.projection.v1.StringTimestampSnapshot
+	61,  // 100: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.shredded_at:type_name -> chatto.core.projection.v1.StringTimestampSnapshot
+	12,  // 101: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.replay_guard:type_name -> chatto.core.projection.v1.ProjectionReplayGuardSnapshot
+	57,  // 102: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.pinned_messages:type_name -> chatto.core.projection.v1.PinnedMessageSnapshot
+	58,  // 103: chatto.core.projection.v1.RoomTimelineProjectionSnapshot.latest_room_pins:type_name -> chatto.core.projection.v1.LatestRoomPinSnapshot
+	70,  // 104: chatto.core.projection.v1.TimelineEntrySnapshot.created_at:type_name -> google.protobuf.Timestamp
+	70,  // 105: chatto.core.projection.v1.StringTimestampSnapshot.value:type_name -> google.protobuf.Timestamp
+	86,  // 106: chatto.core.projection.v1.RoomSnapshot.kind:type_name -> chatto.core.evt.v1.RoomKind
+	87,  // 107: chatto.core.projection.v1.RoomSnapshot.threading_mode:type_name -> chatto.core.evt.v1.RoomThreadingMode
+	70,  // 108: chatto.core.projection.v1.RoomSnapshot.created_at:type_name -> google.protobuf.Timestamp
+	64,  // 109: chatto.core.projection.v1.RoomSnapshot.notice:type_name -> chatto.core.projection.v1.RoomNoticeSnapshot
+	88,  // 110: chatto.core.projection.v1.RoomSnapshot.format:type_name -> chatto.core.evt.v1.RoomFormat
+	70,  // 111: chatto.core.projection.v1.RoomNoticeSnapshot.published_at:type_name -> google.protobuf.Timestamp
+	70,  // 112: chatto.core.projection.v1.UserSnapshot.created_at:type_name -> google.protobuf.Timestamp
+	89,  // 113: chatto.core.projection.v1.UserSnapshot.custom_status:type_name -> chatto.core.evt.v1.CustomUserStatus
+	90,  // 114: chatto.core.projection.v1.RoomGroupSnapshot.entries:type_name -> chatto.core.evt.v1.SidebarGroupEntry
+	68,  // 115: chatto.core.projection.v1.RoomGroupSnapshot.sidebar_links:type_name -> chatto.core.projection.v1.SidebarLinkSnapshot
+	116, // [116:116] is the sub-list for method output_type
+	116, // [116:116] is the sub-list for method input_type
+	116, // [116:116] is the sub-list for extension type_name
+	116, // [116:116] is the sub-list for extension extendee
+	0,   // [0:116] is the sub-list for field type_name
 }
 
 func init() { file_chatto_core_projection_v1_projection_snapshots_proto_init() }
@@ -5114,15 +5866,16 @@ func file_chatto_core_projection_v1_projection_snapshots_proto_init() {
 	if File_chatto_core_projection_v1_projection_snapshots_proto != nil {
 		return
 	}
-	file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[33].OneofWrappers = []any{}
-	file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[35].OneofWrappers = []any{}
+	file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[34].OneofWrappers = []any{}
+	file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[36].OneofWrappers = []any{}
+	file_chatto_core_projection_v1_projection_snapshots_proto_msgTypes[63].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc), len(file_chatto_core_projection_v1_projection_snapshots_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   62,
+			NumMessages:   70,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -16,6 +16,7 @@ rendering to `SubjectPermissionsMatrix`.
   import { createPermissionAPI } from '@chatto/client/api/permissions';
   import { toast } from '$lib/ui/toast';
   import { m } from '$lib/i18n/messages';
+  import PrivateRoomHistoryField from '$lib/components/chat/PrivateRoomHistoryField.svelte';
   import {
     setUserPermission,
     type UserMutationScope,
@@ -27,65 +28,55 @@ rendering to `SubjectPermissionsMatrix`.
     type CellState,
     type DecisionMode
   } from './SubjectPermissionsMatrix.svelte';
-  import { type InfiniteData } from '@tanstack/svelte-query';
   import { adminQueryKeys } from '$lib/query/admin';
-  import { createInfiniteQuery, queryClient } from '$lib/query/client';
+  import { createQuery, queryClient } from '$lib/query/client';
   import {
     registerQueryCacheRemovalListener,
     registerServerQueryCacheRemovalListener
   } from '$lib/query/cacheRegistry';
 
-  import { mergePermissionPages } from './permissionPages';
-  import type { PermissionScopePage } from '@chatto/client/api/permissions';
-
-  type Matrix = MatrixData & { page: PermissionScopePage; userId: string };
+  type Matrix = MatrixData & { userId: string };
 
   let {
     userId,
     subjectKind = m('rbac.permissions.cell.user_subject'),
     ownerCapped = false,
-    decisionMode = 'tri-state'
+    decisionMode = 'tri-state',
+    fillHeight = false
   }: {
     userId: string;
     subjectKind?: string;
     ownerCapped?: boolean;
     decisionMode?: DecisionMode;
+    /** Fill the parent pane with an internally scrolling permission matrix. */
+    fillHeight?: boolean;
   } = $props();
 
   const serverScope = useServerScope();
+  const supportsHistory = $derived(
+    serverScope.store.serverInfo?.supportsPrivateRoomHistory ?? false
+  );
+  let includeHistory = $state(false);
 
-  const matrixQuery = createInfiniteQuery(() => {
-    const serverId = serverScope.serverId;
+  const matrixQuery = createQuery(() => {
     const activeConnection = serverScope.connection;
     const activeUserId = userId;
     const isBot = ownerCapped;
     return {
-      queryKey: adminQueryKeys.userPermissions(serverId, activeConnection, activeUserId),
-      initialPageParam: 0,
-      getNextPageParam: (last: Matrix | null, pages: (Matrix | null)[]) =>
-        last?.page.hasMore
-          ? pages.reduce((count, page) => count + (page?.scopes.length ?? 0), 0)
-          : undefined,
-      queryFn: async ({ signal, pageParam }) => {
+      queryKey: adminQueryKeys.userPermissions(serverScope, activeUserId),
+      queryFn: async ({ signal }) => {
         // Cache refreshes can run before reactive query options update.
         const canManageAccounts = serverScope.store.permissions.canAdminManageAccounts;
         const matrix = await activeConnection
           .getAPI(createPermissionAPI)
-          .getUserPermissionMatrix(activeUserId, {
-            signal,
-            page: { limit: 20, offset: pageParam }
-          });
+          .getUserPermissionMatrix(activeUserId, { signal });
         if (!matrix) return null;
         return loadAccountMemberships(activeConnection, matrix, isBot, canManageAccounts, signal);
       }
     };
   });
 
-  const data = $derived<Matrix | null>(
-    mergePermissionPages(
-      (matrixQuery.data?.pages ?? []).filter((page): page is Matrix => page !== null)
-    )
-  );
+  const data = $derived<Matrix | null>(matrixQuery.data ?? null);
   const loading = $derived(matrixQuery.isPending);
   const loadError = $derived(matrixQuery.error ? errorMessage(matrixQuery.error) : null);
   let mutationError = $state<{ context: string; message: string } | null>(null);
@@ -119,6 +110,9 @@ rendering to `SubjectPermissionsMatrix`.
   }
   const membershipConfirmation = $derived(new MembershipConfirmation(activeMutationContext));
   const visibleMembershipConfirmation = $derived(membershipConfirmation.pending);
+  const confirmationScope = $derived(
+    data?.scopes.find((scope) => scope.id === visibleMembershipConfirmation?.scopeId)
+  );
   const unregisterPrivacyFence = registerQueryCacheRemovalListener((serverId) => {
     if (serverId !== serverScope.serverId) return;
     mutationGeneration += 1;
@@ -132,6 +126,11 @@ rendering to `SubjectPermissionsMatrix`.
   function requestMembershipChange(scope: MatrixScope, joined: boolean) {
     if (visibleUpdatingKey || !scope.membership) return;
     if (joined ? !scope.membership.canJoin : !scope.membership.canLeave) return;
+    if (joined && scope.membership.privateRoom && !supportsHistory) {
+      toast.error(m('room.history.upgrade_required'));
+      return;
+    }
+    includeHistory = false;
     membershipConfirmation.pending = {
       scopeId: scope.id,
       roomLabel: scope.label,
@@ -141,10 +140,10 @@ rendering to `SubjectPermissionsMatrix`.
 
   function confirmMembershipChange() {
     const pending = visibleMembershipConfirmation;
+    const scope = confirmationScope;
     membershipConfirmation.pending = null;
     if (!pending || !serverScope.isCurrent()) return;
     // Recheck the latest scope after confirmation; permissions may have changed.
-    const scope = data?.scopes.find((scope) => scope.id === pending.scopeId);
     if (scope) void handleMembershipChange(scope, pending.joined);
   }
 
@@ -172,12 +171,13 @@ rendering to `SubjectPermissionsMatrix`.
   async function handleMembershipChange(scope: MatrixScope, joined: boolean) {
     if (!data || visibleUpdatingKey || scope.kind !== 'ROOM' || !scope.membership) return;
     if (joined ? !scope.membership.canJoin : !scope.membership.canLeave) return;
+    if (joined && scope.membership.privateRoom && !supportsHistory) return;
+    const shareHistory = joined && scope.membership.privateRoom?.canShareHistory && includeHistory;
     const generation = ++mutationGeneration;
-    const serverId = serverScope.serverId;
     const activeConnection = serverScope.connection;
     const activeUserId = data.userId;
     const context = activeUserId;
-    const queryKey = adminQueryKeys.userPermissions(serverId, activeConnection, activeUserId);
+    const queryKey = adminQueryKeys.userPermissions(serverScope, activeUserId);
     updatingKey = `${scope.id}::$membership`;
     mutationContext = context;
     mutationError = null;
@@ -189,7 +189,7 @@ rendering to `SubjectPermissionsMatrix`.
       await queryClient.cancelQueries({ queryKey, exact: true });
       const api = activeConnection.getAPI(createRoomCommandAPI);
       const input = { roomId: scope.id.slice('room:'.length), userId: activeUserId };
-      if (joined) await api.addMember(input);
+      if (joined) await api.addMember(shareHistory ? { ...input, includeHistory: true } : input);
       else await api.removeMember(input);
       if (current()) toast.success(m('common.saved'));
     } catch {
@@ -208,11 +208,10 @@ rendering to `SubjectPermissionsMatrix`.
     if (!data || visibleUpdatingKey) return;
     const refreshMembership = data.scopes.some((scope) => scope.membership);
     const generation = ++mutationGeneration;
-    const serverId = serverScope.serverId;
     const activeConnection = serverScope.connection;
     const activeUserId = data.userId;
     const context = activeUserId;
-    const queryKey = adminQueryKeys.userPermissions(serverId, activeConnection, activeUserId);
+    const queryKey = adminQueryKeys.userPermissions(serverScope, activeUserId);
     const cellKey = `${scope.id}::${permission}`;
     updatingKey = cellKey;
     mutationContext = context;
@@ -239,21 +238,14 @@ rendering to `SubjectPermissionsMatrix`.
 
     if (result.update) {
       const decision = result.update.decision;
-      queryClient.setQueryData<InfiniteData<Matrix | null, number>>(queryKey, (current) =>
+      queryClient.setQueryData<Matrix | null>(queryKey, (current) =>
         current
           ? {
               ...current,
-              pages: current.pages.map((page) =>
-                page
-                  ? {
-                      ...page,
-                      cells: page.cells.map((cell) =>
-                        cell.scopeId === scope.id && cell.permission === permission
-                          ? { ...cell, override: decision }
-                          : cell
-                      )
-                    }
-                  : page
+              cells: current.cells.map((cell) =>
+                cell.scopeId === scope.id && cell.permission === permission
+                  ? { ...cell, override: decision }
+                  : cell
               )
             }
           : current
@@ -279,10 +271,8 @@ rendering to `SubjectPermissionsMatrix`.
   <Hint tone="danger">{visibleMutationError ?? loadError}</Hint>
 {/if}
 
-{#if matrixQuery.isFetchNextPageError}
-  <Button variant="secondary" onclick={() => matrixQuery.fetchNextPage()}
-    >{m('common.retry')}</Button
-  >
+{#if matrixQuery.isError}
+  <Button variant="secondary" onclick={() => matrixQuery.refetch()}>{m('common.retry')}</Button>
 {/if}
 
 {#if !loading && !data}
@@ -291,9 +281,7 @@ rendering to `SubjectPermissionsMatrix`.
   <SubjectPermissionsMatrix
     data={data ?? { applicablePermissions: [], scopes: [], cells: [] }}
     {loading}
-    hasMore={matrixQuery.hasNextPage && !matrixQuery.isFetchNextPageError}
-    loadingMore={matrixQuery.isFetching}
-    onLoadMore={() => matrixQuery.fetchNextPage()}
+    {fillHeight}
     updatingKey={visibleUpdatingKey}
     onCycle={handleCycle}
     {subjectKind}
@@ -319,5 +307,15 @@ rendering to `SubjectPermissionsMatrix`.
     onclose={() => (membershipConfirmation.pending = null)}
   >
     {m('rbac.permissions.membership.confirm_immediate')}
+    {#if visibleMembershipConfirmation.joined && confirmationScope?.membership?.privateRoom}
+      <div class="mt-3">
+        <PrivateRoomHistoryField
+          id="account-add-member-history"
+          bind:includeHistory
+          supported={supportsHistory}
+          canShareHistory={confirmationScope.membership.privateRoom.canShareHistory}
+        />
+      </div>
+    {/if}
   </ConfirmDialog>
 {/if}

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import RoomName from '$lib/components/chat/RoomName.svelte';
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
+  import type { RoomIconInput } from '$lib/render/roomIcon';
   import { accountNameToken } from '@chatto/client/timeline/accountName';
   import AccountNameTokens from '$lib/components/users/AccountNameTokens.svelte';
   import AccountName from '$lib/components/users/AccountName.svelte';
@@ -19,7 +22,7 @@
     presenceStatus: PresenceStatus;
   };
 
-  type Room = {
+  type Room = RoomIconInput & {
     id: string;
     name: string;
   };
@@ -48,7 +51,6 @@
   let reason = $state('');
 
   const displayName = $derived(user?.displayName || user?.login || userId);
-  const roomLabel = $derived(room ? `#${room.name}` : roomId);
   const disabled = $derived(reason.trim().length === 0 || submitting);
 
   function handleSubmit() {
@@ -58,19 +60,19 @@
 </script>
 
 {#snippet liftTitle()}<AccountNameTokens
-    text={m('admin.moderation.lift_title', { user: accountNameToken(0) })}
+    text={m('room.moderation.lift_title', { user: accountNameToken(0) })}
     accounts={[{ name: displayName, identity: user }]}
   />{/snippet}
 
 <FormDialog
   bind:visible
-  title={m('admin.moderation.lift_title', { user: displayName })}
+  title={m('room.moderation.lift_title', { user: displayName })}
   titleContent={liftTitle}
   size="sm"
-  submitLabel={m('admin.moderation.lift')}
+  submitLabel={m('room.moderation.lift')}
   submitTone="warning"
   submitIcon="iconify icon-[uil--unlock]"
-  submitLoadingText={m('admin.moderation.lifting')}
+  submitLoadingText={m('room.moderation.lifting')}
   loading={submitting}
   {disabled}
   {error}
@@ -89,13 +91,19 @@
     {/if}
     <div class="min-w-0 flex-1">
       <AccountName name={displayName} identity={user} class="font-medium text-text" />
-      <div class="truncate text-sm text-muted">{roomLabel}</div>
+      <div class="truncate text-sm text-muted">
+        {#if room?.format === RoomFormat.CALL}
+          <RoomName name={room.name} format={room.format} truncate />
+        {:else}
+          {room ? `#${room.name}` : roomId}
+        {/if}
+      </div>
     </div>
   </div>
 
   <TextArea
     id="lift-room-suspension-reason"
-    label={m('admin.common.reason')}
+    label={m('common.reason')}
     bind:value={reason}
     rows={4}
     maxlength={1000}

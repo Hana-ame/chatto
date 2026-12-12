@@ -10,11 +10,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 func TestUserKeyShreddingRequestIsTheFailClosedBoundary(t *testing.T) {
@@ -117,12 +118,7 @@ func TestUserKeyShreddingDiscoversCoordinatesAfterAggregateConflict(t *testing.T
 			_, wrapped, wrapErr := chatto.newWrappedUserDEK(ctx, user.GetId(), competingWrappingRef, 2, evtv1.UserDEKPurpose_USER_DEK_PURPOSE_MESSAGE_BODY)
 			require.NoError(t, wrapErr)
 			competingContentRef = wrapped.GetContentKeyRef()
-			_, appendErr := chatto.EventPublisher.AppendAtFilter(ctx,
-				aggregate.Subject(evtstream.EventUserDEKGenerated),
-				newEvent(user.GetId(), &evtv1.Event{Event: &evtv1.Event_UserDekGenerated{UserDekGenerated: wrapped}}),
-				filter,
-				expectedSeq,
-			)
+			_, appendErr := chatto.EventPublisher.AppendAt(ctx, aggregate.Subject(evtstream.EventUserDEKGenerated), newEvent(user.GetId(), &evtv1.Event{Event: &evtv1.Event_UserDekGenerated{UserDekGenerated: wrapped}}), events.ExpectFilterSeq(filter, expectedSeq))
 			require.NoError(t, appendErr)
 		}
 		return originalRequestAppend(ctx, subject, event, filter, expectedSeq)
@@ -205,9 +201,17 @@ func TestUserKeyShreddingKeepsDEKsDiscoverableUntilWrappingKeysAreShredded(t *te
 	require.NoError(t, err)
 	require.NotEmpty(t, contentRefs)
 
+	// The shredding worker can process the stored request in the background,
+	// so the test switches the failure off with a flag instead of replacing
+	// the function again.
+	var failWrappingShred atomic.Bool
+	failWrappingShred.Store(true)
 	originalShredWrapping := chatto.keyShredding.shredWrappingKeyFn
-	chatto.keyShredding.shredWrappingKeyFn = func(context.Context, string) error {
-		return errors.New("injected wrapping-key shred failure")
+	chatto.keyShredding.shredWrappingKeyFn = func(ctx context.Context, ref string) error {
+		if failWrappingShred.Load() {
+			return errors.New("injected wrapping-key shred failure")
+		}
+		return originalShredWrapping(ctx, ref)
 	}
 	err = chatto.DeleteUserEncryptionKeyAs(ctx, user.GetId(), user.GetId())
 	require.ErrorContains(t, err, "injected wrapping-key shred failure")
@@ -216,7 +220,7 @@ func TestUserKeyShreddingKeepsDEKsDiscoverableUntilWrappingKeysAreShredded(t *te
 		require.NoError(t, err, "DEK %s must remain discoverable while KEK shredding is incomplete", ref)
 	}
 
-	chatto.keyShredding.shredWrappingKeyFn = originalShredWrapping
+	failWrappingShred.Store(false)
 	require.NoError(t, chatto.DeleteUserEncryptionKeyAs(ctx, user.GetId(), user.GetId()))
 	for _, ref := range contentRefs {
 		_, err := chatto.encryption.contentKeys.Get(ctx, ref)
@@ -225,13 +229,14 @@ func TestUserKeyShreddingKeepsDEKsDiscoverableUntilWrappingKeysAreShredded(t *te
 }
 
 func TestUserKeyShreddingWorkerHandsOffInterruptedRequestToAnotherReplica(t *testing.T) {
-	_, nc := testutil.StartNATS(t)
+	ns, _ := testutil.StartNATS(t)
 	ctx := testContext(t)
 	cfg := config.CoreConfig{
 		SecretKey: "test-core-secret",
 		Assets:    config.AssetsConfig{SigningSecret: "test-signing-secret"},
 	}
-	first, err := NewChattoCore(ctx, nc, cfg)
+	firstNC := newReplicaConn(t, ns)
+	first, err := NewChattoCore(ctx, firstNC, cfg)
 	require.NoError(t, err)
 
 	firstCtx, stopFirst := context.WithCancel(context.Background())
@@ -264,7 +269,7 @@ func TestUserKeyShreddingWorkerHandsOffInterruptedRequestToAnotherReplica(t *tes
 		t.Fatal("first replica did not start key shredding")
 	}
 
-	second, err := NewChattoCore(ctx, nc, cfg)
+	second, err := NewChattoCore(ctx, newReplicaConn(t, ns), cfg)
 	require.NoError(t, err)
 	secondCtx, stopSecond := context.WithCancel(context.Background())
 	secondDone := make(chan error, 1)
@@ -288,7 +293,9 @@ func TestUserKeyShreddingWorkerHandsOffInterruptedRequestToAnotherReplica(t *tes
 	case <-time.After(5 * time.Second):
 		t.Fatal("first core did not hand off interrupted key shredding")
 	}
-	require.NoError(t, nc.Flush(), "flush first replica's negative acknowledgement")
+	require.NoError(t, firstNC.Flush(), "flush first replica's negative acknowledgement")
+	// Close the connection of the stopped core, as a process exit does.
+	firstNC.Close()
 
 	completionSubject := evtstream.UserAggregate(user.GetId()).Subject(evtstream.EventUserKeyShredded)
 	waitForRecoveryTest(t, 5*time.Second, func() bool {

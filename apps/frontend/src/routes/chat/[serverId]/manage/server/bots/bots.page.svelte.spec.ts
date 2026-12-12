@@ -1,3 +1,9 @@
+import { beforeAll } from 'vitest';
+import { loadLocaleMessages } from '$lib/i18n/messages';
+
+// Standalone management components do not run the route catalog loader.
+beforeAll(() => loadLocaleMessages('en-GB'));
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
@@ -87,6 +93,31 @@ describe('Bot administration page', () => {
       (button) => button.textContent?.trim() === 'Create bot'
     );
     expect(submit?.disabled).toBe(false);
+  });
+
+  it('marks a deactivated bot in the list', async () => {
+    bots.listBots.mockReturnValue({
+      bots: [
+        {
+          user: {
+            id: 'bot-user-id',
+            login: 'helper_bot',
+            displayName: 'Helper Bot',
+            deactivated: true,
+            bot: { ownerUserId: 'owner-user-id' }
+          },
+          ownerUserId: 'owner-user-id'
+        }
+      ],
+      page: { totalCount: 1n, hasMore: false }
+    });
+    users.batchGetUsers.mockReturnValue({ users: [] });
+
+    const { container } = render(BotsPage);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('Helper Bot');
+    });
+    expect(container.textContent).toContain('Deactivated');
   });
 
   it('renders bot and owner identities with avatars and display names', async () => {

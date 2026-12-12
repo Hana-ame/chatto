@@ -16,29 +16,35 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/core/linkpreview"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	"github.com/chattocorp/chatto/cli/internal/email"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1/apiv1connect"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/cli/internal/testutil/fakes3"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/core/linkpreview"
-	"hmans.de/chatto/internal/email"
-	"hmans.de/chatto/internal/evtstream"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	"hmans.de/chatto/internal/pb/chatto/api/v1/apiv1connect"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/internal/testutil/fakes3"
-	"hmans.de/chatto/pkg/signedurl"
+	// 【本地改动 2026-12-13 合并上游】fork 的 legacyTransformURL 仍需签旧式
+	// ?access= ticket，随上游模块路径迁移到 github.com/chattocorp/chatto/cli。
+	"github.com/chattocorp/chatto/cli/pkg/signedurl"
 )
 
 // ============================================================================
@@ -130,10 +136,6 @@ func setupAssetTestServerWithOptions(t *testing.T, useS3 bool, videoEnabled bool
 	assetsCfg := config.AssetsConfig{
 		SigningSecret: "test-signing-secret-32-bytes-!!",
 		MaxUploadSize: 10 * 1024 * 1024, // 10MB
-		Cache: config.AssetsCacheConfig{
-			Enabled: true,
-			TTL:     config.Duration(7 * 24 * time.Hour), // 7 days
-		},
 	}
 	if useS3 {
 		s3Server := fakes3.NewServer(t)
@@ -408,6 +410,59 @@ func (env *assetTestEnv) deleteAssetMessage(t *testing.T, roomID, eventID string
 // Asset Caching Tests
 // ============================================================================
 
+// 【本地改动 2026-12-13 合并上游】保留上游新增的 HEIC 覆盖，但把「预览」断言改成
+// fork 语义：fork 无请求期衍生图，GetThumbnailAssetUrl 与 GetAssetUrl 是同一个原图
+// URL（无 /image/ 变换段），因此不存在上游断言的 image/jpeg 预览；HEIC 在 fork 侧
+// 原样存储、原样返回（服务端 ffmpeg 无 heif 解码器，无法重编码成 AVIF）。
+func TestAsset_HEICPreviewAndOriginal(t *testing.T) {
+	env := setupAssetTestServer(t)
+	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "heicuser", "HEIC User", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := env.core.CreateRoom(env.ctx, user.Id, "channel", "", "heicroom", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.core.JoinRoom(env.ctx, user.Id, "channel", user.Id, room.Id); err != nil {
+		t.Fatal(err)
+	}
+	env.login(t, "heicuser", "password123")
+	data, err := os.ReadFile("../assets/testdata/photo.heic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, attachment := env.postAssetMessageWithAttachmentContentType(t, room.Id, "HEIC image", data, "photo.heic", "image/heic")
+
+	originalURL := attachment.GetAssetUrl().GetUrl()
+	thumbnailURL := attachment.GetThumbnailAssetUrl().GetUrl()
+	if originalURL == "" || thumbnailURL == "" {
+		t.Fatal("missing asset URL")
+	}
+	// fork 不签发附件变换 URL：缩略图 URL 必须就是原图 URL，且不带 /image/ 段。
+	if thumbnailURL != originalURL {
+		t.Fatalf("thumbnail URL = %q, want the original asset URL %q", thumbnailURL, originalURL)
+	}
+	if strings.Contains(thumbnailURL, "/image/") {
+		t.Fatalf("thumbnail URL = %q, fork issues no attachment transform URL", thumbnailURL)
+	}
+
+	for _, assetURL := range []string{originalURL, thumbnailURL} {
+		response, err := env.client.Get(env.url(assetURL))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("asset response: %d, %v", response.StatusCode, err)
+		}
+		if !bytes.Equal(body, data) || response.Header.Get("Content-Type") != "image/heic" {
+			t.Fatal("original HEIC changed")
+		}
+	}
+}
+
 // TestAsset_TransformedImage_CacheHitMiss verifies the cache behaviour of
 // attachment delivery under the fork's no-derivative policy.
 //
@@ -423,14 +478,10 @@ func (env *assetTestEnv) deleteAssetMessage(t *testing.T, roomID, eventID string
 func TestAsset_TransformedImage_CacheHitMiss(t *testing.T) {
 	env := setupAssetTestServer(t)
 
-	// Create user and space with room
+	// Create user and room
 	user, err := env.core.CreateUser(env.ctx, "system", "cacheuser", "Cache User", "password123")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
-	}
-
-	if err != nil {
-		t.Fatalf("Failed to create space: %v", err)
 	}
 
 	room, err := env.core.CreateRoom(env.ctx, user.Id, "channel", "", "testroom", "Test Room")
@@ -599,14 +650,10 @@ func TestAsset_TransformedAttachmentUsesCompressedProfileAndVersionedCache(t *te
 func TestAsset_DeleteAttachment_CleansUpCache(t *testing.T) {
 	env := setupAssetTestServer(t)
 
-	// Create user and space with room
+	// Create user and room
 	user, err := env.core.CreateUser(env.ctx, "system", "cleanupuser", "Cleanup User", "password123")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
-	}
-
-	if err != nil {
-		t.Fatalf("Failed to create space: %v", err)
 	}
 
 	room, err := env.core.CreateRoom(env.ctx, user.Id, "channel", "", "testroom", "Test Room")
@@ -687,14 +734,10 @@ func TestAsset_DeleteAttachment_CleansUpCache(t *testing.T) {
 func TestAsset_OriginalAttachment_ServesCorrectly(t *testing.T) {
 	env := setupAssetTestServer(t)
 
-	// Create user and space with room
+	// Create user and room
 	user, err := env.core.CreateUser(env.ctx, "system", "serveuser", "Serve User", "password123")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
-	}
-
-	if err != nil {
-		t.Fatalf("Failed to create space: %v", err)
 	}
 
 	room, err := env.core.CreateRoom(env.ctx, user.Id, "channel", "", "testroom", "Test Room")
@@ -790,28 +833,69 @@ func TestAsset_ActiveAttachment_UsesSandboxHeaders(t *testing.T) {
 	}
 	env.login(t, "sandboxuser", "password123")
 
-	_, attachment := env.postAssetMessageWithAttachmentContentType(
-		t,
-		room.Id,
-		"html attachment",
-		[]byte("<!doctype html><script>window.__ran = true</script>"),
-		"demo.html",
-		"text/html; charset=utf-8",
-	)
-	attachmentURL := attachment.GetAssetUrl().GetUrl()
-	if attachmentURL == "" {
-		t.Fatal("Expected stable attachment URL")
+	tests := []struct {
+		declaredContentType string
+		wantContentType     string
+	}{
+		{declaredContentType: "text/html; charset=utf-8", wantContentType: "text/html; charset=utf-8"},
+		// Go rejects this type, but browsers read it as text/html.
+		{declaredContentType: "text/html,", wantContentType: core.FallbackContentType},
+		// Browsers run scripts in XSL documents.
+		{declaredContentType: "text/xsl", wantContentType: "text/xsl"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.declaredContentType, func(t *testing.T) {
+			_, attachment := env.postAssetMessageWithAttachmentContentType(
+				t,
+				room.Id,
+				"active attachment",
+				[]byte("<!doctype html><script>window.__ran = true</script>"),
+				"demo.html",
+				tt.declaredContentType,
+			)
+			if got := attachment.GetContentType(); got != tt.wantContentType {
+				t.Fatalf("stored content type = %q, want %q", got, tt.wantContentType)
+			}
+			attachmentURL := attachment.GetAssetUrl().GetUrl()
+			if attachmentURL == "" {
+				t.Fatal("Expected stable attachment URL")
+			}
+
+			stableResp, err := env.client.Get(env.url(attachmentURL))
+			if err != nil {
+				t.Fatalf("Failed to fetch stable attachment URL: %v", err)
+			}
+			stableResp.Body.Close()
+			if stableResp.StatusCode != http.StatusOK {
+				t.Fatalf("Expected stable attachment status 200, got %d", stableResp.StatusCode)
+			}
+			assertSandboxedOriginalAttachment(t, stableResp, tt.wantContentType)
+		})
 	}
 
-	stableResp, err := env.client.Get(env.url(attachmentURL))
-	if err != nil {
-		t.Fatalf("Failed to fetch stable attachment URL: %v", err)
+	// Records from older versions can store a declared type verbatim. Serving
+	// must classify and canonicalize those types again.
+	for _, legacyContentType := range []string{"text/html,", "text/plain, text/html"} {
+		t.Run("legacy "+legacyContentType, func(t *testing.T) {
+			attachment, err := env.core.UploadAttachment(env.ctx, user.Id, room.Id, "legacy.html", legacyContentType,
+				bytes.NewReader([]byte("<!doctype html><script>window.__ran = true</script>")))
+			if err != nil {
+				t.Fatalf("Failed to store legacy attachment: %v", err)
+			}
+			if got := attachment.GetContentType(); got != legacyContentType {
+				t.Fatalf("legacy content type = %q, want raw %q", got, legacyContentType)
+			}
+			stableResp, err := http.Get(env.url(env.core.GetStableAttachmentAssetURL(attachment.GetId(), user.Id).URL))
+			if err != nil {
+				t.Fatalf("Failed to fetch legacy attachment URL: %v", err)
+			}
+			stableResp.Body.Close()
+			if stableResp.StatusCode != http.StatusOK {
+				t.Fatalf("Expected legacy attachment status 200, got %d", stableResp.StatusCode)
+			}
+			assertSandboxedOriginalAttachment(t, stableResp, core.FallbackContentType)
+		})
 	}
-	stableResp.Body.Close()
-	if stableResp.StatusCode != http.StatusOK {
-		t.Fatalf("Expected stable attachment status 200, got %d", stableResp.StatusCode)
-	}
-	assertSandboxedOriginalAttachment(t, stableResp)
 }
 
 func TestAsset_OriginalDownload(t *testing.T) {
@@ -871,7 +955,7 @@ func TestAsset_OriginalDownload(t *testing.T) {
 						if resp.StatusCode != http.StatusOK || !bytes.Equal(got, body) {
 							t.Fatalf("mode %q: status %d or body mismatch", mode, resp.StatusCode)
 						}
-						assertSandboxedOriginalAttachment(t, resp)
+						assertSandboxedOriginalAttachment(t, resp, "text/html; charset=utf-8")
 						if resp.Header.Get("Cache-Control") != protectedAssetCacheControl {
 							t.Fatal("download lost private cache policy")
 						}
@@ -992,7 +1076,7 @@ func TestAsset_ActiveAttachmentOnS3_StreamsWithSandboxInsteadOfRedirect(t *testi
 	if stableResp.StatusCode != http.StatusOK {
 		t.Fatalf("Expected S3 stable attachment to stream with 200, got %d", stableResp.StatusCode)
 	}
-	assertSandboxedOriginalAttachment(t, stableResp)
+	assertSandboxedOriginalAttachment(t, stableResp, "text/html")
 }
 
 func TestAsset_StableS3ImageStreamsThroughChattoByDefault(t *testing.T) {
@@ -1162,33 +1246,78 @@ func TestAsset_StableNilStorageS3VideoRedirectsViaProbe(t *testing.T) {
 	}
 }
 
-func TestOriginalAttachmentNeedsSandbox(t *testing.T) {
+func TestOriginalAttachmentResponseType(t *testing.T) {
 	tests := []struct {
-		name        string
-		contentType string
-		want        bool
+		name            string
+		contentType     string
+		wantContentType string
+		wantPassive     bool
 	}{
-		{name: "HTML", contentType: "text/html", want: true},
-		{name: "HTML with parameters", contentType: "text/html; charset=utf-8", want: true},
-		{name: "XHTML", contentType: "application/xhtml+xml", want: true},
-		{name: "SVG", contentType: "image/svg+xml", want: true},
-		{name: "XML", contentType: "application/xml", want: true},
-		{name: "XML suffix", contentType: "application/atom+xml", want: true},
-		{name: "PNG", contentType: "image/png", want: false},
-		{name: "PDF", contentType: "application/pdf", want: false},
-		{name: "unknown", contentType: "", want: false},
+		{name: "HTML", contentType: "text/html", wantContentType: "text/html"},
+		{name: "HTML with parameters", contentType: "text/html; charset=utf-8", wantContentType: "text/html; charset=utf-8"},
+		{name: "uppercase HTML", contentType: "TEXT/HTML", wantContentType: "text/html"},
+		{name: "HTML with trailing comma", contentType: "text/html,", wantContentType: core.FallbackContentType},
+		{name: "comma-separated types", contentType: "image/png, text/html", wantContentType: core.FallbackContentType},
+		{name: "XHTML", contentType: "application/xhtml+xml", wantContentType: "application/xhtml+xml"},
+		{name: "SVG", contentType: "image/svg+xml", wantContentType: "image/svg+xml"},
+		{name: "XML", contentType: "application/xml", wantContentType: "application/xml"},
+		{name: "XML suffix", contentType: "application/atom+xml", wantContentType: "application/atom+xml"},
+		{name: "XSL", contentType: "text/xsl", wantContentType: "text/xsl"},
+		{name: "XSLT", contentType: "application/xslt+xml", wantContentType: "application/xslt+xml"},
+		{name: "multipart", contentType: "multipart/x-mixed-replace; boundary=x", wantContentType: "multipart/x-mixed-replace; boundary=x"},
+		{name: "unknown", contentType: "application/x-unknown", wantContentType: "application/x-unknown"},
+		{name: "empty", contentType: "", wantContentType: core.FallbackContentType},
+		{name: "PNG", contentType: "image/png", wantContentType: "image/png", wantPassive: true},
+		{name: "uppercase PNG", contentType: "IMAGE/PNG", wantContentType: "image/png", wantPassive: true},
+		{name: "PDF", contentType: "application/pdf", wantContentType: "application/pdf", wantPassive: true},
+		{name: "plain text", contentType: "text/plain; charset=utf-8", wantContentType: "text/plain; charset=utf-8", wantPassive: true},
+		{name: "video", contentType: "video/mp4", wantContentType: "video/mp4", wantPassive: true},
+		{name: "audio", contentType: "audio/ogg", wantContentType: "audio/ogg", wantPassive: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := originalAttachmentNeedsSandbox(tt.contentType); got != tt.want {
-				t.Fatalf("originalAttachmentNeedsSandbox(%q) = %v, want %v", tt.contentType, got, tt.want)
+			gotContentType, gotPassive := originalAttachmentResponseType(tt.contentType)
+			if gotContentType != tt.wantContentType || gotPassive != tt.wantPassive {
+				t.Fatalf("originalAttachmentResponseType(%q) = (%q, %v), want (%q, %v)",
+					tt.contentType, gotContentType, gotPassive, tt.wantContentType, tt.wantPassive)
 			}
 		})
 	}
 }
 
-func assertSandboxedOriginalAttachment(t *testing.T, resp *http.Response) {
+func TestProtectedAssetDeliveryMode_RedirectsOnlyPassiveS3Attachments(t *testing.T) {
+	s3Storage := &evtv1.DeprecatedAsset{Asset: &evtv1.DeprecatedAsset_S3{S3: &evtv1.S3Asset{Key: "attachments/a"}}}
+	natsStorage := &evtv1.DeprecatedAsset{Asset: &evtv1.DeprecatedAsset_Nats{Nats: &evtv1.NATSAsset{Key: "a"}}}
+	large := int64(largeAttachmentRedirectThreshold)
+
+	tests := []struct {
+		name        string
+		contentType string
+		size        int64
+		storage     *evtv1.DeprecatedAsset
+		want        assetDeliveryMode
+	}{
+		{name: "S3 video", contentType: "video/mp4", size: 1, storage: s3Storage, want: deliveryS3Redirect},
+		{name: "large S3 PDF", contentType: "application/pdf", size: large, storage: s3Storage, want: deliveryS3Redirect},
+		{name: "small S3 PDF", contentType: "application/pdf", size: 1, storage: s3Storage, want: deliveryChattoStream},
+		{name: "large S3 HTML", contentType: "text/html", size: large, storage: s3Storage, want: deliveryChattoStream},
+		{name: "large S3 malformed HTML", contentType: "text/html,", size: large, storage: s3Storage, want: deliveryChattoStream},
+		{name: "large S3 XSL", contentType: "text/xsl", size: large, storage: s3Storage, want: deliveryChattoStream},
+		{name: "large S3 unknown", contentType: "application/zip", size: large, storage: s3Storage, want: deliveryChattoStream},
+		{name: "NATS video", contentType: "video/mp4", size: 1, storage: natsStorage, want: deliveryChattoStream},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attachment := &evtv1.Attachment{ContentType: tt.contentType, Size: tt.size, Storage: tt.storage}
+			if got := protectedAssetDeliveryMode(attachment); got != tt.want {
+				t.Fatalf("protectedAssetDeliveryMode(%q, %d) = %v, want %v", tt.contentType, tt.size, got, tt.want)
+			}
+		})
+	}
+}
+
+func assertSandboxedOriginalAttachment(t *testing.T, resp *http.Response, wantContentType string) {
 	t.Helper()
 	if got := resp.Header.Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
@@ -1199,22 +1328,18 @@ func assertSandboxedOriginalAttachment(t *testing.T, resp *http.Response) {
 	if got := resp.Header.Get("Content-Security-Policy"); got != originalAttachmentSandboxCSP {
 		t.Fatalf("Content-Security-Policy = %q, want %q", got, originalAttachmentSandboxCSP)
 	}
-	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
-		t.Fatalf("Content-Type = %q, want text/html", got)
+	if got := resp.Header.Get("Content-Type"); got != wantContentType {
+		t.Fatalf("Content-Type = %q, want %q", got, wantContentType)
 	}
 }
 
 func TestAsset_OriginalAttachment_HasCacheHeaders(t *testing.T) {
 	env := setupAssetTestServer(t)
 
-	// Create user and space with room
+	// Create user and room
 	user, err := env.core.CreateUser(env.ctx, "system", "cacheheaderuser", "Cache Header User", "password123")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
-	}
-
-	if err != nil {
-		t.Fatalf("Failed to create space: %v", err)
 	}
 
 	room, err := env.core.CreateRoom(env.ctx, user.Id, "channel", "", "testroom", "Test Room")
@@ -1346,7 +1471,7 @@ func TestAsset_StableURLBearerAppliesOwnerPrivilegedModeGate(t *testing.T) {
 	if status := fetch(); status != http.StatusForbidden {
 		t.Fatalf("owner without privileged mode status = %d, want %d", status, http.StatusForbidden)
 	}
-	if _, err := env.core.SetBearerPrivilegedMode(env.ctx, token, true); err != nil {
+	if _, err := env.core.SetBearerPrivilegedMode(env.ctx, token, core.ActivateSelectedPrivilegedRoles, core.RoleOwner); err != nil {
 		t.Fatalf("Failed to activate privileged mode: %v", err)
 	}
 	if status := fetch(); status != http.StatusOK {
@@ -1555,6 +1680,44 @@ func TestAsset_ServerAsset_HasCacheHeaders(t *testing.T) {
 	if vary != "Accept-Encoding" {
 		t.Errorf("Expected Vary: Accept-Encoding, got: %s", vary)
 	}
+	assertPublicImageRevalidation(t, env.url("/assets/server/"+avatarPath), etag)
+}
+
+// assertPublicImageRevalidation checks the HTTP contract used by browser caches.
+func assertPublicImageRevalidation(t *testing.T, url, etag string) {
+	t.Helper()
+	for _, conditional := range []string{etag, "W/" + etag, "\"stale\", W/" + etag, "*", "\"stale\""} {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("If-None-Match", conditional)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := http.StatusNotModified
+		if conditional == "\"stale\"" {
+			want = http.StatusOK
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("conditional %q: status = %d, want %d", conditional, resp.StatusCode, want)
+		}
+		if want == http.StatusNotModified && len(body) != 0 {
+			t.Fatal("304 response contains image bytes")
+		}
+		if want == http.StatusOK && len(body) == 0 {
+			t.Fatal("200 response has no image bytes")
+		}
+		if resp.Header.Get("ETag") != etag || resp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+			t.Fatal("conditional response lost cache headers")
+		}
+	}
 }
 
 func TestAsset_ServerAssetTransformKeepsDefaultQuality(t *testing.T) {
@@ -1584,6 +1747,10 @@ func TestAsset_ServerAssetTransformKeepsDefaultQuality(t *testing.T) {
 	if !strings.HasPrefix(transformURL, "/assets/server/"+assetPath) {
 		t.Fatalf("GetTransformedServerAssetURL = %q, want the original server asset URL", transformURL)
 	}
+	// 【本地改动 2026-12-13 合并上游】上游此处断言「首个条件请求在 resize 缓存建立前
+	// 也可用」，用的是衍生图 ETag（"{key}-200-200-contain"）。fork 不签发 /t/ 变换
+	// URL、没有衍生图 ETag，故不保留该前置断言；等价的条件请求覆盖由下方拿到真实
+	// ETag 之后的 assertPublicImageRevalidation 承担。
 	resp, err := env.client.Get(env.url(transformURL))
 	if err != nil {
 		t.Fatalf("Failed to get server asset: %v", err)
@@ -1623,6 +1790,10 @@ func TestAsset_ServerAssetTransformKeepsDefaultQuality(t *testing.T) {
 		t.Fatalf("ETag changed between requests: %q then %q", etag, second.Header.Get("ETag"))
 	}
 	_ = imageData
+	// 【本地改动 2026-12-13 合并上游】保留上游的条件请求覆盖：用的是本次响应的真实
+	// ETag（原档 URL 的 ETag），与 fork「无 /t/ 变换 URL、public immutable」的语义
+	// 不冲突，两侧断言合并保留。
+	assertPublicImageRevalidation(t, env.url(transformURL), resp.Header.Get("ETag"))
 }
 
 func TestAsset_LegacyFlatPublicAssetsRemainAvailable(t *testing.T) {
@@ -1862,19 +2033,18 @@ func TestAsset_PublicServerRouteRejectsPrivateAndUnknownNATSObjects(t *testing.T
 	})); err != nil {
 		t.Fatalf("upload resumable chunk fixture: %v", err)
 	}
-	objects, err := store.List(env.ctx)
+	// Read the committed upload session, not a bucket-wide watch snapshot. Asset
+	// cleanup can remove earlier fixtures while an object-store List initializes.
+	session, err := env.core.AssetUploads().GetUpload(env.ctx, user.Id, createdUpload.Msg.GetUpload().GetUploadId())
 	if err != nil {
-		t.Fatalf("list upload chunk fixture: %v", err)
+		t.Fatalf("read upload chunk fixture: %v", err)
 	}
-	chunkKey := ""
-	for _, object := range objects {
-		if object != nil && strings.HasPrefix(object.Name, "asset-upload."+createdUpload.Msg.GetUpload().GetUploadId()+".") {
-			chunkKey = object.Name
-			break
-		}
+	if len(session.ChunkKeys) != 1 {
+		t.Fatalf("upload chunk keys = %v, want one committed chunk", session.ChunkKeys)
 	}
-	if chunkKey == "" {
-		t.Fatal("resumable upload chunk object was not found")
+	chunkKey := session.ChunkKeys[0]
+	if _, err := store.GetInfo(env.ctx, chunkKey); err != nil {
+		t.Fatalf("get committed upload chunk fixture: %v", err)
 	}
 	assertStatus("/assets/server/"+chunkKey, http.StatusNotFound)
 	assertStatus(env.core.GetTransformedServerAssetURL(chunkKey, 32, 32, "cover"), http.StatusNotFound)
@@ -2520,55 +2690,359 @@ func TestAsset_InteractionReaderCanFetchStableURL(t *testing.T) {
 	}
 }
 
-func TestAsset_NeighborhoodImage(t *testing.T) {
+func TestAsset_RemoteImageRejectsUndecodableSources(t *testing.T) {
 	env := setupAssetTestServer(t)
-	store, err := env.js.ObjectStore(env.ctx, "NEIGHBORHOOD_IMAGES")
-	if err != nil {
-		t.Fatalf("open Neighborhood image store: %v", err)
+	valid := createAssetTestPNG(t, 64, 64)
+	bodies := map[string][]byte{
+		"/image.svg":     []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`),
+		"/corrupt.png":   append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("x"), 64)...),
+		"/truncated.png": valid[:64],
 	}
-	name := strings.Repeat("b", 64)
-	imageData := []byte("RIFF\x00\x00\x00\x00WEBP")
-	if _, err := store.Put(env.ctx, jetstream.ObjectMeta{Name: name}, bytes.NewReader(imageData)); err != nil {
-		t.Fatalf("store Neighborhood image: %v", err)
+	var mu sync.Mutex
+	requests := map[string]int{}
+	// test_endpoints lets the SSRF-safe client reach this loopback server.
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests[r.URL.Path]++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(bodies[r.URL.Path])
+	}))
+	t.Cleanup(source.Close)
+
+	for path := range bodies {
+		imagePath := env.core.RemoteImagePath(remoteimage.PresetAvatar, source.URL+path)
+		for attempt := range 2 {
+			resp, err := http.Get(env.url(imagePath))
+			if err != nil {
+				t.Fatalf("%s attempt %d: GET: %v", path, attempt, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Errorf("%s attempt %d: status = %d, want 404", path, attempt, resp.StatusCode)
+			}
+			if got := resp.Header.Get("Cache-Control"); got != "public, max-age=300" {
+				t.Errorf("%s attempt %d: Cache-Control = %q", path, attempt, got)
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// Sources whose bytes are not a decodable image are marked as failed,
+	// so the second request does not fetch them again.
+	for _, path := range []string{"/image.svg", "/corrupt.png"} {
+		if requests[path] != 1 {
+			t.Errorf("%s: remote requests = %d, want 1", path, requests[path])
+		}
+	}
+}
+
+func TestAsset_RemoteImage(t *testing.T) {
+	env := setupAssetTestServer(t)
+	var pngData atomic.Pointer[[]byte]
+	initial := createAssetTestPNG(t, 800, 400)
+	pngData.Store(&initial)
+	var requests atomic.Int32
+	var failing atomic.Bool
+	// test_endpoints lets the SSRF-safe client reach this loopback server.
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != "/logo.png" || failing.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(*pngData.Load())
+	}))
+	t.Cleanup(source.Close)
+	sourceURL := source.URL + "/logo.png"
+
+	get := func(path string) (*http.Response, []byte) {
+		t.Helper()
+		resp, err := http.Get(env.url(path))
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return resp, body
 	}
 
-	resp, err := http.Get(env.url(core.NeighborhoodImagePath(name)))
-	if err != nil {
-		t.Fatalf("GET Neighborhood image: %v", err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatalf("read Neighborhood image: %v", err)
-	}
+	avatarPath := env.core.RemoteImagePath(remoteimage.PresetAvatar, sourceURL)
+	resp, body := get(avatarPath)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	if !bytes.Equal(body, imageData) {
-		t.Fatalf("body = %q, want %q", body, imageData)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("decode avatar: %v", err)
 	}
-	if got := resp.Header.Get("Content-Type"); got != "image/webp" {
-		t.Fatalf("Content-Type = %q, want image/webp", got)
+	if cfg.Width != 256 || cfg.Height != 128 {
+		t.Fatalf("avatar size = %dx%d, want 256x128", cfg.Width, cfg.Height)
 	}
-	if got := resp.Header.Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+	if got := resp.Header.Get("Cache-Control"); got != "public, max-age=86400" {
 		t.Fatalf("Cache-Control = %q", got)
 	}
-	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	avatarETag := resp.Header.Get("ETag")
+	if avatarETag == "" {
+		t.Fatal("missing ETag")
 	}
 
-	for _, path := range []string{
-		core.NeighborhoodImagePath(strings.Repeat("c", 64)),
-		core.NeighborhoodImagePath(strings.ToUpper(name)),
-		core.NeighborhoodImagePath("not-a-hash"),
+	// The pipeline stores derivatives in the background. Once it has, the
+	// transform cache answers without a remote fetch.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, _ := get(avatarPath)
+		if resp.Header.Get("X-Cache") == "HIT" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("avatar was not cached")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fetches := requests.Load()
+	if resp, _ := get(avatarPath); resp.Header.Get("X-Cache") != "HIT" || requests.Load() != fetches {
+		t.Fatalf("cached read: X-Cache=%q, remote fetches %d -> %d", resp.Header.Get("X-Cache"), fetches, requests.Load())
+	}
+
+	// Another preset needs its own signed URL.
+	bannerPath := env.core.RemoteImagePath(remoteimage.PresetBanner, sourceURL)
+	resp, body = get(bannerPath)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("banner status = %d, want 200", resp.StatusCode)
+	}
+	if cfg, _, err = image.DecodeConfig(bytes.NewReader(body)); err != nil || cfg.Width != 800 || cfg.Height != 400 {
+		t.Fatalf("banner size = %dx%d (%v), want the 800x400 source", cfg.Width, cfg.Height, err)
+	}
+
+	missingPath := env.core.RemoteImagePath(remoteimage.PresetAvatar, source.URL+"/missing.png")
+	signature := remoteimage.Sign("wrong-secret", remoteimage.PresetAvatar, sourceURL)
+	for name, rejected := range map[string]string{
+		"missing source":  missingPath,
+		"wrong signature": remoteimage.RoutePrefix + "avatar/" + signature + "?url=" + url.QueryEscape(sourceURL),
+		"other preset":    strings.Replace(avatarPath, "/avatar/", "/banner/", 1),
+		"unknown preset":  strings.Replace(avatarPath, "/avatar/", "/original/", 1),
+		"other URL":       strings.Replace(avatarPath, "logo.png", "other.png", 1),
+		"missing URL":     avatarPath[:strings.Index(avatarPath, "?")],
 	} {
-		resp, err := http.Get(env.url(path))
+		if resp, _ := get(rejected); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 404", name, resp.StatusCode)
+		}
+	}
+	if resp, _ := get(missingPath); resp.Header.Get("Cache-Control") != "public, max-age=300" {
+		t.Errorf("failure Cache-Control = %q, want public, max-age=300", resp.Header.Get("Cache-Control"))
+	}
+
+	// A conditional request with the current ETag gets 304.
+	conditional, err := http.NewRequest(http.MethodGet, env.url(avatarPath), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conditional.Header.Set("If-None-Match", avatarETag)
+	notModified, err := http.DefaultClient.Do(conditional)
+	if err != nil {
+		t.Fatalf("conditional GET: %v", err)
+	}
+	notModified.Body.Close()
+	if notModified.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional status = %d, want 304", notModified.StatusCode)
+	}
+
+	// In the next cache generation, the server fetches the source again. A
+	// changed image gets another ETag, so a browser that revalidates sees the
+	// change.
+	now := time.Now()
+	t.Cleanup(func() { remoteImageNow = time.Now })
+	remoteImageNow = func() time.Time { return now.Add(remoteImageGenerationLength) }
+	changed := createAssetTestPNG(t, 400, 400)
+	pngData.Store(&changed)
+	resp, body = get(avatarPath)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Cache") != "MISS" {
+		t.Fatalf("refresh: status %d, X-Cache %q; want 200 MISS", resp.StatusCode, resp.Header.Get("X-Cache"))
+	}
+	if cfg, _, err = image.DecodeConfig(bytes.NewReader(body)); err != nil || cfg.Width != 256 || cfg.Height != 256 {
+		t.Fatalf("refreshed avatar size = %dx%d (%v), want 256x256", cfg.Width, cfg.Height, err)
+	}
+	if resp.Header.Get("ETag") == avatarETag {
+		t.Fatal("changed image kept its ETag")
+	}
+
+	// When the source fails in a later generation, the server serves the
+	// copy of the previous generation. Wait until that copy is stored.
+	sourceID := remoteimage.SourceID(sourceURL)
+	refreshed := fmt.Sprintf("%s-%d", sourceID, remoteImageGeneration(sourceID, remoteImageNow()))
+	cacheKey := core.ImageCacheKey(remoteImageCachePrefix, refreshed, 256, 256, "contain")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if cached, err := env.core.GetCachedResize(env.ctx, cacheKey); err == nil && bytes.Equal(cached, body) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("refreshed avatar was not cached")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	remoteImageNow = func() time.Time { return now.Add(2 * remoteImageGenerationLength) }
+	failing.Store(true)
+	resp, staleBody := get(avatarPath)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Cache") != "STALE" || !bytes.Equal(staleBody, body) {
+		t.Fatalf("failed source: status %d, X-Cache %q; want 200 STALE with the previous copy", resp.StatusCode, resp.Header.Get("X-Cache"))
+	}
+}
+
+func TestAsset_ServerVideoAnswersRangeRequests(t *testing.T) {
+	env := setupAssetTestServer(t)
+	videoKey := core.PublicServerAssetObjectKey(core.NewAssetID())
+	video := []byte("0123456789-link-preview-mp4")
+	if _, err := env.core.ServerStore().Put(env.ctx, jetstream.ObjectMeta{
+		Name:    videoKey,
+		Headers: map[string][]string{"Content-Type": {"video/mp4"}},
+	}, bytes.NewReader(video)); err != nil {
+		t.Fatalf("store video fixture: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, env.url("/assets/server/"+videoKey), nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Header.Set("Range", "bytes=2-5")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("get video range: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read video range: %v", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent || string(body) != "2345" {
+		t.Fatalf("range response = %d %q, want 206 \"2345\"", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Fatalf("Cache-Control = %q, want immutable", got)
+	}
+
+	// Without a Range header, the video streams completely.
+	full, err := env.client.Get(env.url("/assets/server/" + videoKey))
+	if err != nil {
+		t.Fatalf("get video: %v", err)
+	}
+	defer full.Body.Close()
+	body, err = io.ReadAll(full.Body)
+	if err != nil {
+		t.Fatalf("read video: %v", err)
+	}
+	if full.StatusCode != http.StatusOK || string(body) != string(video) {
+		t.Fatalf("full response = %d %q, want 200 with the video", full.StatusCode, body)
+	}
+}
+
+func TestAsset_ServerVideoRangeWaitsForFreeBuffer(t *testing.T) {
+	env := setupAssetTestServer(t)
+	videoKey := core.PublicServerAssetObjectKey(core.NewAssetID())
+	if _, err := env.core.ServerStore().Put(env.ctx, jetstream.ObjectMeta{
+		Name:    videoKey,
+		Headers: map[string][]string{"Content-Type": {"video/mp4"}},
+	}, bytes.NewReader([]byte("0123456789"))); err != nil {
+		t.Fatalf("store video fixture: %v", err)
+	}
+	// Hold every buffer slot, as concurrent slow readers would.
+	for range cap(bufferedServerVideoSlots) {
+		bufferedServerVideoSlots <- struct{}{}
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			for range cap(bufferedServerVideoSlots) {
+				<-bufferedServerVideoSlots
+			}
+		}
+	}
+	t.Cleanup(release)
+
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodGet, env.url("/assets/server/"+videoKey), nil)
 		if err != nil {
-			t.Fatalf("GET %q: %v", path, err)
+			done <- result{err: err}
+			return
 		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("GET %q status = %d, want 404", path, resp.StatusCode)
+		req.Header.Set("Range", "bytes=0-3")
+		resp, err := env.client.Do(req)
+		if err != nil {
+			done <- result{err: err}
+			return
 		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		done <- result{status: resp.StatusCode, body: string(body), err: err}
+	}()
+
+	select {
+	case r := <-done:
+		t.Fatalf("request finished while all buffers were busy: %d %q %v", r.status, r.body, r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("get video range: %v", r.err)
+	}
+	if r.status != http.StatusPartialContent || r.body != "0123" {
+		t.Fatalf("range response = %d %q, want 206 \"0123\"", r.status, r.body)
+	}
+}
+
+func TestAsset_ServerVideoStreamsCompletelyAfterBoundedWait(t *testing.T) {
+	env := setupAssetTestServer(t)
+	videoKey := core.PublicServerAssetObjectKey(core.NewAssetID())
+	if _, err := env.core.ServerStore().Put(env.ctx, jetstream.ObjectMeta{
+		Name:    videoKey,
+		Headers: map[string][]string{"Content-Type": {"video/mp4"}},
+	}, bytes.NewReader([]byte("0123456789"))); err != nil {
+		t.Fatalf("store video fixture: %v", err)
+	}
+	wait := bufferedServerVideoSlotWait
+	bufferedServerVideoSlotWait = 50 * time.Millisecond
+	// Stalled clients hold every buffer slot.
+	for range cap(bufferedServerVideoSlots) {
+		bufferedServerVideoSlots <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for range cap(bufferedServerVideoSlots) {
+			<-bufferedServerVideoSlots
+		}
+		bufferedServerVideoSlotWait = wait
+	})
+
+	req, err := http.NewRequest(http.MethodGet, env.url("/assets/server/"+videoKey), nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Header.Set("Range", "bytes=0-3")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("get video: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read video: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "0123456789" {
+		t.Fatalf("response = %d %q, want the complete video with 200", resp.StatusCode, body)
 	}
 }

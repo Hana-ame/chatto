@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Malfermi malneton en…",
+      "title": "Kunhavigi al Chatto",
+      "unavailable": "La enhavo ne disponeblas. Kunhavigu ĝin denove el la alia aplikaĵo.",
+      "no_rooms": "Neniu disponebla ĉambro. Ensalutu en servilon kun ĉambro en kiu vi povas afiŝi."
+    },
     "privileged_mode": {
       "enable": "Ŝalti privilegian reĝimon",
       "disable": "Malŝalti privilegian reĝimon",
+      "select_roles": "Elektu la rolojn por aktivigi dum 15 minutoj.",
       "confirmation": "Dum 15 minutoj tio ŝaltas la aldonajn permesojn asignitajn al vi en ĉi tiu servilo."
     },
     "notifications": {
+      "all_notifications": "Ĉiuj sciigoj",
+      "all_types": "Ĉiuj tipoj",
+      "filter_status": "Stato",
+      "filter_type": "Tipo",
+      "reactions": "Reagoj",
+      "replies": "Respondoj",
+      "mentions": "Mencioj",
+      "next_unread_source": "Iri al la sekva nelegita fonto",
+      "no_unread": "Neniuj nelegitaj sciigoj",
       "title": "Sciigoj",
       "subtitle": "Jen kio estas nova",
-      "list_title": "Lasta aktiveco",
       "clear_read": "Forigi legitajn",
       "empty_title": "Neniuj sciigoj",
       "empty_body": "Vi ĉiuj estas kaptitaj!",
@@ -19,24 +34,43 @@
       "unread": "Nelegite",
       "activity": "Nova aktiveco",
       "summary": {
-        "direct_message": "{actor} sendis al vi rektan mesaĝon.",
-        "reaction": "{actor} reagis per «{emoji}» al via mesaĝo en {channel}.",
-        "reaction_group": "{actor} kaj aliaj reagis per «{emoji}» al via mesaĝo en {channel}.",
-        "reply": "{actor} respondis al via mesaĝo.",
-        "mention": "{actor} menciis vin.",
-        "followed_thread": "{actor} respondis en fadeno, kiun vi sekvas.",
-        "new_message": "{actor} afiŝis novan mesaĝon.",
-        "activity": "{actor} sendis al vi sciigon."
+        "direct_message": "{actor} sendis al vi rektan mesaĝon",
+        "reaction": "{actor} reagis per {emoji} al via mesaĝo",
+        "reaction_group": "{actor} kaj aliaj reagis per {emoji} al via mesaĝo",
+        "reply": "{actor} respondis al via mesaĝo",
+        "mention": "{actor} menciis vin",
+        "followed_thread": "{actor} respondis en fadeno, kiun vi sekvas",
+        "new_message": "{actor} afiŝis novan mesaĝon",
+        "activity": "{actor} sendis al vi sciigon",
+        "incoming_call": "{actor} komencis vokon",
+        "room_invitation": "{actor} invitis vin al ĉambro"
       }
     },
-    "sign_out": {
-      "title": "Eliru",
-      "current_server": "Nuna Servilo",
-      "all_servers": "Ĉiuj Serviloj",
-      "description": "Elsaluti nur de la elektita servilo, aŭ malkonekti ĉiun servilon de ĉi tiu kliento."
-    },
     "overview": {
-      "title": "Superrigardo"
+      "title": "Superrigardo",
+      "welcome_title": "Bonvenon",
+      "happening_now": "Okazas nun",
+      "call_participants_count": {
+        "one": "{count} persono en la voko",
+        "other": "{count} personoj en la voko"
+      },
+      "catch_up": "Atingi",
+      "catch_up_unread": "Nelegitaj mesaĝoj",
+      "neighbors": "Najbaroj",
+      "open_neighbor": "Malfermi {server}",
+      "view_neighbor": "Trovi {server} en la servila katalogo",
+      "setup": {
+        "title": "Finu agordi vian servilon",
+        "missing": "Ankoraŭ mankas: {items}.",
+        "edit_profile": "Redakti la servilan profilon",
+        "hide": "Kaŝi la agordan memorigon",
+        "items": {
+          "logo": "emblemo",
+          "banner": "standardo",
+          "description": "priskribo",
+          "welcome_message": "bonvena mesaĝo"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Reen al Servilo",
@@ -44,22 +78,50 @@
       "administration": "Servila administrado"
     },
     "user_menu": {
+      "edit_profile": "Redakti profilon",
       "profile": "Profilo de uzanto",
-      "send_message": "Sendu Mesaĝon",
+      "send_message": "Malfermi konversacion",
       "view_profile": "Vidi profilon",
       "profile_requires_direct_message": "Necesas rekta mesaĝo por vidi ĉi tiun profilon.",
       "manage_bot": "Administri bot",
       "view_in_admin": "Vidi en servila administrado",
       "copy_user_id": "Kopii identigilon de uzanto"
     },
+    "server_info": {
+      "title": "Servilaj informoj",
+      "details": "Servilaj detaloj"
+    },
+    "compatibility": {
+      "older_frontend": "Via aplikaĵo ne subtenas ĉiujn funkciojn de ĉi tiu servilo",
+      "frontend_upgrade": "Vi uzas la version {version} de la aplikaĵo. Ĝisdatigu ĝin aŭ petu la administranton de la servilo, kiu provizas ĝin, ĝisdatigi ĝin. Aliro al funkcioj ankaŭ dependas de la servilaj agordoj kaj viaj permesoj.",
+      "frontend_requires": "Postulas la version {version} de la aplikaĵo aŭ pli novan",
+      "title": "Kongrueco",
+      "view": "Vidi kongruecon",
+      "limited": "Pli malnova servila versio",
+      "supported": "Neniuj konataj kongruecaj problemoj",
+      "affected": "Trafitaj funkcioj",
+      "requires": "Postulas {version} aŭ pli novan version",
+      "thread_views_title": "Fadenaj vidoj havas limigitan subtenon",
+      "thread_views_description": "Sekvataj fadenoj kaj fadenoj, kiujn vi komencis, eble ne estas listigitaj aparte en ĉi tiu servilo.",
+      "independent_slow_mode_title": "Sendependa malrapida reĝimo ne disponeblas",
+      "independent_slow_mode_description": "Ĉi tiu servilo uzas unu komunan atendotempon por kanalaj mesaĝoj kaj respondoj en fadenoj.",
+      "upgrade": "Por plena subteno, petu la servilan administranton ĝisdatigi al {version} aŭ pli nova versio.",
+      "background_jobs_title": "Fonaj taskoj ne disponeblas",
+      "background_jobs_description": "Ĉi tiu servilo ne povas montri aŭ reprovi fonajn taskojn en la servilaj agordoj.",
+      "shield_role_selection_title": "Elekto de roloj en privilegia reĝimo",
+      "shield_role_selection_description": "Ĉi tiu servilo aktivigas ĉiujn disponeblajn privilegiojn samtempe."
+    },
     "server_gutter": {
+      "move_up": "Movi supren",
+      "move_down": "Movi malsupren",
       "add_server": "Aldonu Servilon",
-      "log_in": "Ensaluti al ĉi tiu servilo",
-      "sign_out": "Elsaluti el ĉi tiu servilo",
+      "log_in": "Ensaluti al la servilo",
+      "sign_out": "Elsaluti el la servilo",
       "version": "Versio {version}",
       "unreachable": "Servilo neatingebla",
       "connection_unavailable": "Konekto ne disponeblas",
-      "compatibility_server_too_old": "Ĉi tiu servilo devas esti ĝisdatigita al Chatto 0.5 aŭ pli nova antaŭ ol ĉi tiu aplikaĵo povas konektiĝi.",
+      "protocol_unsupported": "Ĉi tiu servilo ne subtenas la realtempan protokolon uzatan de ĉi tiu aplikaĵo.",
+      "compatibility_server_too_old": "Ĉi tiu servilo devas esti ĝisdatigita al Chatto {version} aŭ pli nova antaŭ ol ĉi tiu aplikaĵo povas konektiĝi.",
       "compatibility_unknown": "Ĉi tiu aplikaĵo ne povas determini kongruecon laŭ la servila versio.",
       "go_to_notifications_count": {
         "one": "Iri al {count} sciigo",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} sciigo",
         "other": "{count} sciigoj"
-      }
+      },
+      "sign_out_this_device": "Ĉi tiu aparato",
+      "sign_out_all_devices": "Ĉiuj aparatoj kaj aplikaĵoj",
+      "sign_out_this_prompt": "Nur ĉi tiu seanco finiĝos. Viaj aliaj aparatoj kaj aplikaĵoj restos ensalutintaj.",
+      "sign_out_failed": "Ne eblis elsaluti de ĉi tiu servilo. Provu denove.",
+      "sign_out_all_auth_required": "Ensalutu denove por elsaluti aliajn aparatojn kaj aplikaĵojn.",
+      "sign_out_all_prompt": "Vi elsalutos el ĉi tiu servilo en ĉi tiu aparato kaj ĉiuj aliaj aparatoj kaj aplikaĵoj."
     },
     "server_unavailable": {
       "too_old_title": "Necesas ĝisdatigi la servilon",
@@ -88,9 +156,16 @@
       "body": "Ensalutu por legi kaj sendi mesaĝojn en ĉi tiu servilo."
     },
     "threads": {
-      "title": "Miaj Fadenoj",
-      "subtitle": "Fadenoj, kiujn vi sekvas",
-      "list_title": "Sekvataj fadenoj",
+      "sort_label": "Ordigi fadenojn",
+      "sort_activity": "Aktiveco",
+      "sort_created": "Aĝo",
+      "tab_started": "Miaj",
+      "tab_followed": "Sekvataj",
+      "tab_label": "Vido de fadenoj",
+      "empty_mine_title": "Neniuj fadenoj komencitaj de vi",
+      "empty_mine_body": "Fadenoj, kiujn vi komencas kaj sekvas, aperos ĉi tie.",
+      "title": "Fadenoj",
+      "subtitle": "Nova agado en viaj fadenoj",
       "filter_label": "Filtri fadenojn",
       "filter_all": "Ĉiuj",
       "filter_unread": "Nelegita",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Konfirmitaj identecoj",
       "title": "Profilo",
       "fallback_title": "Profilo",
       "not_found": "Uzanto ne trovita",
       "bot": "Roboto",
-      "local_time": "Loka tempo {time} ({zone})",
+      "local_time": "Loka tempo {time}",
       "permissions": {
         "title": "Kion ĝi povas fari",
         "empty": "Neniuj aktivaj permesoj estas videblaj al vi.",
@@ -138,7 +214,40 @@
         "manage_messages": "Administri mesaĝojn"
       },
       "owned_by": "Posedanto",
-      "open_card": "Malfermi la profilkarton de {name}"
+      "time_offset": {
+        "ahead": "{offset} antaŭ vi",
+        "behind": "{offset} malantaŭ vi",
+        "same": "Sama tempo kiel vi"
+      },
+      "member_since": "Membro ekde {date}",
+      "roles": "Roloj",
+      "details": "Detaloj",
+      "actions": "Agoj"
+    },
+    "management_nav": {
+      "general": "Generalo",
+      "neighbors": "Najbaroj",
+      "members": "Membroj",
+      "rooms": "Ĉambroj",
+      "moderation": "Modereco",
+      "roles": "Roloj",
+      "permissions": "Permesoj",
+      "security": "Sekureco",
+      "event_log": "Protokolo de Eventoj",
+      "system": "Sistemo",
+      "back_to_server": "Reiru al Servilo",
+      "invites": "Invitoj",
+      "registration": "Registrado",
+      "jobs": "Taskoj"
+    },
+    "owner_welcome": {
+      "title": "Via servilo estas preta",
+      "intro": "Vi estas la posedanto de ĉi tiu servilo. Por protekti vian konton, viaj posedantaj permesoj restas malŝaltitaj dum ordinara uzo.",
+      "shield_active": "La privilegia reĝimo estas ŝaltita dum la venontaj 15 minutoj, do vi povas agordi vian servilon nun. Por denove ŝalti ĝin poste, uzu la ŝildan butonon apud via nomo.",
+      "shield_inactive": "Por agordi vian servilon, aktivigu la privilegian reĝimon per la ŝilda butono apud via nomo. Ĝi restas ŝaltita dum 15 minutoj.",
+      "shield_failed": "Ne eblis aktivigi la privilegian reĝimon.",
+      "next_steps": "Sekvaj paŝoj",
+      "continue_setup": "Daŭrigi agordadon"
     }
   }
 }

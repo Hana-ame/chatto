@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"net"
 	"net/url"
 	"os"
@@ -14,21 +14,23 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/embedded_nats"
+	"github.com/chattocorp/chatto/cli/internal/exporter"
+	"github.com/chattocorp/chatto/cli/internal/http_server"
+	"github.com/chattocorp/chatto/cli/internal/memlimit"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/push"
+	"github.com/chattocorp/chatto/cli/internal/runtimeunit"
+	searchbleve "github.com/chattocorp/chatto/cli/internal/search/bleve"
+	"github.com/chattocorp/chatto/cli/internal/video"
+	"github.com/chattocorp/chatto/pkg/natsruntime"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/embedded_nats"
-	"hmans.de/chatto/internal/exporter"
-	"hmans.de/chatto/internal/http_server"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/push"
-	"hmans.de/chatto/internal/runtimeunit"
-	searchbleve "hmans.de/chatto/internal/search/bleve"
-	"hmans.de/chatto/internal/video"
-	"hmans.de/chatto/pkg/natsruntime"
 )
 
 // devStartupHook is called after core is initialized. Set by build-tagged init().
@@ -59,7 +61,10 @@ var banner = `
 
 var configFile string
 
-func runtimeUnitRegistrations() []runtimeunit.Registration {
+// runtimeUnitRegistrations lists the optional units of `chatto run`. The
+// embedded search provider records its health in searchHealth, which the
+// metrics listener exports.
+func runtimeUnitRegistrations(searchHealth *searchbleve.Health) []runtimeunit.Registration {
 	return []runtimeunit.Registration{
 		{
 			Unit: exporter.Unit{},
@@ -68,15 +73,9 @@ func runtimeUnitRegistrations() []runtimeunit.Registration {
 			},
 		},
 		{
-			Unit: searchbleve.Unit{},
+			Unit: searchbleve.Unit{Health: searchHealth},
 			StartWithRun: func(cfg config.ChattoConfig) bool {
 				return cfg.SearchProvider.Enabled
-			},
-		},
-		{
-			Unit: video.Unit{},
-			StartWithRun: func(cfg config.ChattoConfig) bool {
-				return cfg.AssetProcessing.Enabled
 			},
 		},
 	}
@@ -97,12 +96,25 @@ func init() {
 }
 
 func runServer(configPath string) {
-	cfg, err := config.ReadConfig(configPath)
+	startupStartedAt := time.Now()
+	cfg, err := config.ReadServerConfig(configPath)
 	if err != nil {
 		log.Fatal("Failed to read configuration", "error", err)
 	}
 
 	configureLogging(cfg.General)
+	if cfg.Video.MaxUploadSize > 0 {
+		log.Warn("video.max_upload_size / CHATTO_VIDEO_MAX_UPLOAD_SIZE is deprecated; the larger upload limit now applies to all files. Set core.assets.max_upload_size / CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE and remove the video size setting")
+	}
+	if cfg.Auth.DirectRegistrationOrDefault() && !cfg.Auth.DirectLoginOrDefault() {
+		log.Warn("auth.direct_registration has no effect while auth.direct_login is false; direct registration is disabled")
+	}
+	log.Info("Starting Chatto", "version", Version)
+	if limit, err := memlimit.FromContainer(); err != nil {
+		log.Warn("Failed to set the Go memory limit from the container memory limit", "error", err)
+	} else if limit > 0 {
+		log.Info("Set the Go memory limit from the container memory limit", "go_memory_limit_bytes", limit)
+	}
 	if shouldPrintBanner(cfg.General.LogFormat, isLogOutputTerminal()) {
 		printBanner()
 	}
@@ -169,11 +181,12 @@ func runServer(configPath string) {
 
 	// Create Chatto core
 	cfg.Core.AuthTokenTTL = cfg.Auth.TokenTTLOrDefault()
+	cfg.Core.AuthProviders = cfg.Auth.Providers
+	cfg.Core.AuthDirectLoginDisabled = !cfg.Auth.DirectLoginOrDefault()
 	cfg.Core.AuthAccessTokenTTL = cfg.Auth.AccessTokenTTLOrDefault()
 	cfg.Core.AuthLoopbackClientEnabled = cfg.Auth.LoopbackClientEnabled
 	cfg.Core.EmailOTP = cfg.Auth.EmailOTP
 	cfg.Core.Replicas = cfg.NATS.ReplicasOrDefault()
-	cfg.Core.Limits = cfg.Limits
 	cfg.Core.Owners = cfg.Owners
 	cfg.Core.Version = Version
 	cfg.Core.ServerOrigins = cfg.Webserver.ServerOrigins()
@@ -183,12 +196,46 @@ func runServer(configPath string) {
 		exitCode = 1
 		return
 	}
-	// Set video upload limit if video processing is enabled
-	if cfg.Video.Enabled {
-		chattoCore.VideoMaxUploadSize = int64(cfg.Video.MaxUploadSizeOrDefault())
-		chattoCore.VideoUploadsEnabled = true
+	chattoCore.VideoUploadsEnabled = cfg.Video.Enabled
+	if cfg.AssetProcessing.Enabled {
+		newProcessor := func() (*video.Service, error) {
+			return video.NewService(chattoCore, cfg.AssetProcessing, log.WithPrefix("MediaJobs"))
+		}
+		startupProcessor, processingErr := newProcessor()
+		if processingErr != nil {
+			log.Warn("Media processing tools unavailable; jobs will remain retryable")
+		}
+		// Startup stays available when a processing tool is absent. Each
+		// attempt then looks the tools up again.
+		processor := func() (*video.Service, error) {
+			if startupProcessor != nil {
+				return startupProcessor, nil
+			}
+			processor, err := newProcessor()
+			if err != nil {
+				return nil, errors.New("media processing tools unavailable")
+			}
+			return processor, nil
+		}
+		chattoCore.SetMediaJobHandler(func(ctx context.Context, assetID, messageID string) error {
+			processor, err := processor()
+			if err != nil {
+				return err
+			}
+			return chattoCore.ProcessMediaJob(ctx, assetID, messageID, processor.ProcessAsset)
+		}, cfg.AssetProcessing.MaxConcurrentJobsOrDefault())
+		chattoCore.SetLinkPreviewMediaJobHandler(func(ctx context.Context, assetID string) error {
+			processor, err := processor()
+			if err != nil {
+				return err
+			}
+			return chattoCore.ProcessLinkPreviewMediaJob(ctx, assetID, processor.ConvertLinkPreviewGIF)
+		})
 	}
 
+	// 【本地改动 2026-12-13 合并上游】上游把 EnableLiveKitCallReconciliation
+	// 拆成 ConfigureLiveKitDiagnostics + ConfigureLiveKitCalls，本地 AVIF /
+	// AssetBaseURL 段落原样保留在上游新结构之上。
 	// 【本地改动，2026-10-03 恢复】room 附件图片上传路径的 AVIF 重编码配置
 	// （原尺寸 AVIF 存储，返回 AVIF 原图链接，不生成多分辨率衍生图）。
 	chattoCore.FFmpegPath = cfg.AssetProcessing.FFmpegPath
@@ -203,8 +250,9 @@ func runServer(configPath string) {
 		}
 	}
 
-	if err := chattoCore.EnableLiveKitCallReconciliation(cfg.LiveKit); err != nil {
-		log.Error("Failed to configure LiveKit call-state reconciliation", "error", err)
+	chattoCore.ConfigureLiveKitDiagnostics(cfg.LiveKit, cfg.Webserver.URL)
+	if err := chattoCore.ConfigureLiveKitCalls(cfg.LiveKit); err != nil {
+		log.Error("Failed to configure LiveKit calls", "error", err)
 		exitCode = 1
 		return
 	}
@@ -255,7 +303,8 @@ func runServer(configPath string) {
 		return
 	}
 
-	unitRegistrations := runtimeUnitRegistrations()
+	searchHealth := searchbleve.NewHealth()
+	unitRegistrations := runtimeUnitRegistrations(searchHealth)
 	if err := runtimeunit.ValidateRegistrations(unitRegistrations); err != nil {
 		log.Error("Failed to configure runtime units", "error", err)
 		exitCode = 1
@@ -278,23 +327,20 @@ func runServer(configPath string) {
 	}
 
 	// Create and run HTTP server
-	// 【本地改动 92d33bff】支持配置 webserver 监听地址 bind_address（cloudcone
-	// 部署：nginx 反代 + 只监听 127.0.0.1，不暴露公网端口）。上游只有 :port
-	// 一种写法（绑定全部接口）。BindAddressOrDefault() 未配置时返回 ":"，保持
-	// 上游行为不变；配置了则用 net.JoinHostPort 拼地址。
-	bind := cfg.Webserver.BindAddressOrDefault()
-	var addr string
-	if bind == ":" {
-		addr = fmt.Sprintf(":%d", cfg.Webserver.EffectivePort())
-	} else {
-		addr = net.JoinHostPort(bind, fmt.Sprint(cfg.Webserver.EffectivePort()))
-	}
+	// 【本地改动 2026-12-13 合并上游】上游已原生支持 webserver.bind_address
+	// （cloudcone 部署：nginx 反代 + 只监听 127.0.0.1），用 net.JoinHostPort
+	// 拼地址；空值时同样得到 ":port"，与 fork 原 BindAddressOrDefault() 行为
+	// 一致，故直接采用上游写法。fork 独有的 WebserverConfig.BindAddressOrDefault()
+	// 已随之删除（无其他调用方，deadcode 会报）。
+	addr := net.JoinHostPort(cfg.Webserver.BindAddress, fmt.Sprint(cfg.Webserver.EffectivePort()))
 	httpServer, err := http_server.NewHTTPServer(http_server.HTTPServerConfig{
-		Config:  cfg,
-		NC:      nc,
-		Core:    chattoCore,
-		Addr:    addr,
-		Version: Version,
+		Config:            cfg,
+		NC:                nc,
+		Core:              chattoCore,
+		Addr:              addr,
+		Version:           Version,
+		StartupStartedAt:  startupStartedAt,
+		MetricsCollectors: embeddedSearchMetrics(cfg, searchHealth),
 	})
 	if err != nil {
 		log.Error("Failed to create HTTP server", "error", err)
@@ -310,6 +356,15 @@ func runServer(configPath string) {
 		log.Error("Server failed", "error", err)
 		exitCode = 1
 	}
+}
+
+// embeddedSearchMetrics returns the health collector of the embedded search
+// provider when `chatto run` starts one.
+func embeddedSearchMetrics(cfg config.ChattoConfig, searchHealth *searchbleve.Health) []prometheus.Collector {
+	if !cfg.SearchProvider.Enabled {
+		return nil
+	}
+	return []prometheus.Collector{searchHealth.Collector()}
 }
 
 func runOptionalRuntimeUnit(ctx context.Context, env runtimeunit.Env, unit runtimeunit.Unit) error {
@@ -432,18 +487,23 @@ func setupPushNotifications(chattoCore *core.ChattoCore, cfg config.ChattoConfig
 	logger.Info("Push notifications enabled")
 
 	chattoCore.OnPushTestRequested = func(ctx context.Context, userID string) error {
+		testLog := logger.With("user_id", userID)
 		subscriptions, err := chattoCore.GetUserPushSubscriptions(ctx, userID)
 		if err != nil {
+			testLog.Warn("Push test failed", "stage", "subscription_lookup")
 			return err
 		}
 		if len(subscriptions) == 0 {
+			testLog.Warn("Push test failed", "stage", "subscription_lookup", "subscription_count", 0)
 			return errors.New("no push subscriptions registered")
 		}
 		subscriptions, err = filterOwnedPushSubscriptions(ctx, chattoCore, userID, subscriptions)
 		if err != nil {
+			testLog.Warn("Push test failed", "stage", "ownership_check")
 			return fmt.Errorf("revalidate push endpoint ownership: %w", err)
 		}
 		if len(subscriptions) == 0 {
+			testLog.Warn("Push test failed", "stage", "ownership_check", "subscription_count", 0)
 			return errors.New("no current push subscriptions registered")
 		}
 		results := sender.SendToManyMapped(ctx, subscriptions, func(subscription *runtimestatev1.PushSubscription) *push.Payload {
@@ -452,19 +512,18 @@ func setupPushNotifications(chattoCore *core.ChattoCore, cfg config.ChattoConfig
 				Body:  "Push notifications are working.",
 				URL:   push.NavigationBaseURL(subscription, cfg.Webserver.URL, cfg.Webserver.ServerOrigins()...),
 				Icon:  "/icons/icon-192.png",
-				Badge: "/icons/icon-192.png",
+				Badge: "/icons/notification-badge.png",
 				Tag:   "push-test",
 			}
 		})
 		var sendErr error
 		accepted := false
 		for _, result := range results {
+			logPushTestDelivery(testLog, len(subscriptions), result)
 			if result.Gone {
 				if err := chattoCore.DeletePushSubscription(ctx, userID, result.Endpoint); err != nil {
-					logger.Warn("Failed to remove gone push subscription",
-						"user_id", userID,
-						"endpoint_hash", push.EndpointLogID(result.Endpoint),
-						"error", err)
+					testLog.Warn("Failed to remove gone push subscription",
+						"endpoint_hash", push.EndpointLogID(result.Endpoint))
 				}
 			}
 			if result.Error == nil && result.Success {
@@ -486,6 +545,30 @@ func setupPushNotifications(chattoCore *core.ChattoCore, cfg config.ChattoConfig
 	chattoCore.SetNotificationAlertHandler(notificationAlertHandler(chattoCore, cfg, sender, logger))
 }
 
+// logPushTestDelivery records only controlled outcomes. Endpoints and error
+// messages can contain subscription credentials.
+func logPushTestDelivery(logger *log.Logger, count int, result *push.SendResult) {
+	fields := []any{"subscription_count", count, "endpoint_hash", push.EndpointLogID(result.Endpoint)}
+	if result.HTTPStatus != 0 {
+		fields = append(fields, "http_status", result.HTTPStatus)
+	}
+	outcome := "request_failed"
+	switch {
+	case result.Success:
+		logger.Info("Push test delivery", append(fields, "outcome", "accepted")...)
+		return
+	case result.Gone:
+		outcome = "subscription_gone"
+	case result.HTTPStatus != 0:
+		outcome = "provider_rejected"
+	case errors.Is(result.Error, context.DeadlineExceeded):
+		outcome = "timeout"
+	case errors.Is(result.Error, context.Canceled):
+		outcome = "canceled"
+	}
+	logger.Warn("Push test delivery", append(fields, "outcome", outcome)...)
+}
+
 type notificationPushSender interface {
 	SendToManyMapped(context.Context, []*runtimestatev1.PushSubscription, func(*runtimestatev1.PushSubscription) *push.Payload) []*push.SendResult
 }
@@ -497,7 +580,7 @@ func notificationAlertHandler(chattoCore *core.ChattoCore, cfg config.ChattoConf
 		if core.NotificationOccurrenceHasUnsupportedSignal(occurrence) {
 			return core.ErrUnsupportedNotificationSignal
 		}
-		if core.NotificationOccurrenceMessageReference(occurrence) == nil {
+		if core.NotificationOccurrenceRoomID(occurrence) == "" {
 			return core.ErrNotificationAlertSuppressed
 		}
 		subscriptions, err := chattoCore.GetUserPushSubscriptions(ctx, occurrence.GetRecipientId())
@@ -540,6 +623,12 @@ func notificationAlertHandler(chattoCore *core.ChattoCore, cfg config.ChattoConf
 		}
 		if status == core.PresenceStatusDoNotDisturb {
 			return core.ErrNotificationAlertSuppressed
+		}
+		if payloadCtx != nil && strings.Contains(payloadCtx.MessagePreview, "<t:") {
+			if settings, err := chattoCore.GetUserSettings(ctx, occurrence.GetRecipientId()); err == nil {
+				payloadCtx.PreviewTimezone = settings.GetTimezone()
+				payloadCtx.PreviewHour12 = settings.GetTimeFormat() == evtv1.TimeFormat_TIME_FORMAT_12H
+			}
 		}
 		alertDeadline := core.NotificationAlertDeadline(occurrence)
 		remaining := time.Until(alertDeadline)
@@ -615,6 +704,13 @@ func filterOwnedPushSubscriptions(
 // fetchOccurrencePayloadContext builds a best-effort message preview and room
 // name for an occurrence-backed push payload.
 func fetchOccurrencePayloadContext(ctx context.Context, chattoCore *core.ChattoCore, occurrence *notificationv1.NotificationOccurrence, logger *log.Logger) *push.PayloadContext {
+	if invitation := occurrence.GetSignal().GetRoomInvitationReceived(); invitation != nil {
+		room, err := chattoCore.FindRoomByID(ctx, invitation.GetRoomId())
+		if err != nil {
+			return nil
+		}
+		return &push.PayloadContext{RoomName: room.GetName()}
+	}
 	target := core.NotificationOccurrenceMessageReference(occurrence)
 	if target == nil {
 		return nil

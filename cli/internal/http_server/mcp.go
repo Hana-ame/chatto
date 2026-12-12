@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/chattocorp/chatto/cli/internal/mcpserver"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/mcpserver"
 )
 
 const (
@@ -22,11 +22,15 @@ func (s *HTTPServer) setupMCPRoutes() error {
 		s.router.Any(mcpProtectedResourcePath, notFound)
 		return nil
 	}
-	handler, err := mcpserver.NewHandler(s.core, s.config, s.version)
+	handler, err := mcpserver.NewHandler(s.core, s.config, s.version, mcpserver.WithMessageSearch(s.connectAPI))
 	if err != nil {
 		return fmt.Errorf("configure MCP routes: %w", err)
 	}
-	wrapped := gin.WrapH(handler)
+	// Pass the client IP that gin resolved through webserver.trusted_proxies,
+	// so that admission limits key callers behind a proxy correctly.
+	wrapped := func(c *gin.Context) {
+		handler.ServeHTTP(c.Writer, mcpserver.WithClientAddress(c.Request, c.ClientIP()))
+	}
 	s.router.Any(mcpPath, wrapped)
 	s.router.Any(mcpProtectedResourcePath, wrapped)
 	return nil

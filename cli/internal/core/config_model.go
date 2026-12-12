@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // ConfigModel owns semantic configuration/preference reads and event writes.
@@ -54,9 +54,7 @@ func (s *ConfigModel) appendEventsAt(ctx context.Context, agg evtstream.Aggregat
 			Event:   event,
 		}
 		if i == 0 {
-			entry.ExpectedSeq = expectedSeq
-			entry.FilterSubject = filter
-			entry.HasOCC = true
+			entry.Expect = events.ExpectFilterSeq(filter, expectedSeq)
 		}
 		entries = append(entries, entry)
 	}
@@ -78,7 +76,7 @@ func (s *ConfigModel) updateSubject(
 	subject string,
 	build func(agg evtstream.Aggregate, filter string, expectedSeq uint64) ([]*evtv1.Event, error),
 ) error {
-	for attempt := 0; attempt < maxConfigUpdateRetries; attempt++ {
+	for attempt := range maxConfigUpdateRetries {
 		agg, filter, expectedSeq, err := s.prepareSubject(ctx, subject)
 		if err != nil {
 			return err

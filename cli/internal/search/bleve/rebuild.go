@@ -12,8 +12,8 @@ import (
 	blevesearch "github.com/blevesearch/bleve/v2"
 	bolt "go.etcd.io/bbolt"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const directoryLockName = ".chatto-search.lock"
@@ -121,6 +121,7 @@ func (p *Projection) rebuildIndex(request events.ProjectionCheckpointRequest) er
 	}
 	p.deks = make(map[string]*evtv1.UserDEKGeneratedEvent)
 	p.checkpoint = checkpointFromRequest(request)
+	p.diagnostics.setCheckpoint(0)
 	return nil
 }
 

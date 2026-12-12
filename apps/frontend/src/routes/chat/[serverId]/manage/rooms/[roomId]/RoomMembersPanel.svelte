@@ -1,5 +1,6 @@
 <script lang="ts">
   import { errorMessage } from '$lib/utils/errorMessage';
+  import { accountManagementHref } from '$lib/navigation/accountManagementHref';
   import {
     BOT_ACCOUNT_LABEL,
     accountNameToken,
@@ -12,8 +13,9 @@
   import type { DirectoryMember } from '@chatto/client/api/memberDirectory';
   import { createMemberDirectoryAPI } from '@chatto/client/api/memberDirectory';
   import { createRoomCommandAPI } from '@chatto/client/api/rooms';
-  import { DataTable, LoadingFog, Panel, ConfirmDialog, Hint } from '$lib/ui';
+  import { DataTable, LoadingDots, Panel, ConfirmDialog, Hint } from '$lib/ui';
   import UserAvatar from '$lib/components/UserAvatar.svelte';
+  import PrivateRoomHistoryField from '$lib/components/chat/PrivateRoomHistoryField.svelte';
   import { Button, Combobox } from '$lib/ui/form';
   import { useProjectionEvent } from '$lib/hooks';
   import { toast } from '$lib/ui/toast';
@@ -39,6 +41,7 @@
     roomId,
     roomName,
     isUniversal,
+    isPrivate = false,
     archived,
     canManageMembers,
     scrollRoot
@@ -46,6 +49,7 @@
     roomId: string;
     roomName: string;
     isUniversal: boolean;
+    isPrivate?: boolean;
     archived: boolean;
     canManageMembers: boolean;
     scrollRoot?: HTMLElement;
@@ -54,6 +58,17 @@
   const serverScope = useServerScope();
   const session = createSessionGuard(serverScope);
 
+  const supportsHistory = $derived(
+    serverScope.store.serverInfo?.supportsPrivateRoomHistory ?? false
+  );
+  const canAdd = $derived(!isPrivate || supportsHistory);
+  const canShareHistory = $derived(
+    isPrivate &&
+      (serverScope.store.roomList?.rooms.find((room) => room.id === roomId)
+        ?.viewerCanShareHistory ??
+        false)
+  );
+  let includeHistory = $state(false);
   let selectedUser = $state<DirectoryMember | null>(null);
   let selectedUserId = $state('');
   let selectedUserText = $state('');
@@ -67,10 +82,9 @@
 
   const membersQuery = createInfiniteQuery(() => {
     const connection = serverScope.connection;
-    const targetServerId = serverScope.serverId;
     const targetRoomId = roomId;
     return {
-      queryKey: directoryQueryKeys.roomMembers(targetServerId, connection, targetRoomId),
+      queryKey: directoryQueryKeys.roomMembers(serverScope, targetRoomId),
       queryFn: async ({ pageParam, signal }) => {
         const page = await connection
           .getAPI(createMemberDirectoryAPI)
@@ -87,13 +101,11 @@
 
   const eligibleMembersQuery = createQuery(() => {
     const connection = serverScope.connection;
-    const targetServerId = serverScope.serverId;
     const targetRoomId = roomId;
     const search = activeDirectorySearch;
     return {
       queryKey: directoryQueryKeys.eligibleRoomMembers(
-        targetServerId,
-        connection,
+        serverScope,
         targetRoomId,
         search,
         ELIGIBLE_ROOM_MEMBER_LIMIT
@@ -116,10 +128,12 @@
   };
 
   const addMemberMutation = createMutation(() => ({
-    mutationFn: (target: MemberMutationScope) =>
-      target.connection
-        .getAPI(createRoomCommandAPI)
-        .addMember({ roomId: target.roomId, userId: target.user.id })
+    mutationFn: (target: MemberMutationScope & { includeHistory: boolean }) =>
+      target.connection.getAPI(createRoomCommandAPI).addMember({
+        roomId: target.roomId,
+        userId: target.user.id,
+        ...(target.includeHistory ? { includeHistory: true } : {})
+      })
   }));
 
   const removeMemberMutation = createMutation(() => ({
@@ -136,7 +150,14 @@
   const loadingMore = $derived(membersQuery.isFetchingNextPage);
   const loadError = $derived(membersQuery.error ? errorMessage(membersQuery.error) : null);
   const directoryResults = $derived(
-    activeDirectorySearch && !directoryDebouncePending ? (eligibleMembersQuery.data ?? []) : []
+    activeDirectorySearch && !directoryDebouncePending
+      ? (eligibleMembersQuery.data ?? []).filter(
+          (user) =>
+            !(
+              serverScope.store.projection.users.get(user.id)?.user?.deactivated ?? user.deactivated
+            )
+        )
+      : []
   );
   const directoryLoading = $derived(
     directoryDebouncePending || (!!activeDirectorySearch && eligibleMembersQuery.isFetching)
@@ -159,12 +180,18 @@
 
   useProjectionEvent((event) => {
     if (event.resource?.case === 'rooms') {
+      if (
+        !event.replaceResource &&
+        !event.removedRoomIds.includes(roomId) &&
+        !event.resource.value.rooms.some((room) => room.room?.id === roomId)
+      )
+        return;
       if (event.resource.value.rooms.some((room) => room.room?.id === roomId)) {
-        void invalidateRoomMemberQueries(serverScope.serverId, serverScope.connection, roomId);
+        void invalidateRoomMemberQueries(serverScope, roomId);
       } else {
         session.invalidate();
         clearLocalState();
-        purgeRoomMemberQueries(serverScope.serverId, serverScope.connection, roomId);
+        purgeRoomMemberQueries(serverScope, roomId);
       }
       return;
     }
@@ -188,6 +215,7 @@
 
   function scheduleDirectorySearch(text: string): void {
     selectedUser = null;
+    includeHistory = false;
     const search = text.trim();
     searchDebounce.cancel();
     if (!search) {
@@ -207,6 +235,7 @@
     selectedUser = null;
     selectedUserId = '';
     selectedUserText = '';
+    includeHistory = false;
     removeCandidate = null;
     activeDirectorySearch = '';
     directoryDebouncePending = false;
@@ -225,22 +254,24 @@
   }
 
   async function reconcileMembership(target: MemberMutationScope): Promise<void> {
-    await invalidateRoomMemberQueries(target.serverId, target.connection, target.roomId);
-    void invalidateEligibleRoomMemberQueries(target.serverId, target.connection, target.roomId);
+    await invalidateRoomMemberQueries(target, target.roomId);
+    void invalidateEligibleRoomMemberQueries(target, target.roomId);
   }
 
   async function addSelectedMember(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!selectedUser || !canEditMembership || addingUserId || removingUserId) return;
+    if (!selectedUser || !canEditMembership || !canAdd || addingUserId || removingUserId) return;
     const user = selectedUser;
     const target = mutationTarget(user);
     try {
-      await addMemberMutation.mutateAsync(target);
+      await addMemberMutation.mutateAsync({
+        ...target,
+        includeHistory: canShareHistory && includeHistory
+      });
       if (!isCurrentTarget(target)) return;
       queryClient.setQueryData<DirectoryMember[]>(
         directoryQueryKeys.eligibleRoomMembers(
-          target.serverId,
-          target.connection,
+          target,
           target.roomId,
           activeDirectorySearch,
           ELIGIBLE_ROOM_MEMBER_LIMIT
@@ -299,7 +330,7 @@
 </script>
 
 <Panel
-  title={m('admin.nav.members')}
+  title={m('chat.management_nav.members')}
   icon="iconify icon-[uil--users-alt]"
   count={totalCount}
   noPadding
@@ -321,7 +352,7 @@
         <Combobox
           id="room-member-picker"
           label={m('admin.rooms_admin.add_member')}
-          placeholder={m('admin.members.search_placeholder')}
+          placeholder={m('common.user_search_placeholder')}
           bind:value={selectedUserId}
           bind:text={selectedUserText}
           items={directoryResults}
@@ -330,10 +361,13 @@
           loading={directoryLoading}
           error={directoryError ?? undefined}
           allowFreeform={false}
-          emptyMessage={m('admin.users.empty')}
+          emptyMessage={m('common.no_users')}
           clearLabel={m('common.clear')}
           ontextchange={scheduleDirectorySearch}
-          onselect={(user) => (selectedUser = user)}
+          onselect={(user) => {
+            if (selectedUser?.id !== user.id) includeHistory = false;
+            selectedUser = user;
+          }}
           onclear={clearSelectedUser}
           selectionDescription={isBotAccount(selectedUser) ? BOT_ACCOUNT_LABEL : undefined}
         >
@@ -346,10 +380,21 @@
             <span class="min-w-0 truncate text-muted">@{user.login}</span>
           {/snippet}
         </Combobox>
+        {#if isPrivate}
+          <div class="mt-3">
+            <PrivateRoomHistoryField
+              id="room-add-member-history"
+              bind:includeHistory
+              supported={supportsHistory}
+              {canShareHistory}
+              disabled={!selectedUser || !!addingUserId}
+            />
+          </div>
+        {/if}
       </div>
       <Button
         type="submit"
-        disabled={!selectedUser || !!removingUserId}
+        disabled={!canAdd || !selectedUser || !!removingUserId}
         loading={!!addingUserId}
         loadingText={m('admin.rooms_admin.adding_member')}
       >
@@ -372,7 +417,7 @@
   {/if}
 
   {#if loading && members.length === 0}
-    <LoadingFog class="m-5 h-32" label={m('admin.members.loading')} />
+    <LoadingDots class="m-5 h-32" label={m('admin.members.loading')} />
   {:else}
     <DataTable
       items={members}
@@ -383,7 +428,6 @@
       onLoadMore={loadMore}
       loadMoreRoot={scrollRoot}
       loadingMoreMessage={m('admin.members.loading_more')}
-      hoverable={false}
     >
       {#snippet header()}
         <th class="table-header-cell">{m('admin.common.user')}</th>
@@ -395,14 +439,25 @@
         {/if}
       {/snippet}
       {#snippet row(member)}
+        {@const href = accountManagementHref(serverScope.serverId, member, serverScope.store)}
         <td class="px-4 py-3">
           <div class="flex min-w-0 items-center gap-3">
             <UserAvatar user={member} size="sm" useLiveProfile={false} />
-            <AccountName
-              name={member.displayName}
-              identity={member}
-              class="font-medium text-text-top"
-            />
+            {#if href}
+              <a class="data-table-row-link min-w-0" {href}>
+                <AccountName
+                  name={member.displayName}
+                  identity={member}
+                  class="font-medium text-text-top"
+                />
+              </a>
+            {:else}
+              <AccountName
+                name={member.displayName}
+                identity={member}
+                class="font-medium text-text-top"
+              />
+            {/if}
           </div>
         </td>
         <td class="px-4 py-3 text-muted">@{member.login}</td>

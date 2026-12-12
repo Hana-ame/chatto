@@ -1,7 +1,8 @@
 import { protoInt64, Timestamp } from '@bufbuild/protobuf';
 import {
   AdminAssetCleanupHealth,
-  AdminDurableWorkerHealth
+  AdminDurableWorkerHealth,
+  AdminLiveKitConnectionState
 } from '@chatto/api-types/admin/v1/diagnostics_pb';
 import { Code } from '@connectrpc/connect';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,6 +104,11 @@ describe('getAdminSystemInfo', () => {
           failed: false,
           failedSequence: '0',
           failure: '',
+          stalled: true,
+          pendingSeconds: 400,
+          currentOperation: 'apply',
+          currentOperationSeconds: 401,
+          lastCommitTime: Timestamp.fromDate(new Date('2026-07-10T09:00:00Z')),
           entryCount: protoInt64.parse(3),
           estimatedBytes: protoInt64.parse(768),
           averageEntryBytes: protoInt64.parse(256),
@@ -155,7 +161,19 @@ describe('getAdminSystemInfo', () => {
           lastDeliveredSequence: '44',
           ackFloorSequence: '41'
         }
-      ]
+      ],
+      livekit: {
+        enabled: true,
+        configured: true,
+        url: 'ws://livekit.example',
+        apiKey: 'key',
+        separateWebhookKey: true,
+        webhookUrl: 'https://chat.example/webhooks/livekit',
+        connectionState: AdminLiveKitConnectionState.UNAUTHORIZED,
+        connectionError: 'twirp error unauthenticated',
+        insecureUrl: true,
+        lastWebhookAt: Timestamp.fromDate(new Date('2026-07-10T12:00:00Z'))
+      }
     });
 
     const info = await getAdminSystemInfo(config());
@@ -173,6 +191,20 @@ describe('getAdminSystemInfo', () => {
     expect(info.projectionsAvailable).toBe(true);
     expect(info.projections[0].metrics[0].bytes).toBe(768);
     expect(info.projections[1].startupDurationSeconds).toBeNull();
+    expect(info.projections[0]).toMatchObject({
+      stalled: true,
+      pendingSeconds: 400,
+      currentOperation: 'apply',
+      currentOperationSeconds: 401,
+      lastCommitAt: new Date('2026-07-10T09:00:00Z')
+    });
+    expect(info.projections[1]).toMatchObject({
+      stalled: false,
+      pendingSeconds: null,
+      currentOperation: '',
+      currentOperationSeconds: null,
+      lastCommitAt: null
+    });
     expect(info.assetCleanup).toEqual({
       available: true,
       health: 'retrying',
@@ -198,6 +230,19 @@ describe('getAdminSystemInfo', () => {
         ackFloorSequence: '41'
       }
     ]);
+    expect(info.livekit).toEqual({
+      connectionState: 'unauthorized',
+      connectionError: 'twirp error unauthenticated',
+      enabled: true,
+      configured: true,
+      url: 'ws://livekit.example',
+      apiKey: 'key',
+      separateWebhookKey: true,
+      webhookUrl: 'https://chat.example/webhooks/livekit',
+      insecureUrl: true,
+      lastWebhookAt: new Date('2026-07-10T12:00:00Z'),
+      lastRejectedWebhookAt: null
+    });
   });
 
   it('maps missing nested sections to empty defaults', async () => {
@@ -216,6 +261,7 @@ describe('getAdminSystemInfo', () => {
     expect(info.statsAvailable).toBe(false);
     expect(info.projections).toEqual([]);
     expect(info.projectionsAvailable).toBe(true);
+    expect(info.livekit.connectionState).toBe('unavailable');
     expect(info.assetCleanup).toEqual({
       available: false,
       health: 'unavailable',

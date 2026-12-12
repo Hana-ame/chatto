@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"testing"
 	"time"
 
@@ -12,13 +11,17 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/logbridge"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
 )
 
 func TestPushSubscriptionCleanupDeliveryRetriesPartialFailure(t *testing.T) {
-	chatto, _ := setupTestCore(t)
+	chatto, _ := newTestCore(t)
 	model := chatto.pushSubscriptionCleanup
 	userID := "push-cleanup-retry-user"
 	delivery := pushSubscriptionCleanupDelivery(t, userID, userID)
@@ -42,6 +45,82 @@ func TestPushSubscriptionCleanupDeliveryRetriesPartialFailure(t *testing.T) {
 	}
 }
 
+func TestPushSubscriptionCleanupDeliveryRetriesRevisionConflict(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "competing deletion"
+		if replace {
+			name = "late replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			chatto, _ := newTestCore(t)
+			ctx := testContext(t)
+			userID := "push-cleanup-conflict-user"
+			endpoint := "https://push.example.com/conflict"
+			if _, err := chatto.SavePushSubscription(ctx, userID, endpoint, "key", "auth", "browser"); err != nil {
+				t.Fatalf("save subscription: %v", err)
+			}
+			key := pushSubscriptionKey(userID, endpoint)
+			kv := chatto.storage.runtimeStateKV
+			entry, err := kv.Get(ctx, key)
+			if err != nil {
+				t.Fatalf("read subscription: %v", err)
+			}
+			// Force another writer between cleanup's read and revision-checked
+			// delete. Both a tombstone and a replacement must permit a retry.
+			gate := &pushCleanupDeleteGate{KeyValue: kv, key: key}
+			gate.beforeDelete = func() {
+				var err error
+				if replace {
+					_, err = kv.Put(ctx, key, entry.Value())
+				} else {
+					err = kv.Delete(ctx, key)
+				}
+				if err != nil {
+					t.Fatalf("intervening write: %v", err)
+				}
+			}
+			chatto.storage.runtimeStateKV = bindTestKeyValue(t, chatto.js, gate)
+			delivery := pushSubscriptionCleanupDelivery(t, userID, userID)
+			if err := chatto.pushSubscriptionCleanup.processDelivery(ctx, delivery); !jetstreamutil.IsSequenceConflict(err) {
+				t.Fatalf("first delivery error = %v, want revision conflict", err)
+			}
+			if gate.beforeDelete != nil {
+				t.Fatal("cleanup did not reach the delete gate")
+			}
+			if replace {
+				if _, err := kv.Get(ctx, key); err != nil {
+					t.Fatalf("replacement missing before retry: %v", err)
+				}
+			}
+			if err := chatto.pushSubscriptionCleanup.processDelivery(ctx, delivery); err != nil {
+				t.Fatalf("redeliver after conflict: %v", err)
+			}
+			for _, key := range []string{key, pushEndpointOwnerKey(endpoint)} {
+				if _, err := kv.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("push state remains after retry: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// pushCleanupDeleteGate inserts one competing write at the delete boundary.
+// Tests call it synchronously, without background workers.
+type pushCleanupDeleteGate struct {
+	jetstream.KeyValue
+	key          string
+	beforeDelete func()
+}
+
+func (kv *pushCleanupDeleteGate) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	if key == kv.key && kv.beforeDelete != nil {
+		beforeDelete := kv.beforeDelete
+		kv.beforeDelete = nil
+		beforeDelete()
+	}
+	return kv.KeyValue.Delete(ctx, key, opts...)
+}
+
 func TestPushSubscriptionCleanupDeliveryRejectsMismatchedSubject(t *testing.T) {
 	chatto, _ := setupTestCore(t)
 	delivery := pushSubscriptionCleanupDelivery(t, "push-cleanup-subject-user", "push-cleanup-payload-user")
@@ -54,7 +133,7 @@ func TestPushSubscriptionCleanupDurableWorkerHandsOffInterruptedDelivery(t *test
 	chatto, _ := newTestCore(t)
 	ctx := testContext(t)
 	model := chatto.pushSubscriptionCleanup
-	consumer, err := chatto.storage.serverEvtStream.Consumer(ctx, pushSubscriptionCleanupConsumerName)
+	consumer, err := chatto.storage.serverEvtStream.Consumer(ctx, effectHandoffConsumerName)
 	if err != nil {
 		t.Fatalf("load push cleanup consumer: %v", err)
 	}
@@ -71,7 +150,7 @@ func TestPushSubscriptionCleanupDurableWorkerHandsOffInterruptedDelivery(t *test
 		RetryDelay:        10 * time.Millisecond,
 		AckTimeout:        time.Second,
 		HeartbeatInterval: time.Second,
-		Logger:            model.logger,
+		Logger:            logbridge.Slog(model.logger),
 	})
 	if err != nil {
 		t.Fatalf("configure first push cleanup worker: %v", err)
@@ -106,7 +185,7 @@ func TestPushSubscriptionCleanupDurableWorkerHandsOffInterruptedDelivery(t *test
 		RetryDelay:        10 * time.Millisecond,
 		AckTimeout:        time.Second,
 		HeartbeatInterval: time.Second,
-		Logger:            model.logger,
+		Logger:            logbridge.Slog(model.logger),
 	})
 	if err != nil {
 		t.Fatalf("configure second push cleanup worker: %v", err)
@@ -128,8 +207,38 @@ func TestPushSubscriptionCleanupDurableWorkerHandsOffInterruptedDelivery(t *test
 	}
 }
 
+// The complete path of the running server: the source consumer hands the
+// account deletion to the job queue, and the push-subscription cleanup job
+// removes the subscription.
+func TestPushSubscriptionCleanupRunsAsAJobOfTheRunningCore(t *testing.T) {
+	chatto, _ := newTestCore(t)
+	ctx := testContext(t)
+	startCoreServices(t, chatto)
+	user, err := chatto.CreateUser(ctx, SystemActorID, "push-job-user", "Push Job", "password123")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	endpoint := "https://push.example.com/job"
+	if _, err = chatto.SavePushSubscription(ctx, user.GetId(), endpoint, "key", "auth", "browser"); err != nil {
+		t.Fatalf("save subscription: %v", err)
+	}
+	// Append only the deletion fact. The account-deletion request also removes
+	// subscriptions directly; this test must prove the job.
+	appendPushAccountDeletionFact(t, chatto, user.GetId())
+	waitForRecoveryTest(t, 10*time.Second, func() bool {
+		owned, err := chatto.PushSubscriptionOwnedByUser(ctx, user.GetId(), endpoint)
+		return err == nil && !owned
+	}, "push-subscription cleanup job to remove the subscription")
+	waitForRecoveryTest(t, 10*time.Second, func() bool {
+		jobs := jobsOfType(t, ctx, chatto, jobTypePushSubscriptionCleanup)
+		return len(jobs) == 1 && jobs[0].Status == jobqueue.Succeeded
+	}, "push-subscription cleanup job to succeed")
+}
+
 func TestPushSubscriptionCleanupReconcilesLateWriteAfterCompletedDeletionDelivery(t *testing.T) {
-	chatto, _ := setupTestCore(t)
+	// Drive both cleanup passes here. A running worker could consume the same
+	// deletion fact and remove the late write before the reconciliation pass.
+	chatto, _ := newTestCore(t)
 	ctx := context.Background()
 	userID := "push-cleanup-late-write-user"
 	endpoint := "https://push.example.com/late-write"
@@ -156,11 +265,17 @@ func TestPushSubscriptionCleanupReconcilesLateWriteAfterCompletedDeletionDeliver
 	if err := chatto.claimPushEndpointOwnership(ctx, userID, endpoint); err != nil {
 		t.Fatalf("claim late endpoint ownership: %v", err)
 	}
+	if _, err := chatto.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(userID, endpoint)); err != nil {
+		t.Fatalf("late subscription missing before reconciliation: %v", err)
+	}
+	if owned, err := chatto.PushSubscriptionOwnedByUser(ctx, userID, endpoint); err != nil || !owned {
+		t.Fatalf("late endpoint ownership before reconciliation = %v, err = %v", owned, err)
+	}
 
 	if err := chatto.pushSubscriptionCleanup.reconcileDeletedAccountPushState(ctx); err != nil {
 		t.Fatalf("reconcile deleted-account push state: %v", err)
 	}
-	if _, err := chatto.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(userID, endpoint)); !isPushRuntimeStateKeyAbsent(err) {
+	if _, err := chatto.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(userID, endpoint)); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("late subscription remains after reconciliation: %v", err)
 	}
 	if owned, err := chatto.PushSubscriptionOwnedByUser(ctx, userID, endpoint); err != nil || owned {
@@ -179,7 +294,7 @@ func TestSavePushSubscriptionRejectsCommittedAccountDeletion(t *testing.T) {
 }
 
 func TestPushSubscriptionCleanupPreservesHostAwareEndpointOwner(t *testing.T) {
-	chatto, _ := setupTestCore(t)
+	chatto, _ := newTestCore(t)
 	ctx := context.Background()
 	userID := "push-cleanup-host-aware-user"
 	endpoint := "https://push.example.com/host-aware"
@@ -219,7 +334,7 @@ func TestPushSubscriptionCleanupPreservesHostAwareEndpointOwner(t *testing.T) {
 }
 
 func TestPushSubscriptionCleanupRepairsOwnerOnlyCrashState(t *testing.T) {
-	chatto, _ := setupTestCore(t)
+	chatto, _ := newTestCore(t)
 	ctx := context.Background()
 	userID := "push-cleanup-owner-only-user"
 	endpoint := "https://push.example.com/owner-only"
@@ -237,13 +352,13 @@ func TestPushSubscriptionCleanupRepairsOwnerOnlyCrashState(t *testing.T) {
 	if err := chatto.pushSubscriptionCleanup.reconcileDeletedAccountPushState(ctx); err != nil {
 		t.Fatalf("reconcile owner-only crash state: %v", err)
 	}
-	if _, err := chatto.storage.runtimeStateKV.Get(ctx, ownerKey); !isPushRuntimeStateKeyAbsent(err) {
+	if _, err := chatto.storage.runtimeStateKV.Get(ctx, ownerKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("owner-only record remains after reconciliation: %v", err)
 	}
 }
 
 func TestDeleteAllUserPushSubscriptionsRejectsPartialKeyListing(t *testing.T) {
-	chatto, _ := setupTestCore(t)
+	chatto, _ := newTestCore(t)
 	ctx := context.Background()
 	userID := "push-cleanup-partial-list-user"
 	endpoints := []string{
@@ -292,7 +407,7 @@ func TestDeleteUserImmediatelyRemovesPushCredentials(t *testing.T) {
 	if err := chatto.DeleteUser(ctx, SystemActorID, user.GetId()); err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
-	if _, err := chatto.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(user.GetId(), endpoint)); !isPushRuntimeStateKeyAbsent(err) {
+	if _, err := chatto.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(user.GetId(), endpoint)); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("push subscription remains after account deletion: %v", err)
 	}
 	if owned, err := chatto.PushSubscriptionOwnedByUser(ctx, user.GetId(), endpoint); err != nil || owned {
@@ -354,3 +469,18 @@ type staticKeyWatcher struct {
 
 func (w *staticKeyWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.updates }
 func (w *staticKeyWatcher) Stop() error                             { return nil }
+
+// A pass is expensive, so the next one waits a long time. A failed pass must
+// not wait that long, or a transient NATS failure delays the repair by the
+// full interval.
+func TestPushSubscriptionReconcileDelay(t *testing.T) {
+	if got := pushSubscriptionReconcileDelay(nil); got != pushSubscriptionReconcileEvery {
+		t.Fatalf("delay after a pass without error = %v, want %v", got, pushSubscriptionReconcileEvery)
+	}
+	if got := pushSubscriptionReconcileDelay(errors.New("list failed")); got != pushSubscriptionReconcileRetry {
+		t.Fatalf("delay after a failed pass = %v, want %v", got, pushSubscriptionReconcileRetry)
+	}
+	if pushSubscriptionReconcileRetry >= pushSubscriptionReconcileEvery {
+		t.Fatalf("retry delay %v must be shorter than the interval %v", pushSubscriptionReconcileRetry, pushSubscriptionReconcileEvery)
+	}
+}

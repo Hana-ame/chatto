@@ -3,16 +3,16 @@ package connectapi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/email"
+	"github.com/chattocorp/chatto/cli/internal/i18n"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/email"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 type accountService struct {
@@ -23,6 +23,9 @@ func (s *accountService) ChangePassword(ctx context.Context, req *connect.Reques
 	caller, err := requireCaller(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if !s.api.config.Auth.DirectLoginOrDefault() {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("password changes are disabled because this server uses SSO"))
 	}
 	if req.Msg.GetPassword() == "" {
 		return nil, invalidArgument("password is required")
@@ -76,7 +79,7 @@ func (s *accountService) RequestEmailVerification(ctx context.Context, req *conn
 	if err := requireExpectedUser(caller, req.Msg.GetExpectedUserId()); err != nil {
 		return nil, err
 	}
-	if s.api.emailSender == nil || !s.api.emailSender.IsEnabled() {
+	if s.api.emailQueue == nil || !s.api.emailQueue.IsEnabled() {
 		return nil, connect.NewError(connect.CodeUnavailable, email.ErrEmailDisabled)
 	}
 	address := strings.ToLower(strings.TrimSpace(req.Msg.GetEmail()))
@@ -89,6 +92,7 @@ func (s *accountService) RequestEmailVerification(ctx context.Context, req *conn
 			return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("email address is already verified"))
 		}
 	}
+	expiresAt := time.Now().Add(s.api.config.Auth.EmailOTP.TTLOrDefault())
 	code, err := s.api.core.CreateEmailVerificationCode(ctx, caller.UserID, address)
 	if err != nil {
 		if errors.Is(err, core.ErrEmailVerificationCodeLimitExceeded) || errors.Is(err, core.ErrEmailVerificationCodeExhausted) {
@@ -96,17 +100,13 @@ func (s *accountService) RequestEmailVerification(ctx context.Context, req *conn
 		}
 		return nil, err
 	}
-	serverName := "Chatto"
-	if model := s.api.core.ConfigModel(); model != nil {
-		if name := strings.TrimSpace(model.GetEffectiveServerName()); name != "" {
-			serverName = name
-		}
-	}
-	expiration := emailOTPExpirationText(s.api.config.Auth.EmailOTP.TTLOrDefault())
-	err = s.api.emailSender.SendContext(ctx, email.Message{
+	err = s.api.emailQueue.Enqueue(ctx, email.Delivery{
 		To:      address,
-		Subject: fmt.Sprintf("Verify your email for %s", serverName),
-		Body:    fmt.Sprintf("Use this verification code to add this email address to your %s account:\n\n%s\n\nThis code will expire in %s.\n\nIf you didn't request this, you can ignore this email.", serverName, code, expiration),
+		Content: email.EmailVerificationCode{Code: code, TTL: s.api.config.Auth.EmailOTP.TTLOrDefault()},
+		// The language follows the request's Accept-Language header, which
+		// @chatto/client sets from its locale option.
+		Locale:    i18n.Default().Match(req.Header().Get("Accept-Language")),
+		ExpiresAt: expiresAt,
 	})
 	if err != nil {
 		_ = s.api.core.CancelEmailVerificationCode(ctx, caller.UserID, address, code)
@@ -173,24 +173,6 @@ func verifiedEmailsToAPI(emails []core.VerifiedEmail) []*apiv1.VerifiedEmail {
 		})
 	}
 	return out
-}
-
-func emailOTPExpirationText(ttl time.Duration) string {
-	switch {
-	case ttl%time.Hour == 0:
-		return pluralDuration(int(ttl/time.Hour), "hour")
-	case ttl%time.Minute == 0:
-		return pluralDuration(int(ttl/time.Minute), "minute")
-	default:
-		return pluralDuration(int(ttl/time.Second), "second")
-	}
-}
-
-func pluralDuration(value int, unit string) string {
-	if value == 1 {
-		return fmt.Sprintf("1 %s", unit)
-	}
-	return fmt.Sprintf("%d %ss", value, unit)
 }
 
 func (s *accountService) GetSettings(ctx context.Context, _ *connect.Request[apiv1.GetSettingsRequest]) (*connect.Response[apiv1.GetSettingsResponse], error) {

@@ -1,4 +1,4 @@
-import { RoomKind } from '@chatto/api-types/api/v1/rooms_pb';
+import { RoomKind, RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
 
 // Title composition has separate coverage; these fixtures model route access only.
 // The store mock also carries the frontend UI state of its server.
@@ -10,14 +10,43 @@ vi.mock(
 vi.mock('$lib/client', async () => ({
   ...(await import('$lib/test-utils/clientMock')).clientMockDefaults,
   serverRegistry: {
+    isOriginServer: () => true,
     getStore: () => ({
+      accountId: mocks.currentUserId,
+      get projection() {
+        return {
+          rooms: new Map(
+            mocks.roomsStore.rooms.map((room) => [
+              room.id,
+              {
+                room: { kind: room.type, format: room.format },
+                viewerState: { isMember: room.viewerIsMember },
+                memberUserIds: room.members.map((user) => user.id)
+              }
+            ])
+          )
+        };
+      },
+      serverInfo: { livekitUrl: 'wss://livekit.example.test' },
+      voiceCall: {
+        join: mocks.joinCall,
+        get canAutoJoin() {
+          return mocks.canAutoJoin;
+        },
+        permissionsFor: () => ({ join: true, start: true })
+      },
+      onUpdate(listener: () => void) {
+        mocks.projectionUpdates.add(listener);
+        return () => mocks.projectionUpdates.delete(listener);
+      },
       realtimeSync: mocks.realtimeSync,
+      pendingHighlights: { set: vi.fn() },
       navigation: {
         get rooms() {
           return mocks.roomsStore.rooms;
         },
         get isInitialLoading() {
-          return mocks.roomsStore.isInitialLoading;
+          return mocks.roomsStore.isInitialLoading || !mocks.realtimeSync!.hasDisplayableView;
         },
         get roomGroups() {
           return mocks.roomsStore.roomGroups;
@@ -54,10 +83,12 @@ import { q, testSnippet } from '$lib/test-utils';
 
 import type { RoomsListItem } from '$lib/state/server/navigation';
 import { RealtimeProjectionSyncState } from '@chatto/client/server/realtimeSync';
+import { navigationVisits } from '$lib/navigation/mutationCompletion';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     goto: vi.fn(),
+    getMessage: vi.fn(),
     page: {
       params: { serverId: '-', roomId: 'room-1' } as Record<string, string | undefined>,
       route: { id: '/chat/[serverId]/[roomId]' as string | null },
@@ -73,6 +104,9 @@ const { mocks } = vi.hoisted(() => ({
     currentUserId: 'viewer-1',
     realtimeSync: null as RealtimeProjectionSyncState | null,
     joinRoom: vi.fn(),
+    joinCall: vi.fn(),
+    canAutoJoin: true,
+    projectionUpdates: new Set<() => void>(),
     loadJoinPreview: vi.fn(),
     toastSuccess: vi.fn(),
     toastError: vi.fn()
@@ -92,6 +126,7 @@ vi.mock('$app/paths', () => ({
   resolve: (path: string, params?: Record<string, string>) =>
     path
       .replace('[serverId]', params?.serverId ?? '')
+      .replace('[userId]', params?.userId ?? '')
       .replace('[roomId]', params?.roomId ?? '')
       .replace('[threadId]', params?.threadId ?? '')
       .replace('[messageId]', params?.messageId ?? '')
@@ -105,16 +140,21 @@ vi.mock('$lib/state/userProfiles.svelte', () => ({
   getLiveBotOwnerUserId: (_userId: string, fallback: string | null) => fallback,
   getLiveBio: () => null,
   getLiveTimezone: () => null,
+  getLiveDisplayName: (_userId: string, fallback: string) => fallback,
+  getLiveLogin: (_userId: string, fallback: string) => fallback,
   getLiveAvatarUrl: (_userId: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_userId: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
   getLiveCustomStatus: (_userId: string, fallback: unknown) => fallback
 }));
 
 vi.mock('$lib/state/server/scope.svelte', async () => {
   const { serverRegistry } = await import('$lib/client');
   return {
+    hasServerScope: () => true,
     useServerScope: () => ({
       serverId: 'origin',
-      connection: {},
+      connection: { getAPI: () => ({ getMessage: mocks.getMessage }) },
       get store() {
         return serverRegistry.getStore('origin');
       },
@@ -137,6 +177,14 @@ vi.mock('./Room.svelte', async () => {
 
 import Layout from './+layout.svelte';
 
+/** Keep projection fixtures reactive, as the client adapter is in the application. */
+class TestRoomList {
+  rooms = $state<RoomsListItem[]>([]);
+  roomGroups = $state<Array<{ id: string; name: string; roomIds: string[] }>>([]);
+  isInitialLoading = $state(false);
+  currentUserId = $state('viewer-1');
+}
+
 function room(overrides: Partial<RoomsListItem> = {}): RoomsListItem {
   return {
     id: 'room-1',
@@ -156,22 +204,37 @@ function room(overrides: Partial<RoomsListItem> = {}): RoomsListItem {
 function renderLayout() {
   return render(Layout, {
     props: {
+      children: testSnippet('<div></div>'),
       data: {
         user: null,
         serverInfo: null,
         serverInfoLoaded: true,
         serverSegment: '-',
         roomId: 'room-1'
-      },
-      children: testSnippet('<div data-testid="message-resolver"></div>')
+      }
     }
   });
 }
 
+function directRoom(): RoomsListItem {
+  return room({
+    type: RoomKind.DM,
+    members: ['viewer-1', 'peer'].map((id) => ({
+      id,
+      login: id,
+      displayName: id,
+      avatarUrl: null,
+      presenceStatus: PresenceStatus.ONLINE
+    }))
+  });
+}
+
 beforeEach(() => {
+  mocks.roomsStore = new TestRoomList();
   mocks.realtimeSync = new RealtimeProjectionSyncState();
   mocks.realtimeSync.markCaughtUp('initial');
   vi.clearAllMocks();
+  mocks.getMessage.mockResolvedValue(null);
   mocks.page.params = { serverId: '-', roomId: 'room-1' };
   mocks.page.route.id = '/chat/[serverId]/[roomId]';
   mocks.page.state = {};
@@ -183,9 +246,120 @@ beforeEach(() => {
   mocks.currentUserId = 'viewer-1';
   mocks.loadJoinPreview.mockResolvedValue(null);
   mocks.joinRoom.mockResolvedValue({ ok: true, room: { id: 'room-1', name: 'development' } });
+  mocks.joinCall.mockResolvedValue(undefined);
+  mocks.canAutoJoin = true;
+  mocks.projectionUpdates.clear();
 });
 
 describe('room route layout access handling', () => {
+  it('keeps one lookup through room metadata updates and discards it after membership loss', async () => {
+    let finish!: (result: null) => void;
+    mocks.getMessage.mockReturnValueOnce(
+      new Promise<null>((resolve) => {
+        finish = resolve;
+      })
+    );
+    mocks.page.route.id = '/chat/[serverId]/[roomId]/m/[messageId]';
+    mocks.page.params.messageId = 'message';
+    renderLayout();
+    await tick();
+    expect(mocks.getMessage).toHaveBeenCalledOnce();
+    mocks.roomsStore.rooms = [room({ name: 'renamed' })];
+    await tick();
+    expect(mocks.getMessage).toHaveBeenCalledOnce();
+    mocks.roomsStore.rooms = [room({ viewerIsMember: false })];
+    await tick();
+    finish(null);
+    await tick();
+    expect(mocks.goto).not.toHaveBeenCalled();
+  });
+
+  it('resolves a pending message link when projected membership arrives without navigation', async () => {
+    mocks.roomsStore.rooms = [room({ viewerIsMember: false })];
+    mocks.page.route.id = '/chat/[serverId]/[roomId]/m/[messageId]';
+    mocks.page.params.messageId = 'message';
+    renderLayout();
+    await tick();
+    expect(mocks.getMessage).not.toHaveBeenCalled();
+    mocks.roomsStore.rooms = [room()];
+    await tick();
+    expect(mocks.getMessage).toHaveBeenCalledOnce();
+    await vi.waitFor(() =>
+      expect(mocks.goto).toHaveBeenCalledWith('/chat/-/room-1', { replaceState: true })
+    );
+  });
+
+  it('lets a DM message link resolve directly instead of first redirecting to a user URL', async () => {
+    mocks.roomsStore.rooms = [directRoom()];
+    mocks.page.route.id = '/chat/[serverId]/[roomId]/m/[messageId]';
+    mocks.page.params.messageId = 'message';
+    renderLayout();
+    await tick();
+    expect(mocks.getMessage).toHaveBeenCalledOnce();
+    await vi.waitFor(() =>
+      expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/chat/-/user/peer', {
+        replaceState: true
+      })
+    );
+  });
+
+  it.each([false, true])(
+    'waits for cold DM data and fences a departed visit: %s',
+    async (leave) => {
+      mocks.roomsStore.rooms = [directRoom()];
+      mocks.realtimeSync!.reset();
+      const view = renderLayout();
+      expect(mocks.goto).not.toHaveBeenCalled();
+      if (leave) {
+        navigationVisits.leave();
+        await view.unmount();
+      }
+      mocks.realtimeSync!.markCaughtUp('later');
+      await tick();
+      if (leave) expect(mocks.goto).not.toHaveBeenCalled();
+      else expect(mocks.goto).toHaveBeenCalledWith('/chat/-/user/peer', { replaceState: true });
+    }
+  );
+  it('redirects a DM message link with query and fragment to its partner page', async () => {
+    mocks.roomsStore.rooms = [
+      room({
+        type: RoomKind.DM,
+        members: [
+          {
+            id: 'viewer-1',
+            login: 'viewer',
+            displayName: 'Viewer',
+            avatarUrl: null,
+            presenceStatus: PresenceStatus.ONLINE
+          },
+          {
+            id: 'deleted-peer',
+            presenceStatus: PresenceStatus.OFFLINE,
+            login: '',
+            displayName: '[deleted user]',
+            avatarUrl: null,
+            deleted: true
+          }
+        ]
+      })
+    ];
+    mocks.page.params = {
+      serverId: '-',
+      roomId: 'room-1',
+      threadId: 'thread',
+      messageId: 'message'
+    };
+    mocks.page.url = new URL(
+      'https://chat.example.test/chat/-/room-1/thread/m/message?from=bookmark#fragment'
+    );
+    renderLayout();
+    await vi.waitFor(() =>
+      expect(mocks.goto).toHaveBeenCalledWith(
+        '/chat/-/user/deleted-peer/thread/m/message?from=bookmark#fragment',
+        { replaceState: true }
+      )
+    );
+  });
   it('keeps the room instance mounted while the snapshot viewer is unavailable', async () => {
     const { container } = renderLayout();
     const roomElement = q(container, '[data-testid="room-layout-room"]');
@@ -207,7 +381,7 @@ describe('room route layout access handling', () => {
     await tick();
 
     expect(q(container, '[data-testid="room-layout-room"]')).toBeNull();
-    expect(q(container, '[data-testid="message-resolver"]')).toBeNull();
+    expect(mocks.getMessage).not.toHaveBeenCalled();
   });
 
   it('renders the room without redirecting when the viewer is already a member', async () => {
@@ -234,6 +408,8 @@ describe('room route layout access handling', () => {
 
   it('renders the inline join screen instead of the message resolver for nonmember message links', async () => {
     mocks.page.url = new URL('https://chat.example.test/chat/-/room-1/m/Eabc123DEF456gh');
+    mocks.page.route.id = '/chat/[serverId]/[roomId]/m/[messageId]';
+    mocks.page.params.messageId = 'Eabc123DEF456gh';
     mocks.roomsStore.rooms = [room({ viewerIsMember: false })];
 
     const { container } = renderLayout();
@@ -242,7 +418,7 @@ describe('room route layout access handling', () => {
     await expect
       .element(q(container, 'section'))
       .toHaveTextContent('Join this room to read and participate.');
-    expect(q(container, '[data-testid="message-resolver"]')).toBeNull();
+    expect(mocks.getMessage).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
   });
 
@@ -251,10 +427,10 @@ describe('room route layout access handling', () => {
     mocks.page.params.messageId = 'message-1';
     mocks.roomsStore.rooms = [];
 
-    const { container } = renderLayout();
+    renderLayout();
     await tick();
 
-    expect(q(container, '[data-testid="message-resolver"]')).toBeNull();
+    expect(mocks.getMessage).not.toHaveBeenCalled();
     expect(mocks.goto).not.toHaveBeenCalled();
   });
 
@@ -315,7 +491,7 @@ describe('room route layout access handling', () => {
     await vi.waitFor(() => {
       expect(q(container, '[aria-label="Room members"]')?.textContent).toContain('0 members');
     });
-    await expect.element(q(container, 'button')).toHaveTextContent('Join Room');
+    await expect.element(q(container, 'button')).toHaveTextContent('Join room');
   });
 
   it('clears the pending room preview after a best-effort miss', async () => {
@@ -333,7 +509,7 @@ describe('room route layout access handling', () => {
     expect(q(container, '[aria-label="Room members"] .skeleton')).toBeNull();
     resolvePreview(null);
     await vi.waitFor(() => expect(q(container, '[aria-label="Room members"]')).toBeNull());
-    await expect.element(q(container, 'button')).toHaveTextContent('Join Room');
+    await expect.element(q(container, 'button')).toHaveTextContent('Join room');
   });
 
   it('joins a nonmember room inline and waits for projected membership without changing URLs', async () => {
@@ -347,6 +523,47 @@ describe('room route layout access handling', () => {
       expect(mocks.toastSuccess).toHaveBeenCalledWith('Joined #development');
     });
     expect(mocks.goto).not.toHaveBeenCalled();
+    expect(mocks.joinCall).not.toHaveBeenCalled();
+  });
+
+  it('joins the call after the preview Join action confirms Call room membership', async () => {
+    mocks.roomsStore.rooms = [room({ format: RoomFormat.CALL, viewerIsMember: false })];
+
+    const { container } = renderLayout();
+    (q(container, 'button') as HTMLButtonElement).click();
+
+    await vi.waitFor(() => {
+      expect(mocks.joinRoom).toHaveBeenCalledWith('room-1');
+      expect(mocks.projectionUpdates.size).toBe(1);
+    });
+    expect(mocks.joinCall).not.toHaveBeenCalled();
+
+    mocks.roomsStore.rooms = [room({ format: RoomFormat.CALL, viewerIsMember: true })];
+    for (const update of mocks.projectionUpdates) update();
+
+    await vi.waitFor(() =>
+      expect(mocks.joinCall).toHaveBeenCalledExactlyOnceWith(
+        'wss://livekit.example.test',
+        'room-1',
+        'automatic'
+      )
+    );
+    expect(mocks.goto).not.toHaveBeenCalled();
+  });
+
+  it('joins room membership only when Join room is clicked during another call', async () => {
+    mocks.roomsStore.rooms = [room({ format: RoomFormat.CALL, viewerIsMember: false })];
+    mocks.canAutoJoin = false;
+
+    const { container } = renderLayout();
+    (q(container, 'button') as HTMLButtonElement).click();
+    // The existing call ends while the room join request is still in progress.
+    mocks.canAutoJoin = true;
+
+    await vi.waitFor(() => expect(mocks.toastSuccess).toHaveBeenCalled());
+    expect(mocks.joinRoom).toHaveBeenCalledExactlyOnceWith('room-1');
+    expect(mocks.projectionUpdates.size).toBe(0);
+    expect(mocks.joinCall).not.toHaveBeenCalled();
   });
 
   it('renders inline access denial for restricted nonmember rooms', async () => {
@@ -389,7 +606,7 @@ describe('room route layout access handling', () => {
     const renderedRoom = q(container, '[data-testid="room-layout-room"]') as HTMLElement;
     expect(renderedRoom?.dataset.threadId).toBe('Ethread123ABC456');
     expect(renderedRoom?.dataset.routeMessageId).toBe('Ereply123ABC4567');
-    expect(q(container, '[data-testid="message-resolver"]')).toBeNull();
+    expect(mocks.getMessage).not.toHaveBeenCalled();
   });
 
   it('renders the target thread after joining has made the viewer a member', async () => {

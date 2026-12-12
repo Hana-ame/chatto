@@ -7,10 +7,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/chattocorp/chatto/authling/internal/email"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/storage"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/email"
-	"hmans.de/authling/internal/keyvault"
-	"hmans.de/authling/internal/storage"
 )
 
 func TestWorkflowDeliveryFailureRefundsExistingBudgetKeys(t *testing.T) {
@@ -59,7 +59,7 @@ func TestWorkflowDeliveryFailureRefundsExistingBudgetKeys(t *testing.T) {
 				t.Fatalf("failed delivery: calls=%d, error=%v", calls, err)
 			}
 			for _, key := range keys {
-				if _, err := stores.RuntimeState.Get(t.Context(), key); !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+				if _, err := stores.RuntimeState.Get(t.Context(), key); !errors.Is(err, jetstream.ErrKeyNotFound) {
 					t.Fatalf("failed delivery retained budget: %v", err)
 				}
 			}

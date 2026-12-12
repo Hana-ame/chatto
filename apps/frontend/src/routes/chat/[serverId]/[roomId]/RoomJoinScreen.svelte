@@ -5,9 +5,14 @@
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { Button } from '$lib/ui/form';
   import { toast } from '$lib/ui/toast';
-  import { PageTitle, LoadingFog } from '$lib/ui';
+  import { PageTitle, LoadingDots, AccessDenied } from '$lib/ui';
+  import RoomName from '$lib/components/chat/RoomName.svelte';
   import UserAvatar from '$lib/components/UserAvatar.svelte';
+  import MessageContent from '$lib/components/MessageContent.svelte';
   import type { RoomsListItem } from '$lib/state/server/navigation';
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
+  import { joinCallAfterRoomMembership } from '$lib/navigation/joinRoomCall';
+  import { captureMutationCompletion } from '$lib/navigation/mutationCompletion';
 
   let {
     room,
@@ -20,7 +25,8 @@
   const serverScope = useServerScope();
   const stores = serverScope.store;
   const overviewPath = $derived(resolve('/chat/[serverId]', { serverId: serverSegment }));
-  const title = $derived(`#${room.name}`);
+  const isCallRoom = $derived(room.format === RoomFormat.CALL);
+  const title = $derived(isCallRoom ? room.name : `#${room.name}`);
   let joining = $state(false);
   const groupName = $derived(
     serverUi(stores).navigation.roomGroups.find((group) => group.roomIds.includes(room.id))?.name ??
@@ -31,9 +37,13 @@
   async function joinRoom(): Promise<void> {
     if (joining || !room.viewerCanJoinRoom) return;
 
+    const { id, format } = room;
+    const isCurrent = captureMutationCompletion(serverScope);
+    const ui = serverUi(stores);
+    const shouldAutoJoin = format === RoomFormat.CALL && ui.voiceCall.canAutoJoin;
     joining = true;
     try {
-      const result = await serverUi(stores).roomDirectory.joinRoom(room.id);
+      const result = await ui.roomDirectory.joinRoom(id);
       if (!serverScope.isCurrent()) return;
 
       if (!result.ok) {
@@ -47,6 +57,9 @@
           ? m('room.join.success', { room: result.room.name })
           : m('room.join.success_generic')
       );
+      if (shouldAutoJoin && isCurrent()) {
+        void joinCallAfterRoomMembership({ ...serverScope, isCurrent }, id);
+      }
     } finally {
       if (serverScope.isCurrent()) joining = false;
     }
@@ -64,7 +77,11 @@
       data-testid="room-join-preview"
     >
       <h1 class="text-2xl font-semibold text-text-top">
-        {title}
+        {#if isCallRoom}
+          <RoomName {...room} />
+        {:else}
+          {title}
+        {/if}
       </h1>
 
       {#if groupName}
@@ -75,11 +92,13 @@
       {/if}
 
       {#if description}
-        <p class="mt-4 text-base leading-7 text-pretty text-text">{description}</p>
+        <div class="mt-4 w-full min-w-0 text-start text-text">
+          <MessageContent body={description} />
+        </div>
       {/if}
 
       {#await serverUi(stores).roomDirectory.loadJoinPreview(room.id)}
-        <LoadingFog class="mt-6 h-20 w-full" label={m('room.join.member_preview_label')} />
+        <LoadingDots class="mt-6 h-20 w-full" label={m('room.join.member_preview_label')} />
       {:then preview}
         {#if preview}
           <div
@@ -112,27 +131,11 @@
       </div>
     </div>
   {:else}
-    <div class="flex w-full max-w-md flex-col items-center text-center">
-      <div
-        class="mb-5 flex h-12 w-12 items-center justify-center rounded-full border border-border bg-surface text-muted"
-        aria-hidden="true"
-      >
-        <span aria-hidden="true" class="iconify icon-[uil--lock] text-2xl"></span>
-      </div>
-
-      <h1 class="text-2xl font-semibold text-text">
-        {title}
-      </h1>
-      <p class="mt-3 text-base leading-7 text-muted">
-        {m('room.join.access_denied')}
-      </p>
-
-      <div class="mt-6 flex flex-wrap justify-center gap-2">
-        <Button href={overviewPath} variant="secondary">
-          <span aria-hidden="true" class="iconify icon-[uil--arrow-left] rtl:-scale-x-100"></span>
-          {m('ui.access_denied.back_to_server')}
-        </Button>
-      </div>
-    </div>
+    <AccessDenied
+      {title}
+      message={m('room.join.access_denied')}
+      backHref={overviewPath}
+      backLabel={m('ui.access_denied.back_to_server')}
+    />
   {/if}
 </section>

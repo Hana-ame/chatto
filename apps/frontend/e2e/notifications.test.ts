@@ -14,9 +14,11 @@ import {
 import * as routes from './routes';
 import { POLLING_INTERVALS, TIMEOUTS } from './constants';
 import {
+  connectPost,
   getRoomIdByNameViaConnect,
   postMessagesViaConnect,
-  updateNotificationPolicy
+  updateNotificationPolicy,
+  waitForReadMarkerViaConnect
 } from './fixtures/connectHelpers';
 
 test.describe('Mention Notifications', () => {
@@ -161,7 +163,7 @@ test.describe('Room message notifications', () => {
     await chatPage.goto();
 
     await page.goto(routes.settingsNotifications);
-    await expect(page.getByRole('heading', { name: 'Notifications' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible();
 
     const generalRoomId = await getRoomIdByNameViaConnect(page, 'general');
     await updateNotificationPolicy(page, { roomMessages: 'IN_APP_NOTIFICATION' }, generalRoomId);
@@ -186,7 +188,7 @@ test.describe('Room message notifications', () => {
     await expect(notificationBadge).toHaveText('1');
 
     await notificationsPage.goto();
-    const notification = notificationsPage.getNotificationBySummary('posted a new message.');
+    const notification = notificationsPage.getNotificationBySummary('posted a new message');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
   });
 });
@@ -327,9 +329,7 @@ test.describe('Notification Bell & Page', () => {
 
     await notificationsPage.goto();
     await notificationsPage.expectNotificationCount(1, TIMEOUTS.REALTIME_EVENT);
-    await expect(
-      notificationsPage.getNotificationBySummary('has sent you a direct message.')
-    ).toBeVisible();
+    await expect(notificationsPage.getNotificationBySummary('sent you a DM')).toBeVisible();
   });
 });
 
@@ -353,7 +353,7 @@ test.describe('Notification Page Display', () => {
     await notificationsPage.goto();
 
     // Verify notification appears with correct content
-    const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const notification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
 
     // Verify the room location is shown.
@@ -394,7 +394,7 @@ test.describe('Notification Page Display', () => {
 
     // Verify notification appears with correct content
     const notification = notificationsPage.getNotificationBySummary(
-      'replied in a thread you follow.'
+      'replied in a thread you follow'
     );
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
 
@@ -475,6 +475,65 @@ test.describe('Notification Page Display', () => {
     await notificationsPage.expectNotificationCount(2, TIMEOUTS.COMPLEX_OPERATION);
   });
 
+  test('a reaction to an open thread reply stays read after closing the thread and reloading', async ({
+    page,
+    chatPage,
+    roomPage,
+    browser,
+    serverURL
+  }) => {
+    await createAndLoginTestUser(page);
+    await chatPage.goto();
+    await chatPage.enterRoom('general');
+    const roomId = await getRoomIdByNameViaConnect(page, 'general');
+    const root = await roomPage.sendMessage('Reaction read thread');
+    const rootId = (await root.getEventId())!;
+    await root.openThread();
+    await roomPage.postThreadReply('React while I am reading');
+    const reply = roomPage.getThreadMessage('React while I am reading');
+    const replyId = (await reply.getEventId())!;
+    await waitForReadMarkerViaConnect(page, roomId, replyId, rootId);
+
+    await withServerUser(browser, serverURL, async ({ page: actorPage }) => {
+      // Send through the other user's API while the recipient keeps focus.
+      await page.bringToFront();
+      await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+      // Finish the focus-return read first. Otherwise it could cover the new
+      // reaction and hide a missing read in the notification-arrival handler.
+      await Promise.all([
+        page.waitForResponse(
+          (response) => response.url().endsWith('/MarkThreadAsRead') && response.ok()
+        ),
+        page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      ]);
+      await connectPost(actorPage, 'chatto.api.v1.MessageService/AddReaction', {
+        roomId,
+        messageEventId: replyId,
+        emoji: 'heart'
+      });
+      await reply.expectReaction('❤️', 1);
+      // Check durable state while the thread still suppresses local badges.
+      // A missing occurrence must not count as a successful read.
+      await expect
+        .poll(async () => {
+          const result = await connectPost<{
+            occurrences?: Array<{ unread?: boolean }>;
+          }>(page, 'chatto.api.v1.NotificationService/ListNotificationOccurrences');
+          return result.occurrences?.map((row) => row.unread ?? false);
+        })
+        .toEqual([false]);
+    });
+
+    await roomPage.closeThread();
+    const badge = chatPage.roomList
+      .locator('a', { hasText: '# general' })
+      .getByTestId('room-ambient-notification-badge');
+    await expect(badge).not.toBeVisible();
+    await page.reload();
+    await expect(page.getByText('Reaction read thread', { exact: true })).toBeVisible();
+    await expect(badge).not.toBeVisible();
+  });
+
   for (const targetKind of ['recent', 'older', 'thread'] as const) {
     test(`consolidates reactions and highlights the ${targetKind} message`, async ({
       page,
@@ -503,7 +562,7 @@ test.describe('Notification Page Display', () => {
       }
       await page.goto(routes.settings);
 
-      const firstActor = await withServerUser(
+      await withServerUser(
         browser!,
         serverURL,
         async ({ user, chatPage: actorChat, roomPage: actorRoom }) => {
@@ -515,7 +574,7 @@ test.describe('Notification Page Display', () => {
           return user;
         }
       );
-      const secondActor = await withServerUser(
+      await withServerUser(
         browser!,
         serverURL,
         async ({ user, page: actorPage, chatPage: actorChat, roomPage: actorRoom }) => {
@@ -546,11 +605,10 @@ test.describe('Notification Page Display', () => {
       await expect(notification).not.toHaveClass(/bg-attention\/5/);
       await expect(notification).toContainText('👍');
       await expect(notification).toContainText('❤️');
-      await expect(notification).toContainText('to your message in #general.');
+      await expect(notification).toContainText('and others reacted with');
+      await expect(notification).toContainText('reacted with');
+      await expect(notification).toContainText('#general');
       await expect(notification).not.toContainText(messageText);
-      await expect(notification.getByTestId('notification-actor-stack')).toBeVisible();
-      await expect(notification.getByRole('img', { name: firstActor.login })).toBeVisible();
-      await expect(notification.getByRole('img', { name: secondActor.login })).toBeVisible();
       await expect(serverNotificationBadge(page)).toHaveClass(/bg-text/);
       await expect(notificationsPage.bellIndicator).toHaveClass(/bg-text/);
       await page.reload();
@@ -602,7 +660,7 @@ test.describe('Notification dismissal', () => {
 
     // User A: Navigate to notifications and dismiss the group.
     await notificationsPage.goto();
-    const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const notification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
 
     await notificationsPage.dismiss(notification);
@@ -655,7 +713,7 @@ test.describe('Notification dismissal', () => {
     // Handle the mention, then return while the newer reply remains unread.
     await notificationsPage.goto();
     await notificationsPage.expectNotificationCount(2, TIMEOUTS.COMPLEX_OPERATION);
-    const mention = notificationsPage.getNotificationBySummary('mentioned you.');
+    const mention = notificationsPage.getNotificationBySummary('mentioned you');
     const markedRead = page.waitForResponse(
       (response) =>
         response.url().includes('NotificationService/MarkNotificationRead') && response.ok()
@@ -694,7 +752,7 @@ test.describe('Notification dismissal', () => {
 
     // An explicit row deletion can still remove unread activity.
     await notificationsPage.goto();
-    await notificationsPage.dismiss(notificationsPage.getNotificationBySummary('mentioned you.'));
+    await notificationsPage.dismiss(notificationsPage.getNotificationBySummary('mentioned you'));
 
     // Navigate back to chat and verify bell indicator is gone
     await chatPage.goto();
@@ -720,13 +778,25 @@ test.describe('Navigation from Notifications', () => {
 
     // User A: Click notification
     await notificationsPage.goto();
-    const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const notification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
+    await page.getByRole('radio', { name: 'Unread', exact: true }).click();
+    await page.getByRole('radio', { name: 'Mentions', exact: true }).click();
+    await expect(page).toHaveURL(/status=unread&type=mentions/);
     await notificationsPage.clickNotification(notification);
 
     // Verify navigated to the room
     await page.waitForURL(routes.patterns.anyRoomWithQuery);
     await expect(page.getByRole('heading', { name: '# general' })).toBeVisible();
+    await page.goBack();
+    await expect(page.getByRole('radio', { name: 'Unread', exact: true })).toBeChecked();
+    await expect(page.getByRole('radio', { name: 'Mentions', exact: true })).toBeChecked();
+    await page.goForward();
+    await expect(page.getByRole('heading', { name: '# general' })).toBeVisible();
+    await page.goBack();
+    await page.reload();
+    await expect(page.getByRole('radio', { name: 'Unread', exact: true })).toBeChecked();
+    await expect(page.getByRole('radio', { name: 'Mentions', exact: true })).toBeChecked();
   });
 
   test('clicking reply notification navigates to the thread', async ({
@@ -752,7 +822,7 @@ test.describe('Navigation from Notifications', () => {
     // User A: Click notification
     await notificationsPage.goto();
     const notification = notificationsPage.getNotificationBySummary(
-      'replied in a thread you follow.'
+      'replied in a thread you follow'
     );
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
     await expect(notification).not.toContainText(rootMessage);
@@ -784,7 +854,7 @@ test.describe('Navigation from Notifications', () => {
 
     // User A: Click notification
     await notificationsPage.goto();
-    const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const notification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
     await expect(notification.locator(':scope > button').first()).not.toHaveClass(/opacity-60/);
     await notificationsPage.clickNotification(notification);
@@ -796,7 +866,7 @@ test.describe('Navigation from Notifications', () => {
 
     // Opening handles the unread attention state without dismissing the item.
     await notificationsPage.gotoDirectly();
-    const readNotification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const readNotification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(readNotification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
     await expect(readNotification).toHaveAttribute('data-notification-state', 'read');
   });
@@ -833,7 +903,7 @@ test.describe('Cross-Tab Sync', () => {
 
       // Navigate to notifications page in second tab - should see the notification
       await notificationsPage1b.goto();
-      await notificationsPage1b.expectNotificationWithSummary('mentioned you.');
+      await notificationsPage1b.expectNotificationWithSummary('mentioned you');
     });
   });
 
@@ -862,7 +932,7 @@ test.describe('Cross-Tab Sync', () => {
 
       // User A: Dismiss the notification in the first tab.
       await notificationsPage.goto();
-      const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+      const notification = notificationsPage.getNotificationBySummary('mentioned you');
       await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
       await notificationsPage.dismiss(notification);
       await notificationsPage.expectUnreadEmpty();
@@ -899,7 +969,7 @@ test.describe('Cross-Tab Sync', () => {
 
       // User A (tab 2): Go to notifications page and verify notification exists
       await notificationsPage1b.gotoDirectly();
-      const notification1b = notificationsPage1b.getNotificationBySummary('mentioned you.');
+      const notification1b = notificationsPage1b.getNotificationBySummary('mentioned you');
       await expect(notification1b).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
 
       // User A (tab 1): Enter the general room (marks the mention read)
@@ -995,7 +1065,7 @@ test.describe('Cross-Tab Sync', () => {
       // room. Pre-fix this would only sync the bell across tabs; the
       // room-level badge would linger on Tab 2 and re-appear after reload.
       await notificationsPage.goto();
-      const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+      const notification = notificationsPage.getNotificationBySummary('mentioned you');
       await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
       await notificationsPage.dismiss(notification);
       await notificationsPage.expectUnreadEmpty();
@@ -1041,7 +1111,7 @@ test.describe('Real-time Notification Updates', () => {
     await postMentionFromServerUser(browser!, serverURL, userA, 'real-time test');
 
     // User A: Notification should appear without refresh
-    const notification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const notification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
 
     // The empty state should be gone and the notification row should be visible.
@@ -1183,7 +1253,7 @@ test.describe('Page Title Notification Count', () => {
 
     // Dismiss the unread notification explicitly.
     await notificationsPage.goto();
-    await notificationsPage.dismiss(notificationsPage.getNotificationBySummary('mentioned you.'));
+    await notificationsPage.dismiss(notificationsPage.getNotificationBySummary('mentioned you'));
 
     // Title should no longer have count prefix
     await expect(page).toHaveTitle(/^(?!\(\d+\)).*$/);
@@ -1235,7 +1305,7 @@ test.describe('Page Title Notification Count', () => {
 
     // Dismiss one notification.
     await notificationsPage.goto();
-    const mentionNotification = notificationsPage.getNotificationBySummary('mentioned you.');
+    const mentionNotification = notificationsPage.getNotificationBySummary('mentioned you');
     await expect(mentionNotification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
     await notificationsPage.dismiss(mentionNotification);
 
@@ -1244,7 +1314,7 @@ test.describe('Page Title Notification Count', () => {
 
     // Dismiss the remaining notification.
     const replyNotification = notificationsPage.getNotificationBySummary(
-      'replied in a thread you follow.'
+      'replied in a thread you follow'
     );
     await notificationsPage.dismiss(replyNotification);
 
@@ -1282,15 +1352,18 @@ test.describe('Clickable Notification Badges', () => {
     await expect(roomNotificationBadge).toHaveText('1');
 
     // Click the notification badge (not the room link itself).
-    await roomNotificationBadge.click();
+    const target = roomPage.getMessage(messageText).locator;
+    // Start observing before navigation can consume the brief highlight flash.
+    await Promise.all([
+      expect(target).toHaveClass(/highlight-flash/),
+      roomNotificationBadge.click()
+    ]);
 
     // Verify navigated to general room. Highlight intent is delivered via
     // PendingHighlightStore now (not ?highlight= URL param), so the URL is clean.
     await page.waitForURL(routes.patterns.anyRoom);
     await expect(page.getByRole('heading', { name: '# general' })).toBeVisible();
-    const target = roomPage.getMessage(messageText).locator;
     await expect(target).toBeInViewport();
-    await expect(target).toHaveClass(/highlight-flash/);
 
     // Verify notification badge is gone (notification was marked read).
     await expect(roomNotificationBadge).not.toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
@@ -1384,7 +1457,7 @@ test.describe('Room Reply Notifications', () => {
 
     // Verify notification page shows reply notification with correct content
     await notificationsPage.goto();
-    const notification = notificationsPage.getNotificationBySummary('replied to your message.');
+    const notification = notificationsPage.getNotificationBySummary('replied to you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
     await notificationsPage.expectNotificationWithLocation(notification, 'general');
   });
@@ -1410,7 +1483,7 @@ test.describe('Room Reply Notifications', () => {
 
     // User A: Click the reply notification
     await notificationsPage.goto();
-    const notification = notificationsPage.getNotificationBySummary('replied to your message.');
+    const notification = notificationsPage.getNotificationBySummary('replied to you');
     await expect(notification).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
     await notificationsPage.clickNotification(notification);
 

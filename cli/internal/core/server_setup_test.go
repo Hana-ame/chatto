@@ -6,13 +6,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/testutil"
 
-	"hmans.de/chatto/internal/evtstream"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func setupInput(login string) ServerSetupInput {
@@ -59,14 +60,11 @@ func TestServerSetupLifecycle(t *testing.T) {
 }
 
 func TestServerSetupConcurrentReplicas(t *testing.T) {
-	first, nc := setupTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	first := startReplica(t, ns, testCoreConfig())
 	first.config.SkipSetupWizard = false
 	ctx := testContext(t)
-	second, err := NewChattoCore(ctx, nc, first.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startCoreServices(t, second)
+	second := startReplica(t, ns, first.config)
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	for i, c := range []*ChattoCore{first, second} {
@@ -204,22 +202,22 @@ func TestServerSetupLegacyHistoryStaysClosed(t *testing.T) {
 	}
 }
 
-// setupTrafficStream inserts an unrelated durable write after each Info read,
-// making a whole-stream OCC decision stale on every attempt.
-type setupTrafficStream struct {
-	jetstream.Stream
+// setupTrafficJetStream inserts an unrelated durable write after each EVT
+// information read, making a whole-stream OCC decision stale on every attempt.
+type setupTrafficJetStream struct {
+	jetstream.JetStream
 	afterInfo func() error
 }
 
-func (s setupTrafficStream) Info(ctx context.Context, opts ...jetstream.StreamInfoOpt) (*jetstream.StreamInfo, error) {
-	info, err := s.Stream.Info(ctx, opts...)
-	if err != nil {
-		return nil, err
+func (s setupTrafficJetStream) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := s.JetStream.Stream(ctx, name)
+	if err != nil || name != natsresources.EVT {
+		return stream, err
 	}
 	if err := s.afterInfo(); err != nil {
 		return nil, err
 	}
-	return info, nil
+	return stream, nil
 }
 
 func TestServerSetupUpgradeDoesNotContendWithChatTraffic(t *testing.T) {
@@ -232,12 +230,123 @@ func TestServerSetupUpgradeDoesNotContendWithChatTraffic(t *testing.T) {
 	if err := c.storage.serverEvtStream.DeleteMsg(ctx, seq); err != nil {
 		t.Fatal(err)
 	}
-	c.storage.serverEvtStream = setupTrafficStream{Stream: c.storage.serverEvtStream, afterInfo: func() error {
+	c.js = setupTrafficJetStream{JetStream: c.js, afterInfo: func() error {
 		event := newEvent(SystemActorID, &evtv1.Event{Event: &evtv1.Event_ServerNameChanged{ServerNameChanged: &evtv1.ServerNameChangedEvent{Name: "Traffic"}}})
-		_, err := c.EventPublisher.Append(ctx, evtstream.ConfigSubjectAggregate(ConfigSubjectServer).SubjectFor(event), event)
+		_, err := c.EventPublisher.AppendEventually(ctx, evtstream.ConfigSubjectAggregate(ConfigSubjectServer).SubjectFor(event), event)
 		return err
 	}}
 	if err := c.initializeServerSetup(ctx); err != nil {
 		t.Fatalf("upgrade competed with unrelated traffic: %v", err)
+	}
+}
+
+func TestConfiguredOwnerSetupMatrix(t *testing.T) {
+	c, _ := setupTestCore(t)
+	ctx := testContext(t)
+	c.config.SkipSetupWizard = false
+	for _, disabled := range []bool{false, true} {
+		for _, owners := range []config.OwnersConfig{{}, {Emails: []string{"owner@example.test"}}, {DIDs: []string{"did:web:example.test"}}} {
+			c.config.AuthDirectLoginDisabled = disabled
+			c.config.Owners = owners
+			got, err := c.SetupRequired(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := !(disabled && owners.Configured())
+			if got != want {
+				t.Fatalf("disabled=%v owners=%v: got %v", disabled, owners.Configured(), got)
+			}
+		}
+	}
+}
+
+func TestConfiguredOwnerDIDProviderBoundary(t *testing.T) {
+	c := &ChattoCore{config: config.CoreConfig{Owners: config.OwnersConfig{DIDs: []string{"did:web:owner.example"}}, AuthProviders: []config.AuthProviderConfig{{ID: "internet", Type: "atproto"}}}}
+	for _, tc := range []struct {
+		kind, issuer string
+		want         bool
+	}{{"atproto", "internet", true}, {"oidc", "internet", false}, {"atproto", "removed", false}} {
+		if got := c.isConfiguredOwnerIdentity(ExternalIdentity{ProviderType: tc.kind, Issuer: tc.issuer, Subject: "did:web:owner.example"}); got != tc.want {
+			t.Fatalf("kind=%s issuer=%s got=%v", tc.kind, tc.issuer, got)
+		}
+	}
+}
+
+func TestDIDOwnerReconciledAtReplicaBoot(t *testing.T) {
+	ns, _ := testutil.StartNATS(t)
+	cfg := testCoreConfig()
+	cfg.AuthProviders = []config.AuthProviderConfig{{ID: "internet", Type: "atproto"}}
+	first := startReplica(t, ns, cfg)
+	ctx := testContext(t)
+	user, err := first.CreateUser(ctx, SystemActorID, "founder", "Founder", "correct-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.LinkExternalIdentity(ctx, "internet", "atproto", "internet", "did:web:owner.example", user.Id); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.notificationMaterializer.WaitCurrent(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Owners.DIDs = []string{"did:web:owner.example"}
+	second := startReplica(t, ns, cfg)
+	owner, err := second.IsServerOwner(ctx, user.Id)
+	if err != nil || !owner {
+		t.Fatalf("boot owner=%v err=%v", owner, err)
+	}
+}
+
+func TestDIDOwnerGrantOnExistingAccountLink(t *testing.T) {
+	c, _ := setupTestCore(t)
+	ctx := testContext(t)
+	c.config.AuthProviders = []config.AuthProviderConfig{{ID: "internet", Type: "atproto"}}
+	c.config.Owners.DIDs = []string{"did:web:owner.example"}
+	user, err := c.CreateUser(ctx, SystemActorID, "founder", "Founder", "correct-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.LinkExternalIdentity(ctx, "internet", "atproto", "internet", "did:web:owner.example", user.Id); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := c.IsServerOwner(ctx, user.Id)
+	if err != nil || !owner {
+		t.Fatalf("owner=%v err=%v", owner, err)
+	}
+}
+
+func TestConfiguredDIDOwnerCreationPreservesSetupState(t *testing.T) {
+	c, _ := setupTestCore(t)
+	ctx := testContext(t)
+	c.config.SkipSetupWizard = false
+	c.config.AuthDirectLoginDisabled = true
+	c.config.AuthProviders = []config.AuthProviderConfig{{ID: "internet", Type: "atproto"}}
+	c.config.Owners.DIDs = []string{"did:web:owner.example"}
+	before, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.SetupAggregate().AllEventsFilter())
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := &PendingExternalIdentityFlow{Kind: ExternalIdentityFlowKindCreate, ProviderID: "internet", ProviderType: "atproto", Issuer: "internet", Subject: "did:web:owner.example"}
+	user, err := c.CreateUserForExternalIdentity(ctx, "founder", "Founder", flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := c.IsServerOwner(ctx, user.Id)
+	if err != nil || !owner {
+		t.Fatalf("owner=%v err=%v", owner, err)
+	}
+	after, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.SetupAggregate().AllEventsFilter())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatal("owner creation changed durable setup state")
+	}
+	c.config.Owners.DIDs = nil
+	if err := c.applyConfigOwners(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner, err = c.IsServerOwner(ctx, user.Id)
+	if err != nil || !owner {
+		t.Fatal("configuration removal revoked owner")
 	}
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"testing"
 )
@@ -14,6 +15,9 @@ func permissionMetadata(permission Permission, category PermissionCategory, scop
 	}
 }
 
+// installTestPermissionInclusion adds a test permission chain to the
+// package-wide permission catalog until the test ends. Sequential tests and
+// cleanup keep the replacement catalog within the calling test.
 func installTestPermissionInclusion(t testing.TB) (Permission, Permission) {
 	t.Helper()
 	broad := Permission("test.manage")
@@ -28,12 +32,8 @@ func installTestPermissionInclusion(t testing.TB) (Permission, Permission) {
 	}
 	previous := permissionIndex
 	permissionIndex = make(map[Permission]PermissionMetadata, len(previous)+len(validated))
-	for permission, metadata := range previous {
-		permissionIndex[permission] = metadata
-	}
-	for permission, metadata := range validated {
-		permissionIndex[permission] = metadata
-	}
+	maps.Copy(permissionIndex, previous)
+	maps.Copy(permissionIndex, validated)
 	t.Cleanup(func() {
 		permissionIndex = previous
 	})
@@ -82,31 +82,6 @@ func TestGetPermissionMetadata(t *testing.T) {
 	})
 }
 
-func TestPermissionMetadata_PrivilegedModeClassification(t *testing.T) {
-	elevated := map[Permission]bool{
-		PermServerManage:          true,
-		PermServerManageNeighbors: true,
-		PermRoomCreate:            true,
-		PermRoomManage:            true,
-		PermRoomMemberRemove:      true,
-		PermMessageManage:         true,
-		PermRoleManage:            true,
-		PermRoleAssign:            true,
-		PermAdminUsersView:        true,
-		PermAdminAuditView:        true,
-		PermUserInvite:            true,
-		PermUserDeleteAny:         true,
-		PermUserManageAccounts:    true,
-		PermUserManagePermissions: true,
-		PermBotManage:             true,
-	}
-	for _, metadata := range AllPermissions() {
-		if got, want := metadata.RequiresPrivilegedMode, elevated[metadata.Permission]; got != want {
-			t.Errorf("permission %s RequiresPrivilegedMode = %v, want %v", metadata.Permission, got, want)
-		}
-	}
-}
-
 // ============================================================================
 // ValidatePermission Tests
 // ============================================================================
@@ -138,20 +113,6 @@ func TestValidatePermission(t *testing.T) {
 			if err := ValidatePermission(perm); err == nil {
 				t.Errorf("ValidatePermission(%v) should have returned error", perm)
 			}
-		}
-	})
-}
-
-func TestValidatePermissionString(t *testing.T) {
-	t.Run("accepts valid permission string", func(t *testing.T) {
-		if err := ValidatePermissionString("message.post"); err != nil {
-			t.Errorf("ValidatePermissionString returned error: %v", err)
-		}
-	})
-
-	t.Run("rejects invalid permission string", func(t *testing.T) {
-		if err := ValidatePermissionString("invalid.perm"); err == nil {
-			t.Error("ValidatePermissionString should have returned error for invalid permission")
 		}
 	})
 }
@@ -189,6 +150,10 @@ func TestPermissionAppliesAtScope(t *testing.T) {
 		{"room.remove-member at server", PermRoomMemberRemove, ScopeServer, true},
 		{"room.remove-member at room", PermRoomMemberRemove, ScopeRoom, true},
 		{"message.manage at room", PermMessageManage, ScopeRoom, true},
+		{"message.pin at server", PermMessagePin, ScopeServer, true},
+		{"message.pin at group", PermMessagePin, ScopeGroup, true},
+		{"message.pin at room", PermMessagePin, ScopeRoom, true},
+		{"message.pin at DM", PermMessagePin, ScopeDM, false},
 		{"room.create at server", PermRoomCreate, ScopeServer, true},
 		{"room.create at group", PermRoomCreate, ScopeGroup, true},
 
@@ -250,63 +215,6 @@ func TestPermissionsForScope(t *testing.T) {
 }
 
 // ============================================================================
-// PermissionsForCategory Tests
-// ============================================================================
-
-func TestPermissionsForCategory(t *testing.T) {
-	t.Run("returns server category permissions", func(t *testing.T) {
-		perms := PermissionsForCategory(CategoryServer)
-		if len(perms) == 0 {
-			t.Fatal("Expected at least one server-category permission")
-		}
-		found := false
-		for _, p := range perms {
-			if p.Permission == PermServerManage {
-				found = true
-			}
-			if p.Category != CategoryServer {
-				t.Errorf("Permission %v has category %v, expected %v",
-					p.Permission, p.Category, CategoryServer)
-			}
-		}
-		if !found {
-			t.Error("Expected server.manage in server category")
-		}
-	})
-
-	t.Run("returns admin category permissions", func(t *testing.T) {
-		perms := PermissionsForCategory(CategoryAdmin)
-		if len(perms) == 0 {
-			t.Fatal("Expected at least one admin permission")
-		}
-
-		for _, p := range perms {
-			if p.Category != CategoryAdmin {
-				t.Errorf("Permission %v has category %v, expected %v",
-					p.Permission, p.Category, CategoryAdmin)
-			}
-		}
-
-		foundAdminUsersView := false
-		for _, p := range perms {
-			if p.Permission == PermAdminUsersView {
-				foundAdminUsersView = true
-			}
-		}
-		if !foundAdminUsersView {
-			t.Error("Expected admin.view-users in admin category")
-		}
-	})
-
-	t.Run("returns empty for nonexistent category", func(t *testing.T) {
-		perms := PermissionsForCategory("nonexistent")
-		if len(perms) != 0 {
-			t.Errorf("Expected empty result for nonexistent category, got %d permissions", len(perms))
-		}
-	})
-}
-
-// ============================================================================
 // Default Permissions Tests
 // ============================================================================
 
@@ -321,7 +229,6 @@ func TestDefaultEveryonePermissions(t *testing.T) {
 		PermMessageAttach,
 		PermMessageReact,
 		PermMessageEcho,
-		PermBotCreate,
 		PermCallStart, PermCallJoin, PermCallVoice, PermCallCamera, PermCallScreenShare,
 	}
 	if !slices.Equal(DefaultEveryonePermissions(), want) {
@@ -420,6 +327,7 @@ func TestValidatePermissionCatalog(t *testing.T) {
 func TestDefaultModeratorPermissions(t *testing.T) {
 	want := []Permission{
 		PermMessageManage,
+		PermMessagePin,
 		PermRoomMemberRemove,
 	}
 	if !slices.Equal(DefaultModeratorPermissions(), want) {
@@ -487,12 +395,16 @@ func TestPermissionConsistency(t *testing.T) {
 		want := []Permission{
 			PermServerManage,
 			PermUserInvite,
+			PermUserManageInvites,
 			PermRoomCreate,
 			PermRoomJoin,
 			PermRoomList,
 			PermRoomManage,
+			PermRoomManageNotice,
+			PermRoomInvite,
 			PermRoomMemberRemove,
 			PermMessageManage,
+			PermMessagePin,
 			PermRoleManage,
 			PermRoleAssign,
 			PermAdminUsersView,
@@ -501,6 +413,7 @@ func TestPermissionConsistency(t *testing.T) {
 			PermUserDeleteSelf,
 			PermUserManageAccounts,
 			PermUserManagePermissions,
+			PermBotCreate,
 			PermBotManage,
 		}
 		if !slices.Equal(DefaultAdminPermissions(), want) {

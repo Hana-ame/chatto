@@ -88,11 +88,11 @@ func TestChattoCore_CanDeleteUser(t *testing.T) {
 	}
 }
 
-func TestChattoCore_DeleteUser_PreservesSpaceAndPurgesUser(t *testing.T) {
+func TestChattoCore_DeleteUser_PurgesUser(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	user, err := core.CreateUser(ctx, "system", "spacemember", "Space Member", "password123")
+	user, err := core.CreateUser(ctx, "system", "deleteduser", "Deleted User", "password123")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
 	}
@@ -160,10 +160,6 @@ func TestChattoCore_DeleteUser_WithMessageBodies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create user2: %v", err)
 	}
-
-	// Create a space with both users
-
-	// User 2 joins the space
 
 	// Create a room
 	room, err := core.CreateRoom(ctx, user1.Id, KindChannel, "", "General", "General discussion")
@@ -264,8 +260,6 @@ func TestChattoCore_DeleteUser_RoomMembershipIntegrity(t *testing.T) {
 
 	// Create a space
 
-	// User 2 joins the space
-
 	// Create a room
 	room, err := core.CreateRoom(ctx, user1.Id, KindChannel, "", "General", "General discussion")
 	if err != nil {
@@ -362,7 +356,7 @@ func TestChattoCore_DeleteUser_KeepsDMMembership(t *testing.T) {
 
 	// DM membership is fixed at creation, so the deleted account stays a
 	// participant and the DM does not turn into a self-DM.
-	ids, err := core.ListRoomMemberIDsForList(ctx, remaining.Id, dm.Id)
+	ids, err := core.roomMemberships.ListRoomMemberIDsForList(ctx, remaining.Id, dm.Id)
 	if err != nil {
 		t.Fatalf("ListRoomMemberIDsForList: %v", err)
 	}

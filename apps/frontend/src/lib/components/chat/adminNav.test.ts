@@ -7,6 +7,61 @@ function permissions(overrides: Partial<ServerPermissions> = {}): ServerPermissi
 }
 
 describe('getAdminNavItems', () => {
+  it('uses the preview only for inaccessible pages supported by the server', () => {
+    const items = getAdminNavItems({
+      serverSegment: 'local',
+      permissions: permissions({ canManageInvites: true }),
+      preview: {
+        active: false,
+        permissions: permissions({ canManageServer: true }),
+        requestAccess: () => {}
+      },
+      limitedFeatures: ['backgroundJobs']
+    });
+    expect(items.find((item) => item.label === 'General')?.requestAccess).toBeTypeOf('function');
+    expect(items.find((item) => item.label === 'Invites')).toBeDefined();
+    expect(items.find((item) => item.label === 'Invites')?.requestAccess).toBeUndefined();
+    expect(items.some((item) => ['Jobs', 'System'].includes(item.label))).toBe(false);
+  });
+
+  it('describes Registration separately from invitation code management', () => {
+    const items = getAdminNavItems({
+      serverSegment: 'local',
+      permissions: permissions({ canManageServer: true, canManageInvites: true })
+    });
+    expect(items.find((item) => item.label === 'Registration')?.description).toBe(
+      'Control how new accounts join this server.'
+    );
+    expect(items.find((item) => item.label === 'Invites')?.description).toBe(
+      'Create and manage invitation codes.'
+    );
+  });
+
+  it('shows Jobs only with server.manage', () => {
+    const hidden = getAdminNavItems({
+      serverSegment: 'local',
+      permissions: permissions({ canManageRooms: true })
+    });
+    const visible = getAdminNavItems({
+      serverSegment: 'local',
+      permissions: permissions({ canManageServer: true })
+    });
+    expect(hidden.some((item) => item.label === 'Jobs')).toBe(false);
+    expect(visible.find((item) => item.label === 'Jobs')?.href).toBe(
+      '/chat/local/manage/server/jobs'
+    );
+  });
+
+  it('hides Jobs when the server version has no job queue', () => {
+    const items = getAdminNavItems({
+      serverSegment: 'local',
+      permissions: permissions({ canManageServer: true }),
+      limitedFeatures: ['backgroundJobs']
+    });
+    expect(items.some((item) => item.label === 'Jobs')).toBe(false);
+    expect(items.some((item) => item.label === 'General')).toBe(true);
+  });
+
   it('lists nothing until the viewer permissions load', () => {
     expect(
       getAdminNavItems({ serverSegment: 'local', permissions: NO_SERVER_PERMISSIONS })
@@ -66,7 +121,7 @@ describe('getAdminNavItems', () => {
     expect(items.some((item) => item.label === 'Members')).toBe(false);
   });
 
-  it('hides Permissions without role management', () => {
+  it('shows Roles without Permissions for role assigners', () => {
     const items = getAdminNavItems({
       serverSegment: 'local',
       permissions: permissions({
@@ -76,6 +131,7 @@ describe('getAdminNavItems', () => {
       })
     });
 
+    expect(items.some((item) => item.label === 'Roles')).toBe(true);
     expect(items.some((item) => item.label === 'Permissions')).toBe(false);
   });
 
@@ -85,23 +141,28 @@ describe('getAdminNavItems', () => {
       permissions: permissions({ canViewAdmin: true, canAdminManageRoles: true })
     });
 
-    expect(items.some((item) => item.label === 'Permissions')).toBe(true);
+    const roleIndex = items.findIndex((item) => item.label === 'Roles');
+    expect(roleIndex).toBeGreaterThanOrEqual(0);
+    expect(items[roleIndex + 1]?.label).toBe('Permissions');
   });
 
-  it('shows Invite links only for invitation managers', () => {
+  it('shows Invites, but not Registration, for either invitation permission', () => {
     const hidden = getAdminNavItems({
       serverSegment: 'local',
-      permissions: permissions({ canViewAdmin: true })
+      permissions: permissions({ canViewAdmin: true, canInviteUsers: true })
     });
     const visible = getAdminNavItems({
       serverSegment: 'local',
       permissions: permissions({ canViewAdmin: true, canManageInvites: true })
     });
 
-    expect(hidden.some((item) => item.label === 'Invite links')).toBe(false);
-    expect(visible.find((item) => item.label === 'Invite links')?.href).toBe(
-      '/chat/local/manage/server/invite-links'
-    );
+    expect(hidden.some((item) => item.label === 'Registration')).toBe(false);
+    expect(visible.some((item) => item.label === 'Registration')).toBe(false);
+    for (const items of [hidden, visible]) {
+      expect(items.find((item) => item.label === 'Invites')?.href).toBe(
+        '/chat/local/manage/server/invites'
+      );
+    }
   });
 
   it('shows Neighbors only for Neighbor managers', () => {
@@ -129,6 +190,7 @@ describe('getAdminNavItems', () => {
     expect(items.find((item) => item.label === 'General')?.href).toBe(
       '/chat/local/manage/server/general'
     );
+    expect(items.slice(0, 2).map((item) => item.label)).toEqual(['General', 'Registration']);
     expect(items.find((item) => item.label === 'Rooms')?.href).toBe('/chat/local/manage/rooms');
   });
 });

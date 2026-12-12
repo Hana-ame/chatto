@@ -1,5 +1,6 @@
 {
   "preview": {
+    "hover_unavailable": "لا تتوفر معاينة لهذا الرابط.",
     "dismiss": "تجاهل المعاينة",
     "delete": "حذف المعاينة",
     "open_link": "افتح الرابط",
@@ -11,7 +12,7 @@
     "youtube_title": "فيديو YouTube",
     "youtube_dismiss": "إزالة الفيديو",
     "youtube_delete": "حذف الفيديو",
-    "youtube_open": "مفتوح على اليوتيوب",
+    "youtube_open": "فتح على YouTube",
     "youtube_delete_embed": "حذف التضمين"
   }
 }

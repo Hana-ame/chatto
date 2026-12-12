@@ -109,7 +109,15 @@ type NotificationDeliveryModes struct {
 	Reactions     *NotificationDeliveryMode `protobuf:"varint,9,opt,name=reactions,proto3,enum=chatto.core.evt.v1.NotificationDeliveryMode,oneof" json:"reactions,omitempty"`
 	// Root messages posted directly to joined channel rooms. Thread messages
 	// and direct messages use their own signal classes.
-	RoomMessages  *NotificationDeliveryMode `protobuf:"varint,10,opt,name=room_messages,json=roomMessages,proto3,enum=chatto.core.evt.v1.NotificationDeliveryMode,oneof" json:"room_messages,omitempty"`
+	RoomMessages *NotificationDeliveryMode `protobuf:"varint,10,opt,name=room_messages,json=roomMessages,proto3,enum=chatto.core.evt.v1.NotificationDeliveryMode,oneof" json:"room_messages,omitempty"`
+	// Delivery mode for invitations to join a channel room.
+	RoomInvitations *NotificationDeliveryMode `protobuf:"varint,11,opt,name=room_invitations,json=roomInvitations,proto3,enum=chatto.core.evt.v1.NotificationDeliveryMode,oneof" json:"room_invitations,omitempty"`
+	// Delivery mode when a call starts in a direct message.
+	// Supported modes are Off, In-app notification, and Push notification.
+	DirectCalls *NotificationDeliveryMode `protobuf:"varint,12,opt,name=direct_calls,json=directCalls,proto3,enum=chatto.core.evt.v1.NotificationDeliveryMode,oneof" json:"direct_calls,omitempty"`
+	// Delivery mode when a call starts in a channel room.
+	// Supported modes are Off, In-app notification, and Push notification.
+	RoomCalls     *NotificationDeliveryMode `protobuf:"varint,13,opt,name=room_calls,json=roomCalls,proto3,enum=chatto.core.evt.v1.NotificationDeliveryMode,oneof" json:"room_calls,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -215,11 +223,33 @@ func (x *NotificationDeliveryModes) GetRoomMessages() NotificationDeliveryMode {
 	return NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED
 }
 
+func (x *NotificationDeliveryModes) GetRoomInvitations() NotificationDeliveryMode {
+	if x != nil && x.RoomInvitations != nil {
+		return *x.RoomInvitations
+	}
+	return NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED
+}
+
+func (x *NotificationDeliveryModes) GetDirectCalls() NotificationDeliveryMode {
+	if x != nil && x.DirectCalls != nil {
+		return *x.DirectCalls
+	}
+	return NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED
+}
+
+func (x *NotificationDeliveryModes) GetRoomCalls() NotificationDeliveryMode {
+	if x != nil && x.RoomCalls != nil {
+		return *x.RoomCalls
+	}
+	return NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_UNSPECIFIED
+}
+
 var File_chatto_core_evt_v1_notification_policy_proto protoreflect.FileDescriptor
 
 const file_chatto_core_evt_v1_notification_policy_proto_rawDesc = "" +
 	"\n" +
-	",chatto/core/evt/v1/notification_policy.proto\x12\x12chatto.core.evt.v1\"\xbc\b\n" +
+	",chatto/core/evt/v1/notification_policy.proto\x12\x12chatto.core.evt.v1\"\xf7\n" +
+	"\n" +
 	"\x19NotificationDeliveryModes\x12Z\n" +
 	"\x0fdirect_messages\x18\x01 \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\x00R\x0edirectMessages\x88\x01\x01\x12Z\n" +
 	"\x0fdirect_mentions\x18\x02 \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\x01R\x0edirectMentions\x88\x01\x01\x12K\n" +
@@ -231,7 +261,12 @@ const file_chatto_core_evt_v1_notification_policy_proto_rawDesc = "" +
 	"\x0efollowed_rooms\x18\b \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeB\x02\x18\x01H\aR\rfollowedRooms\x88\x01\x01\x12O\n" +
 	"\treactions\x18\t \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\bR\treactions\x88\x01\x01\x12V\n" +
 	"\rroom_messages\x18\n" +
-	" \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\tR\froomMessages\x88\x01\x01B\x12\n" +
+	" \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\tR\froomMessages\x88\x01\x01\x12\\\n" +
+	"\x10room_invitations\x18\v \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\n" +
+	"R\x0froomInvitations\x88\x01\x01\x12T\n" +
+	"\fdirect_calls\x18\f \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\vR\vdirectCalls\x88\x01\x01\x12P\n" +
+	"\n" +
+	"room_calls\x18\r \x01(\x0e2,.chatto.core.evt.v1.NotificationDeliveryModeH\fR\troomCalls\x88\x01\x01B\x12\n" +
 	"\x10_direct_messagesB\x12\n" +
 	"\x10_direct_mentionsB\n" +
 	"\n" +
@@ -243,7 +278,10 @@ const file_chatto_core_evt_v1_notification_policy_proto_rawDesc = "" +
 	"\x0f_followed_roomsB\f\n" +
 	"\n" +
 	"_reactionsB\x10\n" +
-	"\x0e_room_messages*\xd6\x02\n" +
+	"\x0e_room_messagesB\x13\n" +
+	"\x11_room_invitationsB\x0f\n" +
+	"\r_direct_callsB\r\n" +
+	"\v_room_calls*\xd6\x02\n" +
 	"\x18NotificationDeliveryMode\x12*\n" +
 	"&NOTIFICATION_DELIVERY_MODE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eNOTIFICATION_DELIVERY_MODE_OFF\x10\x01\x12)\n" +
@@ -251,8 +289,8 @@ const file_chatto_core_evt_v1_notification_policy_proto_rawDesc = "" +
 	".NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION\x10\x02\x12(\n" +
 	" NOTIFICATION_DELIVERY_MODE_ALERT\x10\x03\x1a\x02\b\x01\x120\n" +
 	",NOTIFICATION_DELIVERY_MODE_PUSH_NOTIFICATION\x10\x03\x12+\n" +
-	"'NOTIFICATION_DELIVERY_MODE_UNREAD_BADGE\x10\x04\x1a\x02\x10\x01B\xd2\x01\n" +
-	"\x16com.chatto.core.evt.v1B\x17NotificationPolicyProtoP\x01Z4hmans.de/chatto/internal/pb/chatto/core/evt/v1;evtv1\xa2\x02\x03CCE\xaa\x02\x12Chatto.Core.Evt.V1\xca\x02\x12Chatto\\Core\\Evt\\V1\xe2\x02\x1eChatto\\Core\\Evt\\V1\\GPBMetadata\xea\x02\x15Chatto::Core::Evt::V1b\x06proto3"
+	"'NOTIFICATION_DELIVERY_MODE_UNREAD_BADGE\x10\x04\x1a\x02\x10\x01B\xe3\x01\n" +
+	"\x16com.chatto.core.evt.v1B\x17NotificationPolicyProtoP\x01ZEgithub.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1;evtv1\xa2\x02\x03CCE\xaa\x02\x12Chatto.Core.Evt.V1\xca\x02\x12Chatto\\Core\\Evt\\V1\xe2\x02\x1eChatto\\Core\\Evt\\V1\\GPBMetadata\xea\x02\x15Chatto::Core::Evt::V1b\x06proto3"
 
 var (
 	file_chatto_core_evt_v1_notification_policy_proto_rawDescOnce sync.Once
@@ -283,11 +321,14 @@ var file_chatto_core_evt_v1_notification_policy_proto_depIdxs = []int32{
 	0,  // 7: chatto.core.evt.v1.NotificationDeliveryModes.followed_rooms:type_name -> chatto.core.evt.v1.NotificationDeliveryMode
 	0,  // 8: chatto.core.evt.v1.NotificationDeliveryModes.reactions:type_name -> chatto.core.evt.v1.NotificationDeliveryMode
 	0,  // 9: chatto.core.evt.v1.NotificationDeliveryModes.room_messages:type_name -> chatto.core.evt.v1.NotificationDeliveryMode
-	10, // [10:10] is the sub-list for method output_type
-	10, // [10:10] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	0,  // 10: chatto.core.evt.v1.NotificationDeliveryModes.room_invitations:type_name -> chatto.core.evt.v1.NotificationDeliveryMode
+	0,  // 11: chatto.core.evt.v1.NotificationDeliveryModes.direct_calls:type_name -> chatto.core.evt.v1.NotificationDeliveryMode
+	0,  // 12: chatto.core.evt.v1.NotificationDeliveryModes.room_calls:type_name -> chatto.core.evt.v1.NotificationDeliveryMode
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_chatto_core_evt_v1_notification_policy_proto_init() }

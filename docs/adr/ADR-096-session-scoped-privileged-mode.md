@@ -4,6 +4,8 @@
 
 **Status:** Accepted
 
+> **Amended 2026-11-19.** Role grants now require activation only when the role is protected. Sessions activate the selected roles. The owner override requires selection of `owner`. Direct user grants apply with Shield Mode on or off. See [FDR-046](../fdr/FDR-046-privileged-mode.md).
+
 > **Amended 2026-09-25:** [ADR-105](ADR-105-privileged-mode-gates-owner-override.md)
 > also gates the effective-owner override with privileged mode. Realtime
 > fan-out and notification decisions use the privileged-mode state of the
@@ -25,13 +27,9 @@ cannot safely represent authority on several independent servers.
 
 ## Decision
 
-The permission catalog identifies permissions that require privileged mode.
-Chatto requires an authenticated human to activate privileged mode before
-these assigned permissions become effective. Roles and direct grants continue
-to define entitlement. Activation does not change RBAC state.
+Role protection determines which grants a human must activate. Direct user grants and unprotected role grants apply during ordinary use. Activation does not change RBAC state.
 
-One activation applies to all elevation-required permissions that the user is
-currently entitled to use on that server. It does not grant a new permission.
+One activation applies to the protected roles the user selects on that server. It does not grant a new permission.
 A later role removal or deny takes effect during an active window.
 
 The first activation flow uses an explicit user confirmation. An activation
@@ -63,10 +61,29 @@ can be used now. The bundled client puts the control in the current-user area
 for the selected server. Each mutation response includes the new effective
 server capabilities and permissions, which the client applies immediately. It
 then keeps its realtime projection and resume cursor and reconnects. The
-client reads current viewer and room resources through ConnectRPC before it
-completes catch-up. A normal cursor resume contains only later EVT changes and
-cannot represent this runtime-state mutation. These resource updates change
+client reads room and room-group resources through ConnectRPC before it
+completes catch-up. After an immediate reconnect from a caught-up live socket
+reports `RESUMED`, the client uses the mutation's viewer permissions. It reads
+only missing DM profiles and reloads only timelines whose message permissions
+changed. It does not refresh all cached users or unrelated current values for
+this permission change. A normal cursor resume contains only later EVT changes
+and cannot represent this runtime-state mutation. These resource updates change
 room-scoped permissions without unmounting the current interface.
+
+Snapshots, expiry, network recovery, queued reconnects, and failed permission
+reads use full current-value recovery. Late permission reads cannot complete a
+newer authorization refresh. Explicit mutation responses run in call order.
+Deactivation can proceed while an earlier projection refresh is pending.
+A new mutation response replaces an in-progress transport immediately. The
+replacement uses full current-value recovery, and the old reads cannot fail
+the replacement socket, publish stale viewer authority, or complete its
+authorization generation. Ordinary reconnect requests still coalesce while a
+connection attempt is in progress.
+Validated small replay gaps use the general catch-up budget, so the audit facts
+from rapid changes do not exhaust the stricter large-replay budget. Both paths
+keep the same concurrency, authorization, and replay-work limits.
+The mutation handlers assemble only the viewer capabilities and permission
+fields that their responses return.
 
 The realtime connection retains the privilege deadline accepted during its
 subscription. At that deadline, the server cancels authorized work and sends a
@@ -76,8 +93,8 @@ local deadline as a prompt fallback.
 
 Privileged-mode authority stays in runtime state. Chatto writes minimal
 `PrivilegedModeActivatedEvent` and `PrivilegedModeDeactivatedEvent` facts to
-EVT for the event log. The activation fact includes the deadline, so automatic
-expiry does not require a scheduled event. These facts are audit-only and do
+EVT for the event log. The activation fact records the selected role names and the deadline. Older activation facts omit the role names. Automatic
+expiry does not require a scheduled event because the activation fact already records the deadline. These facts are audit-only and do
 not change runtime authority during replay. If the runtime-state mutation
 succeeds but its audit append fails, Chatto keeps the runtime result and logs
 the failure. This prevents an audit outage from keeping privilege active.

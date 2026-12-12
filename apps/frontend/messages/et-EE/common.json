@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "Lähtekood",
+    "code_render": "Vaade",
+    "code_render_failed": "Eelvaade pole saadaval. Lähtekood on endiselt saadaval.",
+    "keyboard_shortcuts": {
+      "description": "Valige klahvid sagedaste toimingute jaoks",
+      "system": "Süsteemi kiirklahvid",
+      "push_to_talk": "Rääkimiseks vajuta",
+      "toggle_mute": "Vaigista mikrofon või lülita see sisse",
+      "record": "Vajutage {modifier} või {alternative} koos klahviga",
+      "unavailable": "Kiirklahv pole saadaval. Valige muu kombinatsioon.",
+      "reset": "Lähtesta",
+      "title": "Klaviatuuri otseteed",
+      "app": "Rakendus",
+      "undo": "Võta tagasi",
+      "redo": "Tee uuesti",
+      "new_line": "Uus rida",
+      "edit_last": "Muuda viimast sõnumit (tühi mustand)",
+      "complete": "Lõpeta mainimine või emotikon"
+    },
+    "action_unavailable": "See toiming pole praegu saadaval.",
+    "edit": "Muuda",
+    "copy_failed": "Lõikelauale kopeerimine ebaõnnestus. Valige tekst ja kopeerige see käsitsi.",
     "cancel": "Tühista",
     "close_sidebar": "Sule külgriba",
     "or": "või",
@@ -21,13 +43,14 @@
     "password_placeholder": "Teie parool",
     "email_placeholder": "sina@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "Vähemalt 8 tähemärki",
+    "password_bytes_placeholder": "Valige parool",
     "password_confirm_placeholder": "Sisestage parool uuesti",
     "validation": {
       "email": "Sisestage kehtiv e-posti aadress",
-      "password_min": "Peab olema vähemalt 8 tähemärki",
+      "password_min_bytes": "Parool on liiga lühike",
+      "password_max": "Parool on liiga pikk",
       "username_min": "Peab olema vähemalt 2 tähemärki",
-      "username_max": "Peab olema kuni 32 tähemärki",
+      "username_max": "Peab olema kuni {max} tähemärki",
       "username_charset": "Ainult tähed, numbrid, punktid, sidekriipsud, allkriipsud",
       "username_end_alphanumeric": "Peab lõppema tähe või numbriga",
       "username_no_consecutive_periods": "Järjestikused perioodid pole lubatud",
@@ -53,6 +76,11 @@
     "saved": "Salvestatud!",
     "rooms": "Toad",
     "copy_to_clipboard": "Kopeeri lõikelauale",
-    "copied_to_clipboard": "Kopeeriti lõikelauale"
+    "copied_to_clipboard": "Kopeeriti lõikelauale",
+    "user_search_placeholder": "Otsi sisselogimise või kuvatava nime järgi...",
+    "no_users": "Ühtegi kasutajat ei leitud",
+    "user_id": "Kasutaja ID",
+    "reason": "Põhjus",
+    "message_of_the_day": "Päeva sõnum"
   }
 }

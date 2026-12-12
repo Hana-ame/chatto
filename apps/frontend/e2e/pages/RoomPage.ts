@@ -3,6 +3,19 @@ import { TIMEOUTS } from '../constants';
 import * as routes from '../routes';
 import { MessageComponent } from './MessageComponent';
 
+/** Reveal a room header action, using the three-dot button when needed. */
+export async function roomHeaderAction(page: Page, name: string): Promise<Locator> {
+  const header = page.getByTestId('room-main-pane').locator('[data-page-reveal]').first();
+  const action = header.getByRole('button', { name, exact: true });
+  const disclosure = header.getByRole('button', { name: /^Actions for #/ });
+  await expect(action.or(disclosure).first()).toBeVisible();
+  if (!(await action.isVisible()) && (await disclosure.getAttribute('aria-expanded')) === 'false') {
+    await disclosure.click();
+  }
+  await expect(action).toBeVisible();
+  return action;
+}
+
 /**
  * Page object for room interactions (message sending, attachments).
  */
@@ -54,9 +67,9 @@ export class RoomPage {
     return this.page.getByRole('button', { name: 'Send message' });
   }
 
-  /** The destination prompt shown after a recent authored message gained a thread. */
-  get recentThreadConfirmationDialog(): Locator {
-    return this.page.getByRole('dialog', { name: 'Continue your previous thread?' });
+  /** The composer hint shown while a room draft could go to the newest root's thread. */
+  get latestThreadHint(): Locator {
+    return this.page.getByTestId('latest-thread-hint');
   }
 
   /** Video attachment preview in the composer (shown when a video file is staged) */
@@ -79,9 +92,9 @@ export class RoomPage {
     return this.page.locator('media-player');
   }
 
-  /** Vidstack media controls bar */
+  /** Vidstack's default layout controls bar, separate from added preview controls. */
   get mediaControls(): Locator {
-    return this.page.locator('media-player media-controls');
+    return this.page.locator('media-player media-video-layout media-controls');
   }
 
   /** Vidstack settings menu (should be hidden via CSS for chat embeds) */
@@ -112,24 +125,15 @@ export class RoomPage {
 
   /** The member list inside the room extras pane */
   get memberList(): Locator {
-    return this.page.locator('aside[aria-label="Room extras"] nav[aria-label="Members"]');
+    return this.page.locator('aside[aria-label="Room extras"]:visible nav[aria-label="Members"]');
   }
 
   /** Open the room's Members panel when it is currently closed. */
   async openMembersPanel(): Promise<void> {
     if (await this.memberList.isVisible()) return;
-
-    const actions = this.page.getByRole('button', { name: /^Actions for #/ });
-    const membersToggle = this.page
-      .locator('[data-testid="room-sidebar-toggle"]:visible')
-      .getByRole('button', { name: 'Members', exact: true });
-    await expect(membersToggle.or(actions).first()).toBeVisible();
-    if ((await actions.isVisible()) && (await actions.getAttribute('aria-expanded')) === 'false') {
-      await actions.click();
-    }
+    const membersToggle = await roomHeaderAction(this.page, 'Members');
 
     // The persisted panel can open before its member list has finished loading.
-    await expect(membersToggle).toBeVisible();
     if ((await membersToggle.getAttribute('aria-pressed')) !== 'true') {
       await membersToggle.click();
     }
@@ -208,21 +212,15 @@ export class RoomPage {
   }
 
   /**
-   * Send a new root message when the composer asks whether a recent thread
-   * should receive it instead. This asserts that the safeguard was shown.
+   * Send a new root message while the composer suggests the latest thread.
+   * This asserts that the hint was shown and that it did not block the send.
    */
   async sendNewRootAfterThread(text: string): Promise<MessageComponent> {
     await this.waitForInputEditable();
     await this.messageInput.fill(text);
     await this.dismissAutocompleteIfOpen(this.messageInput);
+    await expect(this.latestThreadHint).toBeVisible({ timeout: TIMEOUTS.UI_FAST });
     await this.messageInput.press('Control+Enter');
-
-    await expect(this.recentThreadConfirmationDialog).toBeVisible({
-      timeout: TIMEOUTS.UI_FAST
-    });
-    await this.recentThreadConfirmationDialog
-      .getByRole('button', { name: 'Post as new message' })
-      .click();
 
     const message = this.getMessage(text);
     await expect(message.locator).toBeVisible({ timeout: TIMEOUTS.UI_FAST });
@@ -293,7 +291,11 @@ export class RoomPage {
    * Get a MessageComponent for a message containing the given text.
    */
   getMessage(text: string): MessageComponent {
-    const locator = this.page.locator('[role="article"]', { hasText: text });
+    // Skip messages that only quote the text in their reply or "From thread" attribution row.
+    const locator = this.page.locator('[role="article"]', {
+      hasText: text,
+      hasNot: this.page.getByTestId('reply-attribution').filter({ hasText: text })
+    });
     return new MessageComponent(this.page, locator);
   }
 

@@ -1,5 +1,6 @@
 {
   "voice": {
+    "participant_actions": "Actions for {name}",
     "picture_in_picture": "Picture-in-picture",
     "picture_in_picture_failed": "Could not change picture-in-picture mode.",
     "connection_lost": "Connection lost",
@@ -8,10 +9,16 @@
     "starting": "Starting...",
     "already_in_another_call": "Already in another call",
     "join": "Join voice call",
+    "in_this_call": "You’re in the call",
+    "open_call": "Open call",
+    "switch_call": "Switch call",
+    "switch_call_confirm": "Leave your current call and join this one?",
     "join_call": "Join call",
     "start_call": "Start call",
     "leave": "Leave call",
+    "open_room": "Open room",
     "open_call_room": "Open {room}",
+    "open_call_room_on_server": "Open {room} on {server}",
     "share_screen": "Share screen",
     "stop_share_screen": "Stop sharing screen",
     "applications": "Applications",
@@ -30,19 +37,19 @@
     "screen_share": "Screen share",
     "screen_title": "{name}'s screen",
     "devices": "Devices",
-    "turn_off_camera": "Turn off camera",
-    "turn_on_camera": "Turn on camera",
     "mute": "Mute",
     "microphone": "Microphone",
     "speaker": "Speaker",
     "camera": "Camera",
-    "fullscreen_feed": "Fullscreen feed",
     "fullscreen_call": "Fullscreen call",
     "exit_fullscreen_call": "Exit fullscreen call",
+    "pin_to_stage": "Pin {name} to the stage",
+    "unpin_from_stage": "Unpin from the stage",
     "locally_mute_participant": "Mute locally",
     "locally_muted": "Locally muted",
     "unknown_device": "Unknown device",
     "participants": "Call participants",
+    "participant_limit": "This server has reached its call participant limit. Try again later.",
     "join_failed": "Failed to join voice call",
     "encrypted_unsupported": "This browser does not support encrypted voice calls yet. Try the latest Firefox, Chrome, or Edge.",
     "signaling_failed": "Could not reach the voice server. Check your network and try again.",
@@ -80,7 +87,7 @@
       "output_unsupported": "This browser uses the system speaker. Speaker selection is unavailable.",
       "sensitivity": "Noise gate threshold",
       "gate_off": "Off",
-      "gate_unavailable": "Microphone processing unavailable. Using normal audio.",
+      "gate_unavailable": "Microphone processing failed. Turn Boost off and set the noise gate to Off, or rejoin the call.",
       "call_settings": "Call Settings",
       "join_muted": "Join calls with microphone muted",
       "input_level": "Microphone level",
@@ -96,7 +103,7 @@
       "test_in_call": "Leave your call before testing the microphone.",
       "processing": "Microphone processing",
       "voice_boosting": "Voice Boosting",
-      "voice_boosting_description": "Enhance your microphone audio. Turn this off if it causes audio problems."
+      "voice_boosting_description": "Enhance your microphone sound. Off by default. The noise gate works separately."
     },
     "participant_audio": {
       "title": "Participant audio",
@@ -104,7 +111,7 @@
       "voice": "Voice volume",
       "stream": "Stream volume",
       "reset": "Reset volume",
-      "boost_unavailable": "Volume boost is unavailable in this browser.",
+      "boost_unavailable": "Call playback is limited to 100% volume.",
       "enable_audio": "Enable call audio"
     }
   }

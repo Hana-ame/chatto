@@ -9,8 +9,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/core/subjects"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
+	"github.com/chattocorp/chatto/cli/internal/core/subjects"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
 )
 
 // sharedMentionCases are the mention extraction cases that the server and the
@@ -47,6 +47,24 @@ func TestExtractMentionUsernames(t *testing.T) {
 	}
 }
 
+func TestExtractMentionUsernamesPreservesLinkEscapeBehavior(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "parenthesis in destination", body: `[@alice](/a\) @bob`},
+		{name: "quote in title", body: `[@alice](/a "x\") @bob"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The server treats backslashes as literal when identifying mentions.
+			want := []string{"bob"}
+			if got := ExtractMentionUsernames(tt.body); !slices.Equal(got, want) {
+				t.Errorf("ExtractMentionUsernames(%q) = %q, want %q", tt.body, got, want)
+			}
+		})
+	}
+}
+
 func TestLinkifiedURLRanges(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -55,16 +73,17 @@ func TestLinkifiedURLRanges(t *testing.T) {
 	}{
 		{"scheme URL", "see https://example.social/@alice/1 now", []string{"https://example.social/@alice/1"}},
 		{"www URL", "www.example.com/@alice.", []string{"www.example.com/@alice"}},
-		{"bare domain with IANA TLD", "see social.5f9.de/@alice", []string{"social.5f9.de/@alice"}},
+		{"bare domain with IANA TLD", "see social.5f9.de/@alice", nil},
 		{"bare domain with pseudo TLD", "see social.example/@alice", nil},
 		{"unsupported scheme", "ssh://example.com/@alice", nil},
+		{"unsupported FTP scheme", "ftp://example.com/@alice", nil},
 		{"bare domain after at sign", "@alice.dev/@bob", nil},
 		{"bare domain after slash", "either/example.com", nil},
-		{"email address", "user@example.com", []string{"user@example.com"}},
-		{"bare domain with port", "example.com:8443/@alice", []string{"example.com:8443/@alice"}},
+		{"email address", "user@example.com", nil},
+		{"bare domain with port", "example.com:8443/@alice", nil},
 		{"uppercase scheme", "HTTPS://example.com/@alice", []string{"HTTPS://example.com/@alice"}},
 		{"mailto", "mailto:alice@example.com", []string{"mailto:alice@example.com"}},
-		{"protocol-relative URL", "(//localhost/@alice)", []string{"//localhost/@alice)"}},
+		{"protocol-relative URL", "(//localhost/@alice)", nil},
 		{"protocol-relative URL after letter", "a//example.com/@alice", nil},
 		{"protocol-relative URL with single-label host", "a //x/@alice", nil},
 	}
@@ -343,7 +362,7 @@ func TestChattoCore_BroadMentionPostsNormally(t *testing.T) {
 	}
 
 	const targetCount = 12
-	for i := 0; i < targetCount; i++ {
+	for i := range targetCount {
 		user, err := core.CreateUser(ctx, "system", "large-target-"+string(rune('a'+i)), "Target", "password123")
 		if err != nil {
 			t.Fatalf("CreateUser target %d: %v", i, err)

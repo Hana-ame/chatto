@@ -68,6 +68,72 @@ func (x *BotInfo) GetOwnerUserId() string {
 	return ""
 }
 
+// A public identity that the server associates with a user through a verification method.
+// The server operator vouches for the association, including links the operator establishes.
+// Each (method, value) pair occurs once per profile. Clients can display unfamiliar methods.
+type VerifiedIdentity struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Stable, extensible verification method key, for example "atproto".
+	Method string `protobuf:"bytes,1,opt,name=method,proto3" json:"method,omitempty"`
+	// Human-readable name of the method, for example "AT Protocol".
+	MethodLabel string `protobuf:"bytes,2,opt,name=method_label,json=methodLabel,proto3" json:"method_label,omitempty"`
+	// Public identity text for display, for example an AT Protocol handle without @.
+	Value         string `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VerifiedIdentity) Reset() {
+	*x = VerifiedIdentity{}
+	mi := &file_chatto_api_v1_users_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifiedIdentity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifiedIdentity) ProtoMessage() {}
+
+func (x *VerifiedIdentity) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_api_v1_users_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifiedIdentity.ProtoReflect.Descriptor instead.
+func (*VerifiedIdentity) Descriptor() ([]byte, []int) {
+	return file_chatto_api_v1_users_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *VerifiedIdentity) GetMethod() string {
+	if x != nil {
+		return x.Method
+	}
+	return ""
+}
+
+func (x *VerifiedIdentity) GetMethodLabel() string {
+	if x != nil {
+		return x.MethodLabel
+	}
+	return ""
+}
+
+func (x *VerifiedIdentity) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
 // Public user fields.
 type User struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -79,7 +145,7 @@ type User struct {
 	DisplayName string `protobuf:"bytes,3,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
 	// True when the user account has been deleted.
 	Deleted bool `protobuf:"varint,4,opt,name=deleted,proto3" json:"deleted,omitempty"`
-	// Avatar image URL, when available.
+	// Avatar image URL for list and message sizes, when available.
 	AvatarUrl *string `protobuf:"bytes,5,opt,name=avatar_url,json=avatarUrl,proto3,oneof" json:"avatar_url,omitempty"`
 	// Current live presence status.
 	PresenceStatus PresenceStatus `protobuf:"varint,6,opt,name=presence_status,json=presenceStatus,proto3,enum=chatto.api.v1.PresenceStatus" json:"presence_status,omitempty"`
@@ -92,14 +158,19 @@ type User struct {
 	// sharing or has no stored time zone.
 	Timezone *string `protobuf:"bytes,10,opt,name=timezone,proto3,oneof" json:"timezone,omitempty"`
 	// Present for a bot identity; absent for humans and deleted-account references.
-	Bot           *BotInfo `protobuf:"bytes,11,opt,name=bot,proto3" json:"bot,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Bot *BotInfo `protobuf:"bytes,11,opt,name=bot,proto3" json:"bot,omitempty"`
+	// True while the account cannot use this server. Data is retained and access can be restored.
+	Deactivated bool `protobuf:"varint,12,opt,name=deactivated,proto3" json:"deactivated,omitempty"`
+	// Larger avatar image URL for profile views, up to 512 px square. Set
+	// with avatar_url; older servers omit it, so fall back to avatar_url.
+	AvatarUrlLarge *string `protobuf:"bytes,13,opt,name=avatar_url_large,json=avatarUrlLarge,proto3,oneof" json:"avatar_url_large,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *User) Reset() {
 	*x = User{}
-	mi := &file_chatto_api_v1_users_proto_msgTypes[1]
+	mi := &file_chatto_api_v1_users_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -111,7 +182,7 @@ func (x *User) String() string {
 func (*User) ProtoMessage() {}
 
 func (x *User) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_users_proto_msgTypes[1]
+	mi := &file_chatto_api_v1_users_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -124,7 +195,7 @@ func (x *User) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use User.ProtoReflect.Descriptor instead.
 func (*User) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_users_proto_rawDescGZIP(), []int{1}
+	return file_chatto_api_v1_users_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *User) GetId() string {
@@ -197,13 +268,31 @@ func (x *User) GetBot() *BotInfo {
 	return nil
 }
 
+func (x *User) GetDeactivated() bool {
+	if x != nil {
+		return x.Deactivated
+	}
+	return false
+}
+
+func (x *User) GetAvatarUrlLarge() string {
+	if x != nil && x.AvatarUrlLarge != nil {
+		return *x.AvatarUrlLarge
+	}
+	return ""
+}
+
 var File_chatto_api_v1_users_proto protoreflect.FileDescriptor
 
 const file_chatto_api_v1_users_proto_rawDesc = "" +
 	"\n" +
 	"\x19chatto/api/v1/users.proto\x12\rchatto.api.v1\x1a\x1cchatto/api/v1/presence.proto\x1a\x1fchatto/api/v1/user_status.proto\"-\n" +
 	"\aBotInfo\x12\"\n" +
-	"\rowner_user_id\x18\x01 \x01(\tR\vownerUserId\"\xaf\x03\n" +
+	"\rowner_user_id\x18\x01 \x01(\tR\vownerUserId\"c\n" +
+	"\x10VerifiedIdentity\x12\x16\n" +
+	"\x06method\x18\x01 \x01(\tR\x06method\x12!\n" +
+	"\fmethod_label\x18\x02 \x01(\tR\vmethodLabel\x12\x14\n" +
+	"\x05value\x18\x03 \x01(\tR\x05value\"\x95\x04\n" +
 	"\x04User\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05login\x18\x02 \x01(\tR\x05login\x12!\n" +
@@ -216,12 +305,15 @@ const file_chatto_api_v1_users_proto_rawDesc = "" +
 	"\x03bio\x18\t \x01(\tH\x01R\x03bio\x88\x01\x01\x12\x1f\n" +
 	"\btimezone\x18\n" +
 	" \x01(\tH\x02R\btimezone\x88\x01\x01\x12(\n" +
-	"\x03bot\x18\v \x01(\v2\x16.chatto.api.v1.BotInfoR\x03botB\r\n" +
+	"\x03bot\x18\v \x01(\v2\x16.chatto.api.v1.BotInfoR\x03bot\x12 \n" +
+	"\vdeactivated\x18\f \x01(\bR\vdeactivated\x12-\n" +
+	"\x10avatar_url_large\x18\r \x01(\tH\x03R\x0eavatarUrlLarge\x88\x01\x01B\r\n" +
 	"\v_avatar_urlB\x06\n" +
 	"\x04_bioB\v\n" +
-	"\t_timezoneJ\x04\b\b\x10\tR\x06is_botB\xa6\x01\n" +
+	"\t_timezoneB\x13\n" +
+	"\x11_avatar_url_largeJ\x04\b\b\x10\tR\x06is_botB\xb7\x01\n" +
 	"\x11com.chatto.api.v1B\n" +
-	"UsersProtoP\x01Z/hmans.de/chatto/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
+	"UsersProtoP\x01Z@github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
 
 var (
 	file_chatto_api_v1_users_proto_rawDescOnce sync.Once
@@ -235,16 +327,17 @@ func file_chatto_api_v1_users_proto_rawDescGZIP() []byte {
 	return file_chatto_api_v1_users_proto_rawDescData
 }
 
-var file_chatto_api_v1_users_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_chatto_api_v1_users_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_chatto_api_v1_users_proto_goTypes = []any{
 	(*BotInfo)(nil),          // 0: chatto.api.v1.BotInfo
-	(*User)(nil),             // 1: chatto.api.v1.User
-	(PresenceStatus)(0),      // 2: chatto.api.v1.PresenceStatus
-	(*CustomUserStatus)(nil), // 3: chatto.api.v1.CustomUserStatus
+	(*VerifiedIdentity)(nil), // 1: chatto.api.v1.VerifiedIdentity
+	(*User)(nil),             // 2: chatto.api.v1.User
+	(PresenceStatus)(0),      // 3: chatto.api.v1.PresenceStatus
+	(*CustomUserStatus)(nil), // 4: chatto.api.v1.CustomUserStatus
 }
 var file_chatto_api_v1_users_proto_depIdxs = []int32{
-	2, // 0: chatto.api.v1.User.presence_status:type_name -> chatto.api.v1.PresenceStatus
-	3, // 1: chatto.api.v1.User.custom_status:type_name -> chatto.api.v1.CustomUserStatus
+	3, // 0: chatto.api.v1.User.presence_status:type_name -> chatto.api.v1.PresenceStatus
+	4, // 1: chatto.api.v1.User.custom_status:type_name -> chatto.api.v1.CustomUserStatus
 	0, // 2: chatto.api.v1.User.bot:type_name -> chatto.api.v1.BotInfo
 	3, // [3:3] is the sub-list for method output_type
 	3, // [3:3] is the sub-list for method input_type
@@ -260,14 +353,14 @@ func file_chatto_api_v1_users_proto_init() {
 	}
 	file_chatto_api_v1_presence_proto_init()
 	file_chatto_api_v1_user_status_proto_init()
-	file_chatto_api_v1_users_proto_msgTypes[1].OneofWrappers = []any{}
+	file_chatto_api_v1_users_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chatto_api_v1_users_proto_rawDesc), len(file_chatto_api_v1_users_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

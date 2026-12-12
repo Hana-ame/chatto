@@ -1,14 +1,16 @@
 package core
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBotAPIKeyFormatIsCompactAndAcceptsLegacySecrets(t *testing.T) {
@@ -115,6 +117,7 @@ func TestBotAccountLifecycleAndAuthentication(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "helper_bot", "Helper Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -124,10 +127,6 @@ func TestBotAccountLifecycleAndAuthentication(t *testing.T) {
 	}
 	if !strings.HasPrefix(bot.APIKey, botAPIKeyPrefix+bot.User.GetId()+".") {
 		t.Fatalf("API key has unexpected shape")
-	}
-	members, _, err := c.GetServerMembers(ctx, bot.User.GetLogin(), 10, 0)
-	if err != nil || len(members) != 1 || len(members[0].Roles) != 0 {
-		t.Fatalf("bot server roles = %+v, %v; want no implicit everyone role", members, err)
 	}
 	if authenticated, err := c.ValidateBotAPIKey(ctx, bot.APIKey); err != nil || authenticated.GetId() != bot.User.GetId() {
 		t.Fatalf("ValidateBotAPIKey = %v, %v", authenticated, err)
@@ -186,6 +185,7 @@ func TestBotAPIKeysAreNamedAndIndependentlyRevocable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBotWithAPIKeyName(ctx, owner.GetId(), "multi_key_bot", "Multi-key Bot", "Primary")
 	if err != nil {
 		t.Fatalf("CreateBotWithAPIKeyName: %v", err)
@@ -284,6 +284,7 @@ func TestBotAPIKeyLimitAndNameValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "key_limit_bot", "Key-limit Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -308,6 +309,7 @@ func TestConcurrentBotAPIKeyCreationCannotExceedActiveLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "api_key_create_race_bot", "API-key Create Race Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -357,6 +359,7 @@ func TestBotIncomingWebhookCredentialsAreIndependentFromEachOtherAndAPIKey(t *te
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "webhook_bot", "Webhook Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -420,11 +423,12 @@ func TestBotIncomingWebhookActiveLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "webhook_limit_bot", "Webhook Limit Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
 	}
-	for i := 0; i < maxBotIncomingWebhooks; i++ {
+	for i := range maxBotIncomingWebhooks {
 		if _, err := c.CreateBotIncomingWebhook(ctx, owner.GetId(), bot.User.GetId(), "Webhook"); err != nil {
 			t.Fatalf("CreateBotIncomingWebhook %d: %v", i, err)
 		}
@@ -441,11 +445,12 @@ func TestConcurrentBotIncomingWebhookCreationCannotExceedActiveLimit(t *testing.
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "webhook_create_race_bot", "Webhook Create Race Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
 	}
-	for i := 0; i < maxBotIncomingWebhooks-1; i++ {
+	for i := range maxBotIncomingWebhooks - 1 {
 		if _, err := c.CreateBotIncomingWebhook(ctx, owner.GetId(), bot.User.GetId(), "Existing"); err != nil {
 			t.Fatalf("CreateBotIncomingWebhook %d: %v", i, err)
 		}
@@ -498,6 +503,7 @@ func TestReassignBotOwnerRequiresGlobalManagementAndPreservesBotState(t *testing
 	if err != nil {
 		t.Fatalf("CreateUser manager: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "reassign_bot", "Reassign Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -563,8 +569,8 @@ func TestReassignBotOwnerRequiresGlobalManagementAndPreservesBotState(t *testing
 	if _, err := c.ReassignBotOwner(ctx, manager.GetId(), bot.User.GetId(), otherBot.User.GetId()); !errors.Is(err, ErrHumanAccountRequired) {
 		t.Fatalf("bot recipient reassignment err = %v, want ErrHumanAccountRequired", err)
 	}
-	if _, err := c.ReassignBotOwner(ctx, bot.User.GetId(), bot.User.GetId(), owner.GetId()); !errors.Is(err, ErrHumanAccountRequired) {
-		t.Fatalf("bot actor reassignment err = %v, want ErrHumanAccountRequired", err)
+	if _, err := c.ReassignBotOwner(ctx, bot.User.GetId(), bot.User.GetId(), owner.GetId()); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("ungranted bot actor reassignment err = %v, want ErrPermissionDenied", err)
 	}
 }
 
@@ -590,6 +596,7 @@ func TestConcurrentBotOwnerReassignmentsConvergeWithoutStaleIndexes(t *testing.T
 	if err := c.GrantUserPermission(ctx, SystemActorID, manager.GetId(), PermBotManage); err != nil {
 		t.Fatalf("grant manager bot.manage: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "concurrent_bot", "Concurrent Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -660,6 +667,7 @@ func TestReassignBotOwnerIsRaceSafeWithOwnerDeletion(t *testing.T) {
 			if err := c.GrantUserPermission(ctx, SystemActorID, manager.GetId(), PermBotManage); err != nil {
 				t.Fatalf("grant manager bot.manage: %v", err)
 			}
+			allowBotCreation(t, ctx, c, owner.GetId())
 			bot, err := c.CreateBot(ctx, owner.GetId(), "race_bot", "Race Bot")
 			if err != nil {
 				t.Fatalf("CreateBot: %v", err)
@@ -715,6 +723,7 @@ func TestGenericAdminMutationsRejectBotAccounts(t *testing.T) {
 	if err := c.AssignAdminRole(ctx, admin.GetId()); err != nil {
 		t.Fatalf("AssignAdminRole: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "admin_boundary_bot", "Admin Boundary Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -746,6 +755,7 @@ func TestBotPermissionsAreExplicitAndOwnerCapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "permission_bot", "Permission Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -765,8 +775,8 @@ func TestBotPermissionsAreExplicitAndOwnerCapped(t *testing.T) {
 	if decision, err := c.GetUserExplicitServerOverride(ctx, bot.User.GetId(), PermMessagePost); err != nil || decision != DecisionNone {
 		t.Fatalf("explicit bot override after rejected denial = %s, %v; want none", decision, err)
 	}
-	if err := c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeServer}, PermBotCreate, PermissionStateAllow); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("delegate bot.create err = %v, want ErrInvalidArgument", err)
+	if err := c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeServer}, PermBotCreate, PermissionStateAllow); err != nil {
+		t.Fatalf("delegate bot.create: %v", err)
 	}
 	if err := c.AssignServerRoleToExistingUser(ctx, SystemActorID, bot.User.GetId(), RoleAdmin); !errors.Is(err, ErrHumanAccountRequired) {
 		t.Fatalf("assign bot role err = %v, want ErrHumanAccountRequired", err)
@@ -849,6 +859,7 @@ func TestBotMessageReadInclusionIntersectsBotAndOwnerAuthority(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CreateUser: %v", err)
 			}
+			allowBotCreation(t, ctx, core, owner.GetId())
 			bot, err := core.CreateBot(ctx, owner.GetId(), test.slug+"_bot", "Permission Bot")
 			if err != nil {
 				t.Fatalf("CreateBot: %v", err)
@@ -875,6 +886,8 @@ func TestBotMessageReadInclusionIntersectsBotAndOwnerAuthority(t *testing.T) {
 	}
 }
 
+// This test does not call t.Parallel: installTestPermissionInclusion changes
+// the package-wide permission catalog.
 func TestBotPermissionCeilingResolvesExplicitInclusion(t *testing.T) {
 	broad, narrow := installTestPermissionInclusion(t)
 	core, _ := setupTestCore(t)
@@ -886,6 +899,7 @@ func TestBotPermissionCeilingResolvesExplicitInclusion(t *testing.T) {
 	if err := core.GrantUserPermission(ctx, SystemActorID, owner.GetId(), broad); err != nil {
 		t.Fatalf("grant owner broad permission: %v", err)
 	}
+	allowBotCreation(t, ctx, core, owner.GetId())
 	bot, err := core.CreateBot(ctx, owner.GetId(), "included_permission_bot", "Included Permission Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -896,6 +910,22 @@ func TestBotPermissionCeilingResolvesExplicitInclusion(t *testing.T) {
 	if got, err := core.PermResolver().Resolve(ctx, bot.User.GetId(), KindChannel, "", narrow); err != nil || got != DecisionAllow {
 		t.Fatalf("bot included decision = %s, %v; want allow", got, err)
 	}
+}
+
+func requireBotGrantability(t *testing.T, c *ChattoCore, ctx context.Context, editorID, botID string, scope PermissionTargetScope, perm Permission, want bool) PermissionMatrixCell {
+	t.Helper()
+	matrix, err := c.GetUserPermissionMatrixPage(ctx, editorID, botID, false, PermissionScopeQuery{Scope: &scope})
+	require.NoError(t, err)
+	require.Len(t, matrix.Scopes, 1)
+	for _, cell := range matrix.Cells {
+		if cell.ScopeID == matrix.Scopes[0].ID && cell.Permission == string(perm) {
+			require.NotNil(t, cell.AllowPermitted)
+			require.Equal(t, want, *cell.AllowPermitted)
+			return cell
+		}
+	}
+	t.Fatalf("missing %s cell for %+v", perm, scope)
+	return PermissionMatrixCell{}
 }
 
 func TestBotDMGrantIsScopedAndUsesDynamicOwnerCeiling(t *testing.T) {
@@ -912,6 +942,7 @@ func TestBotDMGrantIsScopedAndUsesDynamicOwnerCeiling(t *testing.T) {
 	if err := c.AssignAdminRole(ctx, admin.GetId()); err != nil {
 		t.Fatalf("AssignAdminRole: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "dm_reader_bot", "DM Reader Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -924,6 +955,17 @@ func TestBotDMGrantIsScopedAndUsesDynamicOwnerCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindOrCreateDM: %v", err)
 	}
+	// The narrow grant is available only through the owner's broader DM read
+	// permission. Its direct deny makes the inclusion observable.
+	scope := PermissionTargetScope{Kind: MatrixScopeDM}
+	narrow := PermMessageReadInteractions
+	require.NoError(t, c.SetUserPermissionState(ctx, admin.Id, owner.Id, scope, narrow, PermissionStateDeny))
+	requireBotGrantability(t, c, ctx, admin.Id, bot.User.Id, scope, narrow, true)
+	require.NoError(t, c.SetUserPermissionState(ctx, admin.Id, bot.User.Id, scope, narrow, PermissionStateAllow))
+	decision, err := c.PermResolver().Resolve(ctx, bot.User.Id, KindDM, dm.Id, narrow)
+	require.NoError(t, err)
+	require.Equal(t, DecisionAllow, decision)
+
 	for _, permission := range []Permission{PermMessageRead, PermMessagePost, PermMessagePostInThread} {
 		if err := c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, permission, PermissionStateAllow); err != nil {
 			t.Fatalf("grant bot DM %s: %v", permission, err)
@@ -956,12 +998,27 @@ func TestBotDMGrantIsScopedAndUsesDynamicOwnerCeiling(t *testing.T) {
 	if allowed, err := c.CanReadMessages(ctx, bot.User.GetId(), KindDM, dm.GetId()); err != nil || allowed {
 		t.Fatalf("owner-capped bot DM read = %v, %v; want false", allowed, err)
 	}
+	for _, perm := range []Permission{PermMessageRead, narrow} {
+		cell := requireBotGrantability(t, c, ctx, admin.Id, bot.User.Id, scope, perm, false)
+		require.Equal(t, MatrixDecisionAllow, cell.Override)
+		require.Equal(t, MatrixDecisionDeny, cell.Effective)
+	}
+	require.ErrorIs(t, c.SetUserPermissionState(ctx, admin.Id, bot.User.Id, scope, narrow, PermissionStateAllow), ErrBotOwnerPermissionCeiling)
+	decision, err = c.PermResolver().Resolve(ctx, bot.User.Id, KindDM, dm.Id, narrow)
+	require.NoError(t, err)
+	require.Equal(t, DecisionDeny, decision)
 	if err := c.SetUserPermissionState(ctx, admin.GetId(), owner.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, PermMessageRead, PermissionStateAllow); err != nil {
 		t.Fatalf("restore owner DM message.read: %v", err)
 	}
 	if allowed, err := c.CanReadMessages(ctx, bot.User.GetId(), KindDM, dm.GetId()); err != nil || !allowed {
 		t.Fatalf("restored owner-capped bot DM read = %v, %v; want true", allowed, err)
 	}
+	cell := requireBotGrantability(t, c, ctx, admin.Id, bot.User.Id, scope, narrow, true)
+	require.Equal(t, MatrixDecisionAllow, cell.Override)
+	require.Equal(t, MatrixDecisionAllow, cell.Effective)
+	decision, err = c.PermResolver().Resolve(ctx, bot.User.Id, KindDM, dm.Id, narrow)
+	require.NoError(t, err)
+	require.Equal(t, DecisionAllow, decision)
 }
 
 func TestBotDirectMentionActivatesInteractionThread(t *testing.T) {
@@ -971,6 +1028,7 @@ func TestBotDirectMentionActivatesInteractionThread(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser owner: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "activation_bot", "Activation Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1035,6 +1093,7 @@ func TestBotReplyToAuthoredMessageActivatesBot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser owner: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "reply_activation_bot", "Reply Activation Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1073,6 +1132,7 @@ func TestBotDisabledDirectMentionDoesNotActivateOrFollow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser owner: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "muted_activation_bot", "Muted Activation Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1106,13 +1166,14 @@ func TestBotDisabledDirectMentionDoesNotActivateOrFollow(t *testing.T) {
 	}
 }
 
-func TestBotCannotStartDMButCanParticipateInHumanStartedDM(t *testing.T) {
+func TestBotStartDMUsesNormalPermissions(t *testing.T) {
 	c, _ := setupTestCore(t)
 	ctx := testContext(t)
 	owner, err := c.CreateUser(ctx, SystemActorID, "dm-start-owner", "DM Start Owner", "password123")
 	if err != nil {
 		t.Fatalf("CreateUser owner: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "dm_start_bot", "DM Start Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1128,11 +1189,14 @@ func TestBotCannotStartDMButCanParticipateInHumanStartedDM(t *testing.T) {
 	if allowed, err := c.CanStartDM(ctx, bot.User.GetId()); err != nil || allowed {
 		t.Fatalf("bot CanStartDM without message.post = %v, %v; want false, nil", allowed, err)
 	}
-	if err := c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeServer}, PermMessagePost, PermissionStateAllow); err != nil {
+	if _, _, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{ActorID: bot.User.GetId(), ParticipantIDs: []string{participant.GetId()}}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("bot StartDM without grant = %v, want ErrPermissionDenied", err)
+	}
+	if err := c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, PermMessagePost, PermissionStateAllow); err != nil {
 		t.Fatalf("grant bot message.post: %v", err)
 	}
-	if allowed, err := c.CanStartDM(ctx, bot.User.GetId()); err != nil || allowed {
-		t.Fatalf("bot CanStartDM with message.post = %v, %v; want false, nil", allowed, err)
+	if allowed, err := c.CanStartDM(ctx, bot.User.GetId()); err != nil || !allowed {
+		t.Fatalf("bot CanStartDM with message.post = %v, %v; want true, nil", allowed, err)
 	}
 	if allowed, err := c.CanStartDM(ctx, "missing-dm-actor"); allowed || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing actor CanStartDM = %v, %v; want false, ErrNotFound", allowed, err)
@@ -1140,23 +1204,26 @@ func TestBotCannotStartDMButCanParticipateInHumanStartedDM(t *testing.T) {
 	for name, participantIDs := range map[string][]string{
 		"self":  nil,
 		"human": {participant.GetId()},
-		"group": {participant.GetId(), other.GetId()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{
+			room, created, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{
 				ActorID: bot.User.GetId(), ParticipantIDs: participantIDs,
-			}); !errors.Is(err, ErrPermissionDenied) {
-				t.Fatalf("bot StartDM error = %v, want ErrPermissionDenied", err)
+			})
+			if err != nil || !created {
+				t.Fatalf("bot StartDM created=%v, err=%v", created, err)
 			}
 			roomID := DMRoomID(ensureInList(participantIDs, bot.User.GetId()))
-			if _, err := c.GetRoom(ctx, KindDM, roomID); err == nil {
-				t.Fatal("bot StartDM created a DM despite the account-kind invariant")
+			if room.GetId() != roomID {
+				t.Fatalf("bot StartDM ID=%q, want %q", room.GetId(), roomID)
 			}
 		})
 	}
+	if _, _, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{ActorID: bot.User.GetId(), ParticipantIDs: []string{participant.GetId(), other.GetId()}}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("bot group StartDM = %v, want ErrInvalidArgument", err)
+	}
 
 	dm, created, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{
-		ActorID: participant.GetId(), ParticipantIDs: []string{bot.User.GetId()},
+		ActorID: other.GetId(), ParticipantIDs: []string{bot.User.GetId()},
 	})
 	if err != nil {
 		t.Fatalf("human StartDM with bot: %v", err)
@@ -1164,10 +1231,10 @@ func TestBotCannotStartDMButCanParticipateInHumanStartedDM(t *testing.T) {
 	if !created {
 		t.Fatal("human StartDM with bot did not create the DM")
 	}
-	if _, _, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{
-		ActorID: bot.User.GetId(), ParticipantIDs: []string{participant.GetId()},
-	}); !errors.Is(err, ErrPermissionDenied) {
-		t.Fatalf("bot StartDM for existing DM error = %v, want ErrPermissionDenied", err)
+	if found, created, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{
+		ActorID: bot.User.GetId(), ParticipantIDs: []string{other.GetId()},
+	}); err != nil || created || found.GetId() != dm.GetId() {
+		t.Fatalf("bot StartDM for existing DM created=%v, err=%v", created, err)
 	}
 	reply, err := c.Messages().PostMessage(ctx, MessagePostInput{
 		ActorID: bot.User.GetId(), RoomID: dm.GetId(), Body: "bot reply in human-started DM",
@@ -1178,8 +1245,31 @@ func TestBotCannotStartDMButCanParticipateInHumanStartedDM(t *testing.T) {
 	if reply.Event == nil {
 		t.Fatal("bot PostMessage returned no event")
 	}
-	if _, err := c.RoomTimelineReads().GetMessage(ctx, participant.GetId(), dm.GetId(), reply.Event.GetId()); err != nil {
+	if _, err := c.RoomTimelineReads().GetMessage(ctx, other.GetId(), dm.GetId(), reply.Event.GetId()); err != nil {
 		t.Fatalf("human GetMessage for bot reply: %v", err)
+	}
+	if err := c.AssignAdminRole(ctx, participant.GetId()); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []PermissionState{PermissionStateDeny, PermissionStateAllow} {
+		if err := c.SetUserPermissionState(ctx, participant.GetId(), owner.GetId(), PermissionTargetScope{Kind: MatrixScopeDM}, PermMessagePost, state); err != nil {
+			t.Fatal(err)
+		}
+		allowed, err := c.CanStartDM(ctx, bot.User.GetId())
+		if err != nil || allowed != (state == PermissionStateAllow) {
+			t.Fatalf("owner ceiling state=%v: allowed=%v, err=%v", state, allowed, err)
+		}
+		if state == PermissionStateDeny {
+			if _, _, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{ActorID: bot.User.GetId(), ParticipantIDs: []string{owner.GetId()}}); !errors.Is(err, ErrPermissionDenied) {
+				t.Fatalf("new DM after owner revocation = %v", err)
+			}
+			if found, created, err := c.RoomCommands().StartDM(ctx, RoomStartDMInput{ActorID: bot.User.GetId(), ParticipantIDs: []string{other.GetId()}}); err != nil || created || found.GetId() != dm.GetId() {
+				t.Fatalf("existing DM after owner revocation created=%v, err=%v", created, err)
+			}
+			if _, err := c.Messages().PostMessage(ctx, MessagePostInput{ActorID: bot.User.GetId(), RoomID: dm.GetId(), Body: "denied"}); !errors.Is(err, ErrPermissionDenied) {
+				t.Fatalf("posting after owner revocation = %v", err)
+			}
+		}
 	}
 }
 
@@ -1194,6 +1284,7 @@ func TestCanonicalUserPermissionManagementUsesBotAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser manager: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "canonical_bot", "Canonical Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1219,11 +1310,11 @@ func TestCanonicalUserPermissionManagementUsesBotAuthorization(t *testing.T) {
 		t.Fatalf("bot manager SetUserPermissionState: %v", err)
 	}
 
-	if _, err := c.GetUserPermissionMatrix(ctx, bot.User.GetId(), bot.User.GetId()); !errors.Is(err, ErrHumanAccountRequired) {
-		t.Fatalf("bot caller GetUserPermissionMatrix err = %v, want ErrHumanAccountRequired", err)
+	if _, err := c.GetUserPermissionMatrix(ctx, bot.User.GetId(), bot.User.GetId()); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("ungranted bot caller GetUserPermissionMatrix err = %v, want ErrPermissionDenied", err)
 	}
-	if err := c.SetUserPermissionState(ctx, bot.User.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeServer}, PermMessagePost, PermissionStateDeny); !errors.Is(err, ErrHumanAccountRequired) {
-		t.Fatalf("bot caller SetUserPermissionState err = %v, want ErrHumanAccountRequired", err)
+	if err := c.SetUserPermissionState(ctx, bot.User.GetId(), bot.User.GetId(), PermissionTargetScope{Kind: MatrixScopeServer}, PermMessagePost, PermissionStateDeny); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("ungranted bot caller SetUserPermissionState err = %v, want ErrPermissionDenied", err)
 	}
 	if _, err := c.GetUserPermissionMatrix(ctx, "", "missing-user"); !errors.Is(err, ErrNotAuthenticated) {
 		t.Fatalf("unauthenticated GetUserPermissionMatrix err = %v, want ErrNotAuthenticated", err)
@@ -1240,11 +1331,12 @@ func TestCanonicalUserPermissionMatrixForBotFiltersHiddenRoomsAndKeepsDirectoryG
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "matrix_bot", "Matrix Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
 	}
-	group, err := c.CreateRoomGroup(ctx, SystemActorID, "Hidden Operations", "")
+	group, err := c.roomLayout.CreateRoomGroup(ctx, SystemActorID, "Hidden Operations", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup: %v", err)
 	}
@@ -1283,34 +1375,40 @@ func TestCanonicalUserPermissionMatrixForBotFiltersHiddenRoomsAndKeepsDirectoryG
 		t.Fatal("directory-visible group missing from bot matrix")
 	}
 
-	empty, err := c.CreateRoomGroup(ctx, SystemActorID, "Empty Automation", "")
+	empty, err := c.roomLayout.CreateRoomGroup(ctx, SystemActorID, "Empty Automation", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup empty: %v", err)
 	}
 	if err := c.GrantUserGroupPermission(ctx, SystemActorID, empty.GetId(), owner.GetId(), PermRoomCreate); err != nil {
 		t.Fatalf("GrantUserGroupPermission room.create: %v", err)
 	}
-	err = c.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), PermissionTargetScope{
-		Kind: MatrixScopeGroup,
-		ID:   empty.GetId(),
-	}, PermRoomCreate, PermissionStateAllow)
+	scope := PermissionTargetScope{Kind: MatrixScopeGroup, ID: empty.Id}
+	err = c.SetUserPermissionState(ctx, owner.Id, bot.User.Id, scope, PermRoomCreate, PermissionStateAllow)
 	if err != nil {
 		t.Fatalf("SetUserPermissionState empty group room.create: %v", err)
 	}
-	matrix, err = c.GetUserPermissionMatrix(ctx, owner.GetId(), bot.User.GetId())
-	if err != nil {
-		t.Fatalf("GetUserPermissionMatrix after group grant: %v", err)
-	}
-	var cell *PermissionMatrixCell
-	for i := range matrix.Cells {
-		if matrix.Cells[i].ScopeID == "group:"+empty.GetId() && matrix.Cells[i].Permission == string(PermRoomCreate) {
-			cell = &matrix.Cells[i]
-			break
-		}
-	}
-	if cell == nil || cell.Override != MatrixDecisionAllow || cell.Effective != MatrixDecisionAllow || cell.AllowPermitted == nil || !*cell.AllowPermitted {
-		t.Fatalf("empty group room.create cell = %+v, want effective owner-bounded allow", cell)
-	}
+	otherGroup := PermissionTargetScope{Kind: MatrixScopeGroup, ID: group.Id}
+	requireBotGrantability(t, c, ctx, owner.Id, bot.User.Id, otherGroup, PermRoomCreate, false)
+	require.ErrorIs(t, c.SetUserPermissionState(ctx, owner.Id, bot.User.Id, otherGroup, PermRoomCreate, PermissionStateAllow), ErrBotOwnerPermissionCeiling)
+	decision, err := c.PermResolver().ResolveGroup(ctx, bot.User.Id, KindChannel, group.Id, PermRoomCreate)
+	require.NoError(t, err)
+	require.Equal(t, DecisionDeny, decision)
+	cell := requireBotGrantability(t, c, ctx, owner.Id, bot.User.Id, scope, PermRoomCreate, true)
+	require.Equal(t, MatrixDecisionAllow, cell.Override)
+	require.Equal(t, MatrixDecisionAllow, cell.Effective)
+	decision, err = c.PermResolver().ResolveGroup(ctx, bot.User.Id, KindChannel, empty.Id, PermRoomCreate)
+	require.NoError(t, err)
+	require.Equal(t, DecisionAllow, decision)
+
+	require.NoError(t, c.GrantUserPermission(ctx, SystemActorID, owner.Id, PermUserManagePermissions))
+	require.NoError(t, c.SetUserPermissionState(ctx, owner.Id, owner.Id, scope, PermRoomCreate, PermissionStateNone))
+	cell = requireBotGrantability(t, c, ctx, owner.Id, bot.User.Id, scope, PermRoomCreate, false)
+	require.Equal(t, MatrixDecisionAllow, cell.Override)
+	require.Equal(t, MatrixDecisionDeny, cell.Effective)
+	decision, err = c.PermResolver().ResolveGroup(ctx, bot.User.Id, KindChannel, empty.Id, PermRoomCreate)
+	require.NoError(t, err)
+	require.Equal(t, DecisionDeny, decision)
+	require.ErrorIs(t, c.SetUserPermissionState(ctx, owner.Id, bot.User.Id, scope, PermRoomCreate, PermissionStateAllow), ErrBotOwnerPermissionCeiling)
 }
 
 func TestSetUserPermissionRejectsNonexistentBotScopesWithoutPersisting(t *testing.T) {
@@ -1320,6 +1418,7 @@ func TestSetUserPermissionRejectsNonexistentBotScopesWithoutPersisting(t *testin
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "scope_bot", "Scope Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1357,15 +1456,16 @@ func TestSetUserPermissionUsesCurrentRoomGroupForBotOwnerCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "moving_room_bot", "Moving Room Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
 	}
-	oldGroup, err := c.CreateRoomGroup(ctx, SystemActorID, "Old Group", "")
+	oldGroup, err := c.roomLayout.CreateRoomGroup(ctx, SystemActorID, "Old Group", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup old: %v", err)
 	}
-	newGroup, err := c.CreateRoomGroup(ctx, SystemActorID, "New Group", "")
+	newGroup, err := c.roomLayout.CreateRoomGroup(ctx, SystemActorID, "New Group", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup new: %v", err)
 	}
@@ -1376,7 +1476,7 @@ func TestSetUserPermissionUsesCurrentRoomGroupForBotOwnerCeiling(t *testing.T) {
 	if err := c.GrantUserGroupPermission(ctx, SystemActorID, oldGroup.GetId(), owner.GetId(), PermRoomManage); err != nil {
 		t.Fatalf("GrantUserGroupPermission old group: %v", err)
 	}
-	if err := c.MoveRoomToGroup(ctx, SystemActorID, room.GetId(), newGroup.GetId()); err != nil {
+	if err := c.roomLayout.MoveRoomToGroup(ctx, SystemActorID, room.GetId(), newGroup.GetId()); err != nil {
 		t.Fatalf("MoveRoomToGroup: %v", err)
 	}
 
@@ -1396,6 +1496,7 @@ func TestDeletingOwnerCascadesOwnedBots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	first, err := c.CreateBot(ctx, owner.GetId(), "first_bot", "First Bot")
 	if err != nil {
 		t.Fatalf("CreateBot first: %v", err)
@@ -1430,6 +1531,7 @@ func TestHumanAndBotUsernamesShareValidation(t *testing.T) {
 	if err != nil || updatedHuman.GetIsBot() {
 		t.Fatalf("human rename to _bot = %+v, %v", updatedHuman, err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "helper", "Helper")
 	if err != nil || !bot.User.GetIsBot() {
 		t.Fatalf("bot without suffix = %+v, %v", bot, err)
@@ -1457,6 +1559,7 @@ func TestBotOwnerUpdatesBotProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser stranger: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "profile_bot", "Profile Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -1537,5 +1640,34 @@ func TestBotOwnerUpdatesBotProfile(t *testing.T) {
 	}
 	if _, err := c.UpdateManagedUserProfile(ctx, owner.GetId(), botID, nil, nil, nil); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("empty update err = %v, want ErrInvalidArgument", err)
+	}
+}
+
+// Fresh servers grant bot.create to admin only. Ordinary members need an
+// explicit grant before they can create bots.
+func TestBotCreationDefaultsToAdmins(t *testing.T) {
+	c, _ := setupTestCore(t)
+	ctx := testContext(t)
+	member, err := c.CreateUser(ctx, SystemActorID, "plain-member", "Member", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser member: %v", err)
+	}
+	admin, err := c.CreateUser(ctx, SystemActorID, "bot-admin", "Admin", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	if err := c.AssignServerRole(ctx, SystemActorID, admin.GetId(), RoleAdmin); err != nil {
+		t.Fatalf("AssignServerRole: %v", err)
+	}
+
+	if _, err := c.CreateBot(ctx, member.GetId(), "member_bot", "Member Bot"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("member CreateBot err = %v, want ErrPermissionDenied", err)
+	}
+	if _, err := c.CreateBot(ctx, admin.GetId(), "admin_bot", "Admin Bot"); err != nil {
+		t.Fatalf("admin CreateBot: %v", err)
+	}
+	allowBotCreation(t, ctx, c, member.GetId())
+	if _, err := c.CreateBot(ctx, member.GetId(), "member_bot", "Member Bot"); err != nil {
+		t.Fatalf("member CreateBot after grant: %v", err)
 	}
 }

@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Åpne et utkast i …",
+      "title": "Del til Chatto",
+      "unavailable": "Innholdet er utilgjengelig. Del det på nytt fra den andre appen.",
+      "no_rooms": "Ingen tilgjengelige rom. Logg inn på en server med et rom du kan skrive i."
+    },
     "privileged_mode": {
       "enable": "Aktiver privilegert modus",
       "disable": "Deaktiver privilegert modus",
+      "select_roles": "Velg rollene du vil aktivere i 15 minutter.",
       "confirmation": "I 15 minutter aktiverer dette tilleggstillatelsene du har fått på denne serveren."
     },
     "notifications": {
+      "all_notifications": "Alle varsler",
+      "all_types": "Alle typer",
+      "filter_status": "Status",
+      "filter_type": "Type",
+      "reactions": "Reaksjoner",
+      "replies": "Svar",
+      "mentions": "Omtaler",
+      "next_unread_source": "Gå til neste uleste kilde",
+      "no_unread": "Ingen uleste varsler",
       "title": "Varsler",
       "subtitle": "Her er hva som er nytt",
-      "list_title": "Nylig aktivitet",
       "clear_read": "Fjern leste",
       "empty_title": "Ingen varsler",
       "empty_body": "Dere er helt fanget!",
@@ -19,24 +34,43 @@
       "unread": "Ulest",
       "activity": "Ny aktivitet",
       "summary": {
-        "direct_message": "{actor} har sendt deg en direktemelding.",
-        "reaction": "{actor} reagerte med «{emoji}» på meldingen din i {channel}.",
-        "reaction_group": "{actor} og andre reagerte med «{emoji}» på meldingen din i {channel}.",
-        "reply": "{actor} svarte på meldingen din.",
-        "mention": "{actor} nevnte deg.",
-        "followed_thread": "{actor} svarte i en tråd du følger.",
-        "new_message": "{actor} la ut en ny melding.",
-        "activity": "{actor} sendte deg et varsel."
+        "direct_message": "{actor} har sendt deg en direktemelding",
+        "reaction": "{actor} reagerte med {emoji} på meldingen din",
+        "reaction_group": "{actor} og andre reagerte med {emoji} på meldingen din",
+        "reply": "{actor} svarte på meldingen din",
+        "mention": "{actor} nevnte deg",
+        "followed_thread": "{actor} svarte i en tråd du følger",
+        "new_message": "{actor} la ut en ny melding",
+        "activity": "{actor} sendte deg et varsel",
+        "incoming_call": "{actor} startet et anrop",
+        "room_invitation": "{actor} inviterte deg til et rom"
       }
     },
-    "sign_out": {
-      "title": "Logg av",
-      "current_server": "Nåværende server",
-      "all_servers": "Alle servere",
-      "description": "Logg av kun den valgte serveren, eller koble hver server fra denne klienten."
-    },
     "overview": {
-      "title": "Oversikt"
+      "title": "Oversikt",
+      "welcome_title": "Velkommen",
+      "happening_now": "Skjer nå",
+      "call_participants_count": {
+        "one": "{count} person i samtalen",
+        "other": "{count} personer i samtalen"
+      },
+      "catch_up": "Ta igjen",
+      "catch_up_unread": "Uleste meldinger",
+      "neighbors": "Naboer",
+      "open_neighbor": "Åpne {server}",
+      "view_neighbor": "Finn {server} i serverkatalogen",
+      "setup": {
+        "title": "Fullfør oppsettet av serveren din",
+        "missing": "Mangler fortsatt: {items}.",
+        "edit_profile": "Rediger serverprofil",
+        "hide": "Skjul påminnelsen om oppsett",
+        "items": {
+          "logo": "logo",
+          "banner": "banner",
+          "description": "beskrivelse",
+          "welcome_message": "velkomstmelding"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Tilbake til server",
@@ -44,22 +78,50 @@
       "administration": "Serveradministrasjon"
     },
     "user_menu": {
+      "edit_profile": "Rediger profil",
       "profile": "Brukerprofil",
-      "send_message": "Send melding",
+      "send_message": "Åpne samtale",
       "view_profile": "Vis profil",
       "profile_requires_direct_message": "En direktemelding er nødvendig for å vise denne profilen.",
       "manage_bot": "Administrer bot",
       "view_in_admin": "Vis i serveradministrasjonen",
       "copy_user_id": "Kopier bruker-ID"
     },
+    "server_info": {
+      "title": "Serverinformasjon",
+      "details": "Serverdetaljer"
+    },
+    "compatibility": {
+      "older_frontend": "Appen din støtter ikke alle funksjonene på denne serveren",
+      "frontend_upgrade": "Du bruker appversjon {version}. Oppdater appen, eller be administratoren for serveren som leverer appen om å oppdatere den. Tilgang til funksjoner avhenger også av serverinnstillinger og tillatelsene dine.",
+      "frontend_requires": "Krever appversjon {version} eller nyere",
+      "title": "Kompatibilitet",
+      "view": "Vis kompatibilitet",
+      "limited": "Eldre serverversjon",
+      "supported": "Ingen kjente kompatibilitetsproblemer",
+      "affected": "Berørte funksjoner",
+      "requires": "Krever {version} eller nyere",
+      "thread_views_title": "Trådvisninger har begrenset støtte",
+      "thread_views_description": "Tråder du følger og tråder du startet, vises kanskje ikke separat på denne serveren.",
+      "independent_slow_mode_title": "Uavhengig sakte modus er ikke tilgjengelig",
+      "independent_slow_mode_description": "Denne serveren bruker én felles ventetid for kanalmeldinger og trådsvar.",
+      "upgrade": "Be serveradministratoren om å oppgradere til {version} eller nyere for full støtte.",
+      "background_jobs_title": "Bakgrunnsjobber er ikke tilgjengelige",
+      "background_jobs_description": "Denne serveren kan ikke vise eller prøve bakgrunnsjobber på nytt i serverinnstillingene.",
+      "shield_role_selection_title": "Rollevalg i privilegert modus",
+      "shield_role_selection_description": "Denne serveren aktiverer alle tilgjengelige rettigheter samtidig."
+    },
     "server_gutter": {
+      "move_up": "Flytt opp",
+      "move_down": "Flytt ned",
       "add_server": "Legg til server",
-      "log_in": "Logg inn på denne serveren",
-      "sign_out": "Logg ut av denne serveren",
+      "log_in": "Logg inn på serveren",
+      "sign_out": "Logg ut av serveren",
       "version": "Versjon {version}",
       "unreachable": "Tjeneren er utilgjengelig",
       "connection_unavailable": "Tilkoblingen er utilgjengelig",
-      "compatibility_server_too_old": "Denne serveren må oppgraderes til Chatto 0.5 eller nyere før denne appen kan koble til.",
+      "protocol_unsupported": "Serveren støtter ikke sanntidsprotokollen som appen bruker.",
+      "compatibility_server_too_old": "Denne serveren må oppgraderes til Chatto {version} eller nyere før denne appen kan koble til.",
       "compatibility_unknown": "Denne appen kan ikke fastslå kompatibilitet ut fra serverversjonen.",
       "go_to_notifications_count": {
         "one": "Gå til {count} varsel",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} varsel",
         "other": "{count} varsler"
-      }
+      },
+      "sign_out_this_device": "Denne enheten",
+      "sign_out_all_devices": "Alle enheter og apper",
+      "sign_out_this_prompt": "Bare denne økten avsluttes. De andre enhetene og appene dine forblir pålogget.",
+      "sign_out_failed": "Kunne ikke logge ut av denne serveren. Prøv igjen.",
+      "sign_out_all_auth_required": "Logg inn igjen for å logge ut andre enheter og apper.",
+      "sign_out_all_prompt": "Du blir logget ut fra denne serveren på denne enheten og alle andre enheter og apper."
     },
     "server_unavailable": {
       "too_old_title": "Serveren må oppgraderes",
@@ -88,9 +156,16 @@
       "body": "Logg inn for å lese og sende meldinger på denne serveren."
     },
     "threads": {
-      "title": "Mine tråder",
-      "subtitle": "Tråder du følger",
-      "list_title": "Fulgte tråder",
+      "sort_label": "Sorter tråder",
+      "sort_activity": "Aktivitet",
+      "sort_created": "Alder",
+      "tab_started": "Mine",
+      "tab_followed": "Fulgte",
+      "tab_label": "Trådvisning",
+      "empty_mine_title": "Ingen tråder startet av deg",
+      "empty_mine_body": "Tråder du starter og følger, vises her.",
+      "title": "Tråder",
+      "subtitle": "Ny aktivitet i trådene dine",
       "filter_label": "Filtertråder",
       "filter_all": "Alle",
       "filter_unread": "Ulest",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Bekreftede identiteter",
       "title": "Profil",
       "fallback_title": "Profil",
       "not_found": "Brukeren ble ikke funnet",
       "bot": "Bot",
-      "local_time": "{time} lokal tid ({zone})",
+      "local_time": "{time} lokal tid",
       "permissions": {
         "title": "Hva den kan gjøre",
         "empty": "Ingen aktive tillatelser er synlige for deg.",
@@ -138,7 +214,40 @@
         "manage_messages": "Administrere meldinger"
       },
       "owned_by": "Eies av",
-      "open_card": "Åpne profilkortet til {name}"
+      "time_offset": {
+        "ahead": "{offset} foran deg",
+        "behind": "{offset} bak deg",
+        "same": "Samme tid som deg"
+      },
+      "member_since": "Medlem siden {date}",
+      "roles": "Roller",
+      "details": "Detaljer",
+      "actions": "Handlinger"
+    },
+    "management_nav": {
+      "general": "Generelt",
+      "neighbors": "Naboer",
+      "members": "Medlemmer",
+      "rooms": "Rom",
+      "moderation": "Moderering",
+      "roles": "Roller",
+      "permissions": "Tillatelser",
+      "security": "Sikkerhet",
+      "event_log": "Hendelseslogg",
+      "system": "System",
+      "back_to_server": "Gå tilbake til server",
+      "invites": "Invitasjoner",
+      "registration": "Registrering",
+      "jobs": "Jobber"
+    },
+    "owner_welcome": {
+      "title": "Serveren din er klar",
+      "intro": "Du er eieren av denne serveren. For å beskytte kontoen din er eiertillatelsene dine slått av ved vanlig bruk.",
+      "shield_active": "Privilegert modus er på de neste 15 minuttene, så du kan sette opp serveren din nå. Slå den på igjen senere med skjoldknappen ved siden av navnet ditt.",
+      "shield_inactive": "Aktiver privilegert modus med skjoldknappen ved siden av navnet ditt for å sette opp serveren din. Den er på i 15 minutter.",
+      "shield_failed": "Privilegert modus kunne ikke aktiveres.",
+      "next_steps": "Neste steg",
+      "continue_setup": "Fortsett oppsettet"
     }
   }
 }

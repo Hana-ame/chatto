@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
 	"github.com/stretchr/testify/require"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
 )
 
 func TestDisplayNamesAcrossAccountAPIs(t *testing.T) {
@@ -23,6 +23,7 @@ func TestDisplayNamesAcrossAccountAPIs(t *testing.T) {
 			}))
 			require.NoError(t, err)
 			require.Equal(t, name, human.Msg.GetMember().GetUser().GetDisplayName())
+			allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 			bot, err := bots.CreateBot(ctx, connect.NewRequest(&apiv1.CreateBotRequest{
 				Login: fmt.Sprintf("display-bot-%d", i), DisplayName: "  " + name + "  ",
 			}))
@@ -32,7 +33,7 @@ func TestDisplayNamesAcrossAccountAPIs(t *testing.T) {
 				account, err := env.core.GetUser(env.ctx, id)
 				require.NoError(t, err)
 				updated, err := env.users.UpdateUserProfile(withCaller(env.ctx, account), connect.NewRequest(&apiv1.UpdateUserProfileRequest{
-					UserId: id, DisplayName: stringPtr(name + "!"),
+					UserId: id, DisplayName: new(name + "!"),
 				}))
 				require.NoError(t, err)
 				require.Equal(t, name+"!", updated.Msg.GetUser().GetDisplayName())
@@ -50,7 +51,7 @@ func TestDisplayNamesAcrossAccountAPIs(t *testing.T) {
 			}))
 			requireConnectCode(t, err, connect.CodeInvalidArgument)
 			_, err = env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
-				UserId: env.viewer.Id, DisplayName: stringPtr(name),
+				UserId: env.viewer.Id, DisplayName: new(name),
 			}))
 			requireConnectCode(t, err, connect.CodeInvalidArgument)
 		})

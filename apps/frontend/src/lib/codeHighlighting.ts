@@ -18,6 +18,19 @@ for (const [path, importer] of Object.entries(languageModules)) {
   if (language) languageImporters.set(language, importer);
 }
 
+// Highlight.js does not ship Mermaid. Keep the local grammar lazy and out of
+// the automatic language-detection set: rendering remains an explicit choice.
+languageImporters.set('mermaid', () => import('./mermaid/highlight'));
+
+// Lean and Odin ship separately from Highlight.js. Use the same lazy loading
+// path for message fences and both composers, without changing automatic
+// detection.
+languageImporters.set('lean', () => import('highlightjs-lean'));
+languageImporters.set('odin', () => import('highlightjs-odinlang'));
+
+// No Bend grammar exists for Highlight.js. Load the local one the same way.
+languageImporters.set('bend', () => import('./bendHighlight'));
+
 function normalizeLanguageToken(value: string): string | null {
   return (
     value
@@ -54,6 +67,8 @@ const preferredCodeLanguageValues = new Set(
 
 export const CODE_LANGUAGE_OPTIONS = [
   ...preferredCodeLanguageOptions,
+  { value: 'svg', label: 'SVG' },
+  { value: 'ansi', label: 'ANSI' },
   ...[...languageImporters.keys()]
     .filter((language) => !preferredCodeLanguageValues.has(language))
     .sort()
@@ -64,6 +79,22 @@ export const CODE_LANGUAGE_OPTIONS = [
 ];
 
 export const lowlight = createLowlight();
+
+/** Resolve the fixed detection set once; grammar modules still load on demand. */
+const detectionLanguages = preferredCodeLanguageOptions
+  .filter(({ value }) => value !== 'text')
+  .map(({ value }) => resolveCodeLanguage(value))
+  .filter((language): language is string => language !== null);
+
+/** Guess from a fixed, lazily loaded set, independent of earlier editor use. */
+export async function detectCodeLanguage(code: string): Promise<string | null> {
+  if (!code.trim()) return null;
+  await ensureCodeLanguagesLoaded(detectionLanguages);
+  // A partial set could produce a different guess. Leave the block plain on failure.
+  if (!detectionLanguages.every((language) => lowlight.registered(language))) return null;
+  const result = lowlight.highlightAuto(code, { subset: detectionLanguages });
+  return (result.data?.relevance ?? 0) > 0 ? (result.data?.language ?? null) : null;
+}
 
 export function normalizeCodeLanguage(language: string | null | undefined): string {
   return normalizeLanguageToken(language ?? '') ?? 'text';

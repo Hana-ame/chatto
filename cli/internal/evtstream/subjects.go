@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"strings"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // Subject roots for the event log. The durable stream stores events on
@@ -77,14 +77,21 @@ const (
 	EventRoomUnarchived           = "room_unarchived"
 	EventRoomUniversalChanged     = "room_universal_changed"
 	EventRoomSlowModeChanged      = "room_slow_mode_changed"
+	EventRoomNoticeChanged        = "room_notice_changed"
 	EventRoomThreadingModeChanged = "room_threading_mode_changed"
-	EventRoomDeleted              = "room_deleted"
-	EventUserJoinedRoom           = "user_joined"
-	EventUserLeftRoom             = "user_left"
-	EventRoomMemberBanned         = "room_member_banned"
-	EventRoomMemberUnbanned       = "room_member_unbanned"
-	EventRoomMemberAdded          = "room_member_added"
-	EventRoomMemberRemoved        = "room_member_removed"
+	// Keep the subject token used by previews so replay accepts their facts.
+	EventRoomFormatChanged                     = "room_mode_changed"
+	EventRoomMembershipEventsVisibilityChanged = "room_membership_events_visibility_changed"
+	EventRoomDeleted                           = "room_deleted"
+	EventUserJoinedRoom                        = "user_joined"
+	EventUserLeftRoom                          = "user_left"
+	EventRoomMemberBanned                      = "room_member_banned"
+	EventRoomMemberUnbanned                    = "room_member_unbanned"
+	EventRoomMemberAdded                       = "room_member_added"
+	EventRoomInvitationCreated                 = "room_invitation_created"
+	EventRoomInvitationAccepted                = "room_invitation_accepted"
+	EventRoomInvitationDeclined                = "room_invitation_declined"
+	EventRoomMemberRemoved                     = "room_member_removed"
 
 	// Messages (also under the room aggregate — every message event for
 	// a room lives under evt.room.{R}.message_*, so a subscriber on
@@ -139,6 +146,7 @@ const (
 	EventServerNameChanged                      = "server_name_changed"
 	EventServerDescriptionChanged               = "server_description_changed"
 	EventServerWelcomeMessageChanged            = "server_welcome_message_changed"
+	EventServerRegistrationAdmissionChanged     = "server_registration_admission_changed"
 	EventServerMotdChanged                      = "server_motd_changed"
 	EventServerBlockedUsernamesChanged          = "server_blocked_usernames_changed"
 	EventServerLogoSet                          = "server_logo_set"
@@ -162,32 +170,34 @@ const (
 	EventServerNeighborDeleted                  = "server_neighbor_deleted"
 
 	// User aggregate
-	EventUserAccountCreated           = "account_created"
-	EventUserLoginChanged             = "login_changed"
-	EventUserDisplayNameChanged       = "display_name_changed"
-	EventUserBioChanged               = "bio_changed"
-	EventUserAvatarSet                = "avatar_set"
-	EventUserAvatarCleared            = "avatar_cleared"
-	EventUserVerifiedEmailAdded       = "verified_email_added"
-	EventUserPrimaryEmailChanged      = "primary_email_changed"
-	EventUserPasswordHashChanged      = "password_hash_changed"
-	EventUserOIDCSubjectLinked        = "oidc_subject_linked"
-	EventUserExternalIdentityLinked   = "external_identity_linked"
-	EventUserExternalIdentityUnlinked = "external_identity_unlinked"
-	EventUserServerPreferencesChanged = "server_preferences_changed"
-	EventUserLoginCooldownStarted     = "login_cooldown_started"
-	EventUserLoginCooldownCleared     = "login_cooldown_cleared"
-	EventUserAccountDeleted           = "account_deleted"
-	EventUserKeyShreddingRequested    = "user_key_shredding_requested"
-	EventUserKeyShredded              = "user_key_shredded"
-	EventUserDEKGenerated             = "dek_generated"
-	EventUserCustomStatusSet          = "custom_status_set"
-	EventUserCustomStatusCleared      = "custom_status_cleared"
-	EventBotAPIKeyCreated             = "bot_api_key_created"
-	EventBotAPIKeyRotated             = "bot_api_key_rotated"
-	EventBotAPIKeyAdded               = "bot_api_key_added"
-	EventBotAPIKeyRevoked             = "bot_api_key_revoked"
-	EventBotOwnerReassigned           = "bot_owner_reassigned"
+	EventUserAccountCreated             = "account_created"
+	EventUserLoginChanged               = "login_changed"
+	EventUserDisplayNameChanged         = "display_name_changed"
+	EventUserBioChanged                 = "bio_changed"
+	EventUserAvatarSet                  = "avatar_set"
+	EventUserAvatarCleared              = "avatar_cleared"
+	EventUserVerifiedEmailAdded         = "verified_email_added"
+	EventUserPrimaryEmailChanged        = "primary_email_changed"
+	EventUserSessionsRevoked            = "sessions_revoked"
+	EventUserPasswordHashChanged        = "password_hash_changed"
+	EventUserOIDCSubjectLinked          = "oidc_subject_linked"
+	EventUserExternalIdentityLinked     = "external_identity_linked"
+	EventUserExternalIdentityUnlinked   = "external_identity_unlinked"
+	EventUserServerPreferencesChanged   = "server_preferences_changed"
+	EventUserLoginCooldownStarted       = "login_cooldown_started"
+	EventUserLoginCooldownCleared       = "login_cooldown_cleared"
+	EventUserAccountDeleted             = "account_deleted"
+	EventUserAccountDeactivationChanged = "account_deactivation_changed"
+	EventUserKeyShreddingRequested      = "user_key_shredding_requested"
+	EventUserKeyShredded                = "user_key_shredded"
+	EventUserDEKGenerated               = "dek_generated"
+	EventUserCustomStatusSet            = "custom_status_set"
+	EventUserCustomStatusCleared        = "custom_status_cleared"
+	EventBotAPIKeyCreated               = "bot_api_key_created"
+	EventBotAPIKeyRotated               = "bot_api_key_rotated"
+	EventBotAPIKeyAdded                 = "bot_api_key_added"
+	EventBotAPIKeyRevoked               = "bot_api_key_revoked"
+	EventBotOwnerReassigned             = "bot_owner_reassigned"
 	// The enabled/disabled subject tokens predate the multiple-credential
 	// lifecycle. Keep them stable while the protobuf facts use create/revoke
 	// terminology.
@@ -199,6 +209,7 @@ const (
 	EventRBACRoleCreated            = "role_created"
 	EventRBACRoleDisplayNameChanged = "role_display_name_changed"
 	EventRBACRoleDescriptionChanged = "role_description_changed"
+	EventRBACRoleProtectionChanged  = "role_protection_changed"
 	EventRBACRolePingableChanged    = "role_pingable_changed"
 	EventRBACRoleDeleted            = "role_deleted"
 	EventRBACRolesReordered         = "roles_reordered"
@@ -255,6 +266,10 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventServerSetupOffered
 	case *evtv1.Event_ServerInitialized:
 		return EventServerInitialized
+	case *evtv1.Event_ImportProgressed:
+		return EventImportProgressed
+	case *evtv1.Event_OperatorOperationCompleted:
+		return "operator_operation_completed"
 	case *evtv1.Event_BotOutboundWebhookConfigured:
 		return "bot_outbound_webhook_configured"
 	case *evtv1.Event_BotOutboundWebhookRevoked:
@@ -273,8 +288,14 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventRoomUniversalChanged
 	case *evtv1.Event_RoomSlowModeChanged:
 		return EventRoomSlowModeChanged
+	case *evtv1.Event_RoomNoticeChanged:
+		return EventRoomNoticeChanged
 	case *evtv1.Event_RoomThreadingModeChanged:
 		return EventRoomThreadingModeChanged
+	case *evtv1.Event_RoomFormatChanged:
+		return EventRoomFormatChanged
+	case *evtv1.Event_RoomMembershipEventsVisibilityChanged:
+		return EventRoomMembershipEventsVisibilityChanged
 	case *evtv1.Event_RoomDeleted:
 		return EventRoomDeleted
 	case *evtv1.Event_UserJoinedRoom:
@@ -285,6 +306,12 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventRoomMemberBanned
 	case *evtv1.Event_RoomMemberUnbanned:
 		return EventRoomMemberUnbanned
+	case *evtv1.Event_RoomInvitationCreated:
+		return EventRoomInvitationCreated
+	case *evtv1.Event_RoomInvitationAccepted:
+		return EventRoomInvitationAccepted
+	case *evtv1.Event_RoomInvitationDeclined:
+		return EventRoomInvitationDeclined
 	case *evtv1.Event_RoomMemberAdded:
 		return EventRoomMemberAdded
 	case *evtv1.Event_RoomMemberRemoved:
@@ -363,6 +390,8 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventServerDescriptionChanged
 	case *evtv1.Event_ServerWelcomeMessageChanged:
 		return EventServerWelcomeMessageChanged
+	case *evtv1.Event_ServerRegistrationAdmissionChanged:
+		return EventServerRegistrationAdmissionChanged
 	case *evtv1.Event_ServerMotdChanged:
 		return EventServerMotdChanged
 	case *evtv1.Event_ServerBlockedUsernamesChanged:
@@ -438,6 +467,8 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventUserVerifiedEmailAdded
 	case *evtv1.Event_UserPrimaryEmailChanged:
 		return EventUserPrimaryEmailChanged
+	case *evtv1.Event_UserSessionsRevoked:
+		return EventUserSessionsRevoked
 	case *evtv1.Event_UserPasswordHashChanged:
 		return EventUserPasswordHashChanged
 	case *evtv1.Event_UserOidcSubjectLinked:
@@ -454,6 +485,8 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventUserLoginCooldownCleared
 	case *evtv1.Event_UserAccountDeleted:
 		return EventUserAccountDeleted
+	case *evtv1.Event_UserAccountDeactivationChanged:
+		return EventUserAccountDeactivationChanged
 	case *evtv1.Event_UserKeyShreddingRequested:
 		return EventUserKeyShreddingRequested
 	case *evtv1.Event_UserKeyShredded:
@@ -471,6 +504,8 @@ func EventTypeOf(e *evtv1.Event) string {
 		return EventRBACRoleDisplayNameChanged
 	case *evtv1.Event_RbacRoleDescriptionChanged:
 		return EventRBACRoleDescriptionChanged
+	case *evtv1.Event_RbacRoleProtectionChanged:
+		return EventRBACRoleProtectionChanged
 	case *evtv1.Event_RbacRolePingableChanged:
 		return EventRBACRolePingableChanged
 	case *evtv1.Event_AuthorizationFenceAdvanced:
@@ -550,7 +585,7 @@ func EventTypeOf(e *evtv1.Event) string {
 // at the (aggregate, event-type) granularity. Cross-event-type invariants
 // use wildcard OCC against AllEventsFilter() via the
 // `Nats-Expected-Last-Subject-Sequence-Subject` header (see
-// Publisher.AppendAtFilter).
+// events.ExpectFilterSeq).
 type Aggregate struct {
 	Type string
 	ID   string
@@ -601,12 +636,6 @@ func LayoutAggregate() Aggregate {
 	return Aggregate{Type: AggregateLayout, ID: LayoutSingletonID}
 }
 
-// ConfigAggregate is the typed constructor for the singleton server-
-// config aggregate.
-func ConfigAggregate() Aggregate {
-	return Aggregate{Type: AggregateConfig, ID: ConfigSingletonID}
-}
-
 // ConfigSubjectAggregate is the typed constructor for dynamic config on any
 // configurable subject. Subjects are canonical IDs/sentinels such as `server`,
 // `U...`, or `R...`; callers should not add redundant type prefixes.
@@ -628,12 +657,6 @@ func AssetAggregate(assetID string) Aggregate {
 	return Aggregate{Type: AggregateAsset, ID: assetID}
 }
 
-// RBACAggregate is the typed constructor for server-level RBAC events:
-// role definitions/order and server-scoped permission decisions.
-func RBACAggregate() Aggregate {
-	return RBACServerAggregate()
-}
-
 // RBACServerAggregate is the typed constructor for server-level RBAC events.
 func RBACServerAggregate() Aggregate {
 	return Aggregate{Type: AggregateRBAC, ID: RBACServerID}
@@ -653,13 +676,6 @@ func RBACScopedAggregate(scopeID string) Aggregate {
 		return RBACServerAggregate()
 	}
 	return Aggregate{Type: AggregateRBAC, ID: scopeID}
-}
-
-// AuthorizationAggregate identifies the retired authorization-fence lane.
-// Current writers do not publish to it. Keep this constructor so historical
-// EVT records retain their stable subject mapping.
-func AuthorizationAggregate() Aggregate {
-	return Aggregate{Type: AggregateAuthorization, ID: AuthorizationSingletonID}
 }
 
 // AuthAggregate is the typed constructor for server-wide auth audit facts.
@@ -722,19 +738,6 @@ func AssetSubjectFilter() string { return SubjectRoot + AggregateAsset + ".>" }
 // Pattern: evt.rbac.>
 func RBACSubjectFilter() string { return SubjectRoot + AggregateRBAC + ".>" }
 
-// AuthorizationSubjectFilter matches the retired authorization-fence lane.
-// Current writers do not publish to it. Historical EVT tools and compatibility
-// tests still use this filter.
-// Pattern: evt.authorization.>
-func AuthorizationSubjectFilter() string {
-	return SubjectRoot + AggregateAuthorization + ".>"
-}
-
-// AuthSubjectFilter returns the wildcard filter matching server-wide auth
-// audit facts.
-// Pattern: evt.auth.>
-func AuthSubjectFilter() string { return SubjectRoot + AggregateAuth + ".>" }
-
 // InvitationSubjectFilter matches every server invitation aggregate.
 func InvitationSubjectFilter() string { return SubjectRoot + AggregateInvitation + ".>" }
 
@@ -761,12 +764,6 @@ func RoomEventTypeFilter(eventType string) string {
 // Pattern: evt.group.*.{eventType}
 func GroupEventTypeFilter(eventType string) string {
 	return AggregateEventTypeFilter(AggregateGroup, eventType)
-}
-
-// ConfigEventTypeFilter is the config analogue of RoomEventTypeFilter.
-// Pattern: evt.config.*.{eventType}
-func ConfigEventTypeFilter(eventType string) string {
-	return AggregateEventTypeFilter(AggregateConfig, eventType)
 }
 
 // UserEventTypeFilter is the user analogue of RoomEventTypeFilter.
@@ -847,5 +844,10 @@ const (
 	EventServerInitialized  = "server_initialized"
 )
 
-// SetupAggregate owns first-run eligibility and permanent completion.
+// SetupAggregate owns first-run eligibility and permanent completion. Its
+// facts hold no credentials or PII. Core reads the latest setup fact directly
+// from EVT; no projection or snapshot controls eligibility (FDR-047).
 func SetupAggregate() Aggregate { return Aggregate{Type: AggregateSetup, ID: "server"} }
+
+// EventImportProgressed is a permanent import receipt, committed with its facts.
+const EventImportProgressed = "import_progressed"

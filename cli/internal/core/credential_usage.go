@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"maps"
 	"sync"
 	"time"
+
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 
 	"github.com/charmbracelet/log"
 	"github.com/nats-io/nats.go/jetstream"
@@ -125,7 +128,7 @@ func (r *credentialUsageRecorder) ForgetAll(ctx context.Context, botID string) {
 	delete(r.observed, botID)
 	delete(r.lastFlush, botID)
 	r.mu.Unlock()
-	if err := r.kv.Delete(ctx, credentialUsageRuntimeStateKey(botID)); err != nil && !isRuntimeStateKeyAbsent(err) && r.logger != nil {
+	if err := r.kv.Delete(ctx, credentialUsageRuntimeStateKey(botID)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) && r.logger != nil {
 		r.logger.Warn("Failed to remove deleted bot credential usage telemetry", "error", err)
 	}
 }
@@ -141,15 +144,13 @@ func (r *credentialUsageRecorder) LastUsed(ctx context.Context, botID string) (l
 	}
 	r.mu.RLock()
 	observed := make(map[string]time.Time, len(r.observed[botID]))
-	for key, observedAt := range r.observed[botID] {
-		observed[key] = observedAt
-	}
+	maps.Copy(observed, r.observed[botID])
 	r.mu.RUnlock()
 
 	lastUsed = make(map[string]time.Time)
 	entry, err := r.kv.Get(ctx, credentialUsageRuntimeStateKey(botID))
 	if err != nil {
-		if !isRuntimeStateKeyAbsent(err) {
+		if !errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, false
 		}
 	} else {
@@ -308,11 +309,11 @@ func (r *credentialUsageRecorder) forgetLocal(botID, credentialKey string) {
 
 func (r *credentialUsageRecorder) writeMax(ctx context.Context, botID, credentialKey string, usedAt time.Time) error {
 	key := credentialUsageRuntimeStateKey(botID)
-	for attempt := 0; attempt < 10; attempt++ {
+	for range 10 {
 		entry, err := r.kv.Get(ctx, key)
 		state := &runtimestatev1.CredentialUsageState{LastUsedUnixMillis: make(map[string]int64)}
 		if err != nil {
-			if !isRuntimeStateKeyAbsent(err) {
+			if !errors.Is(err, jetstream.ErrKeyNotFound) {
 				return err
 			}
 		} else if err := proto.Unmarshal(entry.Value(), state); err != nil {
@@ -338,7 +339,7 @@ func (r *credentialUsageRecorder) writeMax(ctx context.Context, botID, credentia
 		if err == nil {
 			return nil
 		}
-		if !isRuntimeStateRevisionConflict(err) {
+		if !jetstreamutil.IsSequenceConflict(err) {
 			return err
 		}
 	}
@@ -347,10 +348,10 @@ func (r *credentialUsageRecorder) writeMax(ctx context.Context, botID, credentia
 
 func (r *credentialUsageRecorder) deletePersisted(ctx context.Context, botID, credentialKey string) error {
 	key := credentialUsageRuntimeStateKey(botID)
-	for attempt := 0; attempt < 10; attempt++ {
+	for range 10 {
 		entry, err := r.kv.Get(ctx, key)
 		if err != nil {
-			if isRuntimeStateKeyAbsent(err) {
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
 				return nil
 			}
 			return err
@@ -372,10 +373,10 @@ func (r *credentialUsageRecorder) deletePersisted(ctx context.Context, botID, cr
 				_, err = r.kv.Update(ctx, key, value, entry.Revision())
 			}
 		}
-		if err == nil || errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if err == nil || errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil
 		}
-		if !isRuntimeStateRevisionConflict(err) {
+		if !jetstreamutil.IsSequenceConflict(err) {
 			return err
 		}
 	}

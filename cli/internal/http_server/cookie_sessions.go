@@ -7,25 +7,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	runtimestatev1 "hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 )
 
-const (
-	// Retired signed-session keys are deleted when new browser authentication is
-	// issued. The 0.5 migration route reads runtime_credential_id once; ordinary
-	// authentication never accepts these values.
-	sessionKeyRuntimeCredentialID = "runtime_credential_id"
-	retiredSessionKeyUserID       = "user_id"
-	retiredSessionKeyCredentialID = "cookie_session_id"
-	issuedBrowserSessionKey       = "issued_browser_session"
-)
+const issuedBrowserSessionKey = "issued_browser_session"
 
 func (s *HTTPServer) createCookieSession(c *gin.Context, userID, source string) error {
 	data, err := s.core.NewCookieSessionData(c.Request.Context(), userID, source)
@@ -90,7 +83,6 @@ func (s *HTTPServer) issueBrowserSession(c *gin.Context, data core.AuthTokenData
 	s.clearBrowserSessionCookie(c)
 	c.Set(issuedBrowserSessionKey, issuedBrowserSession{name: cookieName, token: token})
 	s.writeBrowserSessionCookie(c, cookieName, token, expiry)
-	clearLegacyCookieAuthentication(sessions.Default(c))
 	return token, nil
 }
 
@@ -121,34 +113,6 @@ func markAuthenticationCookieResponsePrivate(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "private, no-store")
-}
-
-func clearLegacyCookieAuthentication(session sessions.Session) {
-	_ = removeLegacyCookieAuthentication(session)
-}
-
-func removeLegacyCookieAuthentication(session sessions.Session) error {
-	if session == nil {
-		return nil
-	}
-	hadAuthentication := session.Get(sessionKeyRuntimeCredentialID) != nil ||
-		session.Get(retiredSessionKeyUserID) != nil ||
-		session.Get(retiredSessionKeyCredentialID) != nil
-	if !hadAuthentication {
-		return nil
-	}
-	session.Delete(sessionKeyRuntimeCredentialID)
-	session.Delete(retiredSessionKeyUserID)
-	session.Delete(retiredSessionKeyCredentialID)
-	return session.Save()
-}
-
-func legacyCookieSessionID(session sessions.Session) (string, bool) {
-	if session == nil {
-		return "", false
-	}
-	sessionID, _ := session.Get(sessionKeyRuntimeCredentialID).(string)
-	return sessionID, sessionID != ""
 }
 
 func (s *HTTPServer) clearBrowserSessionCookie(c *gin.Context) {
@@ -203,7 +167,7 @@ func (s *HTTPServer) writeBrowserSessionCookie(c *gin.Context, name, token strin
 }
 
 type presentedRuntimeCredential struct {
-	user              *evtv1.User
+	user              *readmodel.User
 	auth              authctx.RuntimeCredential
 	cookieRecord      *runtimestatev1.CookieSession
 	presentedSessions []presentedCookieSession
@@ -304,6 +268,7 @@ func (s *HTTPServer) cookiePresentedCredential(c *gin.Context) (presentedRuntime
 			Handle:                  selected.token,
 			ExpiresAt:               record.GetExpiresAt().AsTime(),
 			PrivilegedModeExpiresAt: privilegedModeExpiresAt,
+			PrivilegedRoles:         record.PrivilegedRoles,
 		},
 		cookieRecord:      record,
 		presentedSessions: presentedSessions,

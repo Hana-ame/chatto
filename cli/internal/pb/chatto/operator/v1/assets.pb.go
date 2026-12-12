@@ -8,9 +8,9 @@ package operatorv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	v1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	v1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -37,7 +37,9 @@ type CreateUploadRequest struct {
 	// Total file size in bytes.
 	Size int64 `protobuf:"varint,5,opt,name=size,proto3" json:"size,omitempty"`
 	// SHA-256 of the complete file, in lowercase hexadecimal.
-	Sha256        string `protobuf:"bytes,6,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Sha256 string `protobuf:"bytes,6,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	// Permit upload into an archived channel when importing historical content.
+	Historical    bool `protobuf:"varint,7,opt,name=historical,proto3" json:"historical,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -112,6 +114,13 @@ func (x *CreateUploadRequest) GetSha256() string {
 		return x.Sha256
 	}
 	return ""
+}
+
+func (x *CreateUploadRequest) GetHistorical() bool {
+	if x != nil {
+		return x.Historical
+	}
+	return false
 }
 
 // State of the new operator upload.
@@ -467,14 +476,17 @@ var File_chatto_operator_v1_assets_proto protoreflect.FileDescriptor
 
 const file_chatto_operator_v1_assets_proto_rawDesc = "" +
 	"\n" +
-	"\x1fchatto/operator/v1/assets.proto\x12\x12chatto.operator.v1\x1a\x1bbuf/validate/validate.proto\x1a!chatto/api/v1/asset_uploads.proto\"\xf1\x01\n" +
+	"\x1fchatto/operator/v1/assets.proto\x12\x12chatto.operator.v1\x1a\x1bbuf/validate/validate.proto\x1a!chatto/api/v1/asset_uploads.proto\"\x91\x02\n" +
 	"\x13CreateUploadRequest\x12 \n" +
 	"\aroom_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\x06roomId\x12$\n" +
 	"\tauthor_id\x18\x02 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\bauthorId\x12#\n" +
 	"\bfilename\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\bfilename\x12!\n" +
 	"\fcontent_type\x18\x04 \x01(\tR\vcontentType\x12\x1b\n" +
 	"\x04size\x18\x05 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\x04size\x12-\n" +
-	"\x06sha256\x18\x06 \x01(\tB\x15\xbaH\x12r\x102\x0e^[a-f0-9]{64}$R\x06sha256\"J\n" +
+	"\x06sha256\x18\x06 \x01(\tB\x15\xbaH\x12r\x102\x0e^[a-f0-9]{64}$R\x06sha256\x12\x1e\n" +
+	"\n" +
+	"historical\x18\a \x01(\bR\n" +
+	"historical\"J\n" +
 	"\x14CreateUploadResponse\x122\n" +
 	"\x06upload\x18\x01 \x01(\v2\x1a.chatto.api.v1.AssetUploadR\x06upload\"\xb8\x01\n" +
 	"\x12UploadChunkRequest\x12$\n" +
@@ -496,8 +508,8 @@ const file_chatto_operator_v1_assets_proto_rawDesc = "" +
 	"\fCreateUpload\x12'.chatto.operator.v1.CreateUploadRequest\x1a(.chatto.operator.v1.CreateUploadResponse\x12^\n" +
 	"\vUploadChunk\x12&.chatto.operator.v1.UploadChunkRequest\x1a'.chatto.operator.v1.UploadChunkResponse\x12g\n" +
 	"\x0eCompleteUpload\x12).chatto.operator.v1.CompleteUploadRequest\x1a*.chatto.operator.v1.CompleteUploadResponse\x12a\n" +
-	"\fCancelUpload\x12'.chatto.operator.v1.CancelUploadRequest\x1a(.chatto.operator.v1.CancelUploadResponseB\xca\x01\n" +
-	"\x16com.chatto.operator.v1B\vAssetsProtoP\x01Z9hmans.de/chatto/internal/pb/chatto/operator/v1;operatorv1\xa2\x02\x03COX\xaa\x02\x12Chatto.Operator.V1\xca\x02\x12Chatto\\Operator\\V1\xe2\x02\x1eChatto\\Operator\\V1\\GPBMetadata\xea\x02\x14Chatto::Operator::V1b\x06proto3"
+	"\fCancelUpload\x12'.chatto.operator.v1.CancelUploadRequest\x1a(.chatto.operator.v1.CancelUploadResponseB\xdb\x01\n" +
+	"\x16com.chatto.operator.v1B\vAssetsProtoP\x01ZJgithub.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1;operatorv1\xa2\x02\x03COX\xaa\x02\x12Chatto.Operator.V1\xca\x02\x12Chatto\\Operator\\V1\xe2\x02\x1eChatto\\Operator\\V1\\GPBMetadata\xea\x02\x14Chatto::Operator::V1b\x06proto3"
 
 var (
 	file_chatto_operator_v1_assets_proto_rawDescOnce sync.Once

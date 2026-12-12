@@ -9,16 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/dekstore"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/dekstore"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
 )
 
 type countingKeyWrapper struct {
@@ -81,7 +81,7 @@ func TestPostMessage_EncryptsMessageBody(t *testing.T) {
 	core := setupTestCoreWithEncryption(t)
 	ctx := testContext(t)
 
-	// Setup: create user, space, room
+	// Setup: create user and room
 	user, err := core.CreateUser(ctx, "system", "testuser", "Test User", "password123")
 	require.NoError(t, err)
 
@@ -264,7 +264,7 @@ func TestUserPIIAADRejectsWrongContext(t *testing.T) {
 	require.NoError(t, err)
 	contentKey := &messageContentKey{epoch: 1, purpose: evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII, key: key}
 
-	encrypted, err := encryptUserPIIStringWithContentKey(contentKey, "E1", "U1", evtstream.EventUserLoginChanged, "login", "alice")
+	encrypted, err := encryptUserPIIStringWithDEK(contentKey, "E1", "U1", evtstream.EventUserLoginChanged, "login", "alice")
 	require.NoError(t, err)
 
 	_, err = decryptUserPIIString(key, "E2", "U1", evtstream.EventUserLoginChanged, "login", encrypted)
@@ -286,6 +286,8 @@ func TestGetMessageBody_ReusesRequestCachedMessageBodyDEK(t *testing.T) {
 
 	wrapper := &countingKeyWrapper{KeyWrapper: core.encryption.keyWrapper}
 	core.dekResolver.keyWrapper = wrapper
+	// The post put the key into the process cache. Drop it to count the read.
+	core.dekResolver.ForgetUser(user.Id)
 
 	readCtx := WithDEKRequestCache(ctx)
 	body, err := core.GetMessageBody(readCtx, event.Id)
@@ -302,6 +304,8 @@ func TestUnwrappedDEKResolver_RequestCacheDoesNotPersistAcrossContexts(t *testin
 	require.NoError(t, err)
 	wrapper := &countingKeyWrapper{KeyWrapper: staticProjectionKeyWrapper{key: key}}
 	resolver := newUnwrappedDEKResolver(wrapper, staticProjectionDEKStore{})
+	// This test is about the request cache alone.
+	resolver.processCache = nil
 	event := &evtv1.UserDEKGeneratedEvent{
 		UserId:        "U-cache",
 		Epoch:         1,
@@ -344,10 +348,8 @@ func TestUnwrappedDEKResolver_RequestCacheCollapsesConcurrentMisses(t *testing.T
 	start := make(chan struct{})
 	errs := make(chan error, goroutineCount)
 	var wg sync.WaitGroup
-	for i := 0; i < goroutineCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range goroutineCount {
+		wg.Go(func() {
 			<-start
 			dek, err := resolver.Resolve(ctx, event, evtv1.UserDEKPurpose_USER_DEK_PURPOSE_MESSAGE_BODY)
 			if err != nil {
@@ -359,7 +361,7 @@ func TestUnwrappedDEKResolver_RequestCacheCollapsesConcurrentMisses(t *testing.T
 				return
 			}
 			errs <- nil
-		}()
+		})
 	}
 
 	close(start)
@@ -399,7 +401,7 @@ func TestGetMessageBody_CryptoShredding(t *testing.T) {
 	core := setupTestCoreWithEncryption(t)
 	ctx := testContext(t)
 
-	// Setup: create user, space, room
+	// Setup: create user and room
 	user, err := core.CreateUser(ctx, "system", "testuser", "Test User", "password123")
 	require.NoError(t, err)
 
@@ -647,7 +649,7 @@ func TestEditMessage_PreservesEncryptionState(t *testing.T) {
 	core := setupTestCoreWithEncryption(t)
 	ctx := testContext(t)
 
-	// Setup: create user, space, room
+	// Setup: create user and room
 	user, err := core.CreateUser(ctx, "system", "testuser", "Test User", "password123")
 	require.NoError(t, err)
 

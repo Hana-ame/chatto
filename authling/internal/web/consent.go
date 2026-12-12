@@ -6,9 +6,9 @@ import (
 	"net/url"
 	"strconv"
 
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/oidcprovider"
-	"hmans.de/authling/internal/sessions"
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/oidcprovider"
+	"github.com/chattocorp/chatto/authling/internal/sessions"
 )
 
 // mountConsent registers browser approval and denial of OIDC requests.
@@ -30,7 +30,7 @@ func mountConsent(mux *http.ServeMux, deps Dependencies, publicOrigin *url.URL) 
 				rejectSilentRequest(w, r, deps.OIDC, requestID, true)
 				return
 			}
-			redirect(w, r, "/login?id="+url.QueryEscape(requestID))
+			redirect(w, r, authenticationEntryURL(consent, requestID))
 			return
 		} else if err != nil {
 			http.Error(w, "account unavailable", http.StatusServiceUnavailable)
@@ -46,7 +46,8 @@ func mountConsent(mux *http.ServeMux, deps Dependencies, publicOrigin *url.URL) 
 				rejectSilentRequest(w, r, deps.OIDC, requestID, true)
 				return
 			}
-			redirect(w, r, "/login?id="+url.QueryEscape(requestID))
+			// The browser has an account, so prompt=create does not apply here.
+			redirect(w, r, loginURL(requestID))
 			return
 		} else if err != nil {
 			http.Error(w, "authorization request unavailable", http.StatusServiceUnavailable)

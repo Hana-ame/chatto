@@ -9,7 +9,7 @@ import (
 	"io"
 	"testing"
 
-	"hmans.de/chatto/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
 )
 
 func TestRequireCanManageUserIdentityAuthorizationMatrix(t *testing.T) {
@@ -35,6 +35,7 @@ func TestRequireCanManageUserIdentityAuthorizationMatrix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser bot manager: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "avatar_helper_bot", "Avatar Helper Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -92,6 +93,7 @@ func TestManagedBotAvatarUsesCanonicalProjectionAndIdempotentClear(t *testing.T)
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, c, owner.GetId())
 	bot, err := c.CreateBot(ctx, owner.GetId(), "managed_avatar_bot", "Managed Avatar Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -129,8 +131,8 @@ func TestManagedBotAvatarUsesCanonicalProjectionAndIdempotentClear(t *testing.T)
 // createTestImage creates a test PNG image with the specified dimensions.
 func createTestImage(width, height int) io.Reader {
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
+	for y := range height {
+		for x := range width {
 			img.Set(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: 128, A: 255})
 		}
 	}

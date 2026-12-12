@@ -4,18 +4,21 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	"connectrpc.com/validate"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/email"
-	"hmans.de/chatto/internal/pb/chatto/admin/v1/adminv1connect"
-	"hmans.de/chatto/internal/pb/chatto/api/v1/apiv1connect"
-	"hmans.de/chatto/internal/pb/chatto/auth/v1/authv1connect"
-	"hmans.de/chatto/internal/pb/chatto/discovery/v1/discoveryv1connect"
-	"hmans.de/chatto/internal/pb/chatto/operator/v1/operatorv1connect"
-	searchv1 "hmans.de/chatto/internal/pb/chatto/search/v1"
+	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/email"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1/adminv1connect"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1/apiv1connect"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1/authv1connect"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1/discoveryv1connect"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1/operatorv1connect"
+	searchv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/search/v1"
 )
 
 // Prefix is the HTTP mount point for Chatto's ConnectRPC public API.
@@ -51,7 +54,9 @@ type API struct {
 	config         config.ChattoConfig
 	version        string
 	searchProvider MessageSearchProviderClient
-	emailSender    email.Sender
+	emailQueue     email.Queue
+	// atprotoDirectory shares cached handle lookups across profile reads on this replica.
+	atprotoDirectory func() identity.Directory
 }
 
 // MessageSearchProviderClient calls the trusted provider contract used behind
@@ -70,13 +75,13 @@ func WithMessageSearchProviderClient(client MessageSearchProviderClient) APIOpti
 	return func(api *API) { api.searchProvider = client }
 }
 
-// WithEmailSender supplies transactional email delivery to account methods.
-func WithEmailSender(sender email.Sender) APIOption {
-	return func(api *API) { api.emailSender = sender }
+// WithEmailQueue supplies the transactional email queue to account methods.
+func WithEmailQueue(queue email.Queue) APIOption {
+	return func(api *API) { api.emailQueue = queue }
 }
 
 func New(core *core.ChattoCore, config config.ChattoConfig, version string, options ...APIOption) *API {
-	api := &API{core: core, config: config, version: version}
+	api := &API{core: core, config: config, version: version, atprotoDirectory: sync.OnceValue(identity.DefaultDirectory)}
 	for _, option := range options {
 		if option != nil {
 			option(api)
@@ -85,15 +90,10 @@ func New(core *core.ChattoCore, config config.ChattoConfig, version string, opti
 	return api
 }
 
-// HandlerOptions returns the common Connect handler options used for Chatto's
-// public API. HTTP middleware that writes Connect errors should use the same
+// HandlerOptionsForWebserver returns the common Connect handler options for
+// Chatto's public API, with the webserver's response-compression policy
+// applied. HTTP middleware that writes Connect errors should use the same
 // options so errors are encoded consistently with the generated handlers.
-func HandlerOptions() []connect.HandlerOption {
-	return HandlerOptionsForWebserver(config.WebserverConfig{})
-}
-
-// HandlerOptionsForWebserver returns the common Connect handler options with
-// the webserver's response-compression policy applied.
 func HandlerOptionsForWebserver(webserver config.WebserverConfig) []connect.HandlerOption {
 	return handlerOptionsWithReadMax(MaxRequestMessageBytes, webserver)
 }
@@ -107,6 +107,7 @@ func handlerOptionsWithReadMax(readMaxBytes int, webserver config.WebserverConfi
 	}
 	return []connect.HandlerOption{
 		connect.WithReadMaxBytes(readMaxBytes),
+		sharedGzipCompression,
 		connect.WithCompressMinBytes(compressionMinBytes),
 		connect.WithInterceptors(
 			internalErrorLoggingInterceptor(),
@@ -132,9 +133,11 @@ func (a *API) Handlers() []Handler {
 	botPath, botHandler := apiv1connect.NewBotServiceHandler(&botService{api: a}, options...)
 	assetPath, assetHandler := apiv1connect.NewAssetServiceHandler(&assetService{api: a}, options...)
 	assetUploadPath, assetUploadHandler := apiv1connect.NewAssetUploadServiceHandler(&assetUploadService{api: a}, assetUploadOptions...)
+	assetUploadHandler = newUploadChunkLimiter(assetUploadHandler, assetUploadOptions...)
+	jobsPath, jobsHandler := adminv1connect.NewAdminJobServiceHandler(&adminJobService{api: a}, options...)
 	adminDiagnosticsPath, adminDiagnosticsHandler := adminv1connect.NewAdminDiagnosticsServiceHandler(&adminDiagnosticsService{api: a}, options...)
 	adminEventLogPath, adminEventLogHandler := adminv1connect.NewAdminEventLogServiceHandler(&adminEventLogService{api: a}, options...)
-	adminInviteLinkPath, adminInviteLinkHandler := adminv1connect.NewAdminInviteLinkServiceHandler(&adminInviteLinkService{api: a}, options...)
+	invitationCodePath, invitationCodeHandler := adminv1connect.NewAdminInvitationCodeServiceHandler(&adminInvitationCodeService{api: a}, options...)
 	adminOAuthClientPath, adminOAuthClientHandler := adminv1connect.NewAdminOAuthClientServiceHandler(&adminOAuthClientService{api: a}, options...)
 	adminMemberPath, adminMemberHandler := adminv1connect.NewAdminUserServiceHandler(&adminUserManagementService{api: a}, options...)
 	adminServerPath, adminServerHandler := adminv1connect.NewAdminServerServiceHandler(&serverService{api: a}, uploadOptions...)
@@ -164,21 +167,24 @@ func (a *API) Handlers() []Handler {
 	pushPath, pushHandler := apiv1connect.NewPushNotificationServiceHandler(&pushNotificationService{api: a}, options...)
 	adminRolePath, adminRoleHandler := adminv1connect.NewAdminRoleServiceHandler(&roleService{api: a}, options...)
 	rolePath, roleHandler := apiv1connect.NewRoleServiceHandler(&publicRoleService{api: a}, options...)
+	roomInvitationPath, roomInvitationHandler := apiv1connect.NewRoomInvitationServiceHandler(&roomInvitationService{api: a}, options...)
 	roomPath, roomHandler := apiv1connect.NewRoomServiceHandler(&roomService{api: a}, options...)
 	roomDirectoryPath, roomDirectoryHandler := apiv1connect.NewRoomDirectoryServiceHandler(&roomDirectoryService{api: a}, options...)
 	adminRoomLayoutPath, adminRoomLayoutHandler := adminv1connect.NewAdminRoomLayoutServiceHandler(&adminRoomLayoutService{api: a}, options...)
 	threadPath, threadHandler := apiv1connect.NewThreadServiceHandler(&threadService{api: a}, options...)
-	voicePath, voiceHandler := apiv1connect.NewVoiceCallServiceHandler(&voiceCallService{api: a}, options...)
+	voicePath, voiceHandler := apiv1connect.NewVoiceCallServiceHandler(&voiceCallService{api: a, now: time.Now}, options...)
 	handlers := []Handler{
+		{ServicePath: roomInvitationPath, Handler: roomInvitationHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: setupPath, Handler: setupHandler, AuthPolicy: AuthPolicyPublic},
 		{ServicePath: accountPath, Handler: accountHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: botPath, Handler: botHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: effectivePermissionPath, Handler: effectivePermissionHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: assetPath, Handler: assetHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: assetUploadPath, Handler: assetUploadHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
+		{ServicePath: jobsPath, Handler: jobsHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: adminDiagnosticsPath, Handler: adminDiagnosticsHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: adminEventLogPath, Handler: adminEventLogHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
-		{ServicePath: adminInviteLinkPath, Handler: adminInviteLinkHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
+		{ServicePath: invitationCodePath, Handler: invitationCodeHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: adminOAuthClientPath, Handler: adminOAuthClientHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: adminServerPath, Handler: adminServerHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: adminRoomLayoutPath, Handler: adminRoomLayoutHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
@@ -202,7 +208,7 @@ func (a *API) Handlers() []Handler {
 		{ServicePath: threadPath, Handler: threadHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 		{ServicePath: voicePath, Handler: voiceHandler, AuthPolicy: AuthPolicyAuthenticatedUser},
 	}
-	return append(handlers, reflectionHandlers(options)...)
+	return append(handlers, reflectionHandlers(options, serviceNames(handlers))...)
 }
 
 func (a *API) publicHandlerOptions(readMaxBytes int) []connect.HandlerOption {
@@ -218,7 +224,9 @@ func (a *API) publicHandlerOptions(readMaxBytes int) []connect.HandlerOption {
 func (a *API) OperatorHandlers() []Handler {
 	options := HandlerOptionsForWebserver(a.config.Webserver)
 	assetOptions := handlerOptionsWithReadMax(assetUploadRequestMaxBytes(), a.config.Webserver)
-	userPath, userHandler := operatorv1connect.NewOperatorUserServiceHandler(&operatorUserService{api: a}, options...)
+	// Allow a bounded avatar payload, including JSON's base64 overhead.
+	userOptions := handlerOptionsWithReadMax(core.MaxHistoricalAvatarBytes*4/3+MaxRequestMessageBytes, a.config.Webserver)
+	userPath, userHandler := operatorv1connect.NewOperatorUserServiceHandler(&operatorUserService{api: a}, userOptions...)
 	roomPath, roomHandler := operatorv1connect.NewOperatorRoomServiceHandler(&operatorRoomService{api: a}, options...)
 	assetPath, assetHandler := operatorv1connect.NewOperatorAssetServiceHandler(&operatorAssetService{api: a}, assetOptions...)
 	messagePath, messageHandler := operatorv1connect.NewOperatorMessageServiceHandler(&operatorMessageService{api: a}, options...)
@@ -228,7 +236,7 @@ func (a *API) OperatorHandlers() []Handler {
 		{ServicePath: assetPath, Handler: assetHandler, AuthPolicy: AuthPolicyPublic},
 		{ServicePath: messagePath, Handler: messageHandler, AuthPolicy: AuthPolicyPublic},
 	}
-	return append(handlers, a.operatorSeedHandlers(options)...)
+	return append(handlers, a.operatorSeedHandlers()...)
 }
 
 func uploadRequestMaxBytes(maxUploadSize int64) int {

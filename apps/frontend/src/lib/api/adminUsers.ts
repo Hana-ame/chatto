@@ -13,12 +13,18 @@ export type AdminManagedUser = {
   /** Public self-authored bio; `null` when unset. */
   bio?: string | null;
   isBot?: boolean;
+  /** Public bot owner, used to determine access to bot management. */
+  bot?: { ownerUserId: string };
 };
 
 export type AdminMember = AdminManagedUser & {
   roles: string[];
   createdAt?: string | null;
   deleted: boolean;
+  /** Account access state; absent when supplied by a legacy host. */
+  deactivated?: boolean;
+  /** Server-authorized access control, absent on older servers. */
+  viewerCanChangeDeactivation?: boolean;
   hasVerifiedEmail: boolean;
   verifiedEmails: string[];
   primaryVerifiedEmail: string | null;
@@ -33,8 +39,6 @@ export type AdminRoleSummary = {
 
 export type AdminRoleDetails = AdminRoleSummary & {
   position: number;
-  permissions: string[];
-  permissionDenials: string[];
 };
 
 export type AdminMemberList = {
@@ -188,6 +192,13 @@ export function createAdminUserManagementAPI(config: ConnectAPIConfig) {
     async deleteUser(input: AdminDeleteUserInput): Promise<boolean> {
       await client.deleteUser(input);
       return true;
+    },
+
+    /** Change account access while retaining all account data. */
+    async setUserDeactivated(userId: string, deactivated: boolean): Promise<AdminMember> {
+      const response = await client.setUserDeactivated({ userId, deactivated });
+      if (!response.member) throw new Error('account access response did not include a member');
+      return adminMember(response.member);
     }
   };
 }
@@ -217,10 +228,12 @@ function adminMember(member: APIAdminMember): AdminMember {
     displayName: summary.displayName,
     avatarUrl: summary.avatarUrl ?? null,
     bio: summary.bio,
-    ...(summary.bot ? { isBot: true } : {}),
+    ...(summary.bot ? { isBot: true, bot: { ownerUserId: summary.bot.ownerUserId } } : {}),
     roles: [...member.roles],
     createdAt: member.createdAt?.toDate().toISOString() ?? null,
     deleted: summary.deleted,
+    deactivated: member.deactivated,
+    viewerCanChangeDeactivation: member.viewerCanChangeDeactivation,
     hasVerifiedEmail: member.hasVerifiedEmail,
     verifiedEmails: [...member.verifiedEmails],
     primaryVerifiedEmail: member.primaryVerifiedEmail ?? null,
@@ -242,8 +255,6 @@ function adminRoleDetails(role: APIAdminRole): AdminRoleDetails {
   }
   return {
     ...adminRoleSummary(role.role),
-    position: role.role.position,
-    permissions: [...role.permissions],
-    permissionDenials: [...role.permissionDenials]
+    position: role.role.position
   };
 }

@@ -1,6 +1,5 @@
 <!-- @component Public bot owner identity, outside the collapsible permission section. -->
 <script lang="ts">
-  import type { ViewerTimeSettings } from '$lib/utils/formatTime';
   import { createUserAPI } from '@chatto/client/api/users';
   import UserIdentity from '$lib/components/users/UserIdentity.svelte';
   import { m } from '$lib/i18n/messages';
@@ -9,23 +8,21 @@
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { mapOptionalUserSummary } from '@chatto/client/api/userSummary';
   import { getLiveDisplayName, getLiveAvatarUrl } from '$lib/state/userProfiles.svelte';
-  import { LoadingFog } from '$lib/ui';
+  import { LoadingDots } from '$lib/ui';
 
   let {
     ownerId,
     onSendMessage,
-    onOpenProfile,
-    viewerSettings
+    onOpenProfile
   }: {
     ownerId: string;
     onSendMessage?: (userId: string) => void;
     onOpenProfile?: (userId: string) => void;
-    viewerSettings?: ViewerTimeSettings | null;
   } = $props();
   const scope = useServerScope();
   const users = $derived(scope.store.projection.users);
   const query = createQuery(() => ({
-    queryKey: [...serverSessionQueryRoot(scope.serverId, scope.connection), 'bot-owner', ownerId],
+    queryKey: [...serverSessionQueryRoot(scope), 'bot-owner', ownerId],
     queryFn: async () => {
       const [owner] = await scope.connection.getAPI(createUserAPI).batchGetUsers([ownerId]);
       return owner ?? null;
@@ -50,17 +47,10 @@
   <span class="shrink-0 text-muted">{m('chat.profile.owned_by')}</span>
   {#if identity}
     {#key ownerId}
-      <UserIdentity
-        user={identity}
-        size="xs"
-        openOnClick
-        {onSendMessage}
-        {onOpenProfile}
-        {viewerSettings}
-      />
+      <UserIdentity user={identity} size="xs" openOnClick {onSendMessage} {onOpenProfile} />
     {/key}
   {:else if query.isPending}
-    <LoadingFog class="h-5 w-28" />
+    <LoadingDots class="h-5 w-28" />
   {:else}
     <span class="text-muted">
       {users.isDeleted(ownerId) ? m('common.deleted_user') : m('common.unknown_user')}

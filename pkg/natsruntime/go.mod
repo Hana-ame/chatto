@@ -1,10 +1,10 @@
-module hmans.de/chatto/pkg/natsruntime
+module github.com/chattocorp/chatto/pkg/natsruntime
 
 go 1.26.0
 
 require (
 	github.com/nats-io/nats-server/v2 v2.14.7
-	github.com/nats-io/nats.go v1.54.0
+	github.com/nats-io/nats.go v1.56.0
 )
 
 require (

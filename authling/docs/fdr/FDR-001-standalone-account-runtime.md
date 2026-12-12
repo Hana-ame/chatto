@@ -1,7 +1,7 @@
 # FDR-001: Standalone Account Runtime
 
 **Status:** Experimental
-**Last reviewed:** 2026-09-15
+**Last reviewed:** 2026-10-29
 
 ## Overview
 
@@ -22,9 +22,8 @@ for the underlying structural runtime.
   server whose data persists in a configured directory.
 - External NATS deployments must provide credentials for Authling's dedicated
   NATS account.
-- Authling becomes ready only after all required projections and the browser
-  session inventory have replayed their startup state, and issuer and OIDC
-  initialization have succeeded.
+- Authling becomes ready only after all required projections have replayed
+  their startup state, and issuer and OIDC initialization have succeeded.
 - Once ready, Authling serves its browser identity flows, OpenID Connect
   endpoints, and embedded assets from the configured HTTP listener.
 - Creating an account produces an opaque account identifier and is visible to
@@ -32,6 +31,16 @@ for the underlying structural runtime.
   fact.
 - Accounts are restored from durable history after a full process and embedded
   storage restart.
+- Development builds can create Alice and Bob before HTTP starts. Their initial
+  local credentials are documented in the development guide. Existing accounts
+  keep their IDs, passwords, and profiles across repeated starts.
+- Local development tasks give Alice administrator access through configuration.
+  Bob remains a regular user. No email is sent to verify fixture addresses.
+- Bootstrap code is excluded from production builds. A development build also
+  needs an explicit bootstrap setting. Production builds reject that setting
+  when enabled. The short fixture password does not weaken normal signup rules.
+- If a fixture address is deleted or changed, bootstrap creates the missing
+  address again on the next start. Resetting storage creates new identity IDs.
 
 ## Design Decisions
 
@@ -61,8 +70,7 @@ unexpected local directory.
 ### 3. Gate readiness on replay
 
 **Decision:** The process does not report readiness until all required
-projections, the browser session inventory, and issuer and OIDC initialization
-are ready.
+projections and issuer and OIDC initialization are ready.
 
 **Why:** Serving from a partial identity model would make absence and
 uniqueness decisions unsafe.

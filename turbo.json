@@ -1,14 +1,11 @@
 {
   "$schema": "https://turborepo.dev/schema.json",
-  "remoteCache": { "enabled": false },
+  "remoteCache": { "enabled": true },
   "envMode": "loose",
   "globalDependencies": ["mise.toml", ".npmrc"],
   "globalEnv": ["NODE_OPTIONS"],
   "tasks": {
     "build": { "dependsOn": ["^build"], "cache": false },
-    "@chatto/api-types#build": { "dependsOn": ["^build"], "cache": true, "outputs": ["dist/**"] },
-    "@chatto/lingua#build": { "dependsOn": ["^build"], "cache": true, "outputs": ["dist/**"] },
-    "@chatto/client#build": { "dependsOn": ["^build"], "cache": true, "outputs": ["dist/**"] },
     "chatto-frontend#build": {
       "dependsOn": ["^build"],
       "cache": true,
@@ -22,9 +19,13 @@
         "!src/**/*.spec.*",
         "!src/**/*.test.*",
         "!src/**/*.stories.*",
-        "!src/**/*TestHarness.svelte"
+        "!src/**/*TestHarness.svelte",
+        "$TURBO_ROOT$/CHANGELOG.md",
+        "$TURBO_ROOT$/.sweet.config.yml",
+        "$TURBO_ROOT$/.sweet/*.md",
+        "$TURBO_ROOT$/tools/changelog.mjs"
       ],
-      "outputs": ["build/**"],
+      "outputs": ["build/**", ".svelte-kit/output/client/.vite/manifest.json"],
       "env": ["CHATTO_BUILD_VERSION", "CHATTO_FRONTEND_PRECOMPRESS"]
     },
     "runling#build": {
@@ -34,6 +35,12 @@
       "outputs": ["dist/**"]
     },
     "check": { "dependsOn": ["^build"], "cache": true, "outputs": [] },
+    "whatto-chatto#check": {
+      "dependsOn": ["^build"],
+      "cache": true,
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/frontend/src/**"],
+      "outputs": []
+    },
     "lint": { "dependsOn": ["^build"], "cache": false },
     "test": { "dependsOn": ["^build"], "cache": false },
     "test:focused": { "dependsOn": ["^build"], "cache": false },

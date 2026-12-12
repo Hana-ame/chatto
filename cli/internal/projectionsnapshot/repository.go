@@ -9,9 +9,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/projection/v1"
 	"io"
+	"strings"
 	"time"
+
+	projectionv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -53,21 +56,23 @@ const (
 )
 
 var (
-	ErrBlobNotFound      = errors.New("projection snapshot blob not found")
-	ErrPointerNotFound   = errors.New("projection snapshot pointer not found")
-	ErrPointerConflict   = errors.New("projection snapshot pointer revision conflict")
-	ErrSnapshotNotFound  = errors.New("projection snapshot not found")
-	ErrSnapshotRegressed = errors.New("projection snapshot cutoff regresses the current generation")
-	ErrSnapshotFresh     = errors.New("projection snapshot is already fresh")
-	ErrIncompatible      = errors.New("incompatible projection snapshot")
-	errInvalidPointer    = errors.New("invalid projection snapshot pointer")
+	// ErrStorageUnavailable marks provider or pointer-store read failures.
+	ErrStorageUnavailable = errors.New("snapshot storage unavailable")
+	ErrBlobNotFound       = errors.New("projection snapshot blob not found")
+	ErrPointerNotFound    = errors.New("projection snapshot pointer not found")
+	ErrPointerConflict    = errors.New("projection snapshot pointer revision conflict")
+	ErrSnapshotNotFound   = events.ErrProjectionSnapshotNotFound
+	ErrSnapshotRegressed  = errors.New("projection snapshot cutoff regresses the current generation")
+	ErrSnapshotFresh      = errors.New("projection snapshot is already fresh")
+	ErrIncompatible       = errors.New("incompatible projection snapshot")
+	errInvalidPointer     = errors.New("invalid projection snapshot pointer")
 )
 
 type Logger interface {
-	Debug(msg interface{}, keyvals ...interface{})
-	Info(msg interface{}, keyvals ...interface{})
-	Warn(msg interface{}, keyvals ...interface{})
-	Error(msg interface{}, keyvals ...interface{})
+	Debug(msg any, keyvals ...any)
+	Info(msg any, keyvals ...any)
+	Warn(msg any, keyvals ...any)
+	Error(msg any, keyvals ...any)
 }
 
 // BlobStore is the private binary-storage boundary used by snapshots. Keys are
@@ -134,6 +139,9 @@ type SaveInput struct {
 }
 
 type LoadedSnapshot struct {
+	// RestoreSource and RestoreReason describe Load results only; they are not persisted.
+	RestoreSource   string
+	RestoreReason   string
 	GenerationID    string
 	CutoffSequence  uint64
 	StreamIdentity  string
@@ -223,7 +231,6 @@ func (r *Repository) Save(ctx context.Context, input SaveInput) (LoadedSnapshot,
 		}
 	}
 
-	started := time.Now()
 	createdAt := r.now().UTC()
 	var generationID [generationIDSize]byte
 	if _, err := io.ReadFull(r.rand, generationID[:]); err != nil {
@@ -287,14 +294,6 @@ func (r *Repository) Save(ctx context.Context, input SaveInput) (LoadedSnapshot,
 			r.logWarn("Projection snapshot cleanup failed", input.ProjectionKey, "cleanup", err)
 		}
 	}
-	r.logInfo("Projection snapshot published", input.ProjectionKey,
-		"publish", nil,
-		"generation_id", generationIDText,
-		"cutoff_seq", input.CutoffSequence,
-		"payload_bytes", len(input.Payload),
-		"stored_bytes", len(sealed),
-		"producer_version", r.producerVersion,
-		"duration", time.Since(started))
 	return LoadedSnapshot{GenerationID: generationIDText, CutoffSequence: input.CutoffSequence, StreamIdentity: input.StreamIdentity, Payload: input.Payload, CreatedAt: createdAt, ProducerVersion: r.producerVersion}, nil
 }
 
@@ -302,12 +301,8 @@ func (r *Repository) Load(ctx context.Context, projectionKey, contractID, stream
 	if !validProjectionKey(projectionKey) || !validContractID(contractID) {
 		return LoadedSnapshot{}, fmt.Errorf("snapshot projection key or contract id is invalid")
 	}
-	started := time.Now()
 	pointer, err := r.loadPointer(ctx, projectionKey, contractID)
 	if err != nil {
-		if errors.Is(err, ErrSnapshotNotFound) {
-			r.logDebug("Projection snapshot not found", projectionKey, "pointer_read", nil)
-		}
 		return LoadedSnapshot{}, err
 	}
 	positions := []string{pointer.GetCurrentGenerationId(), pointer.GetPreviousGenerationId()}
@@ -318,14 +313,12 @@ func (r *Repository) Load(ctx context.Context, projectionKey, contractID, stream
 		}
 		loaded, err := r.loadGeneration(ctx, generationID, projectionKey, contractID, streamName, streamIdentity, maxCutoff)
 		if err == nil {
-			r.logInfo("Projection snapshot loaded", projectionKey,
-				"restore", nil,
-				"generation_id", generationID,
-				"cutoff_seq", loaded.CutoffSequence,
-				"pointer_slot", index,
-				"payload_bytes", len(loaded.Payload),
-				"producer_version", loaded.ProducerVersion,
-				"duration", time.Since(started))
+			loaded.RestoreSource = "current"
+			loaded.RestoreReason = "none"
+			if index == 1 {
+				loaded.RestoreSource = "previous"
+				loaded.RestoreReason = RestoreFailureReason(errors.Join(failures...))
+			}
 			return loaded, nil
 		}
 		failures = append(failures, fmt.Errorf("generation %s: %w", generationID, err))
@@ -344,6 +337,9 @@ func (r *Repository) loadGeneration(ctx context.Context, id, projectionKey, cont
 	}
 	sealed, err := r.blobs.Get(ctx, r.generationObjectKey(projectionKey, contractID, id), maxEncryptedSize)
 	if err != nil {
+		if !errors.Is(err, ErrBlobNotFound) && !errors.Is(err, ErrInvalidEnvelope) {
+			err = errors.Join(ErrStorageUnavailable, err)
+		}
 		return LoadedSnapshot{}, err
 	}
 	envelopeID, compressed, err := r.codec.open(sealed)
@@ -409,7 +405,7 @@ func (r *Repository) loadPointerAtRevision(ctx context.Context, projectionKey, c
 		if errors.Is(err, ErrPointerNotFound) {
 			return nil, 0, ErrSnapshotNotFound
 		}
-		return nil, 0, err
+		return nil, 0, errors.Join(ErrStorageUnavailable, err)
 	}
 	if int64(len(sealed)) > maxEncryptedSize {
 		return nil, revision, fmt.Errorf("%w: pointer exceeds %d bytes", errInvalidPointer, maxEncryptedSize)
@@ -553,23 +549,49 @@ func decompress(compressed []byte) ([]byte, error) {
 	return plain, nil
 }
 
-func (r *Repository) logDebug(message, projection, stage string, err error, extra ...interface{}) {
-	if r.logger == nil {
-		return
+func (r *Repository) logFields(projection, stage string, err error, extra ...any) []any {
+	fields := []any{"projection", projection, "backend", r.Backend(), "stage", stage}
+	if err != nil {
+		fields = append(fields, "error", err)
 	}
-	r.logger.Debug(message, append([]interface{}{"projection", projection, "backend", r.Backend(), "stage", stage, "error", err}, extra...)...)
+	return append(fields, extra...)
 }
 
-func (r *Repository) logInfo(message, projection, stage string, err error, extra ...interface{}) {
+func (r *Repository) logWarn(message, projection, stage string, err error, extra ...any) {
 	if r.logger == nil {
 		return
 	}
-	r.logger.Info(message, append([]interface{}{"projection", projection, "backend", r.Backend(), "stage", stage, "error", err}, extra...)...)
+	r.logger.Warn(message, r.logFields(projection, stage, err, extra...)...)
 }
 
-func (r *Repository) logWarn(message, projection, stage string, err error, extra ...interface{}) {
-	if r.logger == nil {
-		return
+// RestoreFailureReason returns a bounded, non-sensitive diagnostic label.
+// For multiple failed generations, unavailable takes precedence over rejection,
+// and rejection takes precedence over absence.
+func RestoreFailureReason(err error) string {
+	if err == nil {
+		return "none"
 	}
-	r.logger.Warn(message, append([]interface{}{"projection", projection, "backend", r.Backend(), "stage", stage, "error", err}, extra...)...)
+	if errors.Is(err, ErrStorageUnavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "unavailable"
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		reason := "missing"
+		for _, child := range joined.Unwrap() {
+			if RestoreFailureReason(child) != "missing" {
+				reason = "rejected"
+			}
+		}
+		return reason
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return RestoreFailureReason(wrapped.Unwrap())
+	}
+	if errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrBlobNotFound) || errors.Is(err, ErrPointerNotFound) {
+		return "missing"
+	}
+	return "rejected"
 }
+
+// IsSnapshotObject reports whether a logical object key belongs to the private
+// snapshot namespace, including old contracts and encryption epochs.
+func IsSnapshotObject(key string) bool { return strings.HasPrefix(key, objectRootPrefix) }

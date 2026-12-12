@@ -10,18 +10,18 @@ import (
 	"strings"
 	"testing"
 
+	_ "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1"
+	_ "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	_ "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/key_material/v1"
+	_ "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	_ "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
+	_ "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
-	_ "hmans.de/chatto/internal/pb/chatto/core/cache_state/v1"
-	_ "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	_ "hmans.de/chatto/internal/pb/chatto/core/key_material/v1"
-	_ "hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	_ "hmans.de/chatto/internal/pb/chatto/core/projection/v1"
-	_ "hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 )
 
 //go:embed testdata/*.binpb
@@ -78,6 +78,8 @@ var packageExceptions = map[string]string{
 	"NotificationUnreadMarker": "chatto.core.runtime_state.v1",
 	"PushSubscription":         "chatto.core.runtime_state.v1",
 	"RoomLayout":               "chatto.core.runtime_state.v1",
+	"RoomGroup":                "chatto.core.runtime_state.v1",
+	"SidebarLink":              "chatto.core.runtime_state.v1",
 	"ThreadMetadata":           "chatto.core.runtime_state.v1",
 	"UserDataEncryptionKey":    "chatto.core.runtime_state.v1",
 	"VerifiedEmail":            "chatto.core.runtime_state.v1",
@@ -130,6 +132,32 @@ func TestCoreStorageWireCompatibility(t *testing.T) {
 	}
 }
 
+// TestEventValuesAndLegacyLayoutRelocation also checks the 0.5 schema immediately
+// before the read-model split. Older fixtures do not cover all current fields.
+// The fixture was generated from main at 25716bf633 with buf build, selecting
+// evt/v1/event.proto and runtime_state/v1/legacy_state.proto and their imports.
+func TestEventValuesAndLegacyLayoutRelocation(t *testing.T) {
+	files := loadDescriptorSet(t, "testdata/pre-readmodel-25716bf633.binpb")
+	for _, name := range []protoreflect.FullName{
+		"chatto.core.evt.v1.Event",
+		"chatto.core.evt.v1.RoomGroup",
+		"chatto.core.evt.v1.SidebarLink",
+		"chatto.core.runtime_state.v1.RoomLayout",
+		"chatto.core.runtime_state.v1.VideoProcessingState",
+	} {
+		t.Run(string(name), func(t *testing.T) {
+			descriptor, err := files.FindDescriptorByName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldMessage := descriptor.(protoreflect.MessageDescriptor)
+			current := findCurrentMessage(t, relocatedDescriptorName(name))
+			compareMessageDescriptors(t, oldMessage, current, map[string]bool{})
+			verifyRepresentativePayloads(t, oldMessage, current)
+		})
+	}
+}
+
 func loadDescriptorSet(t *testing.T, name string) *protoregistry.Files {
 	t.Helper()
 	data, err := compatibilityFixtures.ReadFile(name)
@@ -163,7 +191,7 @@ func findCurrentMessage(t *testing.T, name protoreflect.FullName) protoreflect.M
 func relocatedName(oldName protoreflect.FullName) protoreflect.FullName {
 	const oldPrefix = "chatto.core.v1."
 	suffix := strings.TrimPrefix(string(oldName), oldPrefix)
-	topLevelName := strings.SplitN(suffix, ".", 2)[0]
+	topLevelName, _, _ := strings.Cut(suffix, ".")
 	newPackage := packageExceptions[topLevelName]
 	if newPackage == "" {
 		newPackage = "chatto.core.evt.v1"
@@ -182,6 +210,12 @@ func compareMessageDescriptors(t *testing.T, oldMessage, newMessage protoreflect
 	oldFields := oldMessage.Fields()
 	for i := 0; i < oldFields.Len(); i++ {
 		oldField := oldFields.Get(i)
+		if removedInvitationUseLimit(oldField) {
+			if !newMessage.ReservedRanges().Has(2) || !newMessage.ReservedNames().Has("max_uses") {
+				t.Errorf("%s: removed invitation use limit must remain reserved", pair)
+			}
+			continue
+		}
 		newField := newMessage.Fields().ByNumber(oldField.Number())
 		if newField == nil {
 			t.Errorf("%s: stored field %s (%d) was removed", pair, oldField.Name(), oldField.Number())
@@ -189,6 +223,13 @@ func compareMessageDescriptors(t *testing.T, oldMessage, newMessage protoreflect
 		}
 
 		fieldPath := fmt.Sprintf("%s field %s (%d)", pair, oldField.Name(), oldField.Number())
+		// Pre-package-split fixtures permit the historical source renames. The
+		// current-main fixture also protects names while a file moves, because
+		// Buf's FILE check reports deletion instead of inspecting that file.
+		preserveNames := !strings.HasPrefix(string(oldMessage.FullName()), "chatto.core.v1.")
+		if preserveNames && (oldField.Name() != newField.Name() || oldField.JSONName() != newField.JSONName()) {
+			t.Errorf("%s: stored field name or JSON name changed", fieldPath)
+		}
 		if oldField.Kind() != newField.Kind() {
 			t.Errorf("%s: kind changed from %s to %s", fieldPath, oldField.Kind(), newField.Kind())
 		}
@@ -208,6 +249,8 @@ func compareMessageDescriptors(t *testing.T, oldMessage, newMessage protoreflect
 			t.Errorf("%s: oneof membership changed", fieldPath)
 		} else if oldOneof != nil && oldOneof.IsSynthetic() != newOneof.IsSynthetic() {
 			t.Errorf("%s: optional presence encoding changed", fieldPath)
+		} else if preserveNames && oldOneof != nil && oldOneof.Name() != newOneof.Name() {
+			t.Errorf("%s: oneof name changed", fieldPath)
 		}
 
 		switch oldField.Kind() {
@@ -225,6 +268,12 @@ func compareMessageDescriptors(t *testing.T, oldMessage, newMessage protoreflect
 }
 
 func relocatedDescriptorName(oldName protoreflect.FullName) protoreflect.FullName {
+	switch oldName {
+	case "chatto.core.evt.v1.RoomGroup":
+		return "chatto.core.runtime_state.v1.RoomGroup"
+	case "chatto.core.evt.v1.SidebarLink":
+		return "chatto.core.runtime_state.v1.SidebarLink"
+	}
 	if !strings.HasPrefix(string(oldName), "chatto.core.v1.") {
 		return oldName
 	}
@@ -243,6 +292,12 @@ func compareEnums(t *testing.T, fieldPath string, oldEnum, newEnum protoreflect.
 		oldValue := oldValues.Get(i)
 		if newEnum.Values().ByNumber(oldValue.Number()) == nil {
 			t.Errorf("%s: enum number %d was removed", fieldPath, oldValue.Number())
+		}
+		if !strings.HasPrefix(string(oldEnum.FullName()), "chatto.core.v1.") {
+			current := newEnum.Values().ByName(oldValue.Name())
+			if current == nil || current.Number() != oldValue.Number() {
+				t.Errorf("%s: enum value %s changed name or number", fieldPath, oldValue.Name())
+			}
 		}
 	}
 }
@@ -295,6 +350,14 @@ func rootSelections(message protoreflect.MessageDescriptor) []protoreflect.Field
 	return selections
 }
 
+// Reusable beta invitations have no compatibility contract (FDR-036).
+// Keep checking all other stored fields, including the rest of this event.
+func removedInvitationUseLimit(field protoreflect.FieldDescriptor) bool {
+	parent := field.ContainingMessage().FullName()
+	return (parent == "chatto.core.v1.InvitationCreatedEvent" || parent == "chatto.core.evt.v1.InvitationCreatedEvent") &&
+		field.Number() == 2 && field.Name() == "max_uses"
+}
+
 func populateMessage(message protoreflect.Message, rootSelection protoreflect.FieldNumber, depth int, stack map[protoreflect.FullName]bool) {
 	if depth > 12 || stack[message.Descriptor().FullName()] {
 		return
@@ -319,6 +382,9 @@ func populateMessage(message protoreflect.Message, rootSelection protoreflect.Fi
 	fields := message.Descriptor().Fields()
 	for i := 0; i < fields.Len(); i++ {
 		field := fields.Get(i)
+		if removedInvitationUseLimit(field) {
+			continue
+		}
 		if oneof := field.ContainingOneof(); oneof != nil && !oneof.IsSynthetic() && selectedOneofFields[oneof.FullName()] != field.Number() {
 			continue
 		}

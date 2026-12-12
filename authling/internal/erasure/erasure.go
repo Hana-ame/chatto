@@ -5,15 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/evtstream"
+	"github.com/chattocorp/chatto/authling/internal/ids"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/events/intern"
+	"github.com/chattocorp/chatto/pkg/jobs"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/authling/internal/evtstream"
-	"hmans.de/authling/internal/ids"
-	"hmans.de/authling/internal/keyvault"
-	corev1 "hmans.de/authling/internal/pb/authling/core/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 // State is non-secret erasure evidence. A non-empty RequestID denies access;
@@ -24,17 +27,24 @@ type State struct {
 	Complete                               bool
 }
 
+// accountIDKind separates this projection's account handles from other IDs.
+// The handles stay local to this projection and never enter stored events.
+type accountIDKind struct{}
+
 // Projection must replay before projections that decrypt account history.
 // Retained key ownership prevents an erasure request from naming another key.
 type Projection struct {
 	events.MemoryProjection
-	accounts map[string]State
+	accountIDs intern.Table[accountIDKind]
+	// accounts is dense and indexed by the account handle minus one. Erasure
+	// tombstones remain present, so handles never have gaps or get reused.
+	accounts []State
 	owners   map[string]struct{}
 }
 
 // NewProjection creates an empty structural erasure index.
 func NewProjection() *Projection {
-	return &Projection{accounts: map[string]State{}, owners: map[string]struct{}{}}
+	return &Projection{owners: map[string]struct{}{}}
 }
 
 // Subjects includes account facts and correlated registry releases.
@@ -50,10 +60,19 @@ func (p *Projection) Apply(e *corev1.Event, sequence uint64) error {
 	}
 	p.Lock()
 	defer p.Unlock()
-	state, exists := p.accounts[id]
+	handle, exists := p.accountIDs.Lookup(id)
+	var state State
+	if exists {
+		state = p.accounts[handle-1]
+	}
 	if c := e.GetAccountCreated(); c != nil {
 		if exists {
 			return fmt.Errorf("duplicate account in erasure index")
+		}
+		// Only this branch interns account IDs, so the next handle always
+		// names the next dense slot.
+		if p.accountIDs.Len() != len(p.accounts) {
+			return fmt.Errorf("erasure index handles and records are out of step")
 		}
 		for _, ref := range []string{c.GetUserKeyRef(), c.GetCredentialKeyRef()} {
 			if ref != "" {
@@ -63,7 +82,8 @@ func (p *Projection) Apply(e *corev1.Event, sequence uint64) error {
 				p.owners[ref] = struct{}{}
 			}
 		}
-		p.accounts[id] = State{AccountID: id, UserRef: c.GetUserKeyRef(), DataRef: c.GetCredentialKeyRef()}
+		p.accountIDs.Intern(id)
+		p.accounts = append(p.accounts, State{AccountID: id, UserRef: c.GetUserKeyRef(), DataRef: c.GetCredentialKeyRef()})
 		return nil
 	}
 	if !exists {
@@ -88,7 +108,7 @@ func (p *Projection) Apply(e *corev1.Event, sequence uint64) error {
 	} else if state.RequestID != "" {
 		return fmt.Errorf("account event follows erasure request")
 	}
-	p.accounts[id] = state
+	p.accounts[handle-1] = state
 	return nil
 }
 
@@ -96,8 +116,11 @@ func (p *Projection) Apply(e *corev1.Event, sequence uint64) error {
 func (p *Projection) Get(id string) (State, bool) {
 	p.RLock()
 	defer p.RUnlock()
-	s, ok := p.accounts[id]
-	return s, ok
+	handle, ok := p.accountIDs.Lookup(id)
+	if !ok {
+		return State{}, false
+	}
+	return p.accounts[handle-1], true
 }
 
 // Service synchronizes erasure evidence and performs idempotent destruction.
@@ -105,7 +128,8 @@ type Service struct {
 	publisher *evtstream.Publisher
 	handle    events.ProjectionHandle[*Projection]
 	vault     *keyvault.Vault
-	worker    *events.DurableWorker
+	effect    *jobs.Effect
+	source    *jobs.EffectSource
 	// waitAccount ensures account and grant projections validate the decision.
 	waitAccount func(context.Context, State) error
 }
@@ -132,9 +156,12 @@ func (s *Service) IsRequested(ctx context.Context, id string) (bool, error) {
 	return state.RequestID != "", nil
 }
 
-// ConfigureWorker creates one shared durable consumer. Replicas may share it;
-// key purges are idempotent and completion uses account OCC.
-func (s *Service) ConfigureWorker(ctx context.Context, stream jetstream.Stream, logger events.Logger, wait func(context.Context, State) error) error {
+// ConfigureWorker moves the shared durable erasure consumer onto queue. The
+// consumer keeps its persisted name; it accepts one job per erasure request
+// and ignores other account events. Replicas may share it; key purges are
+// idempotent and completion uses account OCC. Register Effect().Handle with
+// the queue's worker pool.
+func (s *Service) ConfigureWorker(ctx context.Context, stream jetstream.Stream, queue *jobs.Queue, logger *slog.Logger, wait func(context.Context, State) error) error {
 	if wait == nil {
 		return fmt.Errorf("erasure validation barrier is required")
 	}
@@ -143,18 +170,45 @@ func (s *Service) ConfigureWorker(ctx context.Context, stream jetstream.Stream, 
 	if err != nil {
 		return err
 	}
-	s.worker, err = events.NewDurableWorker(consumer, s.process, events.DurableWorkerOptions{MaxConcurrent: 1, RetryDelay: time.Second, Logger: logger})
+	s.effect, err = jobs.NewEffect(queue, JobType, stream, s.process, jobs.EffectOptions{
+		// Erasure must never be abandoned, and Authling has no manual retry.
+		// The capped backoff then keeps retrying, as the previous worker did.
+		MaxAttempts: jobs.UnlimitedAttempts,
+		RetryDelay:  time.Second,
+		Accept:      isErasureRequest,
+		Logger:      logger,
+	})
+	if err != nil {
+		return err
+	}
+	s.source, err = jobs.NewEffectSource(consumer, []*jobs.Effect{s.effect}, jobs.EffectSourceOptions{Concurrency: 1, Logger: logger})
 	return err
 }
 
-// Run processes durable erasure work until cancellation. ConfigureWorker must
-// finish before Run starts, and the required projectors must run concurrently.
+// JobType is the persisted job type of account erasure.
+const JobType = "account_erasure"
+
+// Effect returns the erasure job effect. ConfigureWorker must finish first.
+func (s *Service) Effect() *jobs.Effect { return s.effect }
+
+func isErasureRequest(d events.DurableDelivery) (bool, error) {
+	decoded, err := evtstream.Decode(d.Data)
+	if err != nil {
+		return false, err
+	}
+	return decoded.Event.GetAccountErasureRequested() != nil, nil
+}
+
+// Run hands erasure requests to the job queue until cancellation.
+// ConfigureWorker must finish before Run starts. The queue's worker pool and
+// the required projectors must run concurrently.
 func (s *Service) Run(ctx context.Context) error {
-	if s.worker == nil {
+	if s.effect == nil {
 		return fmt.Errorf("erasure worker is not configured")
 	}
-	return s.worker.Run(ctx)
+	return s.source.Run(ctx)
 }
+
 func (s *Service) process(ctx context.Context, d events.DurableDelivery) error {
 	decoded, err := evtstream.Decode(d.Data)
 	if err != nil {

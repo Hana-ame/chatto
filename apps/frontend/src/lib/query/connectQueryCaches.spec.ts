@@ -46,6 +46,7 @@ const caches = {
     removeAdmin: vi.fn(),
     refreshAdmin: vi.fn(),
     refreshRoles: vi.fn(),
+    removeProfile: vi.fn(),
     removeAdminUser: vi.fn(),
     reconcileAdminRoomGroups: vi.fn()
   },
@@ -55,7 +56,7 @@ const caches = {
     retractMessage: vi.fn(),
     scrubRoom: vi.fn()
   },
-  roomMembers: { purgeRoom: vi.fn(), scrubUser: vi.fn() }
+  roomMembers: { refreshRoom: vi.fn(async () => {}), purgeRoom: vi.fn(), scrubUser: vi.fn() }
 };
 
 beforeEach(() => {
@@ -118,6 +119,7 @@ describe('connectQueryCaches', () => {
 
     emit('onUserDeleted', 'U2');
     expect(caches.roomMembers.scrubUser).toHaveBeenCalledWith('S1', 'U2');
+    expect(caches.server.removeProfile).toHaveBeenCalledWith('S1', 'U2');
     expect(caches.server.removeAdminUser).toHaveBeenCalledWith('S1', 'U2');
     expect(caches.followedThreads.reset).toHaveBeenCalledWith('S1');
   });
@@ -136,6 +138,16 @@ describe('connectQueryCaches', () => {
     expect(caches.server.refresh).toHaveBeenCalledWith('S1');
   });
 
+  it.each(['userJoinedRoom', 'userLeftRoom', 'roomUniversalChanged'])(
+    'refreshes membership snapshots after %s',
+    (eventCase) => {
+      const { store, emit } = fakeStore();
+      connectQueryCaches(store);
+      emit('onUpdate', { event: { event: { case: eventCase, value: { roomId: 'R1' } } } });
+      expect(caches.roomMembers.refreshRoom).toHaveBeenCalledExactlyOnceWith('S1', 'R1');
+    }
+  );
+
   it('refreshes reads that realtime changes make stale', () => {
     const { store, emit } = fakeStore();
     connectQueryCaches(store);
@@ -143,6 +155,8 @@ describe('connectQueryCaches', () => {
 
     emit('onUpdate', event({ case: 'roleCreated', value: {} }));
     expect(caches.server.refreshRoles).toHaveBeenCalledWith('S1');
+    emit('onUpdate', event({ case: 'rolePermissionsChanged', value: { roleName: 'moderator' } }));
+    expect(caches.server.refreshRoles).toHaveBeenCalledTimes(2);
     emit('onUpdate', event({ case: 'userProfileChanged', value: { userId: 'U2' } }));
     expect(caches.server.refreshAdmin).toHaveBeenCalledWith('S1');
 

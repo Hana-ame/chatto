@@ -3,14 +3,16 @@ package connectapi
 import (
 	"context"
 	"errors"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
+	"slices"
 	"sort"
 
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 const (
@@ -163,8 +165,7 @@ func notificationSummary(occurrences []*notificationv1.NotificationOccurrence) n
 			if important {
 				summary.importantUnreadCount++
 			}
-			if message := core.NotificationOccurrenceMessageReference(occurrence); message != nil && message.GetRoomId() != "" {
-				roomID := message.GetRoomId()
+			if roomID := core.NotificationOccurrenceRoomID(occurrence); roomID != "" {
 				room := roomCounts[roomID]
 				room.unreadCount++
 				if important {
@@ -237,13 +238,11 @@ func (s *notificationService) deleteVisibleNotificationOccurrences(ctx context.C
 }
 
 func requireSupportedNotificationSignals(occurrences ...*notificationv1.NotificationOccurrence) error {
-	for _, occurrence := range occurrences {
-		if core.NotificationOccurrenceHasUnsupportedSignal(occurrence) {
-			return connect.NewError(
-				connect.CodeUnimplemented,
-				errors.New("notification signal is not supported by this server version"),
-			)
-		}
+	if slices.ContainsFunc(occurrences, core.NotificationOccurrenceHasUnsupportedSignal) {
+		return connect.NewError(
+			connect.CodeUnimplemented,
+			errors.New("notification signal is not supported by this server version"),
+		)
 	}
 	return nil
 }
@@ -406,7 +405,7 @@ func apiNotificationDeliveryModes(modes *evtv1.NotificationDeliveryModes) (*apiv
 	for _, pair := range []struct {
 		source *evtv1.NotificationDeliveryMode
 		target **apiv1.NotificationDeliveryMode
-	}{{modes.DirectMessages, &result.DirectMessages}, {modes.DirectMentions, &result.DirectMentions}, {modes.Replies, &result.Replies}, {modes.RoleMentions, &result.RoleMentions}, {modes.HereMentions, &result.HereMentions}, {modes.AllMentions, &result.AllMentions}, {modes.FollowedThreads, &result.FollowedThreads}, {modes.FollowedRooms, &result.FollowedRooms}, {modes.Reactions, &result.Reactions}, {modes.RoomMessages, &result.RoomMessages}} {
+	}{{modes.DirectMessages, &result.DirectMessages}, {modes.DirectMentions, &result.DirectMentions}, {modes.Replies, &result.Replies}, {modes.RoleMentions, &result.RoleMentions}, {modes.HereMentions, &result.HereMentions}, {modes.AllMentions, &result.AllMentions}, {modes.FollowedThreads, &result.FollowedThreads}, {modes.FollowedRooms, &result.FollowedRooms}, {modes.Reactions, &result.Reactions}, {modes.RoomMessages, &result.RoomMessages}, {modes.RoomInvitations, &result.RoomInvitations}, {modes.DirectCalls, &result.DirectCalls}, {modes.RoomCalls, &result.RoomCalls}} {
 		if err := set(pair.source, pair.target); err != nil {
 			return nil, err
 		}
@@ -433,7 +432,7 @@ func coreNotificationDeliveryModes(modes *apiv1.NotificationDeliveryModes) (*evt
 	for _, pair := range []struct {
 		source *apiv1.NotificationDeliveryMode
 		target **evtv1.NotificationDeliveryMode
-	}{{modes.DirectMessages, &result.DirectMessages}, {modes.DirectMentions, &result.DirectMentions}, {modes.Replies, &result.Replies}, {modes.RoleMentions, &result.RoleMentions}, {modes.HereMentions, &result.HereMentions}, {modes.AllMentions, &result.AllMentions}, {modes.FollowedThreads, &result.FollowedThreads}, {modes.FollowedRooms, &result.FollowedRooms}, {modes.Reactions, &result.Reactions}, {modes.RoomMessages, &result.RoomMessages}} {
+	}{{modes.DirectMessages, &result.DirectMessages}, {modes.DirectMentions, &result.DirectMentions}, {modes.Replies, &result.Replies}, {modes.RoleMentions, &result.RoleMentions}, {modes.HereMentions, &result.HereMentions}, {modes.AllMentions, &result.AllMentions}, {modes.FollowedThreads, &result.FollowedThreads}, {modes.FollowedRooms, &result.FollowedRooms}, {modes.Reactions, &result.Reactions}, {modes.RoomMessages, &result.RoomMessages}, {modes.RoomInvitations, &result.RoomInvitations}, {modes.DirectCalls, &result.DirectCalls}, {modes.RoomCalls, &result.RoomCalls}} {
 		if err := set(pair.source, pair.target); err != nil {
 			return nil, err
 		}

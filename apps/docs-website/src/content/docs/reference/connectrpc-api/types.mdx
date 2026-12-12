@@ -32,6 +32,9 @@ exposed; clients only need user-facing provider/profile hints.
 | `display_name_hint` | `string` | Suggested display name derived from provider profile hints. |
 | `bound_user_id` | `string` | User ID this link flow is bound to. Empty for create flows. |
 | `redirect_path` | `string` | Internal path the client should return to after confirmation. |
+| `choose_username` | optional [`UsernameChoiceAvailability`](#chatto-auth-v1-UsernameChoiceAvailability) | Whether the user can choose a username. When externally managed, the server assigns it and ignores client input. The login hint is not a reservation. |
+| `invitation_required` | `bool` | A create flow must first supply an invitation code. Existing-account sign-in is unaffected. |
+| `avatar_url` | `string` | Same-origin URL of a preview of the provider avatar, when the provider supplied one. The server fetches and re-encodes the image, so the browser does not contact the provider. Account creation imports the avatar. |
 
 <a id="chatto-discovery-v1-NeighborhoodServer"></a>
 
@@ -45,6 +48,21 @@ One server in the Neighborhood of the called server.
 | `profile` | `chatto.api.v1.ServerPublicProfile` | Public profile that the called server loaded. The welcome message is absent. The logo and banner URLs are server-relative paths of copies on the called server. Resolve them against the origin of the called server. |
 | `direct_neighbor` | `bool` | Whether the called server advertises this server as a Neighbor. |
 | `recommended_by_origins` | `repeated string` | Canonical origins of other servers in the same response that mutually recommend this server. The list does not include the called server. |
+
+<a id="chatto-discovery-v1-ServerFeature"></a>
+
+### ServerFeature
+
+A product feature that an older frontend can describe without knowing its
+implementation. This is upgrade guidance, not permission, configuration,
+API negotiation, or a minimum version required to connect.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Stable feature identifier. Clients must accept previously unknown IDs. |
+| `name` | `string` | Localised display name. Render as plain text, never HTML or Markdown. |
+| `description` | `string` | Localised explanation for users. Render as plain text. |
+| `introduced_version` | `string` | First Chatto release with support for this feature in the server and bundled frontend. Third-party clients use the ID with their own support policy instead. |
 
 <a id="chatto-api-v1-PageInfo"></a>
 
@@ -84,6 +102,7 @@ Public role metadata used for rendering role mentions, labels, and catalogs.
 | `is_system` | `bool` | Whether this is a built-in role. |
 | `position` | `int32` | Display/order position. |
 | `pingable` | `bool` | Whether messages may notify users assigned to this role. |
+| `requires_shield_mode` | `bool` | Grants from this role require explicit selection in Shield Mode. |
 
 <a id="chatto-api-v1-PresencePreference"></a>
 
@@ -131,12 +150,28 @@ Public user fields.
 | `login` | `string` | Login name. |
 | `display_name` | `string` | Display name, when set. |
 | `deleted` | `bool` | True when the user account has been deleted. |
-| `avatar_url` | `optional string` | Avatar image URL, when available. |
+| `avatar_url` | `optional string` | Avatar image URL for list and message sizes, when available. |
 | `presence_status` | [`PresenceStatus`](#chatto-api-v1-PresenceStatus) | Current live presence status. |
 | `custom_status` | [`CustomUserStatus`](#chatto-api-v1-CustomUserStatus) | Custom profile status, when set. |
 | `bio` | `optional string` | Short Markdown biography shown on the user's profile, when set. |
 | `timezone` | `optional string` | IANA time zone the user chose to share on their profile (for example "Europe/Berlin"). Absent means the user has not enabled time-zone sharing or has no stored time zone. |
 | `bot` | [`BotInfo`](#chatto-api-v1-BotInfo) | Present for a bot identity; absent for humans and deleted-account references. |
+| `deactivated` | `bool` | True while the account cannot use this server. Data is retained and access can be restored. |
+| `avatar_url_large` | `optional string` | Larger avatar image URL for profile views, up to 512 px square. Set with avatar_url; older servers omit it, so fall back to avatar_url. |
+
+<a id="chatto-api-v1-VerifiedIdentity"></a>
+
+### VerifiedIdentity
+
+A public identity that the server associates with a user through a verification method.
+The server operator vouches for the association, including links the operator establishes.
+Each (method, value) pair occurs once per profile. Clients can display unfamiliar methods.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `method` | `string` | Stable, extensible verification method key, for example "atproto". |
+| `method_label` | `string` | Human-readable name of the method, for example "AT Protocol". |
+| `value` | `string` | Public identity text for display, for example an AT Protocol handle without @. |
 
 <a id="chatto-api-v1-CapabilityGrant"></a>
 
@@ -149,7 +184,7 @@ Built-in keys currently include:
 - dm.start
 - admin.view-users
 - user.manage-accounts
-- user.invite
+- user.manage-invites
 - role.assign
 - role.view
 - role.manage
@@ -200,6 +235,24 @@ Effective decision for one permission key.
 | --- | --- | --- |
 | `permission` | `string` | Stable permission key, such as "server.manage". |
 | `granted` | `bool` | Whether the permission is currently granted. |
+
+<a id="chatto-api-v1-RoomInvitation"></a>
+
+### RoomInvitation
+
+An invitation visible only to its sender and recipient.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | No field description provided. |
+| `room_id` | `string` | No field description provided. |
+| `sender_id` | `string` | No field description provided. |
+| `recipient_id` | `string` | No field description provided. |
+| `created_at` | `google.protobuf.Timestamp` | No field description provided. |
+| `expires_at` | `google.protobuf.Timestamp` | No field description provided. |
+| `status` | [`RoomInvitationStatus`](#chatto-api-v1-RoomInvitationStatus) | No field description provided. |
+| `can_accept` | `bool` | True only for the recipient while current room and sender rules permit acceptance. |
+| `include_history` | `optional bool` | Whether a private-room invitation includes conversations from before joining. Absent on servers without this history policy. |
 
 <a id="chatto-api-v1-ImageTransformOptions"></a>
 
@@ -261,6 +314,23 @@ client-provided metadata fields.
 | `embed_type` | `optional string` | Embed provider or type, when recognized. |
 | `embed_id` | `optional string` | Provider-specific embed ID, when recognized. |
 | `social_post` | [`SocialPostPreview`](#chatto-api-v1-SocialPostPreview) | Structured, provider-neutral social-post data for native rendering. |
+| `media` | [`MediaPreview`](#chatto-api-v1-MediaPreview) | Inline image or animated GIF, when the URL points at an image instead of an HTML page. embed_type is "media". Clients that do not show it can use image_url as a still preview image. |
+
+<a id="chatto-api-v1-MediaPreview"></a>
+
+### MediaPreview
+
+Inline image or animated GIF of a link preview. Chatto stores a copy of the
+image, so readers do not contact the original site.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `url` | `string` | URL of the stored original image. An animated GIF keeps its animation. |
+| `width` | `uint32` | Display width of the original image in pixels. |
+| `height` | `uint32` | Display height of the original image in pixels. |
+| `animated` | `bool` | True when the original is an animated GIF. |
+| `video_url` | `optional string` | URL of a muted MP4 converted from an animated GIF, when available. Clients should show it as a looping video instead of the GIF. |
+| `content_type` | `string` | Canonical content type of the stored original, such as "image/gif". |
 
 <a id="chatto-api-v1-SocialPostAuthor"></a>
 
@@ -384,8 +454,8 @@ be absent while processing is pending or when the source is unavailable.
 | `width` | `int32` | Image or video width in pixels, when known. |
 | `height` | `int32` | Image or video height in pixels, when known. |
 | `asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for the original asset, when available. |
-| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for a thumbnail image, when available. |
-| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video-specific processing metadata, when this attachment is a video. |
+| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for a thumbnail image, when available. GIFs routed to video processing use the generated video thumbnail. The URL is absent when that thumbnail is unavailable. |
+| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video processing metadata for videos and animated GIFs. |
 | `description` | `optional string` | User-provided description for accessibility and attachment details. Absent when the attachment has no description. |
 
 <a id="chatto-api-v1-MessageReaction"></a>
@@ -460,6 +530,7 @@ canonical thread has been established.
 | Field | Type | Description |
 | --- | --- | --- |
 | `can_reply_in_thread` | `optional bool` | Whether the viewer can reply in this message's canonical thread, including starting the first reply to a root. Includes read access, room policy, and broad or interaction-scoped posting authority. Absent when not resolved. |
+| `thread_slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest reply time in this message's canonical thread, including when the root has no replies. Absent when disabled, expired, or bypassed. |
 
 <a id="chatto-api-v1-ThreadSummary"></a>
 
@@ -472,8 +543,8 @@ Aggregated state for one message thread.
 | `thread_root_event_id` | `string` | Event ID of the root message for the thread. |
 | `reply_count` | `int32` | Number of replies in this message's thread. |
 | `last_reply_at` | `google.protobuf.Timestamp` | Creation time of the most recent reply in this message's thread. |
-| `participant_preview_user_ids` | `repeated string` | Preview of up to five user IDs that have participated in this message's thread. |
-| `participant_count` | `int32` | Total number of distinct users that have participated in this message's thread. |
+| `participant_preview_user_ids` | `repeated string` | Preview of up to twelve distinct current reply authors, excluding erased users. The root author appears first only if they have a current reply. |
+| `participant_count` | `int32` | Total number of distinct current reply authors, excluding erased users. |
 | `viewer_state` | [`ThreadViewerState`](#chatto-api-v1-ThreadViewerState) | State resolved for the current user. |
 
 <a id="chatto-api-v1-ThreadViewerState"></a>
@@ -486,6 +557,7 @@ Viewer-specific follow and reply-read state for one message thread.
 | --- | --- | --- |
 | `is_following` | `optional bool` | Whether the current user follows this message's thread, when known. |
 | `has_unread_replies` | `optional bool` | True when the thread contains replies after the current user's read cursor, when known. |
+| `slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest time the viewer may reply. Absent when disabled, expired, or bypassed. The root message starts its author's thread cooldown. |
 
 <a id="chatto-api-v1-Asset"></a>
 
@@ -502,8 +574,8 @@ Room-scoped binary asset metadata and freshly signed URLs.
 | `width` | `int32` | Media width when known. |
 | `height` | `int32` | Media height when known. |
 | `asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for the original asset bytes. |
-| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed URL for a transformed image thumbnail. |
-| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video processing state when this asset is a video attachment. |
+| `thumbnail_asset_url` | [`MessageAssetUrl`](#chatto-api-v1-MessageAssetUrl) | Signed thumbnail image URL, when available. GIFs routed to video processing use the generated video thumbnail without image transform options. Absent when that thumbnail is unavailable. |
+| `video_processing` | [`MessageVideoProcessing`](#chatto-api-v1-MessageVideoProcessing) | Video processing state for videos and animated GIFs. |
 
 <a id="chatto-api-v1-RoomAttachmentListItem"></a>
 
@@ -708,8 +780,26 @@ Public room metadata returned by room commands.
 | `archived` | `bool` | True when the room is archived and hidden from active room lists. |
 | `group_id` | `string` | Room group ID for channel rooms. Empty for direct-message rooms. |
 | `universal` | `bool` | True when a channel grants effective membership to eligible server members. |
-| `slow_mode_seconds` | `uint32` | Minimum number of seconds a non-exempt member must wait between message posts. Channel rooms only; zero means slow mode is disabled. |
-| `threading_mode` | [`RoomThreadingMode`](#chatto-api-v1-RoomThreadingMode) | Threading policy for this channel room. Direct-message rooms report UNSPECIFIED because they do not support threads. |
+| `slow_mode_seconds` | `uint32` | Minimum number of seconds a non-exempt member must wait between root message posts. Channel rooms only; zero means slow mode is disabled. |
+| `threading_mode` | [`RoomThreadingMode`](#chatto-api-v1-RoomThreadingMode) | Effective threading policy for this room. Direct-message rooms always report ENABLED. |
+| `thread_slow_mode_seconds` | `optional uint32` | Per-user interval within each thread, including its root. Zero disables the interval. Absent on servers without independent thread slow mode. |
+| `created_at` | `google.protobuf.Timestamp` | When the room was created. Absent when unavailable on an older server. |
+| `show_membership_events` | `optional bool` | Whether clients show room join/leave activity. Absence on older servers means true. Membership state and event delivery are not affected. |
+| `private` | `bool` | True when a channel requires an invitation or a manager add for access. This value is fixed at creation. |
+| `format` | [`RoomFormat`](#chatto-api-v1-RoomFormat) | Format of this channel. Direct-message rooms report UNSPECIFIED. |
+
+<a id="chatto-api-v1-RoomNotice"></a>
+
+### RoomNotice
+
+Current member-only notice in a channel room.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `body` | `string` | Markdown source. Empty means the notice has been cleared. |
+| `version` | `string` | Opaque write version. Send it with every mutation. Empty before first publish. |
+| `publication_id` | `string` | Opaque dismissal revision. Corrections preserve it; publish and republish replace it. Empty when there is no published notice. |
+| `published_at` | `google.protobuf.Timestamp` | Time of publication or explicit republishing. Corrections preserve it. Absent when cleared or unavailable on an older server. |
 
 <a id="chatto-api-v1-RoomSummary"></a>
 
@@ -788,7 +878,10 @@ Viewer-specific state and permission decisions for one room.
 | `is_member` | `bool` | True when the current user is an effective room member. |
 | `has_unread` | `bool` | True when the room has neutral Badge attention for the current user. This state is independent of the user's last-read message cursor. |
 | `permissions` | repeated [`PermissionGrant`](#chatto-api-v1-PermissionGrant) | Effective room-scoped permission decisions after room state constraints. |
-| `slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest time the current user may create another message. Absent when slow mode is disabled, expired, or bypassed by moderation permissions. |
+| `slow_mode_next_post_at` | `google.protobuf.Timestamp` | Earliest time the current user may create another root message. Absent when slow mode is disabled, expired, or bypassed by moderation permissions. |
+| `invitation` | [`RoomInvitation`](#chatto-api-v1-RoomInvitation) | Pending invitation for this viewer; does not grant access to room content. |
+| `can_rejoin` | `optional bool` | Whether current permissions and room state allow joining without an invitation, even if already a member. Absent on servers that do not report this decision. |
+| `can_share_history` | `bool` | True if the caller can read the entire private-room history without privileged mode. Sharing also requires permission to invite or add members. |
 
 <a id="chatto-api-v1-RoomWithViewerState"></a>
 
@@ -802,7 +895,9 @@ viewer.
 | `room` | [`Room`](#chatto-api-v1-Room) | Public room metadata. |
 | `viewer_state` | [`RoomViewerState`](#chatto-api-v1-RoomViewerState) | State and permission decisions resolved for the current user. |
 | `member_user_ids` | `repeated string` | Complete participant user IDs for a DM, including participants whose accounts were deleted. Clients show those as deleted users. Empty for channel rooms. |
-| `has_message_history` | `optional bool` | Whether this DM has received a root message. Absent for channel rooms. |
+| `has_message_history` | `optional bool` | Whether this DM has an ordinary root message that the viewer can read. Absent for channel rooms. |
+| `last_message_at` | `google.protobuf.Timestamp` | Creation time of the latest ordinary DM message that the viewer can read, including thread replies. Interaction-only access includes related threads. Edits and retractions do not change this value; historical imports are excluded. Absent for other room kinds or when no ordinary message is readable. Older servers can omit this field. Absence does not prove inactivity. |
+| `last_root_message_at` | `google.protobuf.Timestamp` | Creation time of the latest ordinary DM root message, excluding thread replies. Uses the same visibility, import, and absence rules as last_message_at. |
 
 <a id="chatto-api-v1-SidebarLink"></a>
 
@@ -857,6 +952,7 @@ Public metadata for a configured external login provider.
 | `linked` | `bool` | True when this provider is already linked to the authenticated user. |
 | `linked_identity_subject_hash` | `string` | Linked identity subject hash for this provider, when linked. |
 | `provider` | [`ProviderMetadata`](#chatto-api-v1-ProviderMetadata) | Shared provider metadata. |
+| `reverification_available` | `bool` | True when the signed-in browser can confirm a recent sign-in through this provider by opening `/auth/providers/{id}/reverify` with a `redirect` path. The provider must be an OpenID Connect provider linked to the user, and the request must use a browser cookie session. A successful re-verification marks the current session fresh for 30 minutes and returns with `reverified=1`; a failure returns with an `error` code. Always false for bearer credentials. |
 
 <a id="chatto-api-v1-LinkedExternalIdentity"></a>
 
@@ -870,6 +966,33 @@ Linked provider identity metadata for the authenticated user's settings UI.
 | `provider_type` | `string` | Provider type recorded when the identity was linked. |
 | `provider_label` | `string` | Current or fallback provider label. |
 | `subject_hash` | `string` | Stable one-way subject hash, useful only as a UI/list key. |
+| `disconnect_eligibility` | [`DisconnectEligibility`](#chatto-api-v1-DisconnectEligibility) | Disconnect eligibility evaluated by ListExternalIdentities. |
+| `account_label` | `string` | Human-readable name of the linked account at the provider, for example an AT Protocol handle without @. Empty when the server cannot resolve one, including for provider types that do not supply a public account name. |
+
+<a id="chatto-api-v1-AccountActions"></a>
+
+### AccountActions
+
+Self-service decisions for the current viewer. Each action owns its states.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `change_username` | [`UsernameChangeAvailability`](#chatto-api-v1-UsernameChangeAvailability) | Changing the username, excluding input-specific exceptions such as case-only edits. |
+| `change_password` | optional [`PasswordChangeAvailability`](#chatto-api-v1-PasswordChangeAvailability) | Setting an initial password or changing an existing password. Absent on older servers. |
+| `delete_account` | optional [`AccountDeletionAvailability`](#chatto-api-v1-AccountDeletionAvailability) | Starting self-service account deletion. Absent on older servers. |
+
+<a id="chatto-api-v1-UsernameChangeAvailability"></a>
+
+### UsernameChangeAvailability
+
+Snapshot for changing a username. Missing means not reported. Commands still
+check policy and input, including case-only exceptions. ALLOWED enables it
+only when available_at is absent or has passed.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | [`UsernameChangeAvailability.State`](#chatto-api-v1-UsernameChangeAvailability-State) | Unknown states remain disabled. Commands recheck authority and policy. |
+| `available_at` | `google.protobuf.Timestamp` | Independent earliest attempt time. Absent means no time restriction. Clients enable ALLOWED when this time passes; they should update a visible control once per second while waiting and stop its timer when it is removed or no longer waiting. This time never overrides a blocking or unknown state. |
 
 <a id="chatto-api-v1-PrivilegedModeState"></a>
 
@@ -879,9 +1002,34 @@ State of explicit privileged-mode activation for this authenticated session.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `available` | `bool` | Whether the user has an elevation-required permission entitlement. This includes owner entitlement and explicit allows at any supported scope. |
-| `active` | `bool` | Whether elevated permissions are effective for this session now. |
+| `available` | `bool` | Whether the user has an assigned protected role. |
+| `active` | `bool` | Whether protected roles have been activated for this session now. |
 | `expires_at` | `google.protobuf.Timestamp` | Absolute activation deadline. Present only while privileged mode is active. |
+| `role_selection` | [`PrivilegedRoleSelection`](#chatto-api-v1-PrivilegedRoleSelection) | Present when this server supports selective activation, even when no roles are available. |
+
+<a id="chatto-api-v1-PrivilegedPermissionPreview"></a>
+
+### PrivilegedPermissionPreview
+
+Permission and capability decisions for the role configuration identified by basis.
+Use effective viewer decisions for access to resources and actions.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `viewer_permissions` | [`ServerViewerPermissions`](#chatto-api-v1-ServerViewerPermissions) | Server-level permission decisions for that role state. |
+| `grants` | repeated [`CapabilityGrant`](#chatto-api-v1-CapabilityGrant) | Capability decisions for that role state. |
+| `basis` | [`PrivilegedPermissionPreview.Basis`](#chatto-api-v1-PrivilegedPermissionPreview-Basis) | Ignore the preview if the basis is unknown or does not match the current Shield Mode state. |
+
+<a id="chatto-api-v1-PrivilegedRoleSelection"></a>
+
+### PrivilegedRoleSelection
+
+Protected roles that the caller can select for this session.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `available_roles` | `repeated string` | Assigned protected roles. An empty list means there are no roles to activate. |
+| `permission_preview` | [`PrivilegedPermissionPreview`](#chatto-api-v1-PrivilegedPermissionPreview) | Alternative grants for Settings discovery. Absent for users without protected roles and on older servers. |
 
 <a id="chatto-api-v1-ServerViewerPermissions"></a>
 
@@ -911,7 +1059,7 @@ Server-level display settings for the authenticated user.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `timezone` | `optional string` | Optional IANA timezone override. Absent means no choice has been recorded. Empty means the user explicitly chose the browser's local timezone. Both use browser-local time; only absence permits automatic device reporting. |
+| `timezone` | `optional string` | Optional IANA timezone override. Absent means no choice has been recorded. Empty means the user explicitly chose the browser's local timezone. Both use browser-local time. Save a named zone only after an explicit user choice. |
 | `time_format` | [`TimeFormat`](#chatto-api-v1-TimeFormat) | Preferred time format. |
 | `share_timezone` | `optional bool` | Whether the stored time zone may appear on the user's public profile. New servers always set this field. Its absence means the server does not support private time zones and may publish any stored time zone. |
 
@@ -936,10 +1084,11 @@ Current authenticated user's public profile plus self-only settings.
 | --- | --- | --- |
 | `has_verified_email` | `bool` | Whether the account has at least one verified email address. |
 | `settings` | [`UserSettings`](#chatto-api-v1-UserSettings) | Current user's display settings. |
-| `viewer_can_delete_account` | `bool` | Whether the authenticated user may delete this account. |
+| `viewer_can_delete_account` | `bool` | **Deprecated.** Whether the authenticated user may delete this account. New clients use actions.delete_account and fall back to this field only when that action is absent. |
 | `last_login_change` | `google.protobuf.Timestamp` | Last time a login credential changed, when known. |
 | `profile` | [`User`](#chatto-api-v1-User) | Public user fields for the authenticated user. |
 | `has_password` | `bool` | Whether this account currently has a password sign-in credential. |
+| `actions` | [`AccountActions`](#chatto-api-v1-AccountActions) | Self-service account action snapshots. Absent on older servers. |
 
 <a id="chatto-api-v1-VerifiedEmail"></a>
 
@@ -1050,6 +1199,32 @@ Safe summary of one recorded outbound webhook failure.
 | `completed_at` | `google.protobuf.Timestamp` | Time the retained failure was recorded. |
 | `source_event_id` | `string` | Source message ID associated with this delivery. |
 
+<a id="chatto-api-v1-FollowedThread"></a>
+
+### FollowedThread
+
+One followed thread for the current user.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `root_message` | [`Message`](#chatto-api-v1-Message) | Renderable root message, when the root is still visible. |
+| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | Room containing the thread. |
+| `thread` | [`ThreadSummary`](#chatto-api-v1-ThreadSummary) | Aggregated thread state. |
+| `latest_reply` | [`Message`](#chatto-api-v1-Message) | Most recent visible reply, when the thread has one. |
+| `direct_message_participant_user_ids` | `repeated string` | User IDs used to derive a direct-message conversation label. Empty for channel rooms. |
+
+<a id="chatto-api-v1-ThreadFollowState"></a>
+
+### ThreadFollowState
+
+Current follow state for one thread and viewer.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room_id` | `string` | Room containing the thread. |
+| `thread_root_event_id` | `string` | Event ID of the root message for the thread. |
+| `following` | `bool` | True when the current user follows the thread. |
+
 <a id="chatto-api-v1-MessageSearchResult"></a>
 
 ### MessageSearchResult
@@ -1149,6 +1324,18 @@ An `@here` message that included the viewer.
 | --- | --- | --- |
 | `message` | [`NotificationMessageReference`](#chatto-api-v1-NotificationMessageReference) | No field description provided. |
 
+<a id="chatto-api-v1-IncomingCall"></a>
+
+### IncomingCall
+
+Dismiss marks this occurrence as read. Joining on any device or ending the
+call removes the occurrence. Open the room to see its current call status.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | Room that hosts the call. Its kind selects the call notification policy. |
+| `call_id` | `string` | Session ID of the call that triggered this occurrence. |
+
 <a id="chatto-api-v1-NotificationDeliveryModes"></a>
 
 ### NotificationDeliveryModes
@@ -1168,6 +1355,9 @@ Presence is significant: absent fields inherit in a stored policy.
 | `followed_rooms` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | **Deprecated.** Deprecated compatibility slot. Use room_messages at room scope. |
 | `reactions` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | No field description provided. |
 | `room_messages` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode for root messages posted directly to joined channel rooms. Thread messages and direct messages use their own signal classes. |
+| `room_invitations` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode for invitations to join a channel room. |
+| `direct_calls` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode when a call starts in a direct message. Supported modes are Off, In-app notification, and Push notification. |
+| `room_calls` | optional [`NotificationDeliveryMode`](#chatto-api-v1-NotificationDeliveryMode) | Delivery mode when a call starts in a channel room. Supported modes are Off, In-app notification, and Push notification. |
 
 <a id="chatto-api-v1-NotificationMessageReference"></a>
 
@@ -1194,7 +1384,7 @@ One exact Notifications 2.0 source occurrence.
 | `actor` | [`User`](#chatto-api-v1-User) | User who caused the source activity, when still visible. |
 | `signal` | [`NotificationSignal`](#chatto-api-v1-NotificationSignal) | Immutable cause and destination represented by this occurrence. |
 | `unread` | `bool` | Whether this occurrence still contributes unread attention. |
-| `expires_at` | `google.protobuf.Timestamp` | Absolute expiry, 90 days after the source activity. |
+| `expires_at` | `google.protobuf.Timestamp` | Absolute expiry: the invitation deadline for room invitations, otherwise 90 days after source activity. Handled invitations are removed earlier. |
 | `attention_level` | [`NotificationAttentionLevel`](#chatto-api-v1-NotificationAttentionLevel) | Source-time visual importance of this occurrence. |
 
 <a id="chatto-api-v1-NotificationPolicy"></a>
@@ -1220,7 +1410,7 @@ group.
 | --- | --- | --- |
 | `scope.server` | `google.protobuf.Empty` | Selects the authenticated viewer's server-wide policy. |
 | `scope.room_group_id` | `string` | Selects one existing room group's policy. |
-| `scope.room_id` | `string` | Selects one room's policy and requires current room membership. |
+| `scope.room_id` | `string` | Selects one room's policy. Requires membership or a pending invitation. |
 
 <a id="chatto-api-v1-NotificationRoomUnreadCount"></a>
 
@@ -1254,6 +1444,8 @@ navigation semantics for them.
 | `kind.followed_room_activity` | [`FollowedRoomActivity`](#chatto-api-v1-FollowedRoomActivity) | **Deprecated.** No field description provided. |
 | `kind.reaction_received` | [`ReactionReceived`](#chatto-api-v1-ReactionReceived) | No field description provided. |
 | `kind.room_message_received` | [`RoomMessageReceived`](#chatto-api-v1-RoomMessageReceived) | No field description provided. |
+| `kind.room_invitation_received` | [`RoomInvitationReceived`](#chatto-api-v1-RoomInvitationReceived) | No field description provided. |
+| `kind.incoming_call` | [`IncomingCall`](#chatto-api-v1-IncomingCall) | No field description provided. |
 
 <a id="chatto-api-v1-ReactionReceived"></a>
 
@@ -1286,6 +1478,19 @@ A message mentioning a role held by the viewer.
 | --- | --- | --- |
 | `message` | [`NotificationMessageReference`](#chatto-api-v1-NotificationMessageReference) | No field description provided. |
 | `role_names` | `repeated string` | Source-time role handles that selected the viewer. Multiple matching role mentions are consolidated into one occurrence for the source message. |
+
+<a id="chatto-api-v1-RoomInvitationReceived"></a>
+
+### RoomInvitationReceived
+
+An invitation to join a room. Its destination is the room, not a message.
+Attention ends when the invitation is handled or reaches the containing
+NotificationOccurrence's expires_at deadline.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | No field description provided. |
+| `invitation_id` | `string` | Stable invitation identifier. |
 
 <a id="chatto-api-v1-RoomMessageReceived"></a>
 
@@ -1320,35 +1525,20 @@ Authenticated server runtime settings used by clients.
 | `vapid_public_key` | `optional string` | Optional VAPID public key for Web Push registration. |
 | `livekit_url` | `optional string` | Optional LiveKit URL for voice and video calls. |
 | `video_processing_enabled` | `bool` | Whether video processing is enabled. |
-| `max_upload_size` | `int64` | Maximum general upload size in bytes. |
-| `max_video_upload_size` | `int64` | Maximum video upload size in bytes. |
+| `max_upload_size` | `int64` | Maximum upload size in bytes for all files, including GIFs and videos. |
+| `max_video_upload_size` | `int64` | **Deprecated.** Deprecated alias of max_upload_size. Both fields have the same value. |
 | `message_edit_window_seconds` | `int32` | Message edit window in seconds. |
 
-<a id="chatto-api-v1-FollowedThread"></a>
+<a id="chatto-api-v1-UserPresence"></a>
 
-### FollowedThread
+### UserPresence
 
-One followed thread for the current user.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `root_message` | [`Message`](#chatto-api-v1-Message) | Renderable root message, when the root is still visible. |
-| `room` | [`RoomSummary`](#chatto-api-v1-RoomSummary) | Room containing the thread. |
-| `thread` | [`ThreadSummary`](#chatto-api-v1-ThreadSummary) | Aggregated thread state. |
-| `latest_reply` | [`Message`](#chatto-api-v1-Message) | Most recent visible reply, when the thread has one. |
-| `direct_message_participant_user_ids` | `repeated string` | User IDs used to derive a direct-message conversation label. Empty for channel rooms. |
-
-<a id="chatto-api-v1-ThreadFollowState"></a>
-
-### ThreadFollowState
-
-Current follow state for one thread and viewer.
+Presence of one user.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `room_id` | `string` | Room containing the thread. |
-| `thread_root_event_id` | `string` | Event ID of the root message for the thread. |
-| `following` | `bool` | True when the current user follows the thread. |
+| `user_id` | `string` | Stable user ID. |
+| `status` | [`PresenceStatus`](#chatto-api-v1-PresenceStatus) | Effective public presence. Never OFFLINE or UNSPECIFIED in a ListPresences response. |
 
 <a id="chatto-api-v1-ActiveCall"></a>
 
@@ -1442,6 +1632,33 @@ Broker-derived health for one known durable worker queue.
 | `last_delivered_sequence` | `string` | Latest EVT stream sequence delivered to this queue. |
 | `ack_floor_sequence` | `string` | Highest contiguous EVT stream sequence acknowledged by this queue. |
 
+<a id="chatto-admin-v1-AdminLiveKitStatus"></a>
+
+### AdminLiveKitStatus
+
+LiveKit voice and video call setup as seen by the Chatto server that
+handled the request. The response never includes the API secret or the
+webhook signing secret.
+
+Chatto calls the LiveKit server API once for each request to check
+reachability and credentials. Webhook times come from the memory of the
+Chatto server that handled the request. They reset when that server
+restarts, and other servers in a cluster keep their own times.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `enabled` | `bool` | Whether `livekit.enabled` is set. |
+| `configured` | `bool` | Whether LiveKit is enabled and the URL, API key, and API secret are all set. |
+| `url` | `string` | Configured LiveKit server URL that clients connect to. |
+| `api_key` | `string` | Configured LiveKit API key. This is an identifier, not a secret. |
+| `separate_webhook_key` | `bool` | Whether webhooks use a signing key that differs from `api_key`. |
+| `webhook_url` | `string` | URL that LiveKit must send webhooks to. Empty when the public server URL is not set. |
+| `connection_state` | [`AdminLiveKitConnectionState`](#chatto-admin-v1-AdminLiveKitConnectionState) | Result of the LiveKit server API check. |
+| `connection_error` | `string` | Error detail when the check fails. Never contains secrets. |
+| `insecure_url` | `bool` | True when `url` uses unencrypted `ws://` or `http://` and the public server URL host is not a loopback address or a `.localhost` name. |
+| `last_webhook_at` | `google.protobuf.Timestamp` | Time of the last webhook with a valid signature that this server received. |
+| `last_rejected_webhook_at` | `google.protobuf.Timestamp` | Time of the last webhook that this server rejected because of an invalid signature. |
+
 <a id="chatto-admin-v1-AdminNatsConsumerInfo"></a>
 
 ### AdminNatsConsumerInfo
@@ -1534,10 +1751,15 @@ Event-sourced projection health and memory estimates.
 | `failed` | `bool` | Whether the projection failed. |
 | `failed_sequence` | `string` | Sequence that failed, when failed is true. |
 | `failure` | `string` | Failure message, when failed is true. |
-| `entry_count` | `int64` | Estimated number of entries held by the projection. |
+| `entry_count` | `int64` | Estimated number of entries held by the projection. Zero when the estimate did not finish in time, for example during a blocked commit. |
 | `estimated_bytes` | `int64` | Estimated memory used by the projection in bytes. |
 | `average_entry_bytes` | `int64` | Estimated average memory per entry in bytes. |
-| `metrics` | repeated [`AdminProjectionMetric`](#chatto-admin-v1-AdminProjectionMetric) | Projection-specific diagnostic metrics. |
+| `metrics` | repeated [`AdminProjectionMetric`](#chatto-admin-v1-AdminProjectionMetric) | Projection-specific diagnostic metrics. Empty when the estimate did not finish in time. |
+| `stalled` | `bool` | Whether pending events have had no committed progress for the stall threshold. An idle, caught-up projection is never stalled. |
+| `pending_seconds` | `optional double` | Seconds that pending events have had no committed progress. Unset when the projection is caught up. |
+| `current_operation` | `string` | Low-cardinality name of the work that runs now. Empty when idle. |
+| `current_operation_seconds` | `optional double` | Seconds that current_operation has run. Unset when idle. |
+| `last_commit_time` | `google.protobuf.Timestamp` | When the projection last committed progress in this replica. |
 
 <a id="chatto-admin-v1-AdminServerStats"></a>
 
@@ -1595,36 +1817,60 @@ Filter for owner/auditor event-log inspection.
 | `created_at_from` | `google.protobuf.Timestamp` | Inclusive lower creation timestamp bound. |
 | `created_at_to` | `google.protobuf.Timestamp` | Inclusive upper creation timestamp bound. |
 
-<a id="chatto-admin-v1-InviteLink"></a>
+<a id="chatto-admin-v1-InvitationCode"></a>
 
-### InviteLink
+### InvitationCode
 
-An administrator-visible invite link. The link is a bearer capability and
-is returned only to callers with user.invite.
+Permission to create one account on an invite-only server. Anyone who holds
+the code can use it; it is not bound to an email address or recipient.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `id` | `string` | Durable identifier used for administrative operations. |
-| `link` | `string` | Fully qualified bearer URL. Anyone who has it can use the link while active. |
+| `id` | `string` | No field description provided. |
+| `code` | `string` | Recoverable capability, visible to its creator with user.invite or to invitation managers. Never log it. |
 | `created_by` | `string` | No field description provided. |
 | `created_at` | `google.protobuf.Timestamp` | No field description provided. |
-| `max_uses` | `optional uint32` | No field description provided. |
-| `expires_at` | `google.protobuf.Timestamp` | No field description provided. |
-| `use_count` | `uint32` | No field description provided. |
-| `status` | [`InviteLinkStatus`](#chatto-admin-v1-InviteLinkStatus) | No field description provided. |
+| `expires_at` | `google.protobuf.Timestamp` | Absent means no expiry. Revocation and successful account creation still invalidate the code. |
+| `status` | [`InvitationCodeStatus`](#chatto-admin-v1-InvitationCodeStatus) | No field description provided. |
 | `revoked_at` | `google.protobuf.Timestamp` | No field description provided. |
+| `note` | `string` | Optional creation-time note for the creator and invitation managers. Empty means no note. This does not restrict who can redeem the code. |
+
+<a id="chatto-admin-v1-Job"></a>
+
+### Job
+
+Safe administrative job summary. Content, credentials, and internal payloads
+are never returned. Requires effective server.manage.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Stable opaque job ID, preserved across manual retries. |
+| `type` | `string` | Registered work type: webhook, media, link_preview_media, asset_cleanup, branding_cleanup, call_key_cleanup, message_body_erasure, neighborhood_refresh, push_subscription_cleanup, runtime_credential_cleanup, user_key_shredding, notification_alert, or email. Clients can encounter future types. |
+| `status` | [`JobStatus`](#chatto-admin-v1-JobStatus) | Current execution state. |
+| `attempts` | `uint32` | Attempts since the job was accepted or last retried, including interrupted attempts. It can exceed max_attempts after interrupted attempts. |
+| `max_attempts` | `optional uint32` | Maximum automatic attempts in each generation. Absent when the job retries until it succeeds or fails permanently. |
+| `created_at` | `google.protobuf.Timestamp` | Initial durable acceptance time. |
+| `updated_at` | `google.protobuf.Timestamp` | Most recent state change. |
+| `next_attempt_at` | `google.protobuf.Timestamp` | Earliest next automatic attempt, when queued. |
+| `failure` | `string` | Safe failure category, without exception text or external response content. |
+| `retry` | optional [`JobRetryAvailability`](#chatto-admin-v1-JobRetryAvailability) | Current retry availability. Absence means the server did not report it. |
+| `version` | `string` | Opaque version of this job state. Send it unchanged when you retry or delete the job. Each state change gives a new version; a failed job keeps its version until it is retried or deleted. |
 
 <a id="chatto-admin-v1-AdminRole"></a>
 
 ### AdminRole
 
-Role metadata plus administrative permission state.
+Role metadata plus optional administrative totals.
+Permission decisions are read through AdminPermissionService. Clients that
+used permissions or permission_denials must migrate to GetRolePermissionMatrix
+or ListRolePermissionDecisions. These reads require role.manage.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `role` | `chatto.api.v1.Role` | Public role metadata shared with ordinary role catalog reads. |
-| `permissions` | `repeated string` | Permissions granted by this role. |
-| `permission_denials` | `repeated string` | Permissions denied by this role. |
+| `member_count` | `optional uint64` | Active human members, including implicit membership for everyone. Reported by ListRoles only, for callers with role.manage or role.assign. |
+| `permission_grant_count` | `optional uint64` | Explicit permission grants across all scopes; excludes virtual owner access. Reported by ListRoles only, for callers with role.manage or role.assign. |
+| `permission_denial_count` | `optional uint64` | Explicit permission denials across all scopes. Reported by ListRoles only, for callers with role.manage or role.assign. |
 
 <a id="chatto-admin-v1-AdminMember"></a>
 
@@ -1645,6 +1891,25 @@ admin/member metadata with visibility controlled by the service.
 | `last_login_change` | `google.protobuf.Timestamp` | Start of the current username-change cooldown, when visible and known. |
 | `user` | `chatto.api.v1.User` | Public identity fields for this user. |
 | `primary_verified_email` | `optional string` | Selected primary verified email visible to the caller. Absence can mean that no primary email exists or that the field is not visible. |
+| `deactivated` | `bool` | Deactivated accounts retain their data but cannot use the server. |
+| `viewer_can_change_deactivation` | `optional bool` | Whether the caller may deactivate or reactivate this account. Absent on servers that do not support account deactivation. |
+
+<a id="chatto-admin-v1-UserRoleAssignments"></a>
+
+### UserRoleAssignments
+
+Explicit role assignments and current assignment limits for one human user.
+This resource contains no account details. The implicit everyone role is
+omitted from all lists. List order is not significant. Limits are advisory:
+commands check current authority again. Read this resource again after an
+assignment, revocation, or permission change.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_id` | `string` | Target stable user ID. |
+| `role_names` | `repeated string` | Roles explicitly assigned to the target. |
+| `assignable_role_names` | `repeated string` | Roles within the caller's current grant authority. |
+| `revocable_role_names` | `repeated string` | Roles within the caller's current revoke authority for this target, including self-protection and configured-owner restrictions. A listed role need not currently be assigned. |
 
 <a id="chatto-admin-v1-OAuthClient"></a>
 
@@ -1703,7 +1968,7 @@ Matrix cell for one permission and scope.
 | `scope_id` | `string` | Scope ID matching PermissionMatrixScope.id. |
 | `override` | [`PermissionDecision`](#chatto-admin-v1-PermissionDecision) | Explicit decision at this scope. |
 | `effective` | [`PermissionDecision`](#chatto-admin-v1-PermissionDecision) | Effective decision at this scope. |
-| `allow_permitted` | `optional bool` | Whether an explicit allow may currently be stored for this target. Absent when no additional delegation ceiling applies. |
+| `allow_permitted` | `optional bool` | Whether the bot owner's assigned permissions allow this grant. Absent for other targets. |
 
 <a id="chatto-admin-v1-PermissionMatrixScope"></a>
 
@@ -1746,7 +2011,7 @@ One explicit decision encountered while explaining a permission.
 
 ### RolePermissionMatrix
 
-Permission matrix for one role within a scope page.
+Complete permission matrix for one role at the matching scopes.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -1810,7 +2075,7 @@ Role permission matrix for one tier.
 
 ### UserPermissionMatrix
 
-Permission matrix for one user within a scope page.
+Complete permission matrix for one user at the matching scopes.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -1867,11 +2132,31 @@ One server advertised in the public Neighbor directory.
 | `origin` | `string` | Canonical HTTP or HTTPS server origin. |
 | `revision` | `string` | Opaque revision required for update and delete requests. |
 
+<a id="chatto-admin-v1-RegistrationSettings"></a>
+
+### RegistrationSettings
+
+Account creation settings. Admission applies to direct signup and new SSO accounts.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `admission` | `chatto.api.v1.AccountCreationPolicy` | Effective policy. OPEN permits signup without an invitation. |
+
+<a id="chatto-admin-v1-RegistrationSettingsUpdate"></a>
+
+### RegistrationSettingsUpdate
+
+Partial registration update. Unselected fields stay unchanged.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `admission` | `optional chatto.api.v1.AccountCreationPolicy` | Unspecified or a selected absent value resets admission to OPEN. |
+
 <a id="chatto-admin-v1-ServerConfig"></a>
 
 ### ServerConfig
 
-Runtime-editable server profile settings.
+Runtime-editable server settings.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -1879,6 +2164,7 @@ Runtime-editable server profile settings.
 | `description` | `string` | Short server description for OG link-preview metadata. |
 | `motd` | `string` | Message of the day for the authenticated header. |
 | `welcome_message` | `string` | Welcome message shown on the login page. |
+| `registration` | [`RegistrationSettings`](#chatto-admin-v1-RegistrationSettings) | Settings for new self-service accounts. |
 
 
 
@@ -1897,6 +2183,19 @@ Mode of a pending external identity confirmation flow.
 | `EXTERNAL_IDENTITY_FLOW_KIND_UNSPECIFIED` | `0` | The flow kind was not specified. |
 | `EXTERNAL_IDENTITY_FLOW_KIND_CREATE_ACCOUNT` | `1` | Create a new passwordless account and link the provider identity. |
 | `EXTERNAL_IDENTITY_FLOW_KIND_LINK_ACCOUNT` | `2` | Link the provider identity to the authenticated account. |
+
+<a id="chatto-auth-v1-UsernameChoiceAvailability"></a>
+
+### UsernameChoiceAvailability
+
+State of choosing a username during account creation. Only ALLOWED enables
+choice; creation still checks policy and input. Unknown states remain disabled.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `USERNAME_CHOICE_AVAILABILITY_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `USERNAME_CHOICE_AVAILABILITY_ALLOWED` | `1` | The user can choose a username, subject to validation and uniqueness. |
+| `USERNAME_CHOICE_AVAILABILITY_PROVIDER_MANAGED` | `2` | The provider supplies the username; the server resolves collisions. |
 
 <a id="chatto-api-v1-PresenceStatus"></a>
 
@@ -1929,6 +2228,20 @@ Scope of effective authority. Channel scopes never include direct messages.
 | `EFFECTIVE_PERMISSION_SCOPE_KIND_GROUP` | `2` | A channel room group. |
 | `EFFECTIVE_PERMISSION_SCOPE_KIND_ROOM` | `3` | One channel room. |
 | `EFFECTIVE_PERMISSION_SCOPE_KIND_DM` | `4` | Direct-message authority; membership is always required. |
+
+<a id="chatto-api-v1-RoomInvitationStatus"></a>
+
+### RoomInvitationStatus
+
+Current lifecycle state. Expiry does not extend when the invitation is read.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `ROOM_INVITATION_STATUS_UNSPECIFIED` | `0` | No value description provided. |
+| `ROOM_INVITATION_STATUS_PENDING` | `1` | No value description provided. |
+| `ROOM_INVITATION_STATUS_ACCEPTED` | `2` | No value description provided. |
+| `ROOM_INVITATION_STATUS_DECLINED` | `3` | No value description provided. |
+| `ROOM_INVITATION_STATUS_EXPIRED` | `4` | No value description provided. |
 
 <a id="chatto-api-v1-ImageFitMode"></a>
 
@@ -1969,6 +2282,18 @@ Processing state for a video attachment.
 | `MESSAGE_VIDEO_PROCESSING_STATUS_PROCESSING` | `1` | Video processing is still running. |
 | `MESSAGE_VIDEO_PROCESSING_STATUS_COMPLETED` | `2` | Video processing completed successfully. |
 | `MESSAGE_VIDEO_PROCESSING_STATUS_FAILED` | `3` | Video processing failed. |
+
+<a id="chatto-api-v1-RoomFormat"></a>
+
+### RoomFormat
+
+How a channel room presents its conversation and calls.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `ROOM_FORMAT_UNSPECIFIED` | `0` | A direct-message room or a server that does not report room formats. |
+| `ROOM_FORMAT_CHAT` | `1` | Opens the conversation by default. |
+| `ROOM_FORMAT_CALL` | `2` | Opens the call view by default. |
 
 <a id="chatto-api-v1-RoomKind"></a>
 
@@ -2020,6 +2345,74 @@ Policy controlling whether self-service account creation requires an invitation.
 | `ACCOUNT_CREATION_POLICY_OPEN` | `1` | Self-service account creation does not require an invitation. |
 | `ACCOUNT_CREATION_POLICY_INVITE_ONLY` | `2` | Every self-service account creation path requires a valid invitation. |
 
+<a id="chatto-api-v1-DisconnectEligibility"></a>
+
+### DisconnectEligibility
+
+State of disconnecting a linked identity. Only ALLOWED enables the action.
+UNSPECIFIED means not evaluated; older-server fallbacks may use account state.
+Unknown future states remain disabled.
+This does not replace fresh authentication or the mutation's eligibility check.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `DISCONNECT_ELIGIBILITY_UNSPECIFIED` | `0` | Eligibility was not evaluated, including responses from older servers. |
+| `DISCONNECT_ELIGIBILITY_ALLOWED` | `1` | Another enabled sign-in method would remain. |
+| `DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD` | `2` | Disconnecting would leave no enabled sign-in method. |
+| `DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR` | `3` | The operator disabled user-initiated unlinking for this provider. |
+
+<a id="chatto-api-v1-AccountDeletionAvailability"></a>
+
+### AccountDeletionAvailability
+
+State of self-service account deletion. Only ALLOWED enables the action;
+commands still check authority and authentication.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `ACCOUNT_DELETION_AVAILABILITY_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `ACCOUNT_DELETION_AVAILABILITY_ALLOWED` | `1` | The user can attempt to start account deletion. |
+| `ACCOUNT_DELETION_AVAILABILITY_PERMISSION_DENIED` | `2` | The viewer lacks permission to delete this account. |
+| `ACCOUNT_DELETION_AVAILABILITY_UNSUPPORTED_ACCOUNT` | `3` | This account type does not support self-service deletion. |
+
+<a id="chatto-api-v1-PasswordChangeAvailability"></a>
+
+### PasswordChangeAvailability
+
+State of setting or changing a password. Only ALLOWED enables the action;
+commands still validate passwords and authentication.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `PASSWORD_CHANGE_AVAILABILITY_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `PASSWORD_CHANGE_AVAILABILITY_ALLOWED` | `1` | The user can attempt to set or change a password. |
+| `PASSWORD_CHANGE_AVAILABILITY_DIRECT_LOGIN_DISABLED` | `2` | The operator disabled direct login and password self-service. |
+| `PASSWORD_CHANGE_AVAILABILITY_UNSUPPORTED_ACCOUNT` | `3` | This account type does not support password self-service. |
+
+<a id="chatto-api-v1-UsernameChangeAvailability-State"></a>
+
+### UsernameChangeAvailability.State
+
+State of username self-service, including its primary blocking condition.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `STATE_UNSPECIFIED` | `0` | No decision is supplied. This does not grant permission. |
+| `STATE_ALLOWED` | `1` | Policy permits a username change, subject to available_at. |
+| `STATE_PROVIDER_MANAGED` | `2` | A linked provider manages the username. |
+
+<a id="chatto-api-v1-PrivilegedPermissionPreview-Basis"></a>
+
+### PrivilegedPermissionPreview.Basis
+
+Protected roles used to evaluate this preview.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `BASIS_UNSPECIFIED` | `0` | The role configuration is unknown. Clients must ignore this preview. |
+| `BASIS_ALL_PROTECTED_ROLES_ACTIVE` | `1` | All assigned protected roles are active. Sent while Shield Mode is off. |
+| `BASIS_NO_PROTECTED_ROLES_ACTIVE` | `2` | No protected roles are active. Sent while Shield Mode is on. |
+
 <a id="chatto-api-v1-TimeFormat"></a>
 
 ### TimeFormat
@@ -2059,6 +2452,30 @@ Availability of best-effort credential last-use telemetry.
 | `CREDENTIAL_LAST_USED_STATE_RECORDED` | `2` | last_used_at contains the most recent recorded authentication time. |
 | `CREDENTIAL_LAST_USED_STATE_UNAVAILABLE` | `3` | Last-use telemetry is temporarily unavailable. |
 
+<a id="chatto-api-v1-ThreadOrder"></a>
+
+### ThreadOrder
+
+Ordering for followed threads. Equal dates use a stable thread identity order.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `THREAD_ORDER_UNSPECIFIED` | `0` | Use newest activity first. |
+| `THREAD_ORDER_ACTIVITY` | `1` | Use newest activity first. |
+| `THREAD_ORDER_CREATED` | `2` | Use newest root-message creation first. Unknown creation dates come last. |
+
+<a id="chatto-api-v1-ThreadRootAuthorFilter"></a>
+
+### ThreadRootAuthorFilter
+
+Selects threads by the author of their root message, not their replies.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `THREAD_ROOT_AUTHOR_FILTER_UNSPECIFIED` | `0` | Include all root authors. |
+| `THREAD_ROOT_AUTHOR_FILTER_VIEWER` | `1` | Include only roots authored by the authenticated viewer. |
+| `THREAD_ROOT_AUTHOR_FILTER_OTHERS` | `2` | Include only roots authored by other users. |
+
 <a id="chatto-api-v1-MessageSearchGroupBy"></a>
 
 ### MessageSearchGroupBy
@@ -2082,6 +2499,7 @@ Ordering for message or grouped-thread search results.
 | `MESSAGE_SEARCH_ORDER_RELEVANCE` | `1` | Highest message score first; grouped results use their best matching message. |
 | `MESSAGE_SEARCH_ORDER_NEWEST` | `2` | Newest matching message first, also when results are grouped. |
 | `MESSAGE_SEARCH_ORDER_THREAD_ACTIVITY` | `3` | Return threads with the most recent activity first. Requires thread grouping. |
+| `MESSAGE_SEARCH_ORDER_THREAD_CREATED` | `4` | Newest root-message creation first, with unknown dates last. Requires thread grouping. Older servers can reject this order. |
 
 <a id="chatto-api-v1-MessageSearchScope"></a>
 
@@ -2182,19 +2600,61 @@ Operator-facing state derived from a durable consumer.
 | `ADMIN_DURABLE_WORKER_HEALTH_STALLED` | `5` | The consumer exists but has neither a waiting pull nor an ack-pending delivery. |
 | `ADMIN_DURABLE_WORKER_HEALTH_UNAVAILABLE` | `6` | The required consumer is unavailable. |
 
-<a id="chatto-admin-v1-InviteLinkStatus"></a>
+<a id="chatto-admin-v1-AdminLiveKitConnectionState"></a>
 
-### InviteLinkStatus
+### AdminLiveKitConnectionState
 
-Current lifecycle state of an invite link.
+Result of the LiveKit server API check.
 
 | Name | Number | Description |
 | --- | --- | --- |
-| `INVITE_LINK_STATUS_UNSPECIFIED` | `0` | No value description provided. |
-| `INVITE_LINK_STATUS_ACTIVE` | `1` | No value description provided. |
-| `INVITE_LINK_STATUS_EXPIRED` | `2` | No value description provided. |
-| `INVITE_LINK_STATUS_EXHAUSTED` | `3` | No value description provided. |
-| `INVITE_LINK_STATUS_REVOKED` | `4` | No value description provided. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_UNSPECIFIED` | `0` | Unknown state. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_NOT_CONFIGURED` | `1` | LiveKit is not configured, so Chatto did not do the check. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_OK` | `2` | LiveKit accepted the API call with the configured key and secret. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_UNREACHABLE` | `3` | Chatto could not connect to the LiveKit server URL. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_UNAUTHORIZED` | `4` | LiveKit rejected the configured API key or secret. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_ERROR` | `5` | The server at the URL replied with an unexpected error. |
+
+<a id="chatto-admin-v1-InvitationCodeStatus"></a>
+
+### InvitationCodeStatus
+
+Current state of a single-use registration code.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `INVITATION_CODE_STATUS_UNSPECIFIED` | `0` | No value description provided. |
+| `INVITATION_CODE_STATUS_ACTIVE` | `1` | No value description provided. |
+| `INVITATION_CODE_STATUS_EXPIRED` | `2` | No value description provided. |
+| `INVITATION_CODE_STATUS_USED` | `3` | No value description provided. |
+| `INVITATION_CODE_STATUS_REVOKED` | `4` | No value description provided. |
+
+<a id="chatto-admin-v1-JobRetryAvailability"></a>
+
+### JobRetryAvailability
+
+Whether the current viewer can retry this job now.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `JOB_RETRY_AVAILABILITY_UNSPECIFIED` | `0` | Unknown availability; clients must disable retry. |
+| `JOB_RETRY_AVAILABILITY_ALLOWED` | `1` | Retry is available. It may repeat an external effect. |
+| `JOB_RETRY_AVAILABILITY_NOT_FAILED` | `2` | The job has not failed. |
+| `JOB_RETRY_AVAILABILITY_EXPIRED` | `3` | The job failed, and its original delivery deadline has passed and cannot be renewed. |
+
+<a id="chatto-admin-v1-JobStatus"></a>
+
+### JobStatus
+
+Execution state of a background job. External effects can occur more than once.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `JOB_STATUS_UNSPECIFIED` | `0` | Unknown state; clients must not enable actions. |
+| `JOB_STATUS_QUEUED` | `1` | Waiting for a worker or a scheduled retry. |
+| `JOB_STATUS_RUNNING` | `2` | An attempt is in progress, or awaits recovery after an interrupted worker. |
+| `JOB_STATUS_SUCCEEDED` | `3` | The handler completed its work or found that no work remained necessary. |
+| `JOB_STATUS_FAILED` | `4` | Automatic attempts stopped. The job stays until it is retried or deleted, or until the retention for failed jobs that the server operator set. |
 
 <a id="chatto-admin-v1-OauthClientPolicy"></a>
 

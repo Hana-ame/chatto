@@ -30,8 +30,6 @@ export interface E2EAdminRole {
     position?: number;
     pingable?: boolean;
   };
-  permissions?: string[];
-  permissionDenials?: string[];
 }
 
 export interface E2EServerRole {
@@ -41,8 +39,6 @@ export interface E2EServerRole {
   isSystem?: boolean;
   position?: number;
   pingable?: boolean;
-  permissions: string[];
-  permissionDenials: string[];
 }
 
 export type E2ENotificationMode =
@@ -158,12 +154,7 @@ function requestContext(client: ConnectClient): APIRequestContext {
 }
 
 export function unwrapAdminRole(role: E2EAdminRole | undefined): E2EServerRole | undefined {
-  if (!role?.role) return undefined;
-  return {
-    ...role.role,
-    permissions: [...(role.permissions ?? [])],
-    permissionDenials: [...(role.permissionDenials ?? [])]
-  };
+  return role?.role;
 }
 
 export function expectPermissionDecisionUpdate(
@@ -244,6 +235,32 @@ export async function waitForRoomReadViaConnect(
   await waitForRoomUnreadViaConnect(page, roomId, false, timeout);
 }
 
+/** Read the saved position without changing it; badge state is a separate value. */
+export async function getReadMarkerViaConnect(
+  page: Page,
+  roomId: string,
+  threadRootEventId?: string
+): Promise<string | null> {
+  const response = await connectPost<{ state?: { marker?: { lastReadEventId?: string } } }>(
+    page,
+    threadRootEventId
+      ? 'chatto.api.v1.ThreadService/GetThreadReadState'
+      : 'chatto.api.v1.RoomService/GetRoomReadState',
+    { roomId, ...(threadRootEventId ? { threadRootEventId } : {}) }
+  );
+  return response.state?.marker?.lastReadEventId ?? null;
+}
+
+/** Wait for the exact saved event ID, including own messages that produce no badge. */
+export async function waitForReadMarkerViaConnect(
+  page: Page,
+  roomId: string,
+  eventId: string,
+  threadRootEventId?: string
+): Promise<void> {
+  await expect.poll(() => getReadMarkerViaConnect(page, roomId, threadRootEventId)).toBe(eventId);
+}
+
 export async function waitForUserDeletedViaConnect(
   page: Page,
   userId: string,
@@ -312,6 +329,15 @@ export async function joinRoomViaConnect(client: ConnectClient, roomId: string):
 export async function getIdsFromUrlViaConnect(
   page: Page
 ): Promise<{ spaceId: string; roomId: string }> {
+  const userId = new URL(page.url()).pathname.match(/^\/chat\/-\/user\/([^/]+)/)?.[1];
+  if (userId) {
+    const result = await connectPost<{ room: { id: string } }>(
+      page,
+      'chatto.api.v1.RoomService/StartDM',
+      { participantIds: [userId] }
+    );
+    return { spaceId: 'DM', roomId: result.room.id };
+  }
   const match = page.url().match(/\/chat\/-\/([^/]+)/);
   if (!match) throw new Error(`Could not extract roomId from URL: ${page.url()}`);
   return { spaceId: 'server', roomId: match[1] };

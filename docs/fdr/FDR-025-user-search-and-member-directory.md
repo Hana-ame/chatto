@@ -1,7 +1,7 @@
 # FDR-025: User Search & Member Directory
 
 **Status:** Active
-**Last reviewed:** 2026-09-27
+**Last reviewed:** 2026-12-01
 
 ## Overview
 
@@ -17,6 +17,50 @@ Any authenticated user can browse the server's member directory — a paginated 
 - Results are sorted by `createdAt` ascending (oldest member first). Users created before the timestamp field existed sort to the end, alphabetically by login.
 - Direct user lookups by stable user ID or login return the same public directory row shape as the directory and require authentication. Batch user hydration by stable user ID supports cache-miss loading without N+1 reads.
 - Directory and lookup rows expose the canonical `User.bot` metadata. Clients render an accessible bot indicator so people can distinguish automation from human accounts.
+- A directory request without a search selects its page from account IDs and
+  creation times. The server reads only the profiles of that page, in
+  parallel. A page omits an account without a readable profile, so that page
+  is shorter than the limit. A search reads all profiles, because it matches
+  names.
+- The bundled client loads the complete directory after it connects to a
+  server and keeps the profiles in memory. Against a server release without
+  `UserService.SyncUsers`, it reads offset pages one after another, and only
+  when the directory has 20,000 users or fewer; a larger directory keeps
+  on-demand profile reads. Other clients, such as bots, load the directory
+  only when they enable it. See
+  [ADR-101](../adr/ADR-101-shared-client-user-profiles.md).
+- `UserService.SyncUsers(cursor, limit)` lets a client keep a copy of the
+  directory without a complete download at each start:
+  - A request without a cursor lists every user. A request with a cursor lists
+    the users that were created, changed, or deleted after the response that
+    gave that cursor. A change is a change of a public row field: login,
+    display name, bio, avatar, custom status, shared time zone, bot owner,
+    deactivation, or roles. Presence is not a change.
+  - Users are in the order of their last change, oldest first. The default and
+    the maximum limit is 500. The client sends `next_cursor` again while
+    `has_more` is true. A user that changes during a sync with more than one
+    response occurs again in a later response. The later row is the current
+    one.
+  - A deleted account is a tombstone: a row with only the user ID and
+    `deleted`. A listing of every user has no tombstones, but it does report
+    an account that was deleted after the listing started.
+  - A cursor is an opaque, encrypted token. The client cannot read a position
+    from it. It is usable for 14 days after its issue time, only by the
+    account that received it, and only for the same event log. Thus a cursor
+    is not usable after the server restores a backup into a new event log.
+  - When a cursor is not usable, the server ignores it and lists every user.
+    Each response of that listing has `reset`. After its last response, the
+    client removes each stored user that the listing did not give. The next
+    sync is an ordinary sync without `reset`.
+  - A response omits an account without a readable profile, so it can have
+    fewer users than the limit, or none, while `has_more` is true.
+  - `directory_size` is the number of users that are not deleted.
+  - Each replica can answer a cursor from a different replica. When a replica
+    is behind the cursor for more than some seconds, the call returns
+    `UNAVAILABLE`, and the client tries again.
+  - A sync that follows a change immediately can come before the server has
+    recorded that change for syncs. The change is not lost: the next sync
+    returns it.
 - Room membership lists return user IDs in ascending ID order. Clients resolve
   missing profiles through bounded batch reads. Ordinary room listing does not
   decrypt user names; name search still reads the profiles it searches.
@@ -28,11 +72,21 @@ Any authenticated user can browse the server's member directory — a paginated 
 - Mention completion can search for names before the room list finishes
   loading. It combines search results with members already loaded in the room.
   Mention completion does not wait for the background member scan.
+- The bundled frontend requests the full directory when Members is visible.
+  Visible messages, thread replies, pins, and room notices retain lookup interest
+  in their mention handles. Shared room lookups search matching pages, accept only
+  exact login or display-name matches, and use current cached profiles. Closing
+  content releases its interest. Access and membership changes invalidate matches
+  and pending reads. Mention rendering works with Members closed.
+  Other hidden panels do not start directory scans. Markdown fields that support bare
+  `@` request a bounded page of suggestions. Typing a name uses directory search.
 - Connected members load independently of the full list. This includes available,
-  away, and do-not-disturb users. The full list continues loading names for
-  mention completion. A failed preview does not stop that full load.
+  away, and do-not-disturb users. A failed preview does not stop the full load
+  requested by the Members panel.
 - Recovery resets and access loss clear retained membership. Changes to
   universal-room eligibility require an authoritative membership read.
+- Retrying a partially loaded member list keeps known members visible while
+  the remaining pages load.
 - The room sidebar member list shows the Online, Bots, and Offline groups in
   one virtualized list. The client mounts only the group headings and member
   rows near the visible part of the list.
@@ -92,8 +146,13 @@ pagination counts IDs even when an account disappears before its row is loaded.
 ### 8. Separate room membership from user profiles
 
 **Decision:** Room membership reads return IDs. The client shares cached user
-profiles across rooms and resolves missing profiles in batches. The room store
-continues background loading so local mention matching has names available.
+profiles across rooms and resolves missing profiles in batches. Once requested,
+the room store completes the directory in the background. Mention search does
+not request that scan. Recovery refreshes requested directories; creating a
+store for search alone does not request a directory.
+On initial server entry, this scan does not block snapshot completion or the
+first message read. Recovery of an existing view still waits for membership
+reads at the snapshot cursor before it declares the view current.
 Reads caused by a room join wait for that join before they load profiles.
 **Why:** A room switch must not repeat profile reads for users the client already
 knows. Each membership page must not decrypt every profile in the room.
@@ -108,7 +167,7 @@ cached profiles between these reads. Realtime presence takes precedence over a
 preview that was already in flight. The full directory determines final membership.
 **Why:** A small online group must not wait behind many offline profiles. Separate
 status reads also supply current presence when a cached name is reused.
-**Tradeoff:** Opening an uncached room starts three additional small list reads.
+**Tradeoff:** Opening Members in an uncached room starts three additional small list reads.
 Presence can change between pages, so the preview is not a fixed snapshot.
 
 ### 10. Virtualize the room member list
@@ -128,6 +187,27 @@ correct its position while the reader scrolls, so it does not stop the scroll.
 **Tradeoff:** Member rows and collapsing groups do not animate. Browser search
 in the page and tests find only mounted rows. When a focused row scrolls far
 out of view, the client removes it and focus goes back to the page.
+
+### 11. Record directory changes in a separate cold-replay projection
+
+**Decision:** The `UserDirectoryChangeProjection` records, for each user, the
+event log sequence of the last public change and the deleted state.
+`SyncUsers` reads the changed user IDs from it and reads the rows from the
+user and role projections. Before it reads the rows, it waits until those
+projections have applied the sequence that the returned cursor includes. The
+projection has no snapshot and replays its subjects at each start.
+**Why:** A cursor must have the same meaning on each replica and after a
+restart. Positions that come directly from the event log give this without
+shared state. The wait prevents a row that is older than the cursor: the
+client would not get the missing change again.
+The projection applies only facts that realtime delivery already reports to
+each client, the bot owner change, and the role facts that change a row. It
+records a time zone change only while the user shares the time zone. A sync
+thus shows no activity that realtime delivery hides.
+**Tradeoff:** Each start replays the user, role, and time zone facts. The
+projection keeps one small record for each account, including deleted
+accounts. An old sync can list a user whose row did not change in a field
+that the client shows.
 
 ## Permissions
 

@@ -4,9 +4,9 @@ import (
 	"context"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func (s *messageService) FetchLinkPreview(ctx context.Context, req *connect.Request[apiv1.FetchLinkPreviewRequest]) (*connect.Response[apiv1.FetchLinkPreviewResponse], error) {
@@ -20,6 +20,11 @@ func (s *messageService) FetchLinkPreview(ctx context.Context, req *connect.Requ
 	}
 	if preview == nil {
 		return connect.NewResponse(&apiv1.FetchLinkPreviewResponse{}), nil
+	}
+	if req.Msg.GetOmitPreviewToken() {
+		return connect.NewResponse(&apiv1.FetchLinkPreviewResponse{
+			Preview: apiLinkPreview(ctx, s.api, preview),
+		}), nil
 	}
 	tokenURL := preview.GetUrl()
 	if tokenURL == "" {
@@ -67,30 +72,60 @@ func apiLinkPreview(ctx context.Context, api *API, preview *evtv1.LinkPreview) *
 		Url: preview.GetUrl(),
 	}
 	if title := preview.GetTitle(); title != "" {
-		out.Title = stringPtr(title)
+		out.Title = new(title)
 	}
 	if description := preview.GetDescription(); description != "" {
-		out.Description = stringPtr(description)
+		out.Description = new(description)
 	}
 	if imageURL != "" {
-		out.ImageUrl = stringPtr(imageURL)
+		out.ImageUrl = new(imageURL)
 	}
 	if imageAssetID != "" {
-		out.ImageAssetId = stringPtr(imageAssetID)
+		out.ImageAssetId = new(imageAssetID)
 	}
 	if siteName := preview.GetSiteName(); siteName != "" {
-		out.SiteName = stringPtr(siteName)
+		out.SiteName = new(siteName)
 	}
 	if embedType := preview.GetEmbedType(); embedType != "" {
-		out.EmbedType = stringPtr(embedType)
+		out.EmbedType = new(embedType)
 	}
 	if embedID := preview.GetEmbedId(); embedID != "" {
-		out.EmbedId = stringPtr(embedID)
+		out.EmbedId = new(embedID)
 	}
 	if socialPost := preview.GetSocialPost(); socialPost != nil {
 		out.SocialPost = apiSocialPostPreview(ctx, api, socialPost, 0)
 	}
+	out.Media = apiMediaPreview(ctx, api, preview.GetMedia())
 	return out
+}
+
+// apiMediaPreview maps a stored media preview to untransformed public server
+// asset URLs. An image transform would drop the animation of a GIF.
+func apiMediaPreview(ctx context.Context, api *API, media *evtv1.MediaPreview) *apiv1.MediaPreview {
+	if media == nil || media.GetOriginal().GetId() == "" {
+		return nil
+	}
+	mapped := &apiv1.MediaPreview{
+		Url:         api.absolutizeMediaURL(ctx, serverAssetURL(media.GetOriginal())),
+		Width:       media.GetWidth(),
+		Height:      media.GetHeight(),
+		Animated:    media.GetAnimated(),
+		ContentType: media.GetOriginal().GetContentType(),
+	}
+	video := media.GetVideo()
+	if video.GetId() == "" && core.LinkPreviewMediaHasVideo(media) {
+		// The message can be older than the conversion of its GIF.
+		video = api.core.LinkPreviewVideo(ctx, media.GetOriginal().GetId())
+	}
+	if video.GetId() != "" {
+		mapped.VideoUrl = new(api.absolutizeMediaURL(ctx, serverAssetURL(video)))
+	}
+	return mapped
+}
+
+// serverAssetURL returns the untransformed public URL of a server asset.
+func serverAssetURL(asset *evtv1.AssetRecord) string {
+	return "/assets/server/" + core.ServerAssetDeliveryKey(asset)
 }
 
 func apiSocialPostPreview(ctx context.Context, api *API, socialPost *evtv1.SocialPostPreview, quoteDepth int) *apiv1.SocialPostPreview {
@@ -109,7 +144,7 @@ func apiSocialPostPreview(ctx context.Context, api *API, socialPost *evtv1.Socia
 			DisplayName: author.GetDisplayName(),
 			Handle:      author.GetHandle(),
 		}
-		mapped.Author.AvatarUrl, mapped.Author.AvatarAssetId = linkPreviewAsset(ctx, api, author.GetAvatarAsset(), 96, 96, "cover")
+		mapped.Author.AvatarUrl, mapped.Author.AvatarAssetId = linkPreviewAsset(ctx, api, author.GetAvatarAsset(), listAvatarSize, listAvatarSize, "cover")
 	}
 	if external := socialPost.GetExternalLink(); external != nil {
 		mapped.ExternalLink = &apiv1.SocialPostExternalLink{

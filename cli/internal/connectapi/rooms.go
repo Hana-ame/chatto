@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
-	"github.com/nats-io/nats.go/jetstream"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 type roomService struct {
@@ -39,7 +40,9 @@ func (s *roomService) CreateRoom(ctx context.Context, req *connect.Request[apiv1
 		Name:          req.Msg.Name,
 		Description:   req.Msg.Description,
 		Universal:     req.Msg.Universal,
+		Private:       req.Msg.Private,
 		ThreadingMode: threadingMode,
+		Format:        evtv1.RoomFormat(req.Msg.GetFormat()),
 	})
 	if err != nil {
 		return nil, err
@@ -65,14 +68,21 @@ func (s *roomService) UpdateRoom(ctx context.Context, req *connect.Request[apiv1
 		}
 		threadingMode = &value
 	}
+	var format *evtv1.RoomFormat
+	if req.Msg.Format != nil {
+		format = new(evtv1.RoomFormat(*req.Msg.Format))
+	}
 	room, err := s.api.core.RoomCommands().UpdateRoom(ctx, core.RoomUpdateInput{
-		ActorID:         caller.UserID,
-		RoomID:          req.Msg.RoomId,
-		Name:            req.Msg.Name,
-		Description:     req.Msg.Description,
-		Universal:       req.Msg.Universal,
-		SlowModeSeconds: req.Msg.SlowModeSeconds,
-		ThreadingMode:   threadingMode,
+		ActorID:               caller.UserID,
+		RoomID:                req.Msg.RoomId,
+		Name:                  req.Msg.Name,
+		Description:           req.Msg.Description,
+		Universal:             req.Msg.Universal,
+		SlowModeSeconds:       req.Msg.SlowModeSeconds,
+		ThreadSlowModeSeconds: req.Msg.ThreadSlowModeSeconds,
+		ThreadingMode:         threadingMode,
+		ShowMembershipEvents:  req.Msg.ShowMembershipEvents,
+		Format:                format,
 	})
 	if err != nil {
 		return nil, err
@@ -134,7 +144,7 @@ func (s *roomService) JoinRoomGroup(ctx context.Context, req *connect.Request[ap
 		return nil, err
 	}
 
-	joined, err := s.api.core.RoomDirectoryReads().JoinGroup(ctx, caller.UserID, req.Msg.GetGroupId())
+	joined, err := s.api.core.RoomCommands().JoinGroup(ctx, caller.UserID, req.Msg.GetGroupId())
 	if err != nil {
 		return nil, err
 	}
@@ -178,9 +188,10 @@ func (s *roomService) AddMember(ctx context.Context, req *connect.Request[apiv1.
 		return nil, err
 	}
 	membership, err := s.api.core.RoomCommands().AddMember(ctx, core.RoomUserInput{
-		ActorID: caller.UserID,
-		RoomID:  req.Msg.RoomId,
-		UserID:  req.Msg.UserId,
+		ActorID:        caller.UserID,
+		RoomID:         req.Msg.RoomId,
+		UserID:         req.Msg.UserId,
+		IncludeHistory: req.Msg.GetIncludeHistory(),
 	})
 	if err != nil {
 		return nil, err
@@ -337,7 +348,7 @@ func (s *roomService) apiRoomSuspension(ctx context.Context, ban core.RoomBan) (
 
 	room, err := s.api.core.GetRoom(ctx, core.KindChannel, ban.RoomID)
 	if err != nil {
-		if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		if !errors.Is(err, core.ErrNotFound) {
 			return nil, err
 		}
 	} else {
@@ -346,7 +357,7 @@ func (s *roomService) apiRoomSuspension(ctx context.Context, ban core.RoomBan) (
 
 	user, err := s.api.core.GetUser(ctx, ban.UserID)
 	if err != nil {
-		if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		if !errors.Is(err, core.ErrNotFound) {
 			return nil, err
 		}
 	} else {
@@ -359,7 +370,7 @@ func (s *roomService) apiRoomSuspension(ctx context.Context, ban core.RoomBan) (
 
 	moderator, err := s.api.core.GetUser(ctx, ban.ModeratorID)
 	if err != nil {
-		if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		if !errors.Is(err, core.ErrNotFound) {
 			return nil, err
 		}
 	} else {
@@ -373,21 +384,31 @@ func (s *roomService) apiRoomSuspension(ctx context.Context, ban core.RoomBan) (
 	return out, nil
 }
 
-func apiRoom(room *evtv1.Room) *apiv1.Room {
+func apiRoom(room *readmodel.Room) *apiv1.Room {
 	if room == nil {
 		return nil
 	}
 	return &apiv1.Room{
-		Id:              room.Id,
-		Kind:            apiRoomKind(room.Kind),
-		Name:            room.Name,
-		Description:     room.Description,
-		Archived:        room.Archived,
-		GroupId:         room.GroupId,
-		Universal:       room.Universal,
-		SlowModeSeconds: room.SlowModeSeconds,
-		ThreadingMode:   apiRoomThreadingMode(room),
+		CreatedAt:             room.GetCreatedAt(),
+		Id:                    room.Id,
+		Kind:                  APIRoomKind(room.Kind),
+		Name:                  room.Name,
+		Description:           room.Description,
+		Archived:              room.Archived,
+		GroupId:               room.GroupId,
+		Universal:             room.Universal,
+		Private:               room.Private,
+		SlowModeSeconds:       room.SlowModeSeconds,
+		ThreadSlowModeSeconds: new(core.EffectiveThreadSlowModeSeconds(room)),
+		ThreadingMode:         apiRoomThreadingMode(room),
+		ShowMembershipEvents:  new(room.ShowMembershipEvents),
+		Format:                APIRoomFormat(room.Format),
 	}
+}
+
+// APIRoomFormat maps the durable channel format to the public API.
+func APIRoomFormat(format evtv1.RoomFormat) apiv1.RoomFormat {
+	return apiv1.RoomFormat(format)
 }
 
 func coreRoomThreadingMode(mode apiv1.RoomThreadingMode, allowUnspecified bool) (evtv1.RoomThreadingMode, error) {
@@ -408,11 +429,13 @@ func coreRoomThreadingMode(mode apiv1.RoomThreadingMode, allowUnspecified bool) 
 	return evtv1.RoomThreadingMode_ROOM_THREADING_MODE_UNSPECIFIED, fmt.Errorf("%w: invalid room threading mode", core.ErrInvalidArgument)
 }
 
-func apiRoomThreadingMode(room *evtv1.Room) apiv1.RoomThreadingMode {
-	return apiRoomThreadingModeValue(core.EffectiveRoomThreadingMode(room))
+func apiRoomThreadingMode(room *readmodel.Room) apiv1.RoomThreadingMode {
+	return APIRoomThreadingModeValue(core.EffectiveRoomThreadingMode(room))
 }
 
-func apiRoomThreadingModeValue(mode evtv1.RoomThreadingMode) apiv1.RoomThreadingMode {
+// APIRoomThreadingModeValue maps a stored room threading mode to its public API
+// value. An unknown stored value maps to UNSPECIFIED.
+func APIRoomThreadingModeValue(mode evtv1.RoomThreadingMode) apiv1.RoomThreadingMode {
 	switch mode {
 	case evtv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED:
 		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED
@@ -431,21 +454,23 @@ func apiRoomThreadingModeChangeValue(mode evtv1.RoomThreadingMode) apiv1.RoomThr
 	if !core.IsValidRoomThreadingMode(mode) {
 		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_DISABLED
 	}
-	return apiRoomThreadingModeValue(mode)
+	return APIRoomThreadingModeValue(mode)
 }
 
-func apiRoomSummary(room *evtv1.Room) *apiv1.RoomSummary {
+func apiRoomSummary(room *readmodel.Room) *apiv1.RoomSummary {
 	if room == nil {
 		return nil
 	}
 	return &apiv1.RoomSummary{
 		Id:   room.GetId(),
-		Kind: apiRoomKind(room.GetKind()),
+		Kind: APIRoomKind(room.GetKind()),
 		Name: room.GetName(),
 	}
 }
 
-func apiRoomKind(kind evtv1.RoomKind) apiv1.RoomKind {
+// APIRoomKind maps a stored room kind to its public API value. An unknown
+// stored value maps to UNSPECIFIED.
+func APIRoomKind(kind evtv1.RoomKind) apiv1.RoomKind {
 	switch kind {
 	case evtv1.RoomKind_ROOM_KIND_CHANNEL:
 		return apiv1.RoomKind_ROOM_KIND_CHANNEL

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { RoomMembersStore } from '$lib/state/room';
   import { RoomWithViewerState } from '@chatto/api-types/api/v1/room_directory_pb';
   import type { Component } from 'svelte';
   import type { Track } from 'livekit-client';
@@ -9,6 +10,9 @@
   import { type RegisteredServer } from '@chatto/client/server/registry';
   import { provideServerScope } from '$lib/state/server/scope.svelte';
   import { serverUi } from '$lib/state/server/serverUi';
+  import { provideAppUiState } from '$lib/state/appUi.svelte';
+  import { AppHeader } from '$lib/ui';
+  import AppCallControls from './AppCallControls.svelte';
 
   type VoiceCallPanelProps = {
     roomId: string;
@@ -18,20 +22,36 @@
 
   let {
     layout = 'stage',
+    withPaneHeader = false,
+    withAppHeader = false,
     scenario = 'screen',
     animateVoice = false,
     initiallyMuted = false,
-    playableMedia = false
+    playableMedia = false,
+    activeSpeaker = null,
+    localConnectionQuality = 'excellent',
+    extraParticipants = 0
   }: {
     layout?: 'sidebar' | 'stage';
+    /** Render the actual room pane to exercise its fullscreen header. */
+    withPaneHeader?: boolean;
+    /** Show the app-wide controls with the same connected-call fixture. */
+    withAppHeader?: boolean;
     scenario?: 'screen' | 'screen-voice' | 'screen-single-secondary' | 'camera' | 'voice' | 'idle';
     animateVoice?: boolean;
     initiallyMuted?: boolean;
     /** Use a local canvas stream to exercise native media controls without a call server. */
     playableMedia?: boolean;
+    /** Identity that the call reports as the remote active speaker. */
+    activeSpeaker?: string | null;
+    /** Connection quality that the call reports for the viewer. */
+    localConnectionQuality?: CallParticipantInfo['connectionQuality'];
+    /** Extra camera participants for scrolling and constrained pane stories. */
+    extraParticipants?: number;
   } = $props();
 
   const roomId = 'storybook-call-room';
+  provideAppUiState();
   const storybookServerId = 'storybook-call-server';
   provideUserProfiles();
   const getScopedServerId = () => serverRegistry.originServer?.id ?? storybookServerId;
@@ -49,6 +69,12 @@
   });
   let Panel = $state<Component<VoiceCallPanelProps> | null>(null);
   let panelVisible = $state(true);
+  let Sidebar = $state<
+    | typeof import('../../../routes/chat/[serverId]/[roomId]/sidebar/RoomSidebar.svelte').default
+    | null
+  >(null);
+  let membersStore = $state<RoomMembersStore | null>(null);
+  let maximized = $state(false);
 
   function posterTrack(svg: string): Track {
     const poster = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
@@ -144,6 +170,7 @@
   function participantsForScenario(): CallParticipantInfo[] {
     const viewer = participant('viewer', 'Alice', {
       isLocal: true,
+      connectionQuality: localConnectionQuality,
       isCameraEnabled: scenario !== 'voice',
       videoTrack: scenario !== 'voice' ? cameraTrack : null
     });
@@ -184,7 +211,13 @@
         }),
         viewer,
         bob,
-        chloe
+        chloe,
+        ...Array.from({ length: extraParticipants }, (_, index) =>
+          participant(`guest-${index}`, `Guest ${index + 1}`, {
+            isCameraEnabled: true,
+            videoTrack: cameraTrack
+          })
+        )
       ];
     }
 
@@ -192,7 +225,11 @@
       return [viewer, bob, chloe];
     }
 
-    return [participant('viewer', 'Alice', { isLocal: true }), bob, chloe];
+    return [
+      participant('viewer', 'Alice', { isLocal: true, connectionQuality: localConnectionQuality }),
+      bob,
+      chloe
+    ];
   }
 
   function ensureStorybookServer(): RegisteredServer {
@@ -254,47 +291,64 @@
     const voiceCall = serverUi(store).voiceCall;
     voiceCall.roomId = scenario === 'idle' ? null : roomId;
     voiceCall.connected = scenario !== 'idle';
-    voiceCall.audioBoostAvailable = true;
     voiceCall.connecting = false;
     voiceCall.isMuted = initiallyMuted;
     voiceCall.isCameraEnabled = scenario !== 'voice' && scenario !== 'screen-voice';
     voiceCall.isScreenShareEnabled = scenario === 'screen';
     voiceCall.participants = scenario === 'idle' ? [] : participantsForScenario();
+    voiceCall.activeSpeakerIdentity = activeSpeaker;
   }
 
   onMount(async () => {
     seedStore();
-    Panel = (await import('./VoiceCallPanel.svelte')).default as Component<VoiceCallPanelProps>;
+    if (withPaneHeader) {
+      membersStore = new RoomMembersStore(
+        roomId,
+        serverConnectionManager.getClient(getScopedServerId())
+      );
+      Sidebar = (
+        await import('../../../routes/chat/[serverId]/[roomId]/sidebar/RoomSidebar.svelte')
+      ).default;
+    } else {
+      Panel = (await import('./VoiceCallPanel.svelte')).default as Component<VoiceCallPanelProps>;
+    }
   });
 
   onMount(() => {
     if (!animateVoice) return;
     const call = serverUi(serverRegistry.getStore(getScopedServerId())).voiceCall;
     const original = call.getAudioLevel;
-    const originalScreen = call.getScreenShareAudioLevel;
     call.getAudioLevel = (identity) => {
       const time = performance.now() / 1000 + identity.length;
       const audioLevel =
         time % 7 < 4.5 ? 0.005 + Math.pow((Math.sin(time * 8) + 1) / 2, 2) * 0.075 : 0;
       return { isSpeaking: audioLevel > 0, audioLevel };
     };
-    call.getScreenShareAudioLevel = () => {
-      const time = performance.now() / 1000;
-      return time % 9 < 5 ? 0.03 + (Math.sin(time * 2) + 1) * 0.06 : 0;
-    };
     return () => {
       call.getAudioLevel = original;
-      call.getScreenShareAudioLevel = originalScreen;
     };
   });
 </script>
 
+{#if withAppHeader}
+  <AppHeader>
+    {#snippet callControls(activeStore)}
+      <AppCallControls {activeStore} />
+    {/snippet}
+  </AppHeader>
+{/if}
+
 {#if playableMedia}
-  <button type="button" onclick={() => (panelVisible = !panelVisible)}>
+  <button
+    type="button"
+    class="shrink-0 cursor-pointer self-start"
+    onclick={() => (panelVisible = !panelVisible)}
+  >
     {panelVisible ? 'Hide call panel' : 'Show call panel'}
   </button>
   <button
     type="button"
+    class="shrink-0 cursor-pointer self-start"
     onclick={() =>
       serverUi(serverRegistry.getStore(getScopedServerId())).voiceCall.handleRoomAccessRevoked(
         roomId
@@ -305,4 +359,17 @@
 {/if}
 {#if Panel && panelVisible}
   <Panel {roomId} livekitUrl="wss://livekit.invalid" {layout} />
+{/if}
+
+{#if Sidebar && membersStore && panelVisible}
+  <Sidebar
+    {roomId}
+    {membersStore}
+    activePanel="call"
+    hasActiveCall
+    livekitUrl="wss://livekit.invalid"
+    {maximized}
+    onToggleMaximized={() => (maximized = !maximized)}
+    onClose={() => (panelVisible = false)}
+  />
 {/if}

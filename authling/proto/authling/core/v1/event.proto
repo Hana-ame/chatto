@@ -4,7 +4,7 @@ package authling.core.v1;
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "hmans.de/authling/internal/pb/authling/core/v1;corev1";
+option go_package = "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1;corev1";
 
 // Event is Authling's persisted envelope for durable domain facts.
 //
@@ -37,7 +37,81 @@ message Event {
     AccountErasureRequestedEvent account_erasure_requested = 115;
     EmailReleasedEvent email_released = 116;
     AccountErasedEvent account_erased = 117;
+    AdministratorChangedEvent administrator_changed = 118;
+    SiteSettingsChangedEvent site_settings_changed = 119;
+    ProfilePictureSetEvent profile_picture_set = 120;
+    ProfilePictureRemovedEvent profile_picture_removed = 121;
+    SignedInEvent signed_in = 122;
+    SignedOutEvent signed_out = 123;
   }
+}
+
+// ProfilePictureSetEvent makes a new encrypted picture the account's current
+// profile picture. Authling writes the object before it appends this event.
+// The object holds only ciphertext. The nonce and key references here,
+// together with the event and picture IDs, authenticate it.
+message ProfilePictureSetEvent {
+  string account_id = 1;
+  // Random opaque ID. It is the public URL token and is unique for each upload.
+  string picture_id = 2;
+  ProfilePictureLocation location = 3;
+  // Media type of the decrypted image. Version 1 writes only "image/jpeg".
+  string media_type = 4;
+  uint32 picture_envelope_version = 5;
+  string user_key_ref = 6;
+  string credential_key_ref = 7;
+  bytes picture_nonce = 8;
+  // The picture that this event replaces, or empty. It must be the current
+  // picture. A cleanup job deletes its object after this event commits.
+  string replaced_picture_id = 9;
+  ProfilePictureLocation replaced_location = 10;
+}
+
+// ProfilePictureRemovedEvent removes the account's current profile picture. A
+// cleanup job deletes its object after this event commits.
+message ProfilePictureRemovedEvent {
+  string account_id = 1;
+  string picture_id = 2;
+  ProfilePictureLocation location = 3;
+  // The administrator who removed the picture, or empty when the account
+  // owner removed it.
+  string administrator_account_id = 4;
+}
+
+// ProfilePictureLocation records where a picture object is stored. Reads and
+// deletions use this location and never probe other backends.
+message ProfilePictureLocation {
+  oneof backend {
+    NATSObjectLocation nats = 1;
+  }
+}
+
+// NATSObjectLocation names an object in Authling's own NATS account.
+message NATSObjectLocation {
+  string object_store = 1;
+  string object_name = 2;
+}
+
+// SiteSettingsChangedEvent records an administrator's replacement settings.
+// Public display text is stored directly. The envelope records time.
+message SiteSettingsChangedEvent {
+  string actor_account_id = 1;
+  uint64 previous_revision = 2;
+  SiteSettings settings = 3;
+}
+
+// SiteSettings contains public display text, not private account data.
+message SiteSettings {
+  string name = 1;
+  string description = 2;
+  string introduction = 3;
+}
+
+// AdministratorChangedEvent replaces an account's stored administrator flag.
+// Operator email overrides are configuration, not permanent assignments.
+message AdministratorChangedEvent {
+  string account_id = 1;
+  bool is_administrator = 2;
 }
 
 // ProfileUpdatedEvent replaces the encrypted, non-unique identity hints that
@@ -234,6 +308,11 @@ message AccountErasureRequestedEvent {
   string prior_credential_event_id = 2;
   string user_key_ref = 3;
   string credential_key_ref = 4;
+
+  // The account's current profile picture, which a cleanup job deletes.
+  // Empty when the account has no picture, and in historical requests.
+  string profile_picture_id = 5;
+  ProfilePictureLocation profile_picture_location = 6;
 }
 
 // EmailReleasedEvent releases the claim owned by the erased account.
@@ -246,4 +325,29 @@ message EmailReleasedEvent {
 message AccountErasedEvent {
   string account_id = 1;
   string erasure_request_event_id = 2;
+}
+
+// SignedInEvent records that Authling verified a credential and accepted a
+// sign-in for the account. It is written before the browser session is
+// created, so it proves acceptance, not that the session still exists. It is
+// audit-only and carries no bearer, IP address, or browser metadata.
+message SignedInEvent {
+  string account_id = 1;
+  SignInMethod method = 2;
+}
+
+// SignInMethod is the credential ceremony that accepted a sign-in.
+enum SignInMethod {
+  SIGN_IN_METHOD_UNSPECIFIED = 0;
+  // The sign-in form verified the email address and password.
+  SIGN_IN_METHOD_PASSWORD = 1;
+  // A completed password reset signed the browser in.
+  SIGN_IN_METHOD_PASSWORD_RESET = 2;
+}
+
+// SignedOutEvent records that the account's owner signed out one browser
+// session. It is audit-only. Expired sessions and sessions ended by a
+// credential change have no SignedOutEvent.
+message SignedOutEvent {
+  string account_id = 1;
 }

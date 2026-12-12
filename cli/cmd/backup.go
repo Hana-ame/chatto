@@ -16,13 +16,14 @@ import (
 
 	"filippo.io/age"
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	"github.com/chattocorp/chatto/cli/pkg/natsauth"
 	"github.com/nats-io/jsm.go"
 	"github.com/nats-io/jsm.go/api"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/spf13/cobra"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/pkg/natsauth"
 )
 
 // BackupManifest contains metadata about a backup
@@ -60,6 +61,10 @@ var (
 	backupIncludeKeys     bool
 )
 
+// Restore limits. Restore extracts into an owner-only temporary directory. It
+// rejects non-local stream names and unsupported tar entry types, and it bounds
+// the entry count, the size of each file, and the total expanded size before
+// it connects restored data to JetStream.
 const (
 	maxRestoreArchiveCompressedBytes = int64(128 * 1024 * 1024 * 1024)
 	maxRestoreArchiveEntries         = 100_000
@@ -249,6 +254,10 @@ func createBackupArchive(ctx context.Context, js jetstream.JetStream, mgr *jsm.M
 	return manifest, nil
 }
 
+// backupStaging is an owner-only random directory beside the destination
+// archive. Backup always removes this plaintext staging data. It publishes the
+// owner-only archive through a temporary file in the same directory and an
+// atomic rename.
 type backupStaging struct {
 	root       string
 	backupDir  string
@@ -317,15 +326,17 @@ func enumerateStreams(ctx context.Context, js jetstream.JetStream) ([]string, er
 // captured snapshots. EVT captures the durable consumer floor first,
 // RUNTIME_STATE captures read/visibility boundaries, and NOTIFICATIONS captures
 // deterministic derived lifecycle facts last. A handoff racing the snapshots
-// is therefore either present or replayable after restore.
+// is therefore either present or replayable after restore. JOBS follows the
+// same rule for job handoffs from EVT and NOTIFICATIONS: it is captured after
+// its sources, so an accepted job is present or its source delivers again.
 func orderBackupStreams(names []string) {
 	priority := func(name string) int {
 		switch name {
-		case "EVT":
+		case natsresources.EVT:
 			return 0
-		case "KV_RUNTIME_STATE":
+		case natsresources.KeyValueStream(natsresources.RuntimeState):
 			return 1
-		case "NOTIFICATIONS":
+		case natsresources.Notifications, natsresources.Jobs:
 			return 2
 		default:
 			return 1
@@ -415,32 +426,31 @@ func backupStream(ctx context.Context, mgr *jsm.Manager, streamName, streamsDir 
 }
 
 // skipReason returns a human-readable reason if the stream should be skipped,
-// or an empty string if it should be backed up. When includeKeys is true,
-// KV_ENCRYPTION_KEYS is backed up; the archive must then be treated as sensitive.
+// or an empty string if it should be backed up. The policy comes from the
+// natsresources registry, which also lists legacy resources that upgraded
+// servers can still have. Unknown streams are backed up. When includeKeys is
+// true, KV_ENCRYPTION_KEYS is backed up; the archive must then be treated as
+// sensitive.
 func skipReason(name string, includeKeys bool) string {
-	switch name {
-	case "LOG":
-		return "retained diagnostics (not recovery state)"
-	case "KV_MEMORY_CACHE":
-		return "ephemeral (memory storage)"
-	case "KV_USER_PRESENCE":
-		return "ephemeral (memory storage)"
-	case "KV_CALL_STATE":
-		return "ephemeral (memory storage)"
-	case "KV_ENCRYPTION_KEYS":
+	resource, ok := natsresources.ForStream(name)
+	if !ok {
+		// Earlier versions also skipped every stream with this prefix.
+		if strings.HasPrefix(name, natsresources.ObjectStoreStream(natsresources.AssetCache)) {
+			return "cache (regeneratable)"
+		}
+		return ""
+	}
+	switch resource.Backup {
+	case natsresources.BackupSkip:
+		return resource.SkipReason
+	case natsresources.BackupSkipUnlessKeys:
 		if includeKeys {
 			return ""
 		}
-		return "security (keys excluded from backups; pass --include-keys to override)"
-	case "KV_LINK_PREVIEW_CACHE":
-		return "cache (regeneratable)"
-	case "KV_AUTH_TOKENS":
-		return "security (prevents token leakage)"
+		return resource.SkipReason
+	default:
+		return ""
 	}
-	if strings.HasPrefix(name, "OBJ_ASSET_CACHE") || name == "OBJ_NEIGHBORHOOD_IMAGES" {
-		return "cache (regeneratable)"
-	}
-	return ""
 }
 
 // classifyStream determines the type of stream for the manifest
@@ -585,17 +595,6 @@ func writeTarGz(sourceDir string, w io.Writer) error {
 		return fmt.Errorf("failed to finalize gzip archive: %w", err)
 	}
 	return nil
-}
-
-// extractTarGz extracts a .tar.gz archive into a destination directory.
-func extractTarGz(archiveFile, destDir string) error {
-	inFile, err := os.Open(archiveFile)
-	if err != nil {
-		return fmt.Errorf("failed to open archive: %w", err)
-	}
-	defer inFile.Close()
-
-	return readTarGz(inFile, destDir)
 }
 
 // readTarGz extracts tar.gz content from a reader into a destination directory.

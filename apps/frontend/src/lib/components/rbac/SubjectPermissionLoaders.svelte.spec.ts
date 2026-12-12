@@ -1,3 +1,9 @@
+import { beforeAll } from 'vitest';
+import { loadLocaleMessages } from '$lib/i18n/messages';
+
+// Standalone management components do not run the route catalog loader.
+beforeAll(() => loadLocaleMessages('en-GB'));
+
 import '../../../app.css';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
@@ -42,7 +48,6 @@ vi.mock('$lib/state/server/scope.svelte', () => ({
 function matrix(subject: { roleName: string } | { userId: string }) {
   return {
     ...subject,
-    page: { totalCount: 1, hasMore: false },
     applicablePermissions: ['message.post', 'room.manage'],
     scopes: [{ id: 'server', label: 'Server', kind: 'SERVER', parentGroupId: '' }],
     cells: [
@@ -95,7 +100,6 @@ beforeEach(() => {
     if (userId === 'bot-a') {
       return Promise.resolve({
         userId,
-        page: { totalCount: 1, hasMore: false },
         applicablePermissions: ['message.post'],
         scopes: [{ id: 'server', label: 'Server', kind: 'SERVER', parentGroupId: '' }],
         cells: [
@@ -131,8 +135,7 @@ describe('subject permission loaders', () => {
     cellButton(container, 'message.post').click();
     await settle();
     const key = adminQueryKeys.userPermissions(
-      'origin',
-      { queryScope: 'permission-loader-test' },
+      { serverId: 'origin', connection: { queryScope: 'permission-loader-test' } },
       'user-a'
     );
     await refreshRegisteredServerQueries('origin');
@@ -406,7 +409,10 @@ describe('subject permission loaders', () => {
     expect(permissionMocks.getUserPermissionMatrix).toHaveBeenCalledOnce();
     expect(
       queryClient.getQueryState(
-        adminQueryKeys.userPermissions('origin', { queryScope: 'permission-loader-test' }, 'user-a')
+        adminQueryKeys.userPermissions(
+          { serverId: 'origin', connection: { queryScope: 'permission-loader-test' } },
+          'user-a'
+        )
       )?.isInvalidated
     ).toBe(true);
   });
@@ -414,7 +420,6 @@ describe('subject permission loaders', () => {
   it('keeps a ceiling-blocked inherited room inert without writing a denial', async () => {
     permissionMocks.getUserPermissionMatrix.mockResolvedValue({
       userId: 'bot-inheritance',
-      page: { totalCount: 1, hasMore: false },
       applicablePermissions: ['message.post'],
       scopes: [
         { id: 'server', label: 'Server', kind: 'SERVER', parentGroupId: '' },
@@ -477,7 +482,6 @@ describe('subject permission loaders', () => {
   it('shows a bot narrow permission as enabled when message.read includes it', async () => {
     permissionMocks.getUserPermissionMatrix.mockResolvedValue({
       userId: 'bot-read',
-      page: { totalCount: 1, hasMore: false },
       applicablePermissions: ['message.read', 'message.read-interactions'],
       scopes: [{ id: 'server', label: 'Server', kind: 'SERVER', parentGroupId: '' }],
       cells: [
@@ -535,11 +539,11 @@ describe('subject permission loaders', () => {
 
   it('invalidates cached user matrices after a role permission changes', async () => {
     const connection = { queryScope: 'permission-loader-test' };
-    const userPermissionKey = adminQueryKeys.userPermissions('origin', connection, 'user-a');
-    queryClient.setQueryData(userPermissionKey, {
-      pages: [matrix({ userId: 'user-a' })],
-      pageParams: [0]
-    });
+    const userPermissionKey = adminQueryKeys.userPermissions(
+      { serverId: 'origin', connection },
+      'user-a'
+    );
+    queryClient.setQueryData(userPermissionKey, matrix({ userId: 'user-a' }));
     const rendered = render(RolePermissionsMatrix, { props: { roleName: 'role-a' } });
     await settle();
     await vi.waitFor(() => expect(rendered.container.querySelector('table')).not.toBeNull());
@@ -825,25 +829,65 @@ describe('account membership mutations', () => {
     ]);
     refreshRegisteredAdminQueries('origin');
     const key = adminQueryKeys.userPermissions(
-      'origin',
-      { queryScope: 'permission-loader-test' },
+      { serverId: 'origin', connection: { queryScope: 'permission-loader-test' } },
       'membership-bot'
     );
     await expect
       .poll(
         () =>
           queryClient.getQueryData<{
-            pages: { scopes: { membership?: { canJoin: boolean } }[] }[];
-          }>(key)?.pages[0]?.scopes[0]?.membership?.canJoin
+            scopes: { membership?: { canJoin: boolean } }[];
+          }>(key)?.scopes[0]?.membership?.canJoin
       )
       .toBe(false);
     await confirmMembership();
     expect(permissionMocks.addMember).not.toHaveBeenCalled();
   });
 
-  it('keeps a bot join locked without effective room.join or a manager override', async () => {
+  it.each([false, true])(
+    'lets the owner add a bot without a bot join grant, owner joined=%s',
+    async (isMember) => {
+      viewerPermissions.canAdminManageAccounts = false;
+      permissionMocks.batchGetRooms.mockResolvedValue([
+        {
+          id: 'work',
+          isUniversal: false,
+          archived: false,
+          canManageRoom: false,
+          canJoinRoom: !isMember,
+          canRejoin: true,
+          isMember
+        }
+      ]);
+      permissionMocks.getUserPermissionMatrix.mockResolvedValue(botMatrix());
+      const { container } = render(UserPermissionsMatrix, {
+        props: { userId: 'membership-bot', ownerCapped: true, decisionMode: 'binary' }
+      });
+      const join = () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Add account to #work"]');
+      await expect.poll(() => join()?.disabled).toBe(false);
+      join()!.click();
+      await confirmMembership();
+      expect(permissionMocks.addMember).toHaveBeenCalledWith({
+        roomId: 'work',
+        userId: 'membership-bot'
+      });
+      expect(permissionMocks.setUserPermission).not.toHaveBeenCalled();
+    }
+  );
+
+  it('keeps a bot join locked when the actor cannot join despite the bot grant', async () => {
     viewerPermissions.canAdminManageAccounts = false;
-    permissionMocks.getUserPermissionMatrix.mockResolvedValue(botMatrix());
+    permissionMocks.batchGetRooms.mockResolvedValue([
+      { id: 'work', isUniversal: false, archived: false, canManageRoom: false, canJoinRoom: false }
+    ]);
+    permissionMocks.getUserPermissionMatrix.mockResolvedValue({
+      ...botMatrix(),
+      cells: [
+        ...botMatrix().cells,
+        { permission: 'room.join', scopeId: 'room:work', override: 'ALLOW', effective: 'ALLOW' }
+      ]
+    });
     const { container } = render(UserPermissionsMatrix, {
       props: { userId: 'membership-bot', ownerCapped: true }
     });
@@ -924,7 +968,7 @@ describe('account membership mutations', () => {
 });
 
 it.each(['role', 'user'] as const)(
-  'fences a delayed next scope page after %s navigation',
+  'discards a delayed matrix after %s navigation',
   async (kind) => {
     const read =
       kind === 'role'
@@ -932,24 +976,20 @@ it.each(['role', 'user'] as const)(
         : permissionMocks.getUserPermissionMatrix;
     const subject = (id: string) => (kind === 'role' ? { roleName: id } : { userId: id });
     let resolveNext!: (value: ReturnType<typeof matrix>) => void;
-    read.mockImplementation((id: string, options: { page: { offset: number } }) => {
-      if (id === 'first' && options.page.offset > 0)
+    read.mockImplementation((id: string) => {
+      if (id === 'first')
         return new Promise((resolve) => {
           resolveNext = resolve;
         });
-      return Promise.resolve({
-        ...matrix(subject(id)),
-        page: { totalCount: id === 'first' ? 2 : 1, hasMore: id === 'first' }
-      });
+      return Promise.resolve(matrix(subject(id)));
     });
     const rendered =
       kind === 'role'
         ? render(RolePermissionsMatrix, { props: { roleName: 'first' } })
         : render(UserPermissionsMatrix, { props: { userId: 'first' } });
     await vi.waitFor(() => expect(resolveNext).toBeTypeOf('function'));
-    const signal = read.mock.calls.find(
-      ([id, options]) => id === 'first' && options.page.offset === 1
-    )?.[1].signal as AbortSignal;
+    expect(rendered.container.querySelector('[data-scope="server"]')).toBeNull();
+    const signal = read.mock.calls.find(([id]) => id === 'first')?.[1].signal as AbortSignal;
     await rendered.rerender(kind === 'role' ? { roleName: 'second' } : { userId: 'second' });
     await vi.waitFor(() => expect(signal.aborted).toBe(true));
     const late = matrix(subject('first'));
@@ -958,5 +998,61 @@ it.each(['role', 'user'] as const)(
     await settle();
     await vi.waitFor(() => expect(rendered.container.querySelector('table')).not.toBeNull());
     expect(rendered.container.querySelector('[data-scope="room:late"]')).toBeNull();
+  }
+);
+
+it.each(['role', 'user'] as const)(
+  'loads every %s column in one request without scrolling',
+  async (kind) => {
+    const read =
+      kind === 'role'
+        ? permissionMocks.getRolePermissionMatrix
+        : permissionMocks.getUserPermissionMatrix;
+    read.mockImplementation((id: string) => {
+      const result = matrix(kind === 'role' ? { roleName: id } : { userId: id });
+      result.scopes = Array.from({ length: 205 }, (_, index) => ({
+        id: `room:${index}`,
+        label: `Room ${index}`,
+        kind: 'ROOM',
+        parentGroupId: ''
+      }));
+      result.cells = result.scopes.map((scope) => ({
+        permission: 'message.post',
+        scopeId: scope.id,
+        override: 'NONE',
+        effective: 'NONE'
+      }));
+      return Promise.resolve(result);
+    });
+    const host = document.createElement('div');
+    host.style.width = '319.5px';
+    document.body.append(host);
+    try {
+      const rendered =
+        kind === 'role'
+          ? render(RolePermissionsMatrix, { target: host, props: { roleName: 'large' } })
+          : render(UserPermissionsMatrix, {
+              target: host,
+              props: { userId: 'large', fillHeight: true }
+            });
+      await expect
+        .poll(() => rendered.container.querySelectorAll('thead th[data-scope]').length)
+        .toBe(205);
+      expect(read).toHaveBeenCalledWith('large', { signal: expect.any(AbortSignal) });
+      const outer = rendered.container.querySelector<HTMLElement>('.data-table-viewport')!;
+      const scroller = outer.querySelector<HTMLElement>('[role="region"]') ?? outer;
+      expect(scroller.scrollLeft).toBe(0);
+      scroller.scrollLeft = scroller.scrollWidth;
+      const last = rendered.container.querySelector('th[data-scope="room:204"]')!;
+      expect(last.getBoundingClientRect().left).toBeLessThan(
+        scroller.getBoundingClientRect().right
+      );
+      expect(last.getBoundingClientRect().right).toBeLessThanOrEqual(
+        scroller.getBoundingClientRect().right + 1
+      );
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      host.remove();
+    }
   }
 );

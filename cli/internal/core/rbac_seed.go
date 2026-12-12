@@ -5,11 +5,13 @@ import (
 	"errors"
 	"sort"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 type rbacSeedDecision struct {
@@ -31,9 +33,7 @@ func (c *ChattoCore) seedDefaultRBAC(ctx context.Context) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	entries[0].HasOCC = true
-	entries[0].ExpectedSeq = 0
-	entries[0].FilterSubject = evtstream.RBACSubjectFilter()
+	entries[0].Expect = events.ExpectFilterSeq(evtstream.RBACSubjectFilter(), 0)
 
 	if _, err := c.EventPublisher.AppendBatch(ctx, entries); err != nil {
 		if errors.Is(err, events.ErrConflict) {
@@ -45,28 +45,31 @@ func (c *ChattoCore) seedDefaultRBAC(ctx context.Context) error {
 	return nil
 }
 
-func defaultRBACRoles() map[string]*evtv1.Role {
-	return map[string]*evtv1.Role{
+func defaultRBACRoles() map[string]*readmodel.Role {
+	return map[string]*readmodel.Role{
 		RoleOwner: {
-			Name:        RoleOwner,
-			DisplayName: "Owner",
-			Description: "Full server control",
-			Position:    PositionOwner,
-			Pingable:    false,
+			Name:               RoleOwner,
+			RequiresShieldMode: true,
+			DisplayName:        "Owner",
+			Description:        "Full server control",
+			Position:           PositionOwner,
+			Pingable:           false,
 		},
 		RoleAdmin: {
-			Name:        RoleAdmin,
-			DisplayName: "Admin",
-			Description: "Full administrative access to the server",
-			Position:    PositionAdmin,
-			Pingable:    false,
+			Name:               RoleAdmin,
+			RequiresShieldMode: true,
+			DisplayName:        "Admin",
+			Description:        "Full administrative access to the server",
+			Position:           PositionAdmin,
+			Pingable:           false,
 		},
 		RoleModerator: {
-			Name:        RoleModerator,
-			Description: "Moderate messages and room membership",
-			DisplayName: "Moderator",
-			Position:    PositionModerator,
-			Pingable:    true,
+			Name:               RoleModerator,
+			RequiresShieldMode: true,
+			Description:        "Moderate messages and room membership",
+			DisplayName:        "Moderator",
+			Position:           PositionModerator,
+			Pingable:           true,
 		},
 		RoleEveryone: {
 			Name:        RoleEveryone,
@@ -104,7 +107,7 @@ func defaultRBACDecisions() []rbacSeedDecision {
 	return decisions
 }
 
-func rbacSeedEntries(roles map[string]*evtv1.Role, assignments []rbacSeedAssignment, decisions []rbacSeedDecision) []evtstream.BatchEntry {
+func rbacSeedEntries(roles map[string]*readmodel.Role, assignments []rbacSeedAssignment, decisions []rbacSeedDecision) []evtstream.BatchEntry {
 	createdAt := timestamppb.Now()
 	var entries []evtstream.BatchEntry
 
@@ -117,11 +120,12 @@ func rbacSeedEntries(roles map[string]*evtv1.Role, assignments []rbacSeedAssignm
 		role := roles[name]
 		event := newEvent(SystemActorID, &evtv1.Event{CreatedAt: createdAt, Event: &evtv1.Event_RbacRoleCreated{
 			RbacRoleCreated: &evtv1.RbacRoleCreatedEvent{
-				RoleName:    role.GetName(),
-				DisplayName: role.GetDisplayName(),
-				Description: role.GetDescription(),
-				Rank:        role.GetPosition(),
-				Pingable:    role.GetPingable(),
+				RoleName:           role.GetName(),
+				DisplayName:        role.GetDisplayName(),
+				Description:        role.GetDescription(),
+				Rank:               role.GetPosition(),
+				Pingable:           role.GetPingable(),
+				RequiresShieldMode: role.RequiresShieldMode,
 			},
 		}})
 		entries = append(entries, evtstream.BatchEntry{Subject: rbacSubjectForEvent(event), Event: event})

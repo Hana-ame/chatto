@@ -2,38 +2,45 @@ package connectapi
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"buf.build/go/protovalidate"
 	"connectrpc.com/connect"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 // updateMaskSpec limits masks to editable resource fields. Request identifiers
-// and concurrency tokens are deliberately not maskable. These resources have
-// no editable nested messages; notification overrides use their own container.
+// and concurrency tokens are deliberately not maskable. Nested leaf paths select
+// individual settings; notification overrides use their own container.
 type updateMaskSpec struct {
-	fields          string
-	container       protoreflect.Name
-	preserveAbsence bool
+	fields string
+	// A wildcard preserves this field unless the request supplies its value.
+	wildcardRequiresValue string
+	container             protoreflect.Name
+	preserveAbsence       bool
+	// defaults overrides protobuf zero values when a resource has a different reset value.
+	defaults map[string]protoreflect.Value
 }
 
 var updateMaskSpecs = map[protoreflect.FullName]updateMaskSpec{
 	"chatto.api.v1.UpdateUserProfileRequest":                                 {fields: "display_name login bio"},
 	"chatto.api.v1.UpdateSettingsRequest":                                    {fields: "timezone time_format share_timezone"},
-	"chatto.api.v1.UpdateRoomRequest":                                        {fields: "name description universal slow_mode_seconds threading_mode"},
+	"chatto.api.v1.UpdateRoomRequest":                                        {fields: "name description universal slow_mode_seconds threading_mode thread_slow_mode_seconds show_membership_events format", wildcardRequiresValue: "format", defaults: map[string]protoreflect.Value{"show_membership_events": protoreflect.ValueOfBool(true), "format": protoreflect.ValueOfEnum(protoreflect.EnumNumber(apiv1.RoomFormat_ROOM_FORMAT_CHAT))}},
 	"chatto.api.v1.UpdateMessageRequest":                                     {fields: "body also_send_to_channel"},
 	"chatto.api.v1.UpdateBotOutboundWebhookRequest":                          {fields: "enabled url authorization"},
-	"chatto.admin.v1.UpdateServerConfigRequest":                              {fields: "server_name description motd welcome_message"},
+	"chatto.admin.v1.UpdateServerConfigRequest":                              {fields: "server_name description motd welcome_message registration.admission"},
 	"chatto.admin.v1.UpdateBlockedUsernamesRequest":                          {fields: "blocked_usernames"},
 	"chatto.admin.v1.UpdateNeighborRequest":                                  {fields: "origin"},
-	"chatto.admin.v1.UpdateRoleRequest":                                      {fields: "display_name description pingable"},
+	"chatto.admin.v1.UpdateRoleRequest":                                      {fields: "display_name description pingable requires_shield_mode", wildcardRequiresValue: "requires_shield_mode"},
 	"chatto.admin.v1.UpdateRoomGroupRequest":                                 {fields: "name description"},
 	"chatto.admin.v1.UpdateSidebarLinkRequest":                               {fields: "label url"},
-	"chatto.admin.v1.UpdateOAuthClientPolicyRequest":                         {fields: "policy"},
-	"chatto.api.v1.NotificationPolicyServiceUpdateNotificationPolicyRequest": {fields: "direct_messages direct_mentions replies role_mentions here_mentions all_mentions followed_threads followed_rooms reactions room_messages", container: "overrides", preserveAbsence: true},
+	"chatto.admin.v1.UpdateOAuthClientPolicyRequest":                         {fields: "policy", defaults: map[string]protoreflect.Value{"policy": protoreflect.ValueOfEnum(protoreflect.EnumNumber(adminv1.OauthClientPolicy_OAUTH_CLIENT_POLICY_DEFAULT))}},
+	"chatto.api.v1.NotificationPolicyServiceUpdateNotificationPolicyRequest": {fields: "direct_messages direct_mentions replies role_mentions here_mentions all_mentions followed_threads followed_rooms reactions room_messages direct_calls room_calls", container: "overrides", preserveAbsence: true},
 }
 
 // normalizeUpdateMask returns a detached request containing only selected
@@ -71,23 +78,20 @@ func applyUpdateMask(request proto.Message) error {
 	selected := map[string]bool{}
 	if mask == nil {
 		for _, name := range allowed {
-			if values.Has(values.Descriptor().Fields().ByName(protoreflect.Name(name))) {
+			if message, field := updateMaskLeaf(values, name, false); field != nil && message.Has(field) {
 				selected[name] = true
 			}
 		}
 	} else if len(mask.Paths) == 1 && mask.Paths[0] == "*" {
 		for _, name := range allowed {
+			if name == spec.wildcardRequiresValue && !values.Has(values.Descriptor().Fields().ByName(protoreflect.Name(name))) {
+				continue
+			}
 			selected[name] = true
 		}
 	} else {
 		for _, path := range mask.Paths {
-			valid := false
-			for _, name := range allowed {
-				if path == name {
-					valid = true
-					break
-				}
-			}
+			valid := slices.Contains(allowed, path)
 			if !valid {
 				return invalidArgument("update_mask contains an unsupported field")
 			}
@@ -99,18 +103,42 @@ func applyUpdateMask(request proto.Message) error {
 	}
 	canonical := &fieldmaskpb.FieldMask{}
 	for _, name := range allowed {
-		field := values.Descriptor().Fields().ByName(protoreflect.Name(name))
+		message, field := updateMaskLeaf(values, name, selected[name])
 		if !selected[name] {
-			values.Clear(field)
+			if field != nil {
+				message.Clear(field)
+			}
 			continue
 		}
 		canonical.Paths = append(canonical.Paths, name)
-		if !spec.preserveAbsence && !values.Has(field) && !field.IsList() && !field.IsMap() {
-			values.Set(field, field.Default())
+		if !spec.preserveAbsence && !message.Has(field) && !field.IsList() && !field.IsMap() {
+			value := field.Default()
+			if reset, ok := spec.defaults[name]; ok {
+				value = reset
+			}
+			message.Set(field, value)
 		}
 	}
 	root.Set(maskField, protoreflect.ValueOfMessage(canonical.ProtoReflect()))
 	return nil
+}
+
+// updateMaskLeaf resolves an allow-listed leaf path. Only selected paths create
+// missing parent messages; clearing an absent parent has no effect.
+func updateMaskLeaf(message protoreflect.Message, path string, create bool) (protoreflect.Message, protoreflect.FieldDescriptor) {
+	parts := strings.Split(path, ".")
+	for _, part := range parts[:len(parts)-1] {
+		field := message.Descriptor().Fields().ByName(protoreflect.Name(part))
+		if create {
+			message = message.Mutable(field).Message()
+		} else {
+			if !message.Has(field) {
+				return message, nil
+			}
+			message = message.Get(field).Message()
+		}
+	}
+	return message, message.Descriptor().Fields().ByName(protoreflect.Name(parts[len(parts)-1]))
 }
 
 // updateMaskInterceptor removes unselected values before protobuf validation.

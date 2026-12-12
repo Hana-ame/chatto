@@ -13,8 +13,9 @@ reverse proxy, the secrets, and the backups. This page describes both parts.
 - Serve Chatto over HTTPS and add HSTS at your reverse proxy.
 - Set `webserver.url` to the public HTTPS address.
 - Set `webserver.trusted_proxies` to the address of your reverse proxy only.
-- Add rate limits at your reverse proxy or firewall. Chatto has no built-in
-  rate limits.
+- Add general rate limits at your reverse proxy or firewall. Chatto limits
+  password attempts by default. Set `CHATTO_AUTH_REQUEST_RATE_LIMIT_ENABLED=true`
+  to also limit authentication requests from each client network.
 - Keep the Content Security Policy header and meta tag from Chatto. Do not
   inject scripts through your proxy.
 - Protect `chatto.toml`, the environment variables, the NATS data directory,
@@ -23,15 +24,34 @@ reverse proxy, the secrets, and the backups. This page describes both parts.
 
 ## Accounts and sessions
 
-- Chatto stores passwords as bcrypt hashes. Passwords must have 8 to 128
-  characters.
+- Chatto stores passwords as bcrypt hashes. New passwords must have 8 to 72
+  UTF-8 bytes. A character can use more than one byte. Chatto rejects passwords
+  outside these limits and does not truncate them. API clients must count UTF-8
+  bytes when they validate a new password. Existing password hashes remain valid.
 - Sessions use random, opaque credentials, not JWTs. Browser cookies are
   `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS.
 - Other clients get an access token that expires after 15 minutes and a
   refresh credential that changes at each renewal. Sessions end after 90 days
   without use. Change these durations with `auth.access_token_ttl` and
   `auth.token_ttl`.
-- A password change or reset makes older sessions and tokens invalid.
+- From one client network, each login name or email address can try 10
+  password logins, and then one more each minute. From all networks together,
+  it can try 50 logins, and then one more every 10 seconds. Correct and wrong
+  passwords both count. Thus an attacker on one network cannot block the
+  owner on another network. The limits apply to all replicas when all of them
+  run Chatto 0.7 or later. A login name or email address without an account
+  gets the same limits and the same response. Chatto does not lock accounts.
+- Each client network can send 120 authentication requests at once, and then
+  two each second. These are login, registration, email verification, and
+  password-reset requests. A network is one IPv4 address or one IPv6 `/64`
+  prefix. Each replica counts on its own. Chatto keeps these addresses only
+  in memory. A rejected request gets `429 Too Many Requests` with
+  `Retry-After`.
+- A password change or reset makes older sessions and tokens invalid. Account
+  deletion and deactivation also make sessions invalid. Each replica rejects
+  the old credential when it has applied the change, usually in milliseconds.
+  A replica that is behind can accept the old credential for a maximum of 60
+  seconds.
 - Sign-in, registration, and password reset give the same response for known
   and unknown accounts. This prevents account discovery.
 - Email verification codes expire after 30 minutes. Password reset links
@@ -59,9 +79,7 @@ authorizations and makes the client's tokens invalid.
 
 ## Authorization
 
-Every API request goes through the permission system. Administrative and
-moderation permissions become effective only after an administrator enables
-privileged mode for 15 minutes. Bot API keys do not use privileged mode.
+Every API request goes through the permission system. Grants from a protected role become effective when the user selects that role in Shield Mode. The activation lasts 15 minutes. Bot API keys do not use privileged mode.
 
 The first owner comes from `owners.emails`. Chatto matches only verified email
 addresses, so a user cannot claim ownership with an address that they do not
@@ -74,15 +92,14 @@ controls the server, its storage, and its keys can read more.
 <LinkCard
   title="Permissions & Roles"
   href="/guides/operations/permissions/"
-  description="Roles, scopes, privileged mode, and how Chatto resolves a permission check."
+  description="Roles, scopes, privileged mode, and checks for restricted room access."
 />
 
 ## Encryption and Data Erasure
 
 Chatto encrypts some fields before it stores them. This is not full-disk
 encryption or end-to-end encryption. The running server decrypts these fields
-for authorized clients. See [Encryption](/how-chatto-works/encryption/) for
-the keys, algorithms, and threat model.
+for authorized clients. The table below gives the protection boundary.
 
 | Data | Encrypted by Chatto |
 | ---- | ------------------- |
@@ -132,20 +149,12 @@ relationships, and other metadata stay in the event history.
 
 ### Backups and keys
 
-`chatto backup` leaves out the `ENCRYPTION_KEYS` bucket unless you add
-`--include-keys`. It also leaves out S3 objects.
+Use [Backup & Restore](/guides/operations/backup-restore/) to choose whether to
+include keys, protect key exports, and restore data. The guide also covers S3
+objects and retention after account deletion.
 
-| Backup | Result |
-| ------ | ------ |
-| `chatto backup --encrypt --include-keys` | One archive can restore all data. A person with its passphrase can read message text. |
-| `chatto backup --encrypt` and `chatto keys export` | Data and keys are in separate files. A restore needs both. |
-| `chatto backup` without keys | The archive cannot restore message text or protected profile fields. If you lose all keys, you lose this data. |
-
-<Aside type="caution">
-  An old backup that has keys can make deleted data readable again. Keep
-  backups, key exports, NATS snapshots, S3 object versions, and storage
-  snapshots only as long as your deletion policy allows.
-</Aside>
+An old backup with keys can make deleted data readable again. Apply your deletion
+policy to data archives, key exports, object versions, and storage snapshots.
 
 ## HTTPS and reverse proxies
 
@@ -176,7 +185,10 @@ trusted_proxies = ["172.20.0.0/24"]
 ```
 
 Use the narrowest address range that contains your proxy. The proxy must
-overwrite `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Host`.
+overwrite `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Host`. Without
+`trusted_proxies`, features that rate-limit requests by client network treat
+all users behind the proxy as one network. For example, password attempts for
+the same login name or email address share one per-network allowance.
 
 ## Browser protections
 
@@ -190,8 +202,9 @@ Chatto sends these headers with every page:
 | `Content-Security-Policy` | `frame-ancestors 'none'` |
 
 The page also enforces a Content Security Policy that allows only Chatto's own
-scripts. Other sites cannot show Chatto in a frame. Uploaded HTML, SVG, and XML
-files are served with a sandbox policy. HTML previews open only after the
+scripts. Other sites cannot show Chatto in a frame. All uploaded files are
+served with a sandbox policy, except passive types: PNG, JPEG, GIF, WebP, AVIF,
+video, audio, plain text, and PDF. HTML previews open only after the
 member agrees, in a frame without permissions.
 
 Requests from other origins cannot use session cookies. They must send a bearer
@@ -218,7 +231,7 @@ Your configuration contains these secrets:
 - the asset signing secret
 - S3, NATS, SMTP or JMAP, login provider, Web Push, and LiveKit credentials
 
-A change to `core.secret_key` signs out every session and makes invite links
+A change to `core.secret_key` signs out every session and makes invitation codes
 and pending sign-in links invalid. It does not change the encryption keys.
 
 Protect key exports and backups with keys like the secrets above. See

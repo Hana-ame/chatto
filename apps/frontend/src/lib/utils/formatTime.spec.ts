@@ -8,7 +8,11 @@ import {
   formatDateTime,
   formatMonthYear,
   formatDayLabel,
+  formatHourDifference,
+  timeZoneDifferenceMinutes,
+  formatCompactDateTime,
   groupByActivityDate,
+  groupByActivityDay,
   isSameDay,
   type TimeFormatSettings
 } from './formatTime';
@@ -30,6 +34,36 @@ function setBrowserLocale(locale: string): void {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe('groupByActivityDay', () => {
+  it('leaves missing timestamps out of dated sections', () => {
+    const dates = [null, '2026-10-12T12:00:00Z'];
+    const sections = groupByActivityDay(
+      dates,
+      (date) => date,
+      () => settings('UTC'),
+      new Date('2026-10-29T12:00:00Z'),
+      'en-GB'
+    );
+    expect(sections).toHaveLength(1);
+    expect(sections[0].items).toEqual([dates[1]]);
+  });
+  it('keeps older days separate and groups midnight boundaries in the viewer timezone', () => {
+    const dates = ['2026-10-12T22:30:00Z', '2026-10-12T21:30:00Z', '2026-10-11T22:30:00Z'];
+    const sections = groupByActivityDay(
+      dates,
+      (date) => date,
+      () => settings('Europe/Berlin'),
+      new Date('2026-10-29T12:00:00Z'),
+      'en-GB'
+    );
+    expect(sections.map(({ key, items }) => ({ key, items }))).toEqual([
+      { key: '2026-10-13', items: [dates[0]] },
+      { key: '2026-10-12', items: [dates[1], dates[2]] }
+    ]);
+    expect(sections.map(({ label }) => label)).toEqual(['13 Oct 2026', '12 Oct 2026']);
+  });
+});
 
 describe('formatMessageTime', () => {
   it('uses the selected British English region for the automatic time format', () => {
@@ -144,6 +178,27 @@ describe('isSameDay', () => {
     expect(isSameDay(new Date('2025-04-27T05:00:00Z'), new Date('2025-04-27T07:00:00Z'), la)).toBe(
       false
     );
+  });
+});
+
+describe('formatCompactDateTime', () => {
+  const now = new Date('2025-04-27T12:00:00Z');
+
+  it('shows only the time for today', () => {
+    expect(formatCompactDateTime('2025-04-27T08:05:00Z', utc12, 'en-GB', now)).toBe('08:05');
+  });
+
+  it('shows month and day for earlier days this year', () => {
+    expect(formatCompactDateTime('2025-03-10T12:00:00Z', utc12, 'en-GB', now)).toBe('10 Mar');
+  });
+
+  it('includes the year for earlier years', () => {
+    expect(formatCompactDateTime('2024-03-10T12:00:00Z', utc12, 'en-GB', now)).toBe('10 Mar 2024');
+  });
+
+  it('uses the viewer timezone for the day boundary', () => {
+    const berlin = settings('Europe/Berlin', false);
+    expect(formatCompactDateTime('2025-04-26T22:30:00Z', berlin, 'en-GB', now)).toBe('00:30');
   });
 });
 
@@ -382,5 +437,36 @@ describe('formatter cache', () => {
     const a = formatMessageTime('2025-04-27T14:30:00Z', utc12);
     const b = formatMessageTime('2025-04-27T14:30:00Z', utc12);
     expect(a).toBe(b);
+  });
+});
+
+describe('timeZoneDifferenceMinutes', () => {
+  const winter = new Date('2025-01-15T12:00:00Z');
+  const summer = new Date('2025-07-15T12:00:00Z');
+
+  it('reports how far a zone is ahead of the viewer', () => {
+    expect(timeZoneDifferenceMinutes('Europe/Berlin', settings('UTC'), winter)).toBe(60);
+    expect(timeZoneDifferenceMinutes('Asia/Kolkata', settings('Europe/London'), winter)).toBe(330);
+  });
+
+  it('reports zones behind the viewer as negative values', () => {
+    expect(timeZoneDifferenceMinutes('America/New_York', settings('Europe/Berlin'), summer)).toBe(
+      -360
+    );
+  });
+
+  it('follows daylight saving time at the given instant', () => {
+    expect(timeZoneDifferenceMinutes('Europe/Berlin', settings('UTC'), summer)).toBe(120);
+  });
+
+  it('returns null for an unknown zone', () => {
+    expect(timeZoneDifferenceMinutes('Not/AZone', settings('UTC'), winter)).toBeNull();
+  });
+});
+
+describe('formatHourDifference', () => {
+  it('formats whole and fractional hours without a sign', () => {
+    expect(formatHourDifference(-120, 'en-GB')).toBe('2 hrs');
+    expect(formatHourDifference(330, 'en-GB')).toBe('5.5 hrs');
   });
 });

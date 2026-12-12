@@ -1,13 +1,14 @@
 package events
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
-	"sort"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,8 +16,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// ErrProjectionFailed marks a projector that stopped applying events
-// because its Projection.Apply returned an error.
+// ErrProjectionFailed marks a projector that stopped because it could not
+// decode or apply an event, restore its state, or run its consumer.
+// Projector.Err and ProjectorStatus.Err wrap it.
 var ErrProjectionFailed = errors.New("projection failed")
 
 // ErrProjectionSubjectNotConsumed is returned when a caller asks a projector
@@ -33,280 +35,78 @@ var ErrProjectionSequenceSubjectMismatch = errors.New("projection wait sequence 
 // cannot be restarted after its context is cancelled or its run fails.
 var ErrProjectorAlreadyStarted = errors.New("projector already started")
 
-// Projection replay is a sequential bulk read. NATS defaults to a 500-message
-// client buffer, which turns histories of many small event records into many
-// latency-bound pull requests on a remote JetStream cluster. A byte window
-// keeps those pulls large while bounding client-side memory.
+// Projection replay is a sequential bulk read.
 const (
-	projectionPullMaxBytes        = 16 * 1024 * 1024
+	// projectionPullMaxMessages sets the iterator buffer and the pull batch.
+	// The iterator asks for more when fewer than half of these messages are
+	// left, so each pull asks for at least 500 messages, and replay from a
+	// remote JetStream cluster does not wait for each pull. Each iterator
+	// keeps a channel of this many pointers (8 KB) while it runs.
+	//
+	// Do not use PullMaxBytes or PullMaxMessagesWithBytesLimit here. With
+	// PullMaxBytes, nats.go v1.56 sets the batch to 1,000,000 messages, and
+	// the iterator keeps a channel of that many pointers (8 MB) for its full
+	// life. With PullMaxMessagesWithBytesLimit, the server sends a "409 Batch
+	// Completed" status when a batch is full and bytes remain. The status
+	// uses a place in the channel, which has space only for the batch. When
+	// the projector is behind, nats.go then drops a message. The ordered
+	// consumer finds the gap only when a later message arrives. Without a
+	// byte limit, the server does not send that status.
+	//
+	// Known limits of this option:
+	//   - Idle heartbeats also use places in the channel. If Apply blocks for
+	//     longer than two heartbeat intervals (10 seconds) while the pull
+	//     waits, and then enough events arrive to fill the rest of the pull,
+	//     nats.go can drop the last of them. A later event shows the gap, and
+	//     the ordered consumer resets. Until a later event arrives, the
+	//     projection does not apply the dropped event.
+	//   - No byte limit applies. A projector that is behind can buffer up to
+	//     this many events, whatever their size.
+	projectionPullMaxMessages     = 1000
 	projectionSnapshotLoadTimeout = 15 * time.Second
 	// Ordered pull consumers cannot issue another pull while a synchronous
 	// projection Apply is running. Keep their cleanup window comfortably above
 	// slow disk-backed commits so NATS cannot delete a live projector consumer.
 	projectionConsumerInactiveThreshold = 5 * time.Minute
 	projectionConsumerCleanupTimeout    = 2 * time.Second
+	// projectionConsumerStopTimeout sets how long Run waits for the consume
+	// goroutine to stop by itself before it stops the iterator.
+	projectionConsumerStopTimeout = 2 * time.Second
 	// While startup is incomplete, Run checks this often whether a deleted or
 	// expired startup target prevents completion. Each check reads the last
 	// message of every projection subject.
 	projectionStartupReconcileInterval = 5 * time.Second
+	// DefaultProjectorStallAfter is the stall threshold when
+	// ProjectorOptions.StallAfter is zero.
+	DefaultProjectorStallAfter = 5 * time.Minute
+	// projectionSourceCheckInterval sets how often Run reads the newest
+	// matching stream sequence, so that a consumer that stops delivering
+	// still shows pending work.
+	projectionSourceCheckInterval = 30 * time.Second
+	projectionSourceCheckTimeout  = 10 * time.Second
+	// projectionWaitValidationDelay sets how long WaitFor waits before it
+	// reads the target message to make sure that the wait can end. Most waits
+	// end before this delay, so they do not read the stream at all.
+	projectionWaitValidationDelay = 100 * time.Millisecond
 )
 
-// MemoryProjection is an embeddable base for projections whose state lives
-// entirely in process memory. It contributes only a sync.RWMutex for read/write
-// coordination; projections opt into snapshot persistence by implementing
-// SnapshotProjection explicitly.
-//
-// Embed by value — the zero mutex is ready to use. Subclasses still
-// implement Subjects() and Apply(). Future non-memory projection types
-// (KV-backed, file-backed) would have their own embed-friendly base.
-type MemoryProjection struct {
-	sync.RWMutex
-}
+// ProjectorOperation names the work that a projector does at one moment.
+// The values are stable, low-cardinality labels for diagnostics and metrics.
+type ProjectorOperation string
 
-// ProjectionHandle keeps a typed projection and the Projector constructed for
-// it together. Application wiring passes the handle as one value so a read
-// model cannot accidentally receive another projection's replay frontier.
-//
-// The zero value is valid for partial test wiring: Projection returns the zero
-// value of P and Projector returns nil.
-type ProjectionHandle[P SubjectProjection] struct {
-	projection P
-	projector  *Projector
-}
-
-// EventProjectionPointer constrains decoded handle construction to projection
-// pointers so the projector and read side cannot receive separate value copies.
-type EventProjectionPointer[T, E any] interface {
-	EventProjection[E]
-	*T
-}
-
-// PreparedEventProjectionPointer constrains prepared projection construction
-// to pointers so the projector and read side share one projection instance.
-type PreparedEventProjectionPointer[T, E any] interface {
-	PreparedEventProjection[E]
-	*T
-}
-
-// NewDecodedProjectionHandle constructs a typed projection handle using an
-// application-supplied event decoder.
-func NewDecodedProjectionHandle[T, E any, P EventProjectionPointer[T, E]](
-	js jetstream.JetStream,
-	stream jetstream.Stream,
-	projection P,
-	decoder EventDecoder[E],
-	logger Logger,
-) ProjectionHandle[P] {
-	if projection == nil {
-		panic("events: decoded projection handle requires a non-nil projection")
-	}
-	return ProjectionHandle[P]{
-		projection: projection,
-		projector:  NewDecodedProjector(js, stream, projection, decoder, logger),
-	}
-}
-
-// NewDecodedPreparedProjectionHandle constructs a typed prepared projection
-// handle using an application-supplied event decoder.
-func NewDecodedPreparedProjectionHandle[T, E any, P PreparedEventProjectionPointer[T, E]](
-	js jetstream.JetStream,
-	stream jetstream.Stream,
-	projection P,
-	decoder EventDecoder[E],
-	logger Logger,
-) ProjectionHandle[P] {
-	if projection == nil {
-		panic("events: decoded prepared projection handle requires a non-nil projection")
-	}
-	return ProjectionHandle[P]{
-		projection: projection,
-		projector:  NewDecodedPreparedProjector(js, stream, projection, decoder, logger),
-	}
-}
-
-// BindDecodedProjectionHandle joins a decoded event projection to an
-// already-constructed Projector. It rejects a projector that owns a different
-// projection. Prefer NewDecodedProjectionHandle when constructing a new
-// runtime; this adapter exists for lifecycle code that must configure the
-// Projector before handing it onward.
-func BindDecodedProjectionHandle[T, E any, P EventProjectionPointer[T, E]](projection P, projector *Projector) (ProjectionHandle[P], error) {
-	if projection == nil {
-		return ProjectionHandle[P]{}, fmt.Errorf("projection is nil")
-	}
-	if projector == nil {
-		return ProjectionHandle[P]{}, fmt.Errorf("projection projector is nil")
-	}
-	if !projector.ownsProjection(projection) {
-		return ProjectionHandle[P]{}, fmt.Errorf("projector owns a different projection")
-	}
-	return ProjectionHandle[P]{projection: projection, projector: projector}, nil
-}
-
-// Projection returns the typed read model owned by the handle.
-func (h ProjectionHandle[P]) Projection() P {
-	return h.projection
-}
-
-// Projector returns the replay, readiness, and failure lifecycle for
-// Projection.
-func (h ProjectionHandle[P]) Projector() *Projector {
-	return h.projector
-}
-
-// DecodedEvent is one application event produced from an opaque event-log
-// record. ID is a stable, non-sensitive identifier used only for diagnostics.
-type DecodedEvent[E any] struct {
-	Event E
-	ID    string
-}
-
-// EventDecoder turns an opaque event-log record into an application event.
-// Applications own the envelope and codec; the projector owns ordered replay,
-// readiness, and failure handling.
-type EventDecoder[E any] func([]byte) (DecodedEvent[E], error)
-
-// SubjectProjection declares the durable subjects consumed by a projection.
-type SubjectProjection interface {
-	// Subjects returns the subject filter(s) this projection consumes.
-	// Wildcards are supported.
-	Subjects() []string
-}
-
-// EventProjection is the codec-neutral read side. Implementations consume
-// decoded application events from a subject filter and serve derived reads.
-type EventProjection[E any] interface {
-	SubjectProjection
-
-	// Apply is called for every decoded event matching Subjects(), in stream
-	// order. seq is the stable stream sequence of this event.
-	Apply(event E, seq uint64) error
-}
-
-// SequencedEventOf pairs one decoded application event with its stable stream
-// sequence. StartupBatchEventProjection receives these in strictly increasing
-// stream order.
-type SequencedEventOf[E any] struct {
-	Event    E
-	Sequence uint64
-}
-
-// StartupBatchEventProjection atomically applies groups of decoded events
-// while a projector replays its captured startup history.
-type StartupBatchEventProjection[E any] interface {
-	EventProjection[E]
-	StartupBatchSize() int
-	ApplyStartupBatch([]SequencedEventOf[E]) error
-}
-
-// SnapshotProjection supports serializing and restoring projection state for
-// one decoded event type.
-// Snapshot persistence is optional and configured separately on Projector.
-type SnapshotProjection[E any] interface {
-	EventProjection[E]
-
-	// Snapshot returns a canonical serialized form of the current state. Every
-	// successful payload, including nil or empty, may be persisted with the
-	// current stream cutoff and must therefore restore the complete state at
-	// that cutoff. Return an error when no valid snapshot can be produced.
-	Snapshot() ([]byte, error)
-
-	// Restore initializes state from a snapshot. Called once before Run starts
-	// consuming. It may receive nil or empty for either a cold start or a
-	// canonical empty snapshot, which must produce the same valid state.
-	// Implementations must leave their prior state unchanged when returning
-	// an error so the Projector can reliably fall back to cold replay.
-	Restore(snapshot []byte) error
-}
-
-// SnapshotContractProjection opts a projection into persisted snapshots.
-// The contract ID covers every projection-specific input that determines
-// whether restoring a snapshot is equivalent to replaying the event log through its
-// cutoff. Changing unrelated application versions must not invalidate it.
-type SnapshotContractProjection[E any] interface {
-	SnapshotProjection[E]
-	SnapshotContractID() string
-}
-
-type snapshotProjectionState interface {
-	Snapshot() ([]byte, error)
-	Restore([]byte) error
-}
-
-type snapshotContractProjectionState interface {
-	snapshotProjectionState
-	SnapshotContractID() string
-}
-
-// ProjectionSnapshot is projection state restored from a source or captured
-// for publication. Restored snapshots must carry the contract, stream name,
-// and stream identity that were validated by the source; the Projector checks
-// those bindings again before applying the payload.
-type ProjectionSnapshot struct {
-	GenerationID   string
-	ContractID     string
-	StreamName     string
-	CutoffSequence uint64
-	StreamIdentity string
-	CreatedAt      time.Time
-	Payload        []byte
-}
-
-// ProjectionSnapshotLoadRequest contains the repository lookup constraints
-// owned by the Projector. Sources must reject mismatched or newer stream state
-// before returning a snapshot.
-type ProjectionSnapshotLoadRequest struct {
-	ProjectionKey  string
-	ContractID     string
-	StreamName     string
-	StreamIdentity string
-	MaxCutoff      uint64
-}
-
-// ProjectionSnapshotSource loads disposable projection state for a specific
-// projection contract and stream incarnation. Implementations must enforce
-// every constraint in the request and return an error when no valid snapshot is
-// available; the Projector then falls back to replaying retained stream events.
-type ProjectionSnapshotSource interface {
-	// LoadProjectionSnapshot returns a snapshot whose contract ID and stream
-	// identity match the request and whose cutoff does not exceed MaxCutoff.
-	LoadProjectionSnapshot(context.Context, ProjectionSnapshotLoadRequest) (ProjectionSnapshot, error)
-}
-
-// StreamIdentityResolver resolves an application's opaque stream incarnation
-// from supplied stream information. Restore invokes it with the same fresh
-// StreamInfo used to validate persisted projection state.
-type StreamIdentityResolver func(*jetstream.StreamInfo) (string, error)
-
-func resolveProjectionStreamIdentity(info *jetstream.StreamInfo, resolve StreamIdentityResolver) (string, error) {
-	if resolve == nil {
-		return "", fmt.Errorf("stream identity resolver is not configured")
-	}
-	identity, err := resolve(info)
-	if err != nil {
-		return "", err
-	}
-	if identity == "" {
-		return "", fmt.Errorf("stream identity is empty")
-	}
-	return identity, nil
-}
-
-// ReplaySubjectProjection can be implemented when a projection's logical
-// consumed subjects are narrower than the physical filters its ordered
-// consumer should use. Waits and diagnostics still report the narrower
-// Subjects contract.
-type ReplaySubjectProjection interface {
-	ReplaySubjects() []string
-}
-
-// StartupReplayCompleter can be implemented by projections that retain
-// temporary state only while replaying the stream at process startup. The
-// Projector calls CompleteStartupReplay exactly once after every event through
-// the captured startup target has been applied. It is also called for an empty
-// or already-current projection.
-type StartupReplayCompleter interface {
-	CompleteStartupReplay()
-}
+const (
+	// ProjectorIdle means that the projector waits for events.
+	ProjectorIdle ProjectorOperation = ""
+	// ProjectorRestoring means that Run restores a checkpoint or snapshot,
+	// or resets state for a cold replay.
+	ProjectorRestoring ProjectorOperation = "restore"
+	// ProjectorApplying means that one event is prepared and committed.
+	ProjectorApplying ProjectorOperation = "apply"
+	// ProjectorApplyingStartupBatch means that a startup batch is applied.
+	ProjectorApplyingStartupBatch ProjectorOperation = "startup_batch"
+	// ProjectorApplyingLiveBatch means that a live batch is applied.
+	ProjectorApplyingLiveBatch ProjectorOperation = "live_batch"
+)
 
 type decodedEvent interface {
 	diagnosticID() string
@@ -329,22 +129,33 @@ type sequencedDecodedEvent struct {
 // Projector runs the consumer + apply loop for one projection. A Projector is
 // single-run: create a new instance when the consumer lifecycle must restart.
 type Projector struct {
-	js                jetstream.JetStream
-	stream            jetstream.Stream
-	proj              SubjectProjection
-	logger            Logger
-	applyMu           sync.Mutex
-	decode            func([]byte) (decodedEvent, error)
-	apply             func(decodedEvent, uint64) error
-	prepare           func(decodedEvent, string, uint64) (PreparedMutation, error)
+	js      jetstream.JetStream
+	stream  jetstream.Stream
+	proj    SubjectProjection
+	logger  *slog.Logger
+	applyMu sync.Mutex
+	decode  func([]byte) (decodedEvent, error)
+	// prepare prepares one event under applyMu. A nil mutation means that
+	// preparation already applied the event.
+	prepare func(decodedEvent, string, uint64) (PreparedMutation, error)
+	// applyStartupBatch applies batched startup events. It is nil unless the
+	// projection implements StartupBatchEventProjection.
 	applyStartupBatch func([]sequencedDecodedEvent) error
+	applyLiveBatch    func([]sequencedDecodedEvent) error
+	liveBatchSize     int
+	liveBatchDelay    time.Duration
+	liveBatch         []sequencedDecodedEvent
+	liveFlushTimer    *time.Timer // Armed only while liveBatch is non-empty.
+	// handledSeq is the stream sequence of the last message that
+	// handleMessage accepted. Only the consume goroutine uses it.
+	handledSeq uint64
 
 	subjects        []string
 	replaySubjects  []string
 	subjectMatchers []compiledSubjectFilter
 
-	// Consumer identity is application-owned diagnostic text, guarded by mu
-	// and frozen by Run.
+	// Consumer identity is application-owned diagnostic text. It does not
+	// change after construction.
 	consumerName        string
 	consumerDescription string
 
@@ -356,10 +167,9 @@ type Projector struct {
 	failedCh  chan struct{}
 	startupCh chan struct{}
 	// started flips true the first time Run is invoked and stays true
-	// for the projector's lifetime. WaitFor uses this to short-
-	// circuit during boot-time mutations that happen before
-	// application lifecycle gets a chance to start the consumer (see the
-	// WaitFor doc for why).
+	// for the projector's lifetime. Run uses it to reject a second call,
+	// and the startup bookkeeping uses it to tell startup replay from
+	// live delivery. Status reports it.
 	started bool
 
 	startupStartedAt time.Time
@@ -367,7 +177,6 @@ type Projector struct {
 	startupEndedAt   time.Time
 	startupCompleted bool
 	startupMessages  uint64
-	startupLogged    bool
 	startupBatchSize int
 	startupBatch     []sequencedDecodedEvent
 	// startupReconcileInterval sets how often Run checks whether the retained
@@ -375,31 +184,48 @@ type Projector struct {
 	// projectionStartupReconcileInterval.
 	startupReconcileInterval time.Duration
 
-	snapshotKey               string
-	snapshotContractID        string
-	snapshotSource            ProjectionSnapshotSource
-	snapshotIdentityResolver  StreamIdentityResolver
-	snapshotConfiguredID      string
-	snapshotRunStreamIdentity string
-	snapshotLoadTimeout       time.Duration
-	snapshotCohortSource      ProjectionSnapshotCohortSource
-	snapshotCohortContractID  string
-	restoredSeq               uint64
-	restoredGenerationID      string
-	snapshotRestored          bool
-	latestSnapshotSeq         uint64
-	latestSnapshotAt          time.Time
+	// snapshots and the checkpoint fields do not change after construction.
+	snapshots projectorSnapshots
+	// snapshotRunIdentity is the stream identity bound to the current run.
+	// CaptureSnapshot rejects a stream whose identity differs from it.
+	snapshotRunIdentity  string
+	restoredSeq          uint64
+	restoredGenerationID string
+	snapshotRestored     bool
+	latestSnapshotSeq    uint64
+	latestSnapshotAt     time.Time
 
 	checkpointKey              string
 	checkpointContractID       string
 	checkpointIdentityResolver StreamIdentityResolver
 	checkpointRestored         bool
 	checkpointCutoffSeq        uint64
+
+	// Freshness tracking. All fields are guarded by mu, so Status never
+	// waits for applyMu or a projection lock.
+	//
+	// deliveredSeq is the highest consumed sequence delivered to the handler.
+	// sourceSeq is the newest matching sequence from the latest source check;
+	// it can decrease when the newest event is deleted. pendingSince is the
+	// later of the last committed progress and the moment work became
+	// pending; it is zero while the projector is caught up.
+	deliveredSeq       uint64
+	sourceSeq          uint64
+	pendingSince       time.Time
+	lastCommitAt       time.Time
+	lastCommitDuration time.Duration
+	operation          ProjectorOperation
+	operationStartedAt time.Time
+	stallAfter         time.Duration
+	// sourceCheckInterval sets how often Run reads the source sequence. Zero
+	// uses projectionSourceCheckInterval.
+	sourceCheckInterval time.Duration
 }
 
 // ProjectorStatus is a concurrency-safe snapshot of a projector's
 // lifecycle state. Operators use it for diagnostics; application readiness
-// uses Err to surface fatal projection failures.
+// uses Err to surface fatal projection failures. A projector has failed
+// exactly when Err is not nil.
 type ProjectorStatus struct {
 	Started bool
 	LastSeq uint64
@@ -421,10 +247,38 @@ type ProjectorStatus struct {
 	LatestSnapshotSeq    uint64
 	LatestSnapshotAt     time.Time
 
-	Failed    bool
+	// ObservedSeq is the highest matching source sequence that the
+	// projector knows of: the newest delivered event, the startup target, or
+	// the result of the latest periodic source check. Work is pending while
+	// ObservedSeq is greater than LastSeq.
+	ObservedSeq uint64
+	// LastCommitAt is when the projector last committed progress. It is zero
+	// before the first commit in this process.
+	LastCommitAt time.Time
+	// LastCommitDuration is how long the last committed apply or batch took.
+	LastCommitDuration time.Duration
+	// CurrentOperation is the work that runs now, or ProjectorIdle.
+	CurrentOperation ProjectorOperation
+	// CurrentOperationDuration is how long CurrentOperation has run.
+	CurrentOperationDuration time.Duration
+	// PendingFor is how long pending work has waited since the later of the
+	// last committed progress and the moment the work became pending. It is
+	// zero when the projector is caught up.
+	PendingFor time.Duration
+	// Stalled is true when a running projector without failure has pending
+	// work and PendingFor reached the stall threshold. An idle, caught-up
+	// projector is never stalled, and each commit restarts PendingFor, so a
+	// slow but advancing replay is not stalled.
+	Stalled bool
+
+	// Err is the fatal error that stopped the projector, or nil. It wraps
+	// ErrProjectionFailed and the cause: a decode, apply, restore, or other
+	// run error.
+	Err error
+	// FailedSeq is the stream sequence that the projector could not decode
+	// or apply. It is zero while Err is nil, and when the failure has no
+	// sequence, for example a restore or run failure.
 	FailedSeq uint64
-	Failure   string
-	Err       error
 }
 
 type seqWaiter struct {
@@ -432,37 +286,63 @@ type seqWaiter struct {
 	ch  chan struct{}
 }
 
+// ProjectorOptions configures a Projector at construction. The zero value is
+// valid: it discards diagnostics, uses the SDK's consumer name, and replays the
+// complete retained history on every run.
+type ProjectorOptions struct {
+	// Logger receives diagnostics. Nil discards them.
+	Logger *slog.Logger
+	// ConsumerName labels the ephemeral consumer. It must contain at most 64
+	// ASCII letters, digits, hyphens, or underscores. Run adds a random
+	// suffix so replicas never share a consumer. Empty uses the SDK's name.
+	ConsumerName string
+	// ConsumerDescription is stored in consumer metadata because the
+	// ordered-consumer API has no description field.
+	//
+	// The consumer labels must not contain personal data or secrets. They do
+	// not change snapshot identities or create a durable consumer.
+	ConsumerDescription string
+	// Snapshots enables snapshot restore. It cannot be combined with
+	// Checkpoint.
+	Snapshots *SnapshotOptions
+	// Checkpoint enables local checkpoint restore. It cannot be combined
+	// with Snapshots.
+	Checkpoint *CheckpointOptions
+	// StallAfter is how long pending work can wait without committed
+	// progress before Status reports the projector as stalled. Zero uses
+	// DefaultProjectorStallAfter. It must be longer than the live batch
+	// delay. A negative value is invalid.
+	StallAfter time.Duration
+}
+
 // NewDecodedProjector binds a non-nil pointer projection and decoder to a
 // stream. It does not start the consumer; call Run for that. Requiring a
 // pointer prevents the projector and application read side from receiving
 // separate value copies of mutable projection state. The decoder is the only
 // boundary between opaque stored records and application event values.
+//
+// It panics when a required argument is nil or the projection is not a
+// pointer. It returns an error when opts are invalid or when the snapshot
+// stream identity cannot be resolved.
 func NewDecodedProjector[E any](
 	js jetstream.JetStream,
 	stream jetstream.Stream,
 	proj EventProjection[E],
 	decoder EventDecoder[E],
-	logger Logger,
-) *Projector {
-	if isNilProjection(proj) {
-		panic("events: projector requires a non-nil projection")
+	opts ProjectorOptions,
+) (*Projector, error) {
+	// Apply changes state during preparation. Both run under the apply
+	// barrier, so the result equals a prepared mutation with no commit step.
+	p, err := newProjector(js, stream, proj, decoder, opts, func(event E, _ string, seq uint64) (PreparedMutation, error) {
+		return nil, proj.Apply(event, seq)
+	})
+	if err != nil {
+		return nil, err
 	}
-	if reflect.ValueOf(proj).Kind() != reflect.Pointer {
-		panic("events: projector requires a pointer projection")
-	}
-	if decoder == nil {
-		panic("events: projector requires a non-nil event decoder")
-	}
-	logger = normalizeLogger(logger)
-
-	subjects := append([]string(nil), proj.Subjects()...)
-	replaySubjects := append([]string(nil), projectionReplaySubjects(proj, subjects)...)
-	startupBatchSize := 0
-	var applyStartupBatch func([]sequencedDecodedEvent) error
 	if projection, ok := proj.(StartupBatchEventProjection[E]); ok {
 		if size := projection.StartupBatchSize(); size > 1 {
-			startupBatchSize = size
-			applyStartupBatch = func(items []sequencedDecodedEvent) error {
+			p.startupBatchSize = size
+			p.applyStartupBatch = func(items []sequencedDecodedEvent) error {
 				typed := make([]SequencedEventOf[E], len(items))
 				for i, item := range items {
 					typed[i] = SequencedEventOf[E]{
@@ -474,42 +354,56 @@ func NewDecodedProjector[E any](
 			}
 		}
 	}
-	return &Projector{
-		js:     js,
-		stream: stream,
-		proj:   proj,
-		logger: logger,
-		decode: func(data []byte) (decodedEvent, error) {
-			event, err := decoder(data)
-			if err != nil {
-				return nil, err
+	if projection, ok := proj.(LiveBatchEventProjection[E]); ok {
+		p.liveBatchSize = projection.LiveBatchSize()
+		p.liveBatchDelay = projection.LiveBatchMaxDelay()
+		if p.liveBatchSize < 1 || p.liveBatchDelay <= 0 {
+			return nil, fmt.Errorf("live batch size and delay must be positive")
+		}
+		p.applyLiveBatch = func(items []sequencedDecodedEvent) error {
+			typed := make([]SequencedEventOf[E], len(items))
+			for i, item := range items {
+				typed[i] = SequencedEventOf[E]{Event: item.event.(typedDecodedEvent[E]).event, Sequence: item.sequence}
 			}
-			return typedDecodedEvent[E]{event: event.Event, id: event.ID}, nil
-		},
-		apply: func(event decodedEvent, seq uint64) error {
-			return proj.Apply(event.(typedDecodedEvent[E]).event, seq)
-		},
-		applyStartupBatch: applyStartupBatch,
-		subjects:          subjects,
-		replaySubjects:    replaySubjects,
-		subjectMatchers:   compileSubjectFilters(subjects),
-		failedCh:          make(chan struct{}),
-		startupCh:         make(chan struct{}),
-		startupBatchSize:  startupBatchSize,
+			return projection.ApplyLiveBatch(typed)
+		}
 	}
+	return p, nil
 }
 
 // NewDecodedPreparedProjector binds a prepared projection and decoder to one
 // ordered projector lifecycle. The projector prepares the event while it holds
 // the apply barrier, commits only after preparation succeeds, and then advances
-// the applied sequence before it releases the barrier.
+// the applied sequence before it releases the barrier. A projection that
+// implements SubjectEventReducer prepares with the delivered subject.
+//
+// It panics and returns errors like NewDecodedProjector.
 func NewDecodedPreparedProjector[E any](
 	js jetstream.JetStream,
 	stream jetstream.Stream,
 	proj PreparedEventProjection[E],
 	decoder EventDecoder[E],
-	logger Logger,
-) *Projector {
+	opts ProjectorOptions,
+) (*Projector, error) {
+	prepare := func(event E, _ string, seq uint64) (PreparedMutation, error) {
+		return proj.Prepare(event, seq)
+	}
+	if projection, ok := proj.(SubjectEventReducer[E]); ok {
+		prepare = projection.PrepareSubject
+	}
+	return newProjector(js, stream, proj, decoder, opts, prepare)
+}
+
+// newProjector validates its arguments and options and builds the Projector
+// that prepares every decoded event with prepare.
+func newProjector[E any](
+	js jetstream.JetStream,
+	stream jetstream.Stream,
+	proj SubjectProjection,
+	decoder EventDecoder[E],
+	opts ProjectorOptions,
+	prepare func(event E, subject string, seq uint64) (PreparedMutation, error),
+) (*Projector, error) {
 	if isNilProjection(proj) {
 		panic("events: projector requires a non-nil projection")
 	}
@@ -519,14 +413,30 @@ func NewDecodedPreparedProjector[E any](
 	if decoder == nil {
 		panic("events: projector requires a non-nil event decoder")
 	}
-	logger = normalizeLogger(logger)
-	subjects := append([]string(nil), proj.Subjects()...)
-	replaySubjects := append([]string(nil), projectionReplaySubjects(proj, subjects)...)
-	return &Projector{
-		js:     js,
-		stream: stream,
-		proj:   proj,
-		logger: logger,
+	if js == nil || stream == nil {
+		panic("events: projector requires a JetStream context and a stream")
+	}
+	if err := validateConsumerIdentity(opts.ConsumerName, opts.ConsumerDescription); err != nil {
+		return nil, err
+	}
+	if opts.Snapshots != nil && opts.Checkpoint != nil {
+		return nil, fmt.Errorf("projection cannot use both snapshots and a local checkpoint")
+	}
+	if opts.StallAfter < 0 {
+		return nil, fmt.Errorf("projection stall threshold must not be negative")
+	}
+	stallAfter := opts.StallAfter
+	if stallAfter == 0 {
+		stallAfter = DefaultProjectorStallAfter
+	}
+	subjects := slices.Clone(proj.Subjects())
+	p := &Projector{
+		js:                  js,
+		stream:              stream,
+		proj:                proj,
+		logger:              normalizeLogger(opts.Logger),
+		consumerName:        opts.ConsumerName,
+		consumerDescription: opts.ConsumerDescription,
 		decode: func(data []byte) (decodedEvent, error) {
 			event, err := decoder(data)
 			if err != nil {
@@ -535,277 +445,36 @@ func NewDecodedPreparedProjector[E any](
 			return typedDecodedEvent[E]{event: event.Event, id: event.ID}, nil
 		},
 		prepare: func(event decodedEvent, subject string, seq uint64) (PreparedMutation, error) {
-			typedEvent := event.(typedDecodedEvent[E]).event
-			if projection, ok := proj.(interface {
-				PrepareSubject(E, string, uint64) (PreparedMutation, error)
-			}); ok {
-				return projection.PrepareSubject(typedEvent, subject, seq)
-			}
-			return proj.Prepare(typedEvent, seq)
+			return prepare(event.(typedDecodedEvent[E]).event, subject, seq)
 		},
 		subjects:        subjects,
-		replaySubjects:  replaySubjects,
+		replaySubjects:  slices.Clone(projectionReplaySubjects(proj, subjects)),
 		subjectMatchers: compileSubjectFilters(subjects),
 		failedCh:        make(chan struct{}),
 		startupCh:       make(chan struct{}),
+		stallAfter:      stallAfter,
 	}
-}
-
-func isNilProjection(projection SubjectProjection) bool {
-	if projection == nil {
-		return true
-	}
-	value := reflect.ValueOf(projection)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
-// ConfigureSnapshots enables best-effort bootstrap restore for this projector.
-// The identity resolver receives the same fresh stream information used by the
-// restore request. It must be called before Run. A load or restore failure is
-// logged and falls back to an empty projection followed by full event replay.
-func (p *Projector) ConfigureSnapshots(key string, source ProjectionSnapshotSource, resolveStreamIdentity StreamIdentityResolver) error {
-	if key == "" {
-		return fmt.Errorf("projection snapshot key is required")
-	}
-	if source == nil {
-		return fmt.Errorf("projection snapshot source is nil")
-	}
-	if resolveStreamIdentity == nil {
-		return fmt.Errorf("projection snapshot stream identity resolver is required")
-	}
-	configuredStreamIdentity, err := resolveProjectionStreamIdentity(p.stream.CachedInfo(), resolveStreamIdentity)
-	if err != nil {
-		return fmt.Errorf("resolve projection snapshot stream identity: %w", err)
-	}
-	contractProjection, ok := p.proj.(snapshotContractProjectionState)
-	if !ok {
-		return fmt.Errorf("projection %q does not declare a snapshot contract", key)
-	}
-	contractID := contractProjection.SnapshotContractID()
-	if contractID == "" {
-		return fmt.Errorf("projection %q does not declare a snapshot contract", key)
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.started {
-		return fmt.Errorf("configure projection snapshots after projector start")
-	}
-	if p.checkpointKey != "" {
-		return fmt.Errorf("projection %q already uses a local checkpoint", key)
-	}
-	if p.snapshotCohortSource != nil {
-		return fmt.Errorf("projection %q already uses snapshot cohorts", key)
-	}
-	p.snapshotKey = key
-	p.snapshotContractID = contractID
-	p.snapshotSource = source
-	p.snapshotIdentityResolver = resolveStreamIdentity
-	p.snapshotConfiguredID = configuredStreamIdentity
-	p.snapshotLoadTimeout = projectionSnapshotLoadTimeout
-	return nil
-}
-
-// ConfigureSnapshotCohorts enables best-effort bootstrap restore for a
-// componentized projection. The source must return one complete cohort whose
-// parts share the requested event-log cutoff. A load or restore failure falls
-// back to a complete cold replay.
-func (p *Projector) ConfigureSnapshotCohorts(key string, source ProjectionSnapshotCohortSource, resolveStreamIdentity StreamIdentityResolver) error {
-	if key == "" {
-		return fmt.Errorf("projection snapshot key is required")
-	}
-	if source == nil {
-		return fmt.Errorf("projection snapshot cohort source is nil")
-	}
-	if resolveStreamIdentity == nil {
-		return fmt.Errorf("projection snapshot stream identity resolver is required")
-	}
-	configuredStreamIdentity, err := resolveProjectionStreamIdentity(p.stream.CachedInfo(), resolveStreamIdentity)
-	if err != nil {
-		return fmt.Errorf("resolve projection snapshot stream identity: %w", err)
-	}
-	projection, ok := p.proj.(snapshotCohortProjectionState)
-	if !ok {
-		return fmt.Errorf("projection %q does not declare snapshot cohorts", key)
-	}
-	contractID := projection.SnapshotCohortContractID()
-	if contractID == "" {
-		return fmt.Errorf("projection %q does not declare a snapshot cohort contract", key)
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.started {
-		return fmt.Errorf("configure projection snapshots after projector start")
-	}
-	if p.checkpointKey != "" {
-		return fmt.Errorf("projection %q already uses a local checkpoint", key)
-	}
-	if p.snapshotSource != nil {
-		return fmt.Errorf("projection %q already uses single-payload snapshots", key)
-	}
-	p.snapshotKey = key
-	p.snapshotCohortContractID = contractID
-	p.snapshotCohortSource = source
-	p.snapshotIdentityResolver = resolveStreamIdentity
-	p.snapshotConfiguredID = configuredStreamIdentity
-	p.snapshotLoadTimeout = projectionSnapshotLoadTimeout
-	return nil
-}
-
-// SnapshotContractID returns the contract captured when snapshots were
-// configured. Restore and publication must use this single value.
-func (p *Projector) SnapshotContractID() string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.snapshotCohortContractID != "" {
-		return p.snapshotCohortContractID
-	}
-	return p.snapshotContractID
-}
-
-// CaptureSnapshotCohort serializes every registered component and the common
-// applied sequence under one apply barrier.
-func (p *Projector) CaptureSnapshotCohort(ctx context.Context) (ProjectionSnapshotCohort, error) {
-	p.mu.Lock()
-	resolveStreamIdentity := p.snapshotIdentityResolver
-	streamIdentity := p.snapshotRunStreamIdentity
-	p.mu.Unlock()
-	if resolveStreamIdentity != nil {
-		currentIdentity, err := p.resolveCurrentStreamIdentity(ctx, resolveStreamIdentity)
-		if err != nil {
-			return ProjectionSnapshotCohort{}, fmt.Errorf("resolve stream identity before snapshot capture: %w", err)
-		}
-		if streamIdentity == "" || currentIdentity != streamIdentity {
-			return ProjectionSnapshotCohort{}, fmt.Errorf("stream identity changed during projector run")
+	if opts.Snapshots != nil {
+		if err := p.configureSnapshots(*opts.Snapshots); err != nil {
+			return nil, err
 		}
 	}
-
-	var components []ProjectionSnapshotComponent
-	var seq uint64
-	p.applyMu.Lock()
-	projection, ok := p.proj.(snapshotCohortProjectionState)
-	if !ok {
-		p.applyMu.Unlock()
-		return ProjectionSnapshotCohort{}, fmt.Errorf("projection does not support snapshot cohorts")
-	}
-	var err error
-	components, err = projection.SnapshotComponents()
-	if err == nil {
-		p.mu.Lock()
-		seq = p.lastSeq
-		p.mu.Unlock()
-	}
-	p.applyMu.Unlock()
-	if err != nil {
-		return ProjectionSnapshotCohort{}, err
-	}
-
-	if resolveStreamIdentity != nil {
-		currentIdentity, err := p.resolveCurrentStreamIdentity(ctx, resolveStreamIdentity)
-		if err != nil {
-			return ProjectionSnapshotCohort{}, fmt.Errorf("resolve stream identity after snapshot capture: %w", err)
-		}
-		if currentIdentity != streamIdentity {
-			return ProjectionSnapshotCohort{}, fmt.Errorf("stream identity changed during projector run")
+	if opts.Checkpoint != nil {
+		if err := p.configureCheckpoint(*opts.Checkpoint); err != nil {
+			return nil, err
 		}
 	}
-	p.mu.Lock()
-	contractID := p.snapshotCohortContractID
-	p.mu.Unlock()
-	return ProjectionSnapshotCohort{
-		ContractID: contractID, StreamName: p.stream.CachedInfo().Config.Name,
-		CutoffSequence: seq, StreamIdentity: streamIdentity, Components: components,
-	}, nil
-}
-
-// CaptureSnapshot serializes projection state, the corresponding applied event
-// sequence, and the stream identity bound to this run at one barrier. An empty
-// payload is valid canonical state and still carries the projection's replay
-// cutoff.
-func (p *Projector) CaptureSnapshot(ctx context.Context) (ProjectionSnapshot, error) {
-	p.mu.Lock()
-	resolveStreamIdentity := p.snapshotIdentityResolver
-	streamIdentity := p.snapshotRunStreamIdentity
-	p.mu.Unlock()
-	if resolveStreamIdentity != nil {
-		currentIdentity, err := p.resolveCurrentStreamIdentity(ctx, resolveStreamIdentity)
-		if err != nil {
-			return ProjectionSnapshot{}, fmt.Errorf("resolve stream identity before snapshot capture: %w", err)
-		}
-		if streamIdentity == "" || currentIdentity != streamIdentity {
-			return ProjectionSnapshot{}, fmt.Errorf("stream identity changed during projector run")
-		}
-	}
-
-	payload, seq, err := func() ([]byte, uint64, error) {
-		p.applyMu.Lock()
-		defer p.applyMu.Unlock()
-		projection, ok := p.proj.(snapshotProjectionState)
-		if !ok {
-			return nil, 0, fmt.Errorf("projection does not support snapshots")
-		}
-		payload, err := projection.Snapshot()
-		if err != nil {
-			return nil, 0, err
-		}
-		p.mu.Lock()
-		seq := p.lastSeq
-		p.mu.Unlock()
-		return payload, seq, nil
-	}()
-	if err != nil {
-		return ProjectionSnapshot{}, err
-	}
-
-	if resolveStreamIdentity != nil {
-		currentIdentity, err := p.resolveCurrentStreamIdentity(ctx, resolveStreamIdentity)
-		if err != nil {
-			return ProjectionSnapshot{}, fmt.Errorf("resolve stream identity after snapshot capture: %w", err)
-		}
-		if currentIdentity != streamIdentity {
-			return ProjectionSnapshot{}, fmt.Errorf("stream identity changed during projector run")
-		}
-	}
-	p.mu.Lock()
-	contractID := p.snapshotContractID
-	p.mu.Unlock()
-	streamName := p.stream.CachedInfo().Config.Name
-	return ProjectionSnapshot{
-		ContractID:     contractID,
-		StreamName:     streamName,
-		CutoffSequence: seq,
-		StreamIdentity: streamIdentity,
-		Payload:        payload,
-	}, nil
-}
-
-func (p *Projector) resolveCurrentStreamIdentity(ctx context.Context, resolve StreamIdentityResolver) (string, error) {
-	info, err := p.freshStreamInfo(ctx)
-	if err != nil {
-		return "", err
-	}
-	return resolveProjectionStreamIdentity(info, resolve)
-}
-
-// freshStreamInfo reads current stream metadata through a short-lived handle.
-// The NATS client mutates a stream handle's cached info during Info. Projector
-// reads can run concurrently, so they must not share that mutation.
-func (p *Projector) freshStreamInfo(ctx context.Context) (*jetstream.StreamInfo, error) {
-	streamName := p.stream.CachedInfo().Config.Name
-	stream, err := p.js.Stream(ctx, streamName)
-	if err != nil {
-		return nil, err
-	}
-	return stream.CachedInfo(), nil
+	return p, nil
 }
 
 // Status returns the projector's current lifecycle state. Safe to call from
-// any goroutine.
+// any goroutine. It takes only the short status lock, never the apply
+// barrier, so it returns while a commit blocks.
 func (p *Projector) Status() ProjectorStatus {
+	return p.statusAt(time.Now())
+}
+
+func (p *Projector) statusAt(now time.Time) ProjectorStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -827,35 +496,34 @@ func (p *Projector) Status() ProjectorStatus {
 		CheckpointContractID: p.checkpointContractID,
 		LatestSnapshotSeq:    p.latestSnapshotSeq,
 		LatestSnapshotAt:     p.latestSnapshotAt,
+		ObservedSeq:          p.observedSeqLocked(),
+		LastCommitAt:         p.lastCommitAt,
+		LastCommitDuration:   p.lastCommitDuration,
+		CurrentOperation:     p.operation,
+	}
+	if p.operation != ProjectorIdle {
+		status.CurrentOperationDuration = now.Sub(p.operationStartedAt)
+	}
+	if !p.pendingSince.IsZero() {
+		status.PendingFor = now.Sub(p.pendingSince)
+		status.Stalled = p.started && p.failedErr == nil && status.PendingFor >= p.stallAfter
 	}
 	if !p.startupStartedAt.IsZero() {
 		startupEndsAt := p.startupEndedAt
 		if startupEndsAt.IsZero() {
-			startupEndsAt = time.Now()
+			startupEndsAt = now
 		}
 		status.StartupDuration = startupEndsAt.Sub(p.startupStartedAt)
 	}
 	if p.failedErr != nil {
-		status.Failed = true
 		status.FailedSeq = p.failedSeq
-		status.Failure = p.failedErr.Error()
 		status.Err = p.failedErr
 	}
 	return status
 }
 
-// RecordSnapshotPublication updates the latest persisted generation metadata
-// used by the snapshot worker's refresh policy. Publication remains guarded by
-// the repository's cross-replica OCC checks.
-func (p *Projector) RecordSnapshotPublication(cutoff uint64, createdAt time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.latestSnapshotSeq = cutoff
-	p.latestSnapshotAt = createdAt
-}
-
-// Err returns the fatal projection error, if the projector has stopped
-// because it could not decode or apply an event.
+// Err returns the fatal error that stopped the projector, or nil. It equals
+// Status().Err.
 func (p *Projector) Err() error {
 	return p.Status().Err
 }
@@ -890,9 +558,7 @@ func (p *Projector) ownsProjection(projection SubjectProjection) bool {
 	if sameProjection(p.proj, projection) {
 		return true
 	}
-	owner, ok := p.proj.(interface {
-		OwnsProjection(SubjectProjection) bool
-	})
+	owner, ok := p.proj.(ProjectionOwner)
 	return ok && owner.OwnsProjection(projection)
 }
 
@@ -962,9 +628,26 @@ func (p *Projector) ReplaySubjects() []string {
 // The stream sequence must belong to pos.SubjectFilter, and the sequence's
 // actual subject must match one of this projector's subject filters.
 //
-// After the stream position is validated, a call whose LastSeq() is already at
-// or beyond pos.Seq skips waiter registration. Otherwise it registers a waiter
-// and blocks.
+// A call whose LastSeq() is already at or beyond pos.Seq returns without a
+// stream read. Otherwise it registers a waiter and blocks. When the wait has
+// not ended after a short delay (at once when ctx has less than twice that
+// delay left), WaitFor reads the message at pos.Seq from the
+// stream leader. It returns an error when that message does not exist, does
+// not match pos.SubjectFilter, or has a subject that the projector does not
+// consume, because the projector cannot reach such a position. The read does
+// not delay the end of the wait: when the projector reaches pos.Seq, fails, or
+// ctx ends while the read runs, WaitFor returns at once and cancels the read.
+//
+// WaitFor always rejects, without a stream read, a pos.SubjectFilter that
+// cannot match a subject that the projector consumes: an exact subject that
+// the projector does not consume, or a wildcard filter that has no subject in
+// common with the projector's subject filters. Other wrong positions are
+// rejected only while the projector has not reached pos.Seq: a sequence whose
+// subject does not match pos.SubjectFilter, a sequence on a subject that the
+// projector does not consume, and a sequence that does not exist. When the
+// projector is already past such a position, WaitFor returns nil. The
+// projection then shows every consumed event through pos.Seq, so the result
+// is not stale, but the caller's mistake is not reported.
 //
 // Precondition: the projector's Run loop is expected to be active before any
 // code reaches WaitFor. Applications must order projector startup before
@@ -975,15 +658,35 @@ func (p *Projector) WaitFor(ctx context.Context, pos StreamPosition) error {
 	if pos.IsZero() {
 		return nil
 	}
-
-	if err := p.validateSeqSubject(ctx, pos); err != nil {
-		return err
+	if !p.filterCanMatchConsumed(pos.SubjectFilter) {
+		return fmt.Errorf("%w: subject filter %q not matched by filters %v",
+			ErrProjectionSubjectNotConsumed, pos.SubjectFilter, p.subjects)
 	}
-
-	return p.waitForSeq(ctx, pos.Seq)
+	return p.waitForSeq(ctx, pos.Seq, func(ctx context.Context) error {
+		return p.validateSeqSubject(ctx, pos)
+	})
 }
 
-func (p *Projector) waitForSeq(ctx context.Context, seq uint64) error {
+// filterCanMatchConsumed reports whether some subject can match both filter
+// and one of the projector's subject filters. It reads no stream state.
+func (p *Projector) filterCanMatchConsumed(filter string) bool {
+	if !subjectHasWildcard(filter) {
+		return p.consumesSubject(filter)
+	}
+	for _, subject := range p.subjects {
+		if subjectFiltersOverlap(filter, subject) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForSeq blocks until LastSeq() >= seq, the projector fails at or before
+// seq, or ctx ends. A non-nil validate starts once, in its own goroutine,
+// when the wait has not ended after validationDelay(ctx). Its error ends the
+// wait. The wait does not wait for validate: when the wait ends first,
+// waitForSeq cancels the context of validate and returns.
+func (p *Projector) waitForSeq(ctx context.Context, seq uint64, validate func(context.Context) error) error {
 	p.mu.Lock()
 	if p.failedErr != nil && seq >= p.failedSeq {
 		err := p.failedErr
@@ -995,45 +698,75 @@ func (p *Projector) waitForSeq(ctx context.Context, seq uint64) error {
 		return nil
 	}
 	ch := make(chan struct{})
-	p.waiters = append(p.waiters, seqWaiter{seq: seq, ch: ch})
 	// Keep waiters sorted ascending by seq so advance() can release them
 	// in order and stop scanning at the first unmet seq.
-	sort.Slice(p.waiters, func(i, j int) bool {
-		return p.waiters[i].seq < p.waiters[j].seq
+	i, _ := slices.BinarySearchFunc(p.waiters, seq, func(w seqWaiter, target uint64) int {
+		return cmp.Compare(w.seq, target)
 	})
+	p.waiters = slices.Insert(p.waiters, i, seqWaiter{seq: seq, ch: ch})
 	p.mu.Unlock()
 
-	select {
-	case <-ch:
-		p.mu.Lock()
-		err := p.failedErr
-		failedSeq := p.failedSeq
-		p.mu.Unlock()
-		if err != nil && seq >= failedSeq {
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		// Drop our waiter so we don't leak. The advance path tolerates
-		// already-closed channels (it doesn't close twice), and a small
-		// scan here is fine — waiters lists are short.
-		p.mu.Lock()
-		for i, w := range p.waiters {
-			if w.ch == ch {
-				p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
-				break
+	var validationDue <-chan time.Time
+	if validate != nil {
+		timer := time.NewTimer(validationDelay(ctx))
+		defer timer.Stop()
+		validationDue = timer.C
+	}
+	// validation is nil until the read starts. A nil channel never receives,
+	// so the select below ignores it before that.
+	var validation chan error
+	validationCtx, cancelValidation := context.WithCancel(ctx)
+	defer cancelValidation()
+	for {
+		select {
+		case <-ch:
+			p.mu.Lock()
+			err := p.failedErr
+			failedSeq := p.failedSeq
+			p.mu.Unlock()
+			if err != nil && seq >= failedSeq {
+				return err
 			}
+			return nil
+		case <-validationDue:
+			validationDue = nil
+			validation = make(chan error, 1)
+			go func() { validation <- validate(validationCtx) }()
+		case err := <-validation:
+			validation = nil
+			if err != nil {
+				p.removeWaiter(ch)
+				return err
+			}
+		case <-ctx.Done():
+			p.removeWaiter(ch)
+			return ctx.Err()
 		}
-		p.mu.Unlock()
-		return ctx.Err()
 	}
 }
 
+// validationDelay returns how long a wait waits before it validates its
+// position. A context with little time left validates at once, so that the
+// delay cannot turn a prompt validation error into a deadline error.
+func validationDelay(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 2*projectionWaitValidationDelay {
+		return 0
+	}
+	return projectionWaitValidationDelay
+}
+
+// removeWaiter drops the waiter of an ended wait so that it does not leak.
+// The advance path tolerates already-closed channels (it doesn't close
+// twice), and a small scan here is fine — waiters lists are short.
+func (p *Projector) removeWaiter(ch chan struct{}) {
+	p.mu.Lock()
+	p.waiters = slices.DeleteFunc(p.waiters, func(w seqWaiter) bool { return w.ch == ch })
+	p.mu.Unlock()
+}
+
 func (p *Projector) validateConsumesSubject(subject string) error {
-	for i := range p.subjectMatchers {
-		if p.subjectMatchers[i].matches(subject) {
-			return nil
-		}
+	if p.consumesSubject(subject) {
+		return nil
 	}
 	return fmt.Errorf("%w: subject %q not matched by filters %v",
 		ErrProjectionSubjectNotConsumed, subject, p.subjects)
@@ -1044,7 +777,7 @@ func (p *Projector) validateSeqSubject(ctx context.Context, pos StreamPosition) 
 	if err != nil {
 		return fmt.Errorf("load stream sequence %d before projection wait: %w", pos.Seq, err)
 	}
-	if !subjectMatchesFilter(pos.SubjectFilter, msg.Subject) {
+	if !SubjectMatchesFilter(pos.SubjectFilter, msg.Subject) {
 		return fmt.Errorf("%w: seq %d belongs to %q, not %q",
 			ErrProjectionSequenceSubjectMismatch, pos.Seq, msg.Subject, pos.SubjectFilter)
 	}
@@ -1054,101 +787,25 @@ func (p *Projector) validateSeqSubject(ctx context.Context, pos StreamPosition) 
 	return nil
 }
 
-func subjectMatchesFilter(filter, subject string) bool {
-	return compileSubjectFilter(filter).matches(subject)
-}
-
-type compiledSubjectFilter struct {
-	raw    string
-	tokens []string
-}
-
-func compileSubjectFilters(filters []string) []compiledSubjectFilter {
-	compiled := make([]compiledSubjectFilter, 0, len(filters))
-	for _, filter := range filters {
-		compiled = append(compiled, compileSubjectFilter(filter))
-	}
-	return compiled
-}
-
-func compileSubjectFilter(filter string) compiledSubjectFilter {
-	return compiledSubjectFilter{
-		raw:    filter,
-		tokens: splitSubjectTokens(filter),
-	}
-}
-
-// splitSubjectTokens splits a NATS-style dotted subject into tokens.
-// It tolerates empty tokens, including a trailing one ('a.b.' → ["a","b",""]);
-// match semantics reject them later.
-func splitSubjectTokens(subject string) []string {
-	if subject == "" {
-		return nil
-	}
-	tokens := make([]string, 0, strings.Count(subject, ".")+1)
-	for {
-		var token string
-		var found bool
-		token, subject, found = strings.Cut(subject, ".")
-		tokens = append(tokens, token)
-		if !found {
-			return tokens
-		}
-	}
-}
-
-// matches reports whether one exact subject matches the compiled wildcard
-// filter ('*' spans exactly one token; '>' is a terminal, nonempty-tail
-// wildcard). It runs per delivered message and allocates nothing:
-// the token scan works on subject in place with no copies.
-func (f compiledSubjectFilter) matches(subject string) bool {
-	if f.raw == "" || subject == "" {
-		return false
-	}
-	// pos is the index of the next unconsumed subject byte, i.e. the start of
-	// the subject token aligned with the current filter token. After consuming
-	// a subject token through its delimiter, pos sits one past that delimiter,
-	// which is why full consumption ends at len(subject)+1.
-	pos := 0
-	for i, filterToken := range f.tokens {
-		if filterToken == ">" {
-			// '>' matches everything remaining, but only as the last filter
-			// token and only when a nonempty subject tail remains.
-			return i == len(f.tokens)-1 && pos < len(subject)
-		}
-		if pos > len(subject) {
-			// The previous subject token had no trailing delimiter, so the
-			// filter has more tokens than the subject.
-			return false
-		}
-		subjectEnd := pos
-		for subjectEnd < len(subject) && subject[subjectEnd] != '.' {
-			subjectEnd++
-		}
-		if subjectEnd == pos {
-			return false // empty subject token ('..' or trailing '.')
-		}
-		if filterToken != "*" && filterToken != subject[pos:subjectEnd] {
-			return false
-		}
-		pos = subjectEnd + 1
-	}
-	return pos == len(subject)+1
-}
-
 // WaitForCurrent blocks until the projection has applied the latest
 // stream message currently matching its subject filters. It is intended
 // for diagnostics and sequencing: call it after the projector is
 // running to ensure projection reads reflect the stream as of this call.
+// It also waits for every event that the projector has already received.
+// Such an event can be newer than the latest retained message when it was
+// deleted or expired after delivery.
 func (p *Projector) WaitForCurrent(ctx context.Context) error {
 	target, err := p.currentTarget(ctx)
 	if err != nil {
 		return err
 	}
-	if target.seq == 0 {
+	p.mu.Lock()
+	seq := max(target.seq, p.deliveredSeq)
+	p.mu.Unlock()
+	if seq == 0 {
 		return nil
 	}
-	return p.waitForSeq(ctx, target.seq)
+	return p.waitForSeq(ctx, seq, nil)
 }
 
 // CurrentTargetSeq returns the highest stream sequence currently matching
@@ -1206,21 +863,89 @@ func projectionReplaySubjects(proj SubjectProjection, subjects []string) []strin
 }
 
 func (p *Projector) consumesSubject(subject string) bool {
-	for i := range p.subjectMatchers {
-		if p.subjectMatchers[i].matches(subject) {
-			return true
-		}
-	}
-	return false
+	return matchesAnySubject(p.subjectMatchers, subject)
 }
 
 // advance updates lastSeq and releases any waiters that have now been
-// reached. Called from the consumer goroutine after each successful Apply.
+// reached. Restore calls it for a restored cutoff.
 func (p *Projector) advance(seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.advanceLocked(seq, time.Now())
+}
+
+// commitDone ends the current apply operation, records its duration as
+// committed progress, and advances to seq. The caller must hold applyMu.
+func (p *Projector) commitDone(seq uint64) {
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.operation != ProjectorIdle {
+		p.lastCommitDuration = now.Sub(p.operationStartedAt)
+		p.operation = ProjectorIdle
+	}
+	p.advanceLocked(seq, now)
+}
+
+// startOperation records the work that starts now. The caller must hold
+// applyMu, so operations never overlap.
+func (p *Projector) startOperation(operation ProjectorOperation) {
+	now := time.Now()
+	p.mu.Lock()
+	p.operation = operation
+	p.operationStartedAt = now
+	p.mu.Unlock()
+}
+
+// endOperation records that the current operation ended without commit.
+func (p *Projector) endOperation() {
+	p.mu.Lock()
+	p.operation = ProjectorIdle
+	p.mu.Unlock()
+}
+
+// observedSeqLocked returns the highest known matching source sequence. The
+// caller must hold mu.
+func (p *Projector) observedSeqLocked() uint64 {
+	return max(p.deliveredSeq, p.sourceSeq, p.startupTargetSeq)
+}
+
+// updatePendingLocked starts the pending interval when work becomes pending
+// and clears it when the projector is caught up. progress restarts the
+// interval. The caller must hold mu.
+func (p *Projector) updatePendingLocked(now time.Time, progress bool) {
+	if p.observedSeqLocked() <= p.lastSeq {
+		p.pendingSince = time.Time{}
+		return
+	}
+	if progress || p.pendingSince.IsZero() {
+		p.pendingSince = now
+	}
+}
+
+// observeDelivered records a delivered event that the projector consumes.
+func (p *Projector) observeDelivered(seq uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if seq > p.deliveredSeq {
+		p.deliveredSeq = seq
+		p.updatePendingLocked(time.Now(), false)
+	}
+}
+
+// observeSource records the newest matching source sequence.
+func (p *Projector) observeSource(seq uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sourceSeq = seq
+	p.updatePendingLocked(time.Now(), false)
+}
+
+func (p *Projector) advanceLocked(seq uint64, now time.Time) {
 	if seq > p.lastSeq {
 		p.lastSeq = seq
+		p.lastCommitAt = now
+		p.updatePendingLocked(now, true)
 	}
 	// Waiters are sorted ascending; pop from the front while their seq is
 	// met by the new lastSeq.
@@ -1239,6 +964,7 @@ func (p *Projector) advance(seq uint64) {
 func (p *Projector) fail(seq uint64, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.operation = ProjectorIdle
 	if p.failedErr == nil {
 		p.failedSeq = seq
 		p.failedErr = fmt.Errorf("%w at seq %d: %w", ErrProjectionFailed, seq, err)
@@ -1253,30 +979,20 @@ func (p *Projector) fail(seq uint64, err error) {
 	p.waiters = nil
 }
 
-// ConfigureConsumerIdentity sets diagnostic labels for this projector's
-// ephemeral consumer. Call it before Run. The name must contain 1 to 64 ASCII
-// letters, digits, hyphens, or underscores. Neither value may contain personal
-// data or secrets. The description is stored in consumer metadata because the
-// ordered-consumer API has no description field.
-//
-// Run adds a random suffix to the name so replicas never share a consumer.
-// These labels do not change snapshot identities or create a durable consumer.
-func (p *Projector) ConfigureConsumerIdentity(name, description string) error {
-	if len(name) == 0 || len(name) > 64 {
-		return fmt.Errorf("projection consumer name must contain 1 to 64 ASCII letters, digits, hyphens, or underscores")
+// validateConsumerIdentity checks the optional consumer labels. An empty name
+// uses the SDK's name, so a description needs a name.
+func validateConsumerIdentity(name, description string) error {
+	if name == "" && description != "" {
+		return fmt.Errorf("projection consumer description requires a consumer name")
+	}
+	if len(name) > 64 {
+		return fmt.Errorf("projection consumer name must contain at most 64 ASCII letters, digits, hyphens, or underscores")
 	}
 	for _, c := range name {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
 			return fmt.Errorf("projection consumer name must contain only ASCII letters, digits, hyphens, or underscores")
 		}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.started {
-		return ErrProjectorAlreadyStarted
-	}
-	p.consumerName = name
-	p.consumerDescription = description
 	return nil
 }
 
@@ -1285,7 +1001,9 @@ func (p *Projector) ConfigureConsumerIdentity(name, description string) error {
 // the context's error on shutdown. On exit it stops consumption and attempts
 // to delete only its own ephemeral consumer. Cleanup failure does not replace
 // the run error; inactivity expiry remains the fallback after a crash or loss
-// of the NATS connection.
+// of the NATS connection. Any other error from restore, consumer setup, or
+// event application moves the projector into its failed state before Run
+// returns, so readiness cannot stay healthy after an incomplete startup.
 func (p *Projector) Run(ctx context.Context) (runErr error) {
 	defer func() {
 		if runErr != nil && !errors.Is(runErr, ErrProjectorAlreadyStarted) && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) {
@@ -1299,7 +1017,6 @@ func (p *Projector) Run(ctx context.Context) (runErr error) {
 		return ErrProjectorAlreadyStarted
 	}
 	p.started = true
-	consumerName, consumerDescription := p.consumerName, p.consumerDescription
 	if p.startupStartedAt.IsZero() {
 		p.startupStartedAt = startedAt
 	}
@@ -1310,7 +1027,9 @@ func (p *Projector) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("read projection startup target: %w", err)
 	}
 	p.applyMu.Lock()
+	p.startOperation(ProjectorRestoring)
 	restoreErr := p.restoreForRun(ctx, target.seq)
+	p.endOperation()
 	p.applyMu.Unlock()
 	if restoreErr != nil {
 		return restoreErr
@@ -1322,11 +1041,15 @@ func (p *Projector) Run(ctx context.Context) (runErr error) {
 		DeliverPolicy:     jetstream.DeliverAllPolicy,
 		InactiveThreshold: projectionConsumerInactiveThreshold,
 	}
-	if consumerName != "" {
-		consumerConfig.NamePrefix = "projection-" + consumerName + "-" + rand.Text()
+	// Each projector run owns one ordered consumer. Its metadata names the
+	// projection. On exit the projector deletes only its current consumer. The
+	// inactivity threshold removes the consumer when cleanup fails or the
+	// process stops.
+	if p.consumerName != "" {
+		consumerConfig.NamePrefix = "projection-" + p.consumerName + "-" + rand.Text()
 		consumerConfig.Metadata = map[string]string{
-			"projection_name":        consumerName,
-			"projection_description": consumerDescription,
+			"projection_name":        p.consumerName,
+			"projection_description": p.consumerDescription,
 		}
 	}
 	p.mu.Lock()
@@ -1341,25 +1064,76 @@ func (p *Projector) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("create ordered consumer: %w", err)
 	}
 	// Registered before Stop so cleanup runs after consumption stops, including
-	// when Consume fails after the physical consumer was created.
+	// when Messages fails after the physical consumer was created.
 	defer p.deleteProjectionConsumer(cons)
 
-	// Use Consume(handler) — NOT Messages() iterator. The iterator path
-	// has an idle-cost behaviour in the SDK that adds ~5s per process to
-	// our e2e test runtime (measured at 6× slowdown on membership-heavy
-	// flows), even when the stream is empty. Consume(handler) on the
-	// same OrderedConsumer keeps all of OC's guarantees (stream-order
-	// delivery, gap detection, automatic reset) and is steady-state
-	// quiet when idle. See the perf-investigation notes accompanying
-	// this change.
-	cc, err := cons.Consume(p.handleMessage,
-		jetstream.PullMaxBytes(projectionPullMaxBytes),
-		jetstream.ConsumeErrHandler(p.handleConsumeErr),
-	)
+	var liveTick <-chan time.Time
+	if p.applyLiveBatch != nil {
+		p.liveFlushTimer = time.NewTimer(p.liveBatchDelay)
+		p.liveFlushTimer.Stop()
+		defer p.liveFlushTimer.Stop()
+		liveTick = p.liveFlushTimer.C
+	}
+	// Read with the Messages iterator, not with Consume(handler). After a
+	// consumer reset, for example after a reconnect, Consume starts the new
+	// subscription while the handler for the previous message can still run.
+	// The new subscription then delivers the next message to a second handler
+	// call, which can apply it first. The iterator resets the consumer inside
+	// Next. One goroutine calls Next and handles each message before it calls
+	// Next again, so delivery stays serial across resets.
+	//
+	// An earlier version used Consume because, with nats.go v1.48, the
+	// iterator made each process about 5 seconds slower in end-to-end tests,
+	// also with an empty stream. With nats.go v1.56, Next takes a context, so
+	// Run ends a waiting Next at once, and an idle iterator sends only the
+	// periodic pull requests and heartbeats that Consume also uses. The
+	// iterator costs some time on each message (nats.go creates and stops a
+	// heartbeat timer in every Next call). Ordered delivery is worth that
+	// cost. See projectionPullMaxMessages for the buffer size.
+	messages, err := cons.Messages(jetstream.PullMaxMessages(projectionPullMaxMessages))
 	if err != nil {
 		return fmt.Errorf("start consume: %w", err)
 	}
-	defer cc.Stop()
+	consumeCtx, stopConsume := context.WithCancel(ctx)
+	consumeDone := make(chan struct{})
+	var consumeErr error
+	go func() {
+		defer close(consumeDone)
+		consumeErr = p.consume(consumeCtx, messages)
+	}()
+	// Run returns only after the consume goroutine stops, so no event is
+	// applied after Run returns. The context ends a waiting Next. Stop runs
+	// after the goroutine returns: then no reset runs, and Stop stops the
+	// current subscription. A Stop during a successful reset can stop the
+	// old subscription just before Next installs the new one, which nats.go
+	// then leaves open until the connection closes.
+	//
+	// Next ignores the context while it resets the consumer, and the reset
+	// retries without limit, for example while NATS is unavailable or after
+	// the stream was deleted. Only when the goroutine does not stop in time
+	// does Stop run at the same time. Stop marks the iterator closed, so the
+	// reset ends at its next attempt. Stop waits for the consumer lock that
+	// the reset holds, which can take up to one retry delay and one request
+	// timeout (10 seconds each in nats.go v1.56).
+	defer func() {
+		stopConsume()
+		select {
+		case <-consumeDone:
+		case <-time.After(projectionConsumerStopTimeout):
+		}
+		messages.Stop()
+		<-consumeDone
+	}()
+	sourceChecks, stopSourceChecks := context.WithCancel(ctx)
+	sourceChecksDone := make(chan struct{})
+	go func() {
+		defer close(sourceChecksDone)
+		p.runSourceChecks(sourceChecks)
+	}()
+	defer func() {
+		stopSourceChecks()
+		<-sourceChecksDone
+	}()
 	p.maybeCompleteStartup(time.Now())
 
 	// Startup normally completes when the target event is applied. If the
@@ -1382,6 +1156,16 @@ func (p *Projector) Run(ctx context.Context) (runErr error) {
 				return err
 			}
 			return ErrProjectionFailed
+		case <-consumeDone:
+			if consumeErr != nil {
+				return consumeErr
+			}
+			return ctx.Err()
+		case <-liveTick:
+			p.applyMu.Lock()
+			p.flushLiveBatch()
+			p.applyMu.Unlock()
+			p.maybeCompleteStartup(time.Now())
 		case <-startupDone:
 			reconcile.Stop()
 			startupDone = nil
@@ -1426,19 +1210,34 @@ func (p *Projector) reconcileStartup(ctx context.Context, previousHandledSeq uin
 		return handledSeq
 	}
 	p.mu.Lock()
+	// An event that is delivered but not yet applied is still in decode or
+	// waits for applyMu. Its handling makes progress, so do not complete
+	// startup before it. The check and the lowered target use one critical
+	// section: an event delivered after it is past the lowered target.
+	if p.deliveredSeq > p.lastSeq {
+		p.mu.Unlock()
+		p.applyMu.Unlock()
+		return handledSeq
+	}
 	originalTarget := p.startupTargetSeq
 	if p.startupTargetSeq > p.lastSeq {
 		p.startupTargetSeq = p.lastSeq
 	}
+	p.updatePendingLocked(time.Now(), false)
 	lastSeq := p.lastSeq
 	p.mu.Unlock()
+	// Complete before the barrier opens: an event that the consumer applies
+	// next is already past the lowered target.
+	summary, completed := p.completeStartupLocked(time.Now())
 	p.applyMu.Unlock()
 
 	p.logger.Info("Projection startup target is no longer retained; completing startup at last applied event",
 		"original_target_seq", originalTarget,
 		"last_seq", lastSeq,
 		"subjects", p.subjects)
-	p.maybeCompleteStartup(time.Now())
+	if completed {
+		p.logStartupComplete(summary)
+	}
 	return handledSeq
 }
 
@@ -1471,11 +1270,44 @@ func (p *Projector) deleteProjectionConsumer(consumer jetstream.Consumer) {
 	}
 }
 
-// handleMessage is the per-event callback wired into the OrderedConsumer's
-// Consume handler. The SDK invokes it in stream order. Projection callbacks
-// run under applyMu, so they never run concurrently and always see stream
-// order, including when reconcileStartup flushes a startup batch from the Run
-// goroutine.
+// consume reads the ordered consumer until ctx ends or the iterator stops.
+// It is the only caller of handleMessage, and it calls handleMessage for one
+// message at a time. The ordered consumer returns messages in stream order
+// and resets itself inside Next, between two handleMessage calls. Thus each
+// event is handled completely before the next one is delivered, also across a
+// reconnect or another consumer reset. consume returns nil when ctx ends and
+// an error when the iterator stops for another reason.
+func (p *Projector) consume(ctx context.Context, messages jetstream.MessagesContext) error {
+	// Build the option once: Next is on the replay hot path.
+	next := []jetstream.NextOpt{jetstream.NextContext(ctx)}
+	for {
+		msg, err := messages.Next(next...)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+			return fmt.Errorf("projection consumer stopped: %w", err)
+		}
+		if err != nil {
+			// The ordered consumer resets itself for heartbeat, reconnect,
+			// sequence, and deleted-consumer errors, and its reset retries
+			// without limit. In nats.go v1.56, Next returns only two other
+			// errors, and neither can repeat without a wait: a metadata error
+			// for one delivered message, after which the next call waits for
+			// the next message, and a failure to start the subscription after
+			// a reset, after which the stopped subscription makes the next
+			// call return ErrMsgIteratorClosed. Thus this loop cannot spin.
+			p.logger.Warn("Projection consumer error (auto-recovering)", "error", err)
+			continue
+		}
+		p.handleMessage(msg)
+	}
+}
+
+// handleMessage handles one delivered message. Only consume calls it, one
+// message at a time and in stream order. Projection callbacks run under
+// applyMu, so they also do not overlap the batch flushes that the Run
+// goroutine starts, such as the live batch timer and reconcileStartup.
 //
 // Errors from the projection's Apply mark the projector as failed. Waiters
 // for the failed sequence (or later) return ErrProjectionFailed instead of
@@ -1495,22 +1327,29 @@ func (p *Projector) handleMessage(msg jetstream.Msg) {
 		return
 	}
 
+	// Delivery is serial and in stream order. Thus a sequence that is not
+	// greater than the last handled one is a redelivery of a handled event.
+	if seq <= p.handledSeq {
+		return
+	}
+	p.handledSeq = seq
+
 	if !p.consumesSubject(msg.Subject()) {
 		return
 	}
 	if p.shouldSkipRestored(seq) {
 		return
 	}
+	p.observeDelivered(seq)
 
 	event, err := p.decode(msg.Data())
 	if err != nil {
 		err = fmt.Errorf("decode event on subject %q: %w", msg.Subject(), err)
-		failureSeq := p.pendingStartupBatchFirstSequence(seq)
 		p.logger.Error("Projection decode failed",
 			"subject", msg.Subject(),
 			"seq", seq,
 			"error", err)
-		p.fail(failureSeq, err)
+		p.failPendingBatch(seq, err)
 		return
 	}
 
@@ -1536,18 +1375,6 @@ func (p *Projector) applyEvent(event decodedEvent, subject string, seq uint64) (
 		// application, as the check in handleMessage does.
 		return 0, nil
 	}
-	if p.prepare != nil {
-		mutation, err := p.prepare(event, subject, seq)
-		if err != nil {
-			return seq, err
-		}
-		if mutation != nil {
-			mutation.Commit()
-		}
-		p.countStartupMessages(1)
-		p.advance(seq)
-		return 0, nil
-	}
 	if p.applyStartupBatch != nil {
 		if p.shouldBatchStartup(seq) {
 			p.startupBatch = append(p.startupBatch, sequencedDecodedEvent{event: event, sequence: seq})
@@ -1563,11 +1390,39 @@ func (p *Projector) applyEvent(event decodedEvent, subject string, seq uint64) (
 			return failureSeq, err
 		}
 	}
-	if err := p.apply(event, seq); err != nil {
+	if p.applyLiveBatch != nil && seq > p.startupTargetSequence() {
+		// Ordered delivery past the target proves that all retained startup
+		// events have been handled. If the target disappeared, finish at the
+		// committed sequence before buffering live events. Otherwise readiness
+		// and the startup hook would depend on the live batch timer.
+		p.mu.Lock()
+		if p.startupEndedAt.IsZero() && p.lastSeq < p.startupTargetSeq {
+			p.startupTargetSeq = p.lastSeq
+			p.updatePendingLocked(time.Now(), false)
+		}
+		p.mu.Unlock()
+		if summary, completed := p.completeStartupLocked(time.Now()); completed {
+			p.logStartupComplete(summary)
+		}
+		p.liveBatch = append(p.liveBatch, sequencedDecodedEvent{event: event, sequence: seq})
+		if len(p.liveBatch) == 1 {
+			p.liveFlushTimer.Reset(p.liveBatchDelay)
+		}
+		if len(p.liveBatch) >= p.liveBatchSize {
+			return p.flushLiveBatch()
+		}
+		return 0, nil
+	}
+	p.startOperation(ProjectorApplying)
+	mutation, err := p.prepare(event, subject, seq)
+	if err != nil {
 		return seq, err
 	}
+	if mutation != nil {
+		mutation.Commit()
+	}
 	p.countStartupMessages(1)
-	p.advance(seq)
+	p.commitDone(seq)
 	return 0, nil
 }
 
@@ -1581,12 +1436,13 @@ func (p *Projector) flushStartupBatch() (uint64, error) {
 	firstSeq := p.startupBatch[0].sequence
 	lastSeq := p.startupBatch[len(p.startupBatch)-1].sequence
 	messageCount := uint64(len(p.startupBatch))
+	p.startOperation(ProjectorApplyingStartupBatch)
 	if err := p.applyStartupBatch(p.startupBatch); err != nil {
 		return firstSeq, err
 	}
 	p.startupBatch = p.startupBatch[:0]
 	p.countStartupMessages(messageCount)
-	p.advance(lastSeq)
+	p.commitDone(lastSeq)
 	return 0, nil
 }
 
@@ -1605,13 +1461,36 @@ func (p *Projector) startupTargetSequence() uint64 {
 	return p.startupTargetSeq
 }
 
-func (p *Projector) pendingStartupBatchFirstSequence(fallback uint64) uint64 {
+func (p *Projector) failPendingBatch(fallback uint64, err error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	if len(p.startupBatch) > 0 {
-		return p.startupBatch[0].sequence
+		fallback = p.startupBatch[0].sequence
+	} else if len(p.liveBatch) > 0 {
+		fallback = p.liveBatch[0].sequence
 	}
-	return fallback
+	p.fail(fallback, err)
+}
+
+// flushLiveBatch holds the apply barrier through commit and failure recording.
+// A failed batch must not be retried by the timer or a concurrent callback.
+func (p *Projector) flushLiveBatch() (uint64, error) {
+	if len(p.liveBatch) == 0 || p.hasFailed() {
+		return 0, nil
+	}
+	first := p.liveBatch[0].sequence
+	p.liveFlushTimer.Stop()
+	last := p.liveBatch[len(p.liveBatch)-1].sequence
+	p.startOperation(ProjectorApplyingLiveBatch)
+	if err := p.applyLiveBatch(p.liveBatch); err != nil {
+		p.fail(first, err)
+		return first, err
+	}
+	p.countStartupMessages(uint64(len(p.liveBatch)))
+	clear(p.liveBatch)
+	p.liveBatch = p.liveBatch[:0]
+	p.commitDone(last)
+	return 0, nil
 }
 
 func (p *Projector) hasFailed() bool {
@@ -1634,357 +1513,136 @@ func (p *Projector) countStartupMessages(count uint64) {
 	}
 }
 
+// maybeCompleteStartup completes startup when every event through the startup
+// target has been applied. The caller must not hold applyMu.
 func (p *Projector) maybeCompleteStartup(now time.Time) {
-	p.mu.Lock()
-	shouldLog := false
-	shouldCompleteReplay := false
-	var duration time.Duration
-	var targetSeq, lastSeq, messages uint64
-	var projectionKey string
-	if p.started && p.startupEndedAt.IsZero() && p.lastSeq >= p.startupTargetSeq {
-		p.startupEndedAt = now
-		p.startupCompleted = true
-		shouldCompleteReplay = true
+	select {
+	case <-p.startupCh:
+		return // Already complete; handleMessage calls this for every event.
+	default:
 	}
-	if p.started && p.startupCompleted && !p.startupLogged {
-		p.startupLogged = true
-		shouldLog = true
-		duration = p.startupEndedAt.Sub(p.startupStartedAt)
-		targetSeq = p.startupTargetSeq
-		lastSeq = p.lastSeq
-		messages = p.startupMessages
-		projectionKey = p.checkpointKey
-		if projectionKey == "" {
-			projectionKey = p.snapshotKey
-		}
-	}
-	p.mu.Unlock()
-
-	if shouldCompleteReplay {
-		p.applyMu.Lock()
-		if projection, ok := p.proj.(StartupReplayCompleter); ok {
-			projection.CompleteStartupReplay()
-		}
-		p.applyMu.Unlock()
-		close(p.startupCh)
-	}
-
-	if shouldLog {
-		var rate float64
-		if seconds := duration.Seconds(); seconds > 0 {
-			rate = float64(messages) / seconds
-		}
-		p.logger.Info("Projection startup complete",
-			"projection", projectionKey,
-			"duration", duration,
-			"messages", messages,
-			"messages_per_second", rate,
-			"last_seq", lastSeq,
-			"target_seq", targetSeq,
-			"subjects", p.subjects,
-		)
+	p.applyMu.Lock()
+	summary, completed := p.completeStartupLocked(now)
+	p.applyMu.Unlock()
+	if completed {
+		p.logStartupComplete(summary)
 	}
 }
 
-// handleConsumeErr is invoked by the SDK when the OrderedConsumer's
-// background machinery hits a transient problem (missed heartbeat,
-// reset attempt, etc.). OrderedConsumer recovers internally; we log
-// and stay running.
-func (p *Projector) handleConsumeErr(_ jetstream.ConsumeContext, err error) {
-	p.logger.Warn("Projection consumer error (auto-recovering)", "error", err)
+// startupSummary holds the values that the startup-complete log reports.
+type startupSummary struct {
+	duration          time.Duration
+	lastSeq, messages uint64
+	projectionKey     string
+	restore           string
+}
+
+// completeStartupLocked ends startup, runs the projection's
+// StartupReplayCompleter hook, and then reports startup complete and releases
+// WaitForStartup callers. The caller must hold applyMu, so no event is applied
+// between the end of startup and the hook.
+func (p *Projector) completeStartupLocked(now time.Time) (startupSummary, bool) {
+	p.mu.Lock()
+	if !p.started || !p.startupEndedAt.IsZero() || p.lastSeq < p.startupTargetSeq {
+		p.mu.Unlock()
+		return startupSummary{}, false
+	}
+	p.startupEndedAt = now
+	summary := startupSummary{
+		duration:      now.Sub(p.startupStartedAt),
+		lastSeq:       p.lastSeq,
+		messages:      p.startupMessages,
+		projectionKey: p.diagnosticKey(),
+	}
+	summary.restore = "none"
+	if p.snapshotRestored {
+		summary.restore = "snapshot"
+	} else if p.checkpointRestored {
+		summary.restore = "checkpoint"
+	}
+	p.mu.Unlock()
+
+	if projection, ok := p.proj.(StartupReplayCompleter); ok {
+		projection.CompleteStartupReplay()
+	}
+	p.mu.Lock()
+	p.startupCompleted = true
+	p.mu.Unlock()
+	close(p.startupCh)
+	return summary, true
+}
+
+// diagnosticKey names the projection in logs. It uses only construction-time
+// identity, so it needs no lock.
+func (p *Projector) diagnosticKey() string {
+	for _, key := range []string{p.checkpointKey, p.snapshots.key, p.consumerName} {
+		if key != "" {
+			return key
+		}
+	}
+	return reflect.TypeOf(p.proj).Elem().String()
+}
+
+// runSourceChecks reads the newest matching source sequence at a fixed
+// interval until ctx ends, so that pending work is visible also when the
+// consumer stops delivering. It logs each change of the stall state. It never
+// takes applyMu, so a blocked commit cannot stop it.
+func (p *Projector) runSourceChecks(ctx context.Context) {
+	interval := p.sourceCheckInterval
+	if interval <= 0 {
+		interval = projectionSourceCheckInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	stalled := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, projectionSourceCheckTimeout)
+		target, err := p.currentTarget(checkCtx)
+		cancel()
+		if err == nil {
+			p.observeSource(target.seq)
+		} else if ctx.Err() == nil {
+			p.logger.Debug("Projection source check failed", "projection", p.diagnosticKey(), "error", err)
+		}
+		status := p.Status()
+		if status.Stalled == stalled {
+			continue
+		}
+		stalled = status.Stalled
+		attrs := []any{
+			"projection", p.diagnosticKey(),
+			"last_seq", status.LastSeq,
+			"observed_seq", status.ObservedSeq,
+			"pending_for", status.PendingFor.Round(time.Second),
+			"operation", string(status.CurrentOperation),
+			"operation_duration", status.CurrentOperationDuration.Round(time.Second),
+		}
+		if stalled {
+			p.logger.Warn("Projection stalled: pending events have no committed progress", attrs...)
+		} else {
+			p.logger.Info("Projection no longer stalled", attrs...)
+		}
+	}
+}
+
+func (p *Projector) logStartupComplete(summary startupSummary) {
+	p.logger.Info("Projection startup complete",
+		"projection", summary.projectionKey,
+		"duration", summary.duration.Round(time.Millisecond),
+		"messages", summary.messages,
+		"restore", summary.restore,
+		"last_seq", summary.lastSeq,
+	)
 }
 
 func (p *Projector) setStartupTarget(seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.startupTargetSeq = seq
-}
-
-func (p *Projector) restoreForRun(ctx context.Context, targetSeq uint64) error {
-	coldRestore := func() error {
-		if projection, ok := p.proj.(snapshotCohortProjectionState); ok {
-			if err := projection.ResetComponents(); err != nil {
-				return fmt.Errorf("restore empty projection components: %w", err)
-			}
-			p.resetRestoreState()
-			return nil
-		}
-		if projection, ok := p.proj.(snapshotProjectionState); ok {
-			if err := projection.Restore(nil); err != nil {
-				return fmt.Errorf("restore empty projection: %w", err)
-			}
-		}
-		p.resetRestoreState()
-		return nil
-	}
-
-	p.mu.Lock()
-	source := p.snapshotSource
-	cohortSource := p.snapshotCohortSource
-	checkpointKey := p.checkpointKey
-	key := p.snapshotKey
-	contractID := p.snapshotContractID
-	resolveStreamIdentity := p.snapshotIdentityResolver
-	configuredStreamIdentity := p.snapshotConfiguredID
-	loadTimeout := p.snapshotLoadTimeout
-	p.mu.Unlock()
-	if checkpointKey != "" {
-		return p.restoreCheckpointForRun(ctx, targetSeq)
-	}
-	if cohortSource != nil {
-		return p.restoreSnapshotCohortForRun(ctx, targetSeq, coldRestore)
-	}
-	if source == nil {
-		return coldRestore()
-	}
-	if loadTimeout <= 0 {
-		loadTimeout = projectionSnapshotLoadTimeout
-	}
-	loadCtx, cancelLoad := context.WithTimeout(ctx, loadTimeout)
-	defer cancelLoad()
-	info, err := p.freshStreamInfo(loadCtx)
-	if err != nil {
-		p.mu.Lock()
-		p.snapshotRunStreamIdentity = configuredStreamIdentity
-		p.mu.Unlock()
-		p.logger.Info("Projection snapshot stream info unavailable; replaying event log",
-			"projection", key,
-			"stage", "restore_stream_info",
-			"error", err)
-		return coldRestore()
-	}
-	streamIdentity, err := resolveProjectionStreamIdentity(info, resolveStreamIdentity)
-	if err != nil {
-		p.mu.Lock()
-		p.snapshotRunStreamIdentity = configuredStreamIdentity
-		p.mu.Unlock()
-		p.logger.Info("Projection snapshot stream identity unavailable; replaying event log",
-			"projection", key,
-			"stage", "restore_stream_identity",
-			"error", err)
-		return coldRestore()
-	}
-	p.mu.Lock()
-	p.snapshotRunStreamIdentity = streamIdentity
-	p.mu.Unlock()
-	snapshot, err := source.LoadProjectionSnapshot(loadCtx, ProjectionSnapshotLoadRequest{
-		ProjectionKey:  key,
-		ContractID:     contractID,
-		StreamName:     info.Config.Name,
-		StreamIdentity: streamIdentity,
-		MaxCutoff:      targetSeq,
-	})
-	if err != nil {
-		p.logger.Info("Projection snapshot unavailable; replaying event log",
-			"projection", key,
-			"stage", "restore",
-			"error", err)
-		return coldRestore()
-	}
-	if snapshot.ContractID != contractID || snapshot.StreamName != info.Config.Name || snapshot.StreamIdentity != streamIdentity {
-		p.logger.Warn("Projection snapshot binding rejected; replaying event log",
-			"projection", key,
-			"stage", "restore_validate",
-			"generation_id", snapshot.GenerationID,
-			"snapshot_contract_id", snapshot.ContractID,
-			"snapshot_stream_name", snapshot.StreamName,
-			"snapshot_stream_identity", snapshot.StreamIdentity)
-		return coldRestore()
-	}
-	currentIdentity, err := p.resolveCurrentStreamIdentity(loadCtx, resolveStreamIdentity)
-	if err != nil {
-		return fmt.Errorf("recheck projection snapshot stream identity: %w", err)
-	}
-	if currentIdentity != streamIdentity {
-		return fmt.Errorf("projection snapshot stream identity changed while loading")
-	}
-	if snapshot.CutoffSequence > targetSeq {
-		p.logger.Warn("Projection snapshot cutoff rejected; replaying event log",
-			"projection", key,
-			"stage", "restore_validate",
-			"generation_id", snapshot.GenerationID,
-			"cutoff_seq", snapshot.CutoffSequence,
-			"target_seq", targetSeq)
-		return coldRestore()
-	}
-	projection, ok := p.proj.(snapshotProjectionState)
-	if !ok {
-		return fmt.Errorf("projection %q no longer supports snapshots", key)
-	}
-	if err := projection.Restore(snapshot.Payload); err != nil {
-		p.logger.Warn("Projection snapshot restore failed; replaying event log",
-			"projection", key,
-			"stage", "restore_apply",
-			"generation_id", snapshot.GenerationID,
-			"error", err)
-		if resetErr := coldRestore(); resetErr != nil {
-			return errors.Join(fmt.Errorf("restore projection snapshot: %w", err), resetErr)
-		}
-		return nil
-	}
-	p.mu.Lock()
-	p.restoredSeq = snapshot.CutoffSequence
-	p.restoredGenerationID = snapshot.GenerationID
-	p.snapshotRestored = true
-	p.latestSnapshotSeq = snapshot.CutoffSequence
-	p.latestSnapshotAt = snapshot.CreatedAt
-	p.mu.Unlock()
-	// Restore runs after markStarted, so boot-time callers may already be
-	// waiting for this sequence. Advance through the normal waiter path instead
-	// of assigning lastSeq directly.
-	p.advance(snapshot.CutoffSequence)
-	p.logger.Info("Projection snapshot restored",
-		"projection", key,
-		"stage", "restore_apply",
-		"generation_id", snapshot.GenerationID,
-		"cutoff_seq", snapshot.CutoffSequence,
-		"target_seq", targetSeq,
-		"payload_bytes", len(snapshot.Payload))
-	return nil
-}
-
-func (p *Projector) restoreSnapshotCohortForRun(ctx context.Context, targetSeq uint64, coldRestore func() error) error {
-	projection, ok := p.proj.(snapshotCohortProjectionState)
-	if !ok {
-		return fmt.Errorf("projection does not support snapshot cohorts")
-	}
-	p.mu.Lock()
-	source := p.snapshotCohortSource
-	key := p.snapshotKey
-	contractID := p.snapshotCohortContractID
-	resolveStreamIdentity := p.snapshotIdentityResolver
-	configuredStreamIdentity := p.snapshotConfiguredID
-	loadTimeout := p.snapshotLoadTimeout
-	p.mu.Unlock()
-	if loadTimeout <= 0 {
-		loadTimeout = projectionSnapshotLoadTimeout
-	}
-	loadCtx, cancelLoad := context.WithTimeout(ctx, loadTimeout)
-	defer cancelLoad()
-	info, err := p.freshStreamInfo(loadCtx)
-	if err != nil {
-		p.mu.Lock()
-		p.snapshotRunStreamIdentity = configuredStreamIdentity
-		p.mu.Unlock()
-		p.logger.Info("Projection snapshot stream info unavailable; replaying event log",
-			"projection", key, "stage", "restore_stream_info", "error", err)
-		return coldRestore()
-	}
-	streamIdentity, err := resolveProjectionStreamIdentity(info, resolveStreamIdentity)
-	if err != nil {
-		p.mu.Lock()
-		p.snapshotRunStreamIdentity = configuredStreamIdentity
-		p.mu.Unlock()
-		p.logger.Info("Projection snapshot stream identity unavailable; replaying event log",
-			"projection", key, "stage", "restore_stream_identity", "error", err)
-		return coldRestore()
-	}
-	p.mu.Lock()
-	p.snapshotRunStreamIdentity = streamIdentity
-	p.mu.Unlock()
-	cohort, err := source.LoadProjectionSnapshotCohort(loadCtx, ProjectionSnapshotCohortLoadRequest{
-		ProjectionKey: key, ContractID: contractID, StreamName: info.Config.Name,
-		StreamIdentity: streamIdentity, MaxCutoff: targetSeq,
-		Components: projection.SnapshotComponentContracts(),
-	})
-	if err != nil {
-		p.logger.Info("Projection snapshot cohort unavailable; replaying event log",
-			"projection", key, "stage", "restore", "error", err)
-		return coldRestore()
-	}
-	if cohort.ContractID != contractID || cohort.StreamName != info.Config.Name || cohort.StreamIdentity != streamIdentity {
-		p.logger.Warn("Projection snapshot cohort binding rejected; replaying event log",
-			"projection", key, "stage", "restore_validate", "generation_id", cohort.GenerationID)
-		return coldRestore()
-	}
-	currentIdentity, err := p.resolveCurrentStreamIdentity(loadCtx, resolveStreamIdentity)
-	if err != nil {
-		return fmt.Errorf("recheck projection snapshot cohort stream identity: %w", err)
-	}
-	if currentIdentity != streamIdentity {
-		return fmt.Errorf("projection snapshot cohort stream identity changed while loading")
-	}
-	if cohort.CutoffSequence > targetSeq {
-		p.logger.Warn("Projection snapshot cohort cutoff rejected; replaying event log",
-			"projection", key, "stage", "restore_validate", "generation_id", cohort.GenerationID,
-			"cutoff_seq", cohort.CutoffSequence, "target_seq", targetSeq)
-		return coldRestore()
-	}
-	if err := projection.RestoreComponents(cohort.Components); err != nil {
-		p.logger.Warn("Projection snapshot cohort restore failed; replaying event log",
-			"projection", key, "stage", "restore_apply", "generation_id", cohort.GenerationID, "error", err)
-		if resetErr := coldRestore(); resetErr != nil {
-			return errors.Join(fmt.Errorf("restore projection snapshot cohort: %w", err), resetErr)
-		}
-		return nil
-	}
-	p.mu.Lock()
-	p.restoredSeq = cohort.CutoffSequence
-	p.restoredGenerationID = cohort.GenerationID
-	p.snapshotRestored = true
-	p.latestSnapshotSeq = cohort.CutoffSequence
-	p.latestSnapshotAt = cohort.CreatedAt
-	p.mu.Unlock()
-	p.advance(cohort.CutoffSequence)
-	p.logger.Info("Projection snapshot cohort restored",
-		"projection", key, "stage", "restore_apply", "generation_id", cohort.GenerationID,
-		"cutoff_seq", cohort.CutoffSequence, "target_seq", targetSeq, "components", len(cohort.Components))
-	return nil
-}
-
-func streamSequenceFromMsg(msg jetstream.Msg) (uint64, error) {
-	return streamSequenceFromReply(msg.Reply())
-}
-
-func streamSequenceFromReply(reply string) (uint64, error) {
-	const jsAckPrefix = "$JS.ACK."
-	if len(reply) < len(jsAckPrefix) || reply[:len(jsAckPrefix)] != jsAckPrefix {
-		return 0, fmt.Errorf("invalid JetStream ACK reply subject")
-	}
-
-	var v1Start, v1End int
-	var v2Start, v2End int
-	tokenStart := 0
-	tokenIndex := 0
-	for i := 0; i <= len(reply); i++ {
-		if i != len(reply) && reply[i] != '.' {
-			continue
-		}
-		switch tokenIndex {
-		case 5:
-			v1Start, v1End = tokenStart, i
-		case 7:
-			v2Start, v2End = tokenStart, i
-		}
-		tokenIndex++
-		tokenStart = i + 1
-	}
-
-	switch {
-	case tokenIndex == 9:
-		return parseAckSequenceToken(reply[v1Start:v1End])
-	case tokenIndex >= 11:
-		return parseAckSequenceToken(reply[v2Start:v2End])
-	default:
-		return 0, fmt.Errorf("invalid JetStream ACK reply subject")
-	}
-}
-
-func parseAckSequenceToken(token string) (uint64, error) {
-	if token == "" {
-		return 0, fmt.Errorf("invalid JetStream ACK stream sequence")
-	}
-	var n uint64
-	for i := 0; i < len(token); i++ {
-		c := token[i]
-		if c < '0' || c > '9' {
-			return 0, fmt.Errorf("invalid JetStream ACK stream sequence")
-		}
-		digit := uint64(c - '0')
-		if n > (^uint64(0)-digit)/10 {
-			return 0, fmt.Errorf("invalid JetStream ACK stream sequence")
-		}
-		n = n*10 + digit
-	}
-	return n, nil
+	p.updatePendingLocked(time.Now(), false)
 }

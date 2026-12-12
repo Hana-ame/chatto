@@ -6,19 +6,24 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	"github.com/chattocorp/chatto/cli/internal/lease"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/livekit/protocol/livekit"
 	"github.com/twitchtv/twirp"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	"hmans.de/chatto/internal/lease"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
 )
 
 type fakeLiveKitParticipantLister struct {
@@ -34,10 +39,10 @@ func (f fakeLiveKitParticipantLister) ListCallParticipants(ctx context.Context) 
 }
 
 type removedLiveKitParticipant struct {
-	spaceID string
-	roomID  string
-	callID  string
-	userID  string
+	legacySpaceID string
+	roomID        string
+	callID        string
+	userID        string
 }
 
 type recordingLiveKitParticipantClient struct {
@@ -50,38 +55,64 @@ func (r *recordingLiveKitParticipantClient) ListCallParticipants(context.Context
 	return append([]liveKitParticipantSnapshot(nil), r.snapshots...), nil
 }
 
-func (r *recordingLiveKitParticipantClient) RemoveCallParticipant(_ context.Context, spaceID, roomID, callID, userID string) error {
+func (r *recordingLiveKitParticipantClient) RemoveCallParticipant(_ context.Context, legacySpaceID, roomID, callID, userID string) error {
 	if r.removeErr != nil {
 		return r.removeErr
 	}
 	r.removed = append(r.removed, removedLiveKitParticipant{
-		spaceID: spaceID,
-		roomID:  roomID,
-		callID:  callID,
-		userID:  userID,
+		legacySpaceID: legacySpaceID,
+		roomID:        roomID,
+		callID:        callID,
+		userID:        userID,
 	})
 	return nil
 }
 
-type failingShredCallKeyStore struct {
+// shredFaultCallKeyStore delegates to a real call-key store and fails
+// ShredCallKey while a fault is set. Install it with
+// setupTestCoreWithShredFault before the core starts: the call-key cleanup
+// worker reads CallModel.callKeys while the core runs, so a test must switch
+// the fault, not replace the field.
+type shredFaultCallKeyStore struct {
 	delegate kms.CallKeyStore
-	err      error
+	fault    atomic.Pointer[error]
 }
 
-func (f failingShredCallKeyStore) CreateCallKey(ctx context.Context, callID string) (string, string, error) {
-	return f.delegate.CreateCallKey(ctx, callID)
+// failShred makes every later ShredCallKey call return err.
+func (s *shredFaultCallKeyStore) failShred(err error) { s.fault.Store(&err) }
+
+// restoreShred makes later ShredCallKey calls use the delegate again.
+func (s *shredFaultCallKeyStore) restoreShred() { s.fault.Store(nil) }
+
+func (s *shredFaultCallKeyStore) CreateCallKey(ctx context.Context, callID string) (string, string, error) {
+	return s.delegate.CreateCallKey(ctx, callID)
 }
 
-func (f failingShredCallKeyStore) GetCallKey(ctx context.Context, keyRef string) (string, error) {
-	return f.delegate.GetCallKey(ctx, keyRef)
+func (s *shredFaultCallKeyStore) GetCallKey(ctx context.Context, keyRef string) (string, error) {
+	return s.delegate.GetCallKey(ctx, keyRef)
 }
 
-func (f failingShredCallKeyStore) CallKeyExists(ctx context.Context, keyRef string) (bool, error) {
-	return f.delegate.CallKeyExists(ctx, keyRef)
+func (s *shredFaultCallKeyStore) CallKeyExists(ctx context.Context, keyRef string) (bool, error) {
+	return s.delegate.CallKeyExists(ctx, keyRef)
 }
 
-func (f failingShredCallKeyStore) ShredCallKey(context.Context, string) error {
-	return f.err
+func (s *shredFaultCallKeyStore) ShredCallKey(ctx context.Context, keyRef string) error {
+	if err := s.fault.Load(); err != nil {
+		return *err
+	}
+	return s.delegate.ShredCallKey(ctx, keyRef)
+}
+
+// setupTestCoreWithShredFault starts a core whose call model uses a
+// shredFaultCallKeyStore over the core's own call-key store. The fault is
+// off until the test calls failShred.
+func setupTestCoreWithShredFault(t *testing.T) (*ChattoCore, *shredFaultCallKeyStore) {
+	t.Helper()
+	core, _ := newTestCore(t)
+	keys := &shredFaultCallKeyStore{delegate: core.encryption.callKeys}
+	core.callModel.callKeys = keys
+	startCoreServices(t, core)
+	return core, keys
 }
 
 type hookedCallKeyStore struct {
@@ -120,7 +151,7 @@ func (s *hookedCallKeyStore) ShredCallKey(_ context.Context, keyRef string) erro
 
 type recordingCallLogger struct {
 	warnMessage string
-	warnKeyvals []interface{}
+	warnKeyvals []any
 }
 
 type fakeLiveKitRoomService struct {
@@ -158,16 +189,12 @@ func (f *fakeLiveKitRoomService) RemoveParticipant(_ context.Context, _ *livekit
 	return &livekit.RemoveParticipantResponse{}, nil
 }
 
-func (l *recordingCallLogger) Debug(interface{}, ...interface{}) {}
-func (l *recordingCallLogger) Info(interface{}, ...interface{})  {}
-func (l *recordingCallLogger) Error(interface{}, ...interface{}) {}
-
-func (l *recordingCallLogger) Warn(msg interface{}, keyvals ...interface{}) {
+func (l *recordingCallLogger) Warn(msg any, keyvals ...any) {
 	l.warnMessage = msg.(string)
-	l.warnKeyvals = append([]interface{}(nil), keyvals...)
+	l.warnKeyvals = append([]any(nil), keyvals...)
 }
 
-func loggedValue(keyvals []interface{}, key string) interface{} {
+func loggedValue(keyvals []any, key string) any {
 	for i := 0; i+1 < len(keyvals); i += 2 {
 		if keyvals[i] == key {
 			return keyvals[i+1]
@@ -236,76 +263,76 @@ func TestLiveKitRoomName(t *testing.T) {
 
 func TestParseLiveKitRoomIdentity(t *testing.T) {
 	tests := []struct {
-		name        string
-		lkRoomName  string
-		wantSpaceID string
-		wantRoomID  string
-		wantCallID  string
+		name              string
+		lkRoomName        string
+		wantLegacySpaceID string
+		wantRoomID        string
+		wantCallID        string
 	}{
 		{
-			name:        "unprefixed basic",
-			lkRoomName:  "space123_room456",
-			wantSpaceID: "space123",
-			wantRoomID:  "room456",
+			name:              "unprefixed basic",
+			lkRoomName:        "space123_room456",
+			wantLegacySpaceID: "space123",
+			wantRoomID:        "room456",
 		},
 		{
-			name:        "unprefixed room ID with underscores",
-			lkRoomName:  "space123_room_with_underscores",
-			wantSpaceID: "space123",
-			wantRoomID:  "room_with_underscores",
+			name:              "unprefixed room ID with underscores",
+			lkRoomName:        "space123_room_with_underscores",
+			wantLegacySpaceID: "space123",
+			wantRoomID:        "room_with_underscores",
 		},
 		{
-			name:        "prefixed basic",
-			lkRoomName:  "my-instance.space123_room456",
-			wantSpaceID: "space123",
-			wantRoomID:  "room456",
+			name:              "prefixed basic",
+			lkRoomName:        "my-instance.space123_room456",
+			wantLegacySpaceID: "space123",
+			wantRoomID:        "room456",
 		},
 		{
-			name:        "prefixed room ID with underscores",
-			lkRoomName:  "my-instance.space123_room_with_underscores",
-			wantSpaceID: "space123",
-			wantRoomID:  "room_with_underscores",
+			name:              "prefixed room ID with underscores",
+			lkRoomName:        "my-instance.space123_room_with_underscores",
+			wantLegacySpaceID: "space123",
+			wantRoomID:        "room_with_underscores",
 		},
 		{
-			name:        "unprefixed with call ID",
-			lkRoomName:  "space123_room456@call789",
-			wantSpaceID: "space123",
-			wantRoomID:  "room456",
-			wantCallID:  "call789",
+			name:              "unprefixed with call ID",
+			lkRoomName:        "space123_room456@call789",
+			wantLegacySpaceID: "space123",
+			wantRoomID:        "room456",
+			wantCallID:        "call789",
 		},
 		{
-			name:        "prefixed with room underscores and call ID",
-			lkRoomName:  "my-instance.space123_room_with_underscores@call789",
-			wantSpaceID: "space123",
-			wantRoomID:  "room_with_underscores",
-			wantCallID:  "call789",
+			name:              "prefixed with room underscores and call ID",
+			lkRoomName:        "my-instance.space123_room_with_underscores@call789",
+			wantLegacySpaceID: "space123",
+			wantRoomID:        "room_with_underscores",
+			wantCallID:        "call789",
 		},
 		{
-			name:        "empty string",
-			lkRoomName:  "",
-			wantSpaceID: "",
-			wantRoomID:  "",
+			name:              "empty string",
+			lkRoomName:        "",
+			wantLegacySpaceID: "",
+			wantRoomID:        "",
 		},
 		{
-			name:        "no underscore",
-			lkRoomName:  "nounderscore",
-			wantSpaceID: "",
-			wantRoomID:  "",
+			name:              "no underscore",
+			lkRoomName:        "nounderscore",
+			wantLegacySpaceID: "",
+			wantRoomID:        "",
 		},
 		{
-			name:        "prefixed no underscore",
-			lkRoomName:  "instance.nounderscore",
-			wantSpaceID: "",
-			wantRoomID:  "",
+			name:              "prefixed no underscore",
+			lkRoomName:        "instance.nounderscore",
+			wantLegacySpaceID: "",
+			wantRoomID:        "",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotSpace, gotRoom, gotCall := ParseLiveKitRoomIdentity(tt.lkRoomName)
-			if gotSpace != tt.wantSpaceID || gotRoom != tt.wantRoomID || gotCall != tt.wantCallID {
+			gotLegacySpaceID, gotRoom, gotCall := ParseLiveKitRoomIdentity(tt.lkRoomName)
+			if gotLegacySpaceID != tt.wantLegacySpaceID || gotRoom != tt.wantRoomID || gotCall != tt.wantCallID {
 				t.Errorf("ParseLiveKitRoomIdentity(%q) = (%q, %q, %q), want (%q, %q, %q)",
-					tt.lkRoomName, gotSpace, gotRoom, gotCall, tt.wantSpaceID, tt.wantRoomID, tt.wantCallID)
+					tt.lkRoomName, gotLegacySpaceID, gotRoom, gotCall, tt.wantLegacySpaceID, tt.wantRoomID, tt.wantCallID)
 			}
 		})
 	}
@@ -405,7 +432,7 @@ func TestGenerateVoiceCallToken(t *testing.T) {
 	avatarURL := "https://example.com/avatar.jpg"
 	callID := "call789"
 
-	result, err := GenerateVoiceCallToken(apiKey, apiSecret, roomName, userID, displayName, login, avatarURL, true, "e2ee-test-key", CallPermissions{Voice: true, Camera: true, ScreenShare: true}, time.Time{}, callID)
+	result, err := GenerateVoiceCallToken(apiKey, apiSecret, roomName, userID, displayName, login, avatarURL, true, "e2ee-test-key", CallPermissions{Voice: true, Camera: true, ScreenShare: true}, "", callID)
 	if err != nil {
 		t.Fatalf("GenerateVoiceCallToken() error = %v", err)
 	}
@@ -468,7 +495,7 @@ func TestGenerateVoiceCallToken(t *testing.T) {
 	}
 
 	// Check video grant
-	video, ok := claims["video"].(map[string]interface{})
+	video, ok := claims["video"].(map[string]any)
 	if !ok {
 		t.Fatal("Token missing video grant")
 	}
@@ -493,7 +520,7 @@ func TestGenerateVoiceCallToken(t *testing.T) {
 }
 
 func TestGenerateVoiceCallToken_NoAvatar(t *testing.T) {
-	result, err := GenerateVoiceCallToken("key", "secret", "room", "user1", "User One", "userone", "", false, "e2ee-test-key", CallPermissions{Voice: true, Camera: true, ScreenShare: true}, time.Time{})
+	result, err := GenerateVoiceCallToken("key", "secret", "room", "user1", "User One", "userone", "", false, "e2ee-test-key", CallPermissions{Voice: true, Camera: true, ScreenShare: true}, "", "")
 	if err != nil {
 		t.Fatalf("GenerateVoiceCallToken() error = %v", err)
 	}
@@ -530,7 +557,7 @@ func TestGenerateCallMediaPublisherToken(t *testing.T) {
 		"e2ee-test-key",
 		"call789",
 		ParticipantPublisherKindGameShare,
-		time.Time{},
+		"",
 	)
 	if err != nil {
 		t.Fatalf("GenerateCallMediaPublisherToken() error = %v", err)
@@ -555,14 +582,14 @@ func TestGenerateCallMediaPublisherToken(t *testing.T) {
 	if !IsCallMediaPublisher(metadata) {
 		t.Fatal("IsCallMediaPublisher() = false")
 	}
-	video, ok := claims["video"].(map[string]interface{})
+	video, ok := claims["video"].(map[string]any)
 	if !ok {
 		t.Fatal("Token missing video grant")
 	}
 	if video["canSubscribe"] != false || video["canPublishData"] != false {
 		t.Fatalf("Token video grant = %+v, want subscribe/data disabled", video)
 	}
-	sources, _ := video["canPublishSources"].([]interface{})
+	sources, _ := video["canPublishSources"].([]any)
 	if fmt.Sprint(sources) != "[screen_share microphone]" {
 		t.Fatalf("Token publish sources = %v", sources)
 	}
@@ -867,16 +894,16 @@ func TestWaitForRoomLeaveTail_PropagatesCallProjectionReadinessFailure(t *testin
 		},
 	})
 	subject := evtstream.RoomAggregate(roomID).SubjectFor(event)
-	seq, err := harness.publisher.Append(ctx, subject, event)
+	seq, err := harness.publisher.AppendEventually(ctx, subject, event)
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
 	directoryProjection := NewRoomDirectoryProjection()
-	directoryProjector := harness.projector(directoryProjection)
+	directoryProjector := testProjector(harness, directoryProjection)
 	startTestProjector(t, directoryProjector)
-	core := &ChattoCore{
-		roomModel: newTestRoomModel(t,
+	model := &RoomMembershipModel{
+		rooms: newTestRoomModel(t,
 			directoryProjection,
 			directoryProjector,
 			nil,
@@ -888,10 +915,10 @@ func TestWaitForRoomLeaveTail_PropagatesCallProjectionReadinessFailure(t *testin
 			nil,
 			nil,
 		),
-		callModel: &CallModel{},
+		calls: &CallModel{},
 	}
 
-	if err := core.waitForRoomLeaveTail(ctx, subject, seq); err == nil {
+	if err := model.waitForRoomLeaveTail(ctx, subject, seq); err == nil {
 		t.Fatal("waitForRoomLeaveTail() error = nil, want call projection readiness error")
 	}
 }
@@ -1036,7 +1063,7 @@ func TestCallState_SnapshotTracksRoomAggregateSeq(t *testing.T) {
 			RoomUpdated: &evtv1.RoomUpdatedEvent{RoomId: roomID, Name: "Room One"},
 		},
 	})
-	seq, err := core.EventPublisher.AppendEventuallyAndWait(ctx, core.callModel.callState.Projector(), evtstream.RoomAggregate(roomID), roomEvent)
+	seq, err := appendEventuallyAndWait(ctx, core.EventPublisher, core.callModel.callState.Projector(), evtstream.RoomAggregate(roomID), roomEvent)
 	if err != nil {
 		t.Fatalf("append room event() error = %v", err)
 	}
@@ -1061,7 +1088,7 @@ func TestCallState_SnapshotIgnoresAssetAggregateLifecycleSeq(t *testing.T) {
 			RoomUpdated: &evtv1.RoomUpdatedEvent{RoomId: roomID, Name: "Room One"},
 		},
 	})
-	roomSeq, err := core.EventPublisher.AppendEventuallyAndWait(ctx, core.callModel.callState.Projector(), evtstream.RoomAggregate(roomID), roomEvent)
+	roomSeq, err := appendEventuallyAndWait(ctx, core.EventPublisher, core.callModel.callState.Projector(), evtstream.RoomAggregate(roomID), roomEvent)
 	if err != nil {
 		t.Fatalf("append room event() error = %v", err)
 	}
@@ -1148,7 +1175,7 @@ func TestCallState_RejoinAfterLeaveRecordsNewTransitions(t *testing.T) {
 	ctx := testContext(t)
 	roomID := "room1"
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := core.HandleCallParticipantJoined(ctx, roomID, "user1"); err != nil {
 			t.Fatalf("HandleCallParticipantJoined(%d) error = %v", i, err)
 		}
@@ -1453,7 +1480,7 @@ func TestCallState_RemoveMemberRemovesOnlyTargetFromCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRoom: %v", err)
 	}
-	for _, user := range []*evtv1.User{target, other} {
+	for _, user := range []*readmodel.User{target, other} {
 		if _, err := core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id); err != nil {
 			t.Fatalf("JoinRoom %s: %v", user.Id, err)
 		}
@@ -1465,7 +1492,7 @@ func TestCallState_RemoveMemberRemovesOnlyTargetFromCall(t *testing.T) {
 	recorder := &recordingLiveKitParticipantClient{}
 	core.callModel.livekit = recorder
 
-	removed, err := core.RemoveMember(ctx, manager.Id, KindChannel, room.Id, target.Id)
+	removed, err := core.roomMemberships.RemoveMember(ctx, manager.Id, KindChannel, room.Id, target.Id)
 	if err != nil {
 		t.Fatalf("RemoveMember: %v", err)
 	}
@@ -1511,7 +1538,7 @@ func TestCallState_BanMemberRemovesTargetFromCall(t *testing.T) {
 	recorder := &recordingLiveKitParticipantClient{}
 	core.callModel.livekit = recorder
 
-	if _, err := core.BanMember(ctx, moderator.Id, KindChannel, room.Id, target.Id, "moderation test", nil); err != nil {
+	if _, err := core.roomMemberships.BanMember(ctx, moderator.Id, KindChannel, room.Id, target.Id, "moderation test", nil); err != nil {
 		t.Fatalf("BanMember: %v", err)
 	}
 
@@ -1590,7 +1617,7 @@ func TestCallState_LiveKitRemovalFailureDoesNotFailRoomLeave(t *testing.T) {
 }
 
 func TestCallState_RoomLeaveQueuesCommittedKeyCleanupAfterImmediateFailure(t *testing.T) {
-	core, _ := setupTestCore(t)
+	core, keys := setupTestCoreWithShredFault(t)
 	ctx := testContext(t)
 
 	user, err := core.CreateUser(ctx, SystemActorID, "call-shred-retry-user", "Call Shred Retry User", "password")
@@ -1610,9 +1637,9 @@ func TestCallState_RoomLeaveQueuesCommittedKeyCleanupAfterImmediateFailure(t *te
 	session, _ := core.callModel.activeCall(room.Id)
 	recorder := &recordingLiveKitParticipantClient{}
 	core.callModel.livekit = recorder
-	workingKeys := core.encryption.callKeys
+	workingKeys := keys.delegate
 	shredErr := errors.New("kms shred unavailable")
-	core.callModel.callKeys = failingShredCallKeyStore{delegate: workingKeys, err: shredErr}
+	keys.failShred(shredErr)
 
 	err = core.LeaveRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 	if !errors.Is(err, shredErr) {
@@ -1625,17 +1652,46 @@ func TestCallState_RoomLeaveQueuesCommittedKeyCleanupAfterImmediateFailure(t *te
 		t.Fatalf("RoomMembershipExists = %v, %v; want false, nil", isMember, err)
 	}
 
-	core.callModel.callKeys = workingKeys
-	info, err := core.callModel.keyCleanupConsumer.Info(ctx)
-	if err != nil {
-		t.Fatalf("call-key cleanup consumer: %v", err)
+	keys.restoreShred()
+	waitForDurableCallKeyCleanup(t, ctx, core, workingKeys, session.E2EEKeyRef)
+}
+
+// waitForCallKeyCleanupWork waits until the effect handoff consumer reports
+// pending or unacknowledged work. nats-server updates a consumer's
+// pending count asynchronously after it acknowledges a publish, so an
+// immediate Info call can still report zero.
+func waitForCallKeyCleanupWork(t *testing.T, ctx context.Context, core *ChattoCore) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := core.effectHandoffConsumer.Info(ctx)
+		if err == nil && info.NumPending+uint64(info.NumAckPending) > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("effect handoff consumer = %+v, %v; want pending work", info, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if info.NumPending+uint64(info.NumAckPending) == 0 {
-		t.Fatalf("call-key cleanup consumer = %+v; want durable retry work", info)
-	}
-	if exists, err := workingKeys.CallKeyExists(ctx, session.E2EEKeyRef); err != nil || !exists {
-		t.Fatalf("CallKeyExists before durable retry = %v, %v; want true, nil", exists, err)
-	}
+}
+
+// waitForDurableCallKeyCleanup waits until the job queue owns call-key cleanup
+// after the immediate cleanup on the command path failed. The job either
+// succeeded and removed the key, or remains queued for a later attempt.
+func waitForDurableCallKeyCleanup(t *testing.T, ctx context.Context, core *ChattoCore, keys kms.CallKeyStore, keyRef string) {
+	t.Helper()
+	waitForRecoveryTest(t, 5*time.Second, func() bool {
+		for _, job := range jobsOfType(t, ctx, core, jobTypeCallKeyCleanup) {
+			switch job.Status {
+			case jobqueue.Queued, jobqueue.Running:
+				return true
+			case jobqueue.Succeeded:
+				exists, err := keys.CallKeyExists(ctx, keyRef)
+				return err == nil && !exists
+			}
+		}
+		return false
+	}, "durable call-key cleanup job")
 }
 
 func TestCallState_DurableWorkerDiscoversLaterReplicaKeyCleanup(t *testing.T) {
@@ -1663,14 +1719,11 @@ func TestCallState_DurableWorkerDiscoversLaterReplicaKeyCleanup(t *testing.T) {
 	if exists, err := workingKeys.CallKeyExists(ctx, keyRef); err != nil || !exists {
 		t.Fatalf("CallKeyExists after replica failure = %v, %v; want true, nil", exists, err)
 	}
-	info, err := core.callModel.keyCleanupConsumer.Info(ctx)
-	if err != nil || info.NumPending == 0 {
-		t.Fatalf("call-key cleanup queue before worker = %+v, %v; want pending work", info, err)
-	}
+	waitForCallKeyCleanupWork(t, ctx, core)
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- core.callModel.Run(workerCtx) }()
+	go func() { done <- runWithEffectJobs(workerCtx, core, core.runEffectHandoff) }()
 	waitForRecoveryTest(t, 5*time.Second, func() bool {
 		exists, err := workingKeys.CallKeyExists(ctx, keyRef)
 		return err == nil && !exists
@@ -1682,7 +1735,7 @@ func TestCallState_DurableWorkerDiscoversLaterReplicaKeyCleanup(t *testing.T) {
 }
 
 func TestCallState_ReconciliationCleansHistoricalMembershipOnlyLeave(t *testing.T) {
-	core, _ := setupTestCore(t)
+	core, keys := setupTestCoreWithShredFault(t)
 	ctx := testContext(t)
 
 	user, err := core.CreateUser(ctx, SystemActorID, "call-legacy-leave-user", "Call Legacy Leave User", "password")
@@ -1722,15 +1775,15 @@ func TestCallState_ReconciliationCleansHistoricalMembershipOnlyLeave(t *testing.
 		UserIDs:       []string{user.Id},
 	}}}
 	core.callModel.livekit = recorder
-	workingKeys := core.encryption.callKeys
+	workingKeys := keys.delegate
 	shredErr := errors.New("kms shred unavailable")
-	core.callModel.callKeys = failingShredCallKeyStore{delegate: workingKeys, err: shredErr}
+	keys.failShred(shredErr)
 	if err := core.callModel.reconcileWithLiveKit(ctx, func() (context.Context, context.CancelFunc) {
 		return context.WithCancel(ctx)
 	}); !errors.Is(err, shredErr) {
 		t.Fatalf("reconcileWithLiveKit error = %v, want shred error", err)
 	}
-	if len(recorder.removed) != 1 || recorder.removed[0].spaceID != LegacySpaceIDForRoomKind(KindChannel) || recorder.removed[0].userID != user.Id {
+	if len(recorder.removed) != 1 || recorder.removed[0].legacySpaceID != LegacySpaceIDForRoomKind(KindChannel) || recorder.removed[0].userID != user.Id {
 		t.Fatalf("LiveKit removals = %#v, want historical participant eviction", recorder.removed)
 	}
 	if exists, err := workingKeys.CallKeyExists(ctx, session.E2EEKeyRef); err != nil || !exists {
@@ -1744,14 +1797,8 @@ func TestCallState_ReconciliationCleansHistoricalMembershipOnlyLeave(t *testing.
 		t.Fatalf("durable call-ended recovery facts = %#v, want call %s", ended, session.CallID)
 	}
 
-	core.callModel.callKeys = workingKeys
-	info, err := core.callModel.keyCleanupConsumer.Info(ctx)
-	if err != nil {
-		t.Fatalf("call-key cleanup consumer: %v", err)
-	}
-	if info.NumPending+uint64(info.NumAckPending) == 0 {
-		t.Fatalf("call-key cleanup consumer = %+v; want durable retry work", info)
-	}
+	keys.restoreShred()
+	waitForDurableCallKeyCleanup(t, ctx, core, workingKeys, session.E2EEKeyRef)
 }
 
 func TestCallState_ReconciliationCorrectsProjection(t *testing.T) {
@@ -2232,7 +2279,7 @@ func TestCallState_ReconcileBestEffortLogsLiveKitFailureCleanupSummaryAtThreshol
 }
 
 func TestCallState_ReconcileWithLiveKitErrorReportsCleanupFailure(t *testing.T) {
-	core, _ := setupTestCore(t)
+	core, keys := setupTestCoreWithShredFault(t)
 	ctx := testContext(t)
 	roomID := "room1"
 
@@ -2242,10 +2289,7 @@ func TestCallState_ReconcileWithLiveKitErrorReportsCleanupFailure(t *testing.T) 
 	liveKitErr := errors.New("livekit unavailable")
 	shredErr := errors.New("kms shred unavailable")
 	core.callModel.livekit = fakeLiveKitParticipantLister{err: liveKitErr}
-	core.callModel.callKeys = failingShredCallKeyStore{
-		delegate: core.encryption.callKeys,
-		err:      shredErr,
-	}
+	keys.failShred(shredErr)
 
 	var err error
 	for i := 1; i <= callReconcileListFailureThreshold; i++ {
@@ -2366,7 +2410,7 @@ func TestCallState_ReconcileWithLiveKitSuccessOnAnotherReplicaResetsListFailureC
 }
 
 func TestCallState_CallEndedCommitsWhenKeyShredFails(t *testing.T) {
-	core, _ := setupTestCore(t)
+	core, keys := setupTestCoreWithShredFault(t)
 	ctx := testContext(t)
 	roomID := "room1"
 
@@ -2383,10 +2427,7 @@ func TestCallState_CallEndedCommitsWhenKeyShredFails(t *testing.T) {
 	}
 
 	shredErr := errors.New("kms shred unavailable")
-	core.callModel.callKeys = failingShredCallKeyStore{
-		delegate: core.encryption.callKeys,
-		err:      shredErr,
-	}
+	keys.failShred(shredErr)
 	err = core.RecordCallParticipantLeft(ctx, roomID, "user1", evtv1.CallParticipantEventSource_CALL_PARTICIPANT_EVENT_SOURCE_USER)
 	if !errors.Is(err, shredErr) {
 		t.Fatalf("RecordCallParticipantLeft() error = %v, want shred error", err)
@@ -2514,5 +2555,47 @@ func TestVoiceCallE2EEKey_PerCallAndShreddedOnEnd(t *testing.T) {
 	}
 	if key3 == "" || key3 == key1 {
 		t.Fatalf("New call should get a fresh E2EE key")
+	}
+}
+
+// Replicas that reconcile the same unmatched LiveKit call at the same time
+// record exactly one ended fact for it.
+func TestEnsureUnmatchedCallEndedFactIsUniqueAcrossConcurrentReconcilers(t *testing.T) {
+	core, _ := setupTestCore(t)
+	ctx := testContext(t)
+	snapshot := liveKitParticipantSnapshot{RoomID: "room-concurrent-end", CallID: "call-concurrent-end"}
+
+	const reconcilers = 8
+	start := make(chan struct{})
+	errs := make(chan error, reconcilers)
+	var wg sync.WaitGroup
+	for range reconcilers {
+		wg.Go(func() {
+			<-start
+			errs <- core.callModel.ensureUnmatchedCallEndedFact(ctx, snapshot)
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("ensureUnmatchedCallEndedFact: %v", err)
+		}
+	}
+
+	subject := evtstream.RoomAggregate(snapshot.RoomID).Subject(evtstream.EventCallEnded)
+	endedEvents, _, err := core.EventPublisher.SubjectEvents(ctx, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := 0
+	for _, event := range endedEvents {
+		if event.GetVoiceCallEnded().GetCallId() == snapshot.CallID {
+			ended++
+		}
+	}
+	if ended != 1 {
+		t.Fatalf("ended facts for the call = %d, want 1", ended)
 	}
 }

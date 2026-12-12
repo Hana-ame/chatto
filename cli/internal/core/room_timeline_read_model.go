@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"hmans.de/chatto/internal/encryption"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // RoomTimelineReads returns the operation-level model for user-facing room
@@ -22,6 +22,12 @@ func (c *ChattoCore) RoomTimelineReads() *RoomTimelineReadModel {
 type RoomTimelineReadModel struct {
 	core  *ChattoCore
 	rooms *RoomModel
+}
+
+// newRoomTimelineReadModel returns a RoomTimelineReadModel. core supplies
+// body hydration and the remaining timeline helpers (see ADR-115).
+func newRoomTimelineReadModel(core *ChattoCore, rooms *RoomModel) *RoomTimelineReadModel {
+	return &RoomTimelineReadModel{core: core, rooms: rooms}
 }
 
 // MessageHydrationState returns detached projection metadata for rendering one
@@ -91,7 +97,7 @@ func (s *RoomTimelineReadModel) GetRoomEvents(ctx context.Context, input RoomTim
 	if err != nil {
 		return nil, err
 	}
-	visible, err := s.roomTimelineVisibility(ctx, input.ActorID, kind, room.Id)
+	visible, cutoff, err := s.roomTimelineVisibility(ctx, input.ActorID, kind, room.Id)
 	if err != nil {
 		return nil, err
 	}
@@ -99,11 +105,11 @@ func (s *RoomTimelineReadModel) GetRoomEvents(ctx context.Context, input RoomTim
 	var page *RoomEventsResult
 	switch {
 	case input.AfterSeq != nil:
-		page, err = s.core.getRoomEventsAfter(ctx, kind, room.Id, *input.AfterSeq, input.Limit, visible)
+		page, err = s.core.getRoomEventsAfter(ctx, kind, room.Id, *input.AfterSeq, input.Limit, cutoff, visible)
 	case input.BeforeSeq != nil:
-		page, err = s.core.getRoomEvents(ctx, kind, room.Id, input.Limit, input.BeforeSeq, visible)
+		page, err = s.core.getRoomEvents(ctx, kind, room.Id, input.Limit, input.BeforeSeq, cutoff, visible)
 	default:
-		page, err = s.core.getRoomEvents(ctx, kind, room.Id, input.Limit, nil, visible)
+		page, err = s.core.getRoomEvents(ctx, kind, room.Id, input.Limit, nil, cutoff, visible)
 	}
 	if err != nil {
 		return nil, err
@@ -119,12 +125,12 @@ func (s *RoomTimelineReadModel) GetRoomEventsAround(ctx context.Context, actorID
 	if strings.TrimSpace(eventID) == "" {
 		return nil, invalidArgument("event_id is required")
 	}
-	visible, err := s.roomTimelineVisibility(ctx, actorID, kind, room.Id)
+	visible, cutoff, err := s.roomTimelineVisibility(ctx, actorID, kind, room.Id)
 	if err != nil {
 		return nil, err
 	}
 
-	result, err := s.core.getRoomEventsAround(ctx, kind, room.Id, eventID, limit, visible)
+	result, err := s.core.getRoomEventsAround(ctx, kind, room.Id, eventID, limit, cutoff, visible)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +165,7 @@ func (s *RoomTimelineReadModel) BatchGetMessages(ctx context.Context, actorID, r
 		return nil, err
 	}
 
-	for attempt := 0; attempt < maxTimelineHydrationAttempts; attempt++ {
+	for range maxTimelineHydrationAttempts {
 		seen := make(map[string]struct{}, len(eventIDs))
 		entries := make([]*TimelineEntry, 0, len(eventIDs))
 		bodyReferences := make([]TimelineBodyReference, 0, len(eventIDs))
@@ -295,27 +301,25 @@ func (s *RoomTimelineReadModel) GetThreadEventsAround(ctx context.Context, actor
 	}, nil
 }
 
-func (s *RoomTimelineReadModel) roomTimelineVisibility(ctx context.Context, actorID string, kind RoomKind, roomID string) (func(*TimelineEntry) bool, error) {
-	broad, err := s.core.CanReadMessages(ctx, actorID, kind, roomID)
+func (s *RoomTimelineReadModel) roomTimelineVisibility(ctx context.Context, actorID string, kind RoomKind, roomID string) (func(*TimelineEntry) bool, uint64, error) {
+	var access roomMessageReadAccess
+	err := s.core.contentView.ReadContext(ctx, func(readCtx context.Context, _ uint64) error {
+		var err error
+		access, err = s.core.authorization.roomMessageReadAccess(readCtx, actorID, kind, roomID)
+		return err
+	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if broad {
-		return nil, nil
+	if access.broad && access.historyCutoff == 0 {
+		return nil, 0, nil
 	}
-	interactions, err := s.core.CanReadMessageInteractions(ctx, actorID, kind, roomID)
-	if err != nil {
-		return nil, err
-	}
-	if !interactions {
-		return nil, ErrPermissionDenied
+	if !access.broad && !access.interactions {
+		return nil, 0, ErrPermissionDenied
 	}
 	return func(entry *TimelineEntry) bool {
-		if entry == nil || entry.ThreadRootEventID == "" {
-			return false
-		}
-		return s.core.roomModel.hasThreadInteraction(actorID, roomID, entry.ThreadRootEventID)
-	}, nil
+		return s.core.roomModel.canReadTimelineEntryLocked(access, actorID, roomID, entry)
+	}, access.historyCutoff, nil
 }
 
 func (s *RoomTimelineReadModel) threadRootEvent(ctx context.Context, kind RoomKind, roomID, threadRootEventID string) (*RoomEvent, error) {
@@ -331,6 +335,13 @@ func (s *RoomTimelineReadModel) threadRootEvent(ctx context.Context, kind RoomKi
 		return nil, fmt.Errorf("thread root event not found: %w", ErrNotFound)
 	}
 	return &RoomEvent{Event: event, Sequence: seq}, nil
+}
+
+// roomEvent hydrates one room-visible event without authorization. It returns
+// nil when the event is absent, is in another room, or is a hidden echo. The
+// caller must already have authorized the read.
+func (s *RoomTimelineReadModel) roomEvent(ctx context.Context, kind RoomKind, roomID, eventID string) (*evtv1.Event, error) {
+	return s.core.GetRoomEventByEventID(ctx, kind, roomID, eventID)
 }
 
 func (s *RoomTimelineReadModel) messageEvent(ctx context.Context, kind RoomKind, roomID, eventID string) (*evtv1.Event, error) {

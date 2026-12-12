@@ -14,18 +14,17 @@ import (
 	"connectrpc.com/authn"
 	"connectrpc.com/connect"
 	"connectrpc.com/grpcreflect"
-	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	"hmans.de/chatto/internal/pb/chatto/admin/v1/adminv1connect"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	"hmans.de/chatto/internal/pb/chatto/api/v1/apiv1connect"
-	"hmans.de/chatto/internal/pb/chatto/auth/v1/authv1connect"
-	"hmans.de/chatto/internal/pb/chatto/discovery/v1/discoveryv1connect"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1/adminv1connect"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1/apiv1connect"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1/authv1connect"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1/discoveryv1connect"
 )
 
 func TestAPIHandlers(t *testing.T) {
@@ -51,8 +50,9 @@ func TestAPIHandlers(t *testing.T) {
 		"/" + authv1connect.ServerSetupServiceName + "/",
 		"/" + authv1connect.PushSubscriptionCleanupServiceName + "/",
 		"/" + adminv1connect.AdminDiagnosticsServiceName + "/",
+		"/" + adminv1connect.AdminJobServiceName + "/",
 		"/" + adminv1connect.AdminEventLogServiceName + "/",
-		"/" + adminv1connect.AdminInviteLinkServiceName + "/",
+		"/" + adminv1connect.AdminInvitationCodeServiceName + "/",
 		"/" + adminv1connect.AdminOAuthClientServiceName + "/",
 		"/" + adminv1connect.AdminRoomLayoutServiceName + "/",
 		"/" + adminv1connect.AdminUserServiceName + "/",
@@ -69,6 +69,7 @@ func TestAPIHandlers(t *testing.T) {
 		"/" + apiv1connect.RoleServiceName + "/",
 		"/" + apiv1connect.RoomDirectoryServiceName + "/",
 		"/" + apiv1connect.RoomServiceName + "/",
+		"/" + apiv1connect.RoomInvitationServiceName + "/",
 		"/" + discoveryv1connect.ServerDiscoveryServiceName + "/",
 		"/" + apiv1connect.ServerServiceName + "/",
 		"/" + apiv1connect.ThreadServiceName + "/",
@@ -120,9 +121,10 @@ func TestAPIHandlerAuthPolicies(t *testing.T) {
 		"/" + adminv1connect.AdminServerServiceName + "/":            AuthPolicyAuthenticatedUser,
 		"/" + authv1connect.ExternalIdentityAuthServiceName + "/":    AuthPolicyPublic,
 		"/" + authv1connect.PushSubscriptionCleanupServiceName + "/": AuthPolicyPublic,
+		"/" + adminv1connect.AdminJobServiceName + "/":               AuthPolicyAuthenticatedUser,
 		"/" + adminv1connect.AdminDiagnosticsServiceName + "/":       AuthPolicyAuthenticatedUser,
 		"/" + adminv1connect.AdminEventLogServiceName + "/":          AuthPolicyAuthenticatedUser,
-		"/" + adminv1connect.AdminInviteLinkServiceName + "/":        AuthPolicyAuthenticatedUser,
+		"/" + adminv1connect.AdminInvitationCodeServiceName + "/":    AuthPolicyAuthenticatedUser,
 		"/" + adminv1connect.AdminOAuthClientServiceName + "/":       AuthPolicyAuthenticatedUser,
 		"/" + adminv1connect.AdminRoomLayoutServiceName + "/":        AuthPolicyAuthenticatedUser,
 		"/" + adminv1connect.AdminUserServiceName + "/":              AuthPolicyAuthenticatedUser,
@@ -138,6 +140,7 @@ func TestAPIHandlerAuthPolicies(t *testing.T) {
 		"/" + adminv1connect.AdminRoleServiceName + "/":              AuthPolicyAuthenticatedUser,
 		"/" + apiv1connect.RoleServiceName + "/":                     AuthPolicyAuthenticatedUser,
 		"/" + apiv1connect.RoomDirectoryServiceName + "/":            AuthPolicyAuthenticatedUser,
+		"/" + apiv1connect.RoomInvitationServiceName + "/":           AuthPolicyAuthenticatedUser,
 		"/" + apiv1connect.RoomServiceName + "/":                     AuthPolicyAuthenticatedUser,
 		"/" + discoveryv1connect.ServerDiscoveryServiceName + "/":    AuthPolicyPublic,
 		"/" + apiv1connect.ServerServiceName + "/":                   AuthPolicyAuthenticatedUser,
@@ -156,8 +159,20 @@ func TestAPIHandlerAuthPolicies(t *testing.T) {
 	}
 }
 
+// mountedChattoServiceNames returns the names of the Chatto services of the
+// public listener, without the reflection services.
+func mountedChattoServiceNames() []string {
+	var names []string
+	for _, name := range serviceNames(New(nil, config.ChattoConfig{}, "test").Handlers()) {
+		if strings.HasPrefix(name, "chatto.") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func TestPublicReflectionResolver(t *testing.T) {
-	resolver, err := publicReflectionResolver(publicReflectionServiceNames)
+	resolver, err := publicReflectionResolver(mountedChattoServiceNames())
 	if err != nil {
 		t.Fatalf("publicReflectionResolver: %v", err)
 	}
@@ -287,7 +302,7 @@ func TestUserServiceUploadAvatarRequestLimit(t *testing.T) {
 func TestCreateMessageAttachmentAssetIDsValidateThroughConnectHandler(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	mux := http.NewServeMux()
-	path, handler := apiv1connect.NewMessageServiceHandler(env.messages, HandlerOptions()...)
+	path, handler := apiv1connect.NewMessageServiceHandler(env.messages, HandlerOptionsForWebserver(config.WebserverConfig{})...)
 	mux.Handle(path, handler)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -327,18 +342,18 @@ func TestCreateMessageAttachmentAssetIDsValidateThroughConnectHandler(t *testing
 func TestBatchGetResourceRequestsValidateThroughConnectHandlers(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	mux := http.NewServeMux()
-	rolePath, roleHandler := apiv1connect.NewRoleServiceHandler(env.publicRoles, HandlerOptions()...)
-	roomDirectoryPath, roomDirectoryHandler := apiv1connect.NewRoomDirectoryServiceHandler(env.directory, HandlerOptions()...)
-	assetPath, assetHandler := apiv1connect.NewAssetServiceHandler(env.assets, HandlerOptions()...)
-	messagePath, messageHandler := apiv1connect.NewMessageServiceHandler(env.messages, HandlerOptions()...)
-	serverPath, serverHandler := apiv1connect.NewServerServiceHandler(env.serverState, HandlerOptions()...)
-	userPath, userHandler := apiv1connect.NewUserServiceHandler(env.users, HandlerOptions()...)
-	roomPath, roomHandler := apiv1connect.NewRoomServiceHandler(env.rooms, HandlerOptions()...)
-	notificationPath, notificationHandler := apiv1connect.NewNotificationServiceHandler(env.notifications, HandlerOptions()...)
-	notificationPolicyPath, notificationPolicyHandler := apiv1connect.NewNotificationPolicyServiceHandler(env.notificationPolicies, HandlerOptions()...)
-	voicePath, voiceHandler := apiv1connect.NewVoiceCallServiceHandler(env.voice, HandlerOptions()...)
-	adminMemberPath, adminMemberHandler := adminv1connect.NewAdminUserServiceHandler(env.adminUsers, HandlerOptions()...)
-	adminServerPath, adminServerHandler := adminv1connect.NewAdminServerServiceHandler(env.serverState, HandlerOptions()...)
+	rolePath, roleHandler := apiv1connect.NewRoleServiceHandler(env.publicRoles, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	roomDirectoryPath, roomDirectoryHandler := apiv1connect.NewRoomDirectoryServiceHandler(env.directory, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	assetPath, assetHandler := apiv1connect.NewAssetServiceHandler(env.assets, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	messagePath, messageHandler := apiv1connect.NewMessageServiceHandler(env.messages, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	serverPath, serverHandler := apiv1connect.NewServerServiceHandler(env.serverState, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	userPath, userHandler := apiv1connect.NewUserServiceHandler(env.users, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	roomPath, roomHandler := apiv1connect.NewRoomServiceHandler(env.rooms, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	notificationPath, notificationHandler := apiv1connect.NewNotificationServiceHandler(env.notifications, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	notificationPolicyPath, notificationPolicyHandler := apiv1connect.NewNotificationPolicyServiceHandler(env.notificationPolicies, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	voicePath, voiceHandler := apiv1connect.NewVoiceCallServiceHandler(env.voice, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	adminMemberPath, adminMemberHandler := adminv1connect.NewAdminUserServiceHandler(env.adminUsers, HandlerOptionsForWebserver(config.WebserverConfig{})...)
+	adminServerPath, adminServerHandler := adminv1connect.NewAdminServerServiceHandler(env.serverState, HandlerOptionsForWebserver(config.WebserverConfig{})...)
 	mux.Handle(rolePath, roleHandler)
 	mux.Handle(roomDirectoryPath, roomDirectoryHandler)
 	mux.Handle(assetPath, assetHandler)
@@ -527,13 +542,13 @@ func TestConnectErrorMapping(t *testing.T) {
 		{"message not found", core.ErrMessageNotFound, connect.CodeNotFound},
 		{"message attachment not found", core.ErrMessageAttachmentNotFound, connect.CodeNotFound},
 		{"message link preview not found", core.ErrMessageLinkPreviewNotFound, connect.CodeNotFound},
-		{"jetstream key not found", jetstream.ErrKeyNotFound, connect.CodeNotFound},
 		{"message too long", core.ErrMessageTooLong, connect.CodeInvalidArgument},
 		{"invalid argument", core.ErrInvalidArgument, connect.CodeInvalidArgument},
 		{"invalid permission", core.ErrInvalidPermission, connect.CodeInvalidArgument},
 		{"wrapped invalid permission", fmt.Errorf("%w: unknown.permission", core.ErrInvalidPermission), connect.CodeInvalidArgument},
 		{"login change cooldown", core.ErrLoginChangeCooldown, connect.CodeFailedPrecondition},
 		{"wrapped login change cooldown", fmt.Errorf("update profile: %w", core.ErrLoginChangeCooldown), connect.CodeFailedPrecondition},
+		{"call participant limit", core.ErrCallParticipantLimit, connect.CodeResourceExhausted},
 		{"limit exceeded", core.ErrLimitExceeded, connect.CodeResourceExhausted},
 		{"reaction limit exceeded", core.ErrReactionLimitExceeded, connect.CodeResourceExhausted},
 		{"push subscription limit reached", core.ErrPushSubscriptionLimitReached, connect.CodeResourceExhausted},
@@ -560,7 +575,7 @@ func TestConnectErrorMapping(t *testing.T) {
 }
 
 func TestSafeInternalErrorForLogRedactsSensitiveSubstrings(t *testing.T) {
-	err := errors.New("failed for email=person@example.test token=cht_ATabcdef123456 redirect=https://chat.example.test/callback?code=secret&state=s url=https://chat.example.test/path?code=secret&state=s and raw other@example.test with https://chat.example.test/invite/1Iabc123def4567abcdefghijklmnop")
+	err := errors.New("failed for email=person@example.test token=cht_ATabcdef123456 redirect=https://chat.example.test/callback?code=secret&state=s url=https://chat.example.test/path?code=secret&state=s and raw other@example.test")
 
 	got := safeInternalErrorForLog(err)
 	for _, forbidden := range []string{
@@ -569,13 +584,12 @@ func TestSafeInternalErrorForLogRedactsSensitiveSubstrings(t *testing.T) {
 		"cht_ATabcdef123456",
 		"code=secret",
 		"state=s",
-		"1Iabc123def4567abcdefghijklmnop",
 	} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("safeInternalErrorForLog leaked %q in %q", forbidden, got)
 		}
 	}
-	for _, want := range []string{"email=[redacted]", "redirect=[redacted]", "token=[redacted]", "?[redacted]", "[redacted-email]", "/invite/[redacted]"} {
+	for _, want := range []string{"email=[redacted]", "redirect=[redacted]", "token=[redacted]", "?[redacted]", "[redacted-email]"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("safeInternalErrorForLog = %q, want redaction marker %q", got, want)
 		}
@@ -618,5 +632,29 @@ func TestAPIPermissionExplanationMarksWinningTraceFirst(t *testing.T) {
 	}
 	if trace[1].GetApplied() {
 		t.Fatalf("second trace entry applied = true, want false")
+	}
+}
+
+func TestAdminRolePermissionArraysAreReserved(t *testing.T) {
+	descriptor := (&adminv1.AdminRole{}).ProtoReflect().Descriptor()
+	for _, removed := range []struct {
+		name   protoreflect.Name
+		number protoreflect.FieldNumber
+	}{
+		{"permissions", 2},
+		{"permission_denials", 3},
+	} {
+		if descriptor.Fields().ByName(removed.name) != nil || descriptor.Fields().ByNumber(removed.number) != nil {
+			t.Fatalf("AdminRole still exposes %s", removed.name)
+		}
+		if !descriptor.ReservedNames().Has(removed.name) || !descriptor.ReservedRanges().Has(removed.number) {
+			t.Fatalf("AdminRole must reserve removed field %s (%d)", removed.name, removed.number)
+		}
+	}
+	for _, name := range []protoreflect.Name{"member_count", "permission_grant_count", "permission_denial_count"} {
+		field := descriptor.Fields().ByName(name)
+		if field == nil || !field.HasPresence() {
+			t.Fatalf("AdminRole must retain optional aggregate field %s", name)
+		}
 	}
 }

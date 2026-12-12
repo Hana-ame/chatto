@@ -8,7 +8,8 @@ async function touchDrag(
   page: import('@playwright/test').Page,
   fromX: number,
   toX: number,
-  y: number
+  y: number,
+  whileDragging?: () => Promise<void>
 ) {
   const client = await page.context().newCDPSession(page);
   const steps = 6;
@@ -24,6 +25,7 @@ async function touchDrag(
       type: 'touchMove',
       touchPoints: [{ x, y }]
     });
+    if (i === steps / 2) await whileDragging?.();
   }
 
   await client.send('Input.dispatchTouchEvent', {
@@ -165,7 +167,42 @@ test.describe('Mobile Navigation', () => {
     await expect(roomList).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
   });
 
-  test('sidebar closes on a leftward mouse drag on mobile', async ({ page, chatPage }) => {
+  test('a mobile thread takes the first swipe before the sidebar opens', async ({
+    page,
+    chatPage
+  }) => {
+    await createAndLoginTestUser(page);
+    await chatPage.goto();
+    const room = await chatPage.enterRoom('general');
+    const message = await room.sendMessage('Thread swipe test');
+    await message.openThread();
+    await room.expectThreadPaneVisible();
+    await page.setViewportSize({ width: 375, height: 667 });
+
+    const roomList = page.locator('.room-list');
+    // The app header sits outside the thread. Both surfaces must drag the same overlay.
+    const pane = page.getByTestId('thread-pane');
+    const assertThreadDragging = async () => {
+      await expect.poll(async () => (await pane.boundingBox())?.x ?? 0).toBeGreaterThan(50);
+      await expect(page.locator('[data-sidebar-dragging="true"]')).toHaveCount(0);
+      await expect(page.getByTestId('mobile-sidebar-backdrop')).toHaveCSS('opacity', '0');
+    };
+    await touchDrag(page, 80, 320, 28, assertThreadDragging);
+    await room.expectThreadRouteClosed();
+    await expect(roomList).not.toBeVisible();
+
+    await page.goBack();
+    await room.expectThreadPaneVisible();
+    await touchDrag(page, 80, 320, 200, assertThreadDragging);
+    await room.expectThreadRouteClosed();
+    await expect(page.getByTestId('thread-pane')).toHaveCount(0);
+    await expect(roomList).not.toBeVisible();
+
+    await touchDrag(page, 80, 320, 200);
+    await expect(roomList).toBeVisible();
+  });
+
+  test('sidebar ignores mouse drags in the narrow layout', async ({ page, chatPage }) => {
     await createAndLoginTestUser(page);
     await chatPage.goto();
     const roomPage = await chatPage.enterRoom('general');
@@ -182,6 +219,15 @@ test.describe('Mobile Navigation', () => {
     await page.mouse.move(320, 160);
     await page.mouse.down();
     await page.mouse.move(20, 160, { steps: 6 });
+    await page.mouse.up();
+
+    await expect(roomList).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
+    await hamburger.click();
+    await expect(roomList).not.toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
+
+    await page.mouse.move(100, 160);
+    await page.mouse.down();
+    await page.mouse.move(320, 160, { steps: 6 });
     await page.mouse.up();
 
     await expect(roomList).not.toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
@@ -261,15 +307,15 @@ test.describe('Mobile Navigation', () => {
     await createAndLoginTestUser(page);
     await chatPage.goto();
 
-    // Navigate to a page with a subtitle (notifications page)
-    await page.goto(routes.notifications);
-    await page.waitForURL(routes.notifications);
+    // Threads retains a subtitle; the compact notification header does not.
+    await page.goto(routes.threads);
+    await page.waitForURL(routes.threads);
 
     // Ensure desktop viewport first
     await page.setViewportSize({ width: 1280, height: 720 });
 
     // Subtitle should be visible on desktop
-    const subtitle = page.locator("text=Here's what's new");
+    const subtitle = page.getByText('New activity in your threads', { exact: true });
     await expect(subtitle).toBeVisible();
 
     // Resize to mobile
@@ -279,7 +325,7 @@ test.describe('Mobile Navigation', () => {
     await expect(subtitle).not.toBeVisible();
 
     // Title should still be visible
-    await expect(page.getByRole('heading', { name: 'Notifications' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Threads', exact: true })).toBeVisible();
   });
 
   test('room header omits redundant server name on mobile', async ({ page, chatPage }) => {

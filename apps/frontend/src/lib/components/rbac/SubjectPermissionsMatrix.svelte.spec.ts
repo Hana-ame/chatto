@@ -174,7 +174,11 @@ it('visually hides the redundant filter label and focuses the filter with Cmd/Ct
 it('locks inherited binary grants and only clears direct grants', () => {
   const onCycle = vi.fn();
   const { container } = render(SubjectPermissionsMatrix, {
-    props: { data, onCycle, decisionMode: 'binary' }
+    props: {
+      data,
+      onCycle,
+      decisionMode: 'binary'
+    }
   });
 
   const inheritedAllow = container.querySelector(
@@ -208,7 +212,7 @@ it('locks inherited binary grants and only clears direct grants', () => {
   expect(container.querySelector('[class~="icon-[uil--times]"]')).toBeNull();
 });
 
-it('renders an ungrantable binary permission as a non-interactive locked cell', () => {
+it('locks an ungrantable binary permission', () => {
   const onCycle = vi.fn();
   const { container } = render(SubjectPermissionsMatrix, {
     props: {
@@ -396,12 +400,16 @@ it('puts bot membership first and keeps it separate from filtered permission row
   await expect
     .element(page.getByRole('dialog', { name: 'Joined' }))
     .toHaveTextContent('Room membership does not grant message permissions.');
+  await expect
+    .element(page.getByRole('dialog', { name: 'Joined' }))
+    .toHaveTextContent('In a Universal room, room.join controls membership.');
 });
 
 it.each([
   { joined: false, automatic: false, canJoin: false, canLeave: false, disabled: true },
   { joined: true, automatic: false, canJoin: false, canLeave: true, disabled: false },
-  { joined: true, automatic: true, canJoin: false, canLeave: false, disabled: true }
+  { joined: true, automatic: true, canJoin: false, canLeave: false, disabled: true },
+  { joined: false, automatic: true, canJoin: false, canLeave: false, disabled: true }
 ])('respects bot membership action availability: %j', (membership) => {
   const onMembershipChange = vi.fn();
   const room = {
@@ -430,6 +438,13 @@ it.each([
   ) as HTMLButtonElement;
   expect(button.disabled).toBe(membership.disabled);
   expect(button.getAttribute('aria-pressed')).toBe(String(membership.joined));
+  if (membership.automatic) {
+    expect(button.title).toBe(
+      membership.joined
+        ? '#work is Universal. room.join adds this account automatically.'
+        : '#work is Universal. Allow room.join to add this account automatically.'
+    );
+  }
   button.click();
   expect(onMembershipChange).toHaveBeenCalledTimes(membership.disabled ? 0 : 1);
 });
@@ -470,4 +485,29 @@ it('localizes tri-state cell labels, titles, and scope headings', async () => {
   expect(container.querySelector('span[title="General (Gruppe)"]')).not.toBeNull();
   expect(container.querySelector('span[title="DMs (DM)"]')).not.toBeNull();
   expect(container.textContent).toContain('Berechtigung');
+});
+
+it('fills the parent and keeps column headings visible while permission rows scroll', async () => {
+  const { container } = render(SubjectPermissionsMatrix, {
+    props: { data, fillHeight: true, onCycle: vi.fn() }
+  });
+  container.style.cssText = 'display: flex; flex-direction: column; height: 300px; width: 900px;';
+  const matrix = container.querySelector<HTMLElement>(
+    '[data-testid="subject-permissions-matrix"]'
+  )!;
+  const viewport = container.querySelector<HTMLElement>('.data-table-viewport > [role="region"]')!;
+  const header = container.querySelector('thead')!;
+  await vi.waitFor(() => {
+    expect(Math.round(matrix.getBoundingClientRect().height)).toBe(300);
+    expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight);
+  });
+  const top = header.getBoundingClientRect().top;
+  viewport.scrollTop = 100;
+  await vi.waitFor(() => {
+    expect(viewport.scrollTop).toBeGreaterThan(0);
+    expect(header.getBoundingClientRect().top).toBeCloseTo(top, 0);
+  });
+  expect(matrix.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+    container.getBoundingClientRect().bottom
+  );
 });

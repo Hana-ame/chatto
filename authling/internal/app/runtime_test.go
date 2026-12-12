@@ -17,24 +17,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/email"
+	"github.com/chattocorp/chatto/authling/internal/emailchange"
+	"github.com/chattocorp/chatto/authling/internal/evtstream"
+	"github.com/chattocorp/chatto/authling/internal/issuer"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/passwordreset"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
+	"github.com/chattocorp/chatto/authling/internal/registration"
+	"github.com/chattocorp/chatto/authling/internal/sessions"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/authling/internal/web"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/email"
-	"hmans.de/authling/internal/emailchange"
-	"hmans.de/authling/internal/evtstream"
-	"hmans.de/authling/internal/issuer"
-	"hmans.de/authling/internal/logging"
-	"hmans.de/authling/internal/passwordreset"
-	corev1 "hmans.de/authling/internal/pb/authling/core/v1"
-	"hmans.de/authling/internal/registration"
-	"hmans.de/authling/internal/sessions"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/authling/internal/web"
 )
 
 func TestRuntimeCreatesAccountWithReadYourWrites(t *testing.T) {
@@ -117,7 +116,7 @@ func TestOIDCIssuerCannotDriftAfterInitialization(t *testing.T) {
 	}
 	stopTestRuntime(t, first, cancelFirst, firstErrors)
 
-	restarted, err := New(testContext(t), cfg, logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	restarted, err := New(testContext(t), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +138,7 @@ func TestOIDCIssuerCannotDriftAfterInitialization(t *testing.T) {
 
 	drifted := cfg
 	drifted.HTTP.PublicURL = "http://localhost:8081"
-	invalid, err := New(testContext(t), drifted, logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	invalid, err := New(testContext(t), drifted, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +470,7 @@ func TestPasswordManagerDiscoveryResumesPasswordChangeAfterLogin(t *testing.T) {
 		"email": {"password-manager@example.com"}, "password": {"a deliberately uncommon password"},
 		"return_to": {"https://attacker.example"},
 	}.Encode(), nil)
-	if externalReturn.Code != http.StatusSeeOther || externalReturn.Header().Get("Location") != "/account" {
+	if externalReturn.Code != http.StatusSeeOther || externalReturn.Header().Get("Location") != "/" {
 		t.Fatalf("external return status/location = %d %q", externalReturn.Code, externalReturn.Header().Get("Location"))
 	}
 }
@@ -537,7 +536,7 @@ func TestOIDCAuthorizationGrantsReuseConsentAndRevokeFutureAccess(t *testing.T) 
 			t.Fatalf("consent omits %q", disclosure)
 		}
 	}
-	for _, version := range []string{"", "0", "1", "3"} {
+	for _, version := range []string{"", "0", "1", "2", "3", "5"} {
 		stale := requestHandler(t, handler, http.MethodPost, "/oidc/consent", url.Values{
 			"id": {firstURL.Query().Get("id")}, "decision": {"allow"}, "consent_version": {version},
 		}.Encode(), cookie)
@@ -549,7 +548,7 @@ func TestOIDCAuthorizationGrantsReuseConsentAndRevokeFutureAccess(t *testing.T) 
 		t.Fatalf("stale consent created grants: %d, %v", len(grants), err)
 	}
 	allow := requestHandler(t, handler, http.MethodPost, "/oidc/consent", url.Values{
-		"id": {firstURL.Query().Get("id")}, "decision": {"allow"}, "consent_version": {"2"},
+		"id": {firstURL.Query().Get("id")}, "decision": {"allow"}, "consent_version": {"4"},
 	}.Encode(), cookie)
 	if allow.Code != http.StatusSeeOther {
 		t.Fatalf("allow status/body = %d %s", allow.Code, allow.Body.String())
@@ -610,6 +609,18 @@ func TestOIDCAuthorizationGrantsReuseConsentAndRevokeFutureAccess(t *testing.T) 
 	if remaining, err := runtime.Authorizations.List(testContext(t), account.ID); err != nil || len(remaining) != 0 {
 		t.Fatalf("grants after revoke = %+v, %v", remaining, err)
 	}
+	// The account timeline names the app in its authorization and revocation.
+	timeline, _, err := runtime.Accounts.Timeline(testContext(t), account.ID, 100, runtime.Authorizations.AppName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := map[accounts.TimelineKind]string{}
+	for _, entry := range timeline {
+		named[entry.Kind] = entry.Detail
+	}
+	if named[accounts.TimelineAppAuthorized] != "Test Client" || named[accounts.TimelineAppRevoked] != "Test Client" {
+		t.Fatalf("timeline app names = %v", named)
+	}
 
 	userinfoRequest := httptest.NewRequest(http.MethodGet, "http://localhost:8080/oauth/userinfo", nil)
 	userinfoRequest.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
@@ -625,7 +636,7 @@ func TestOIDCAuthorizationGrantsReuseConsentAndRevokeFutureAccess(t *testing.T) 
 	}
 	afterRevokeURL, _ := url.Parse(afterRevokeLocation)
 	reauthorize := requestHandler(t, handler, http.MethodPost, "/oidc/consent", url.Values{
-		"id": {afterRevokeURL.Query().Get("id")}, "decision": {"allow"}, "consent_version": {"2"},
+		"id": {afterRevokeURL.Query().Get("id")}, "decision": {"allow"}, "consent_version": {"4"},
 	}.Encode(), cookie)
 	if reauthorize.Code != http.StatusSeeOther {
 		t.Fatalf("reauthorization status/body = %d %s", reauthorize.Code, reauthorize.Body.String())
@@ -645,7 +656,7 @@ func TestOIDCAuthorizationGrantsReplayAfterRestart(t *testing.T) {
 	}
 	grant, err := first.Authorizations.Authorize(testContext(t), account.ID, authorizations.Client{
 		ID: "client-one", Name: "Client One", Host: "client.example",
-	}, []string{"openid"})
+	}, []string{"openid"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +697,7 @@ func TestConcurrentOIDCAuthorizationsShareOneGrantGeneration(t *testing.T) {
 	for range 2 {
 		go func() {
 			<-start
-			grant, err := runtime.Authorizations.Authorize(t.Context(), account.ID, client, []string{"openid"})
+			grant, err := runtime.Authorizations.Authorize(t.Context(), account.ID, client, []string{"openid"}, "")
 			results <- grant
 			errors <- err
 		}()
@@ -707,111 +718,20 @@ func TestConcurrentOIDCAuthorizationsShareOneGrantGeneration(t *testing.T) {
 	}
 }
 
-func TestBrowserSessionManagementHTTP(t *testing.T) {
-	cfg := embeddedTestConfig(t)
-	cfg.HTTP = config.HTTPConfig{BindAddress: "127.0.0.1:8080", PublicURL: "http://localhost:8080"}
-	runtime, cancel, runErrors := startTestRuntime(t, cfg)
-	defer stopTestRuntime(t, runtime, cancel, runErrors)
-	const password = "a deliberately uncommon browser session password"
-	account, err := runtime.Accounts.CreateLocal(testContext(t), "sessions@example.com", password)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := web.Handler(web.Dependencies{
-		Accounts: runtime.Accounts, Authentication: runtime.Authentication,
-		Sessions: runtime.Sessions, PublicURL: cfg.HTTP.PublicURLOrDefault(),
-	})
-
-	login := func() *http.Cookie {
-		response := requestHandler(t, handler, http.MethodPost, "/login", url.Values{
-			"email": {"sessions@example.com"}, "password": {password},
-		}.Encode(), nil)
-		if response.Code != http.StatusSeeOther {
-			t.Fatalf("login status/body = %d %s", response.Code, response.Body.String())
-		}
-		cookies := response.Result().Cookies()
-		if len(cookies) != 1 {
-			t.Fatalf("login cookies = %d, want one", len(cookies))
-		}
-		return cookies[0]
-	}
-	currentCookie := login()
-	otherCookie := login()
-
-	accountPage := requestHandler(t, handler, http.MethodGet, "/account", "", currentCookie)
-	if accountPage.Code != http.StatusOK {
-		t.Fatalf("account status/body = %d %s", accountPage.Code, accountPage.Body.String())
-	}
-	body := accountPage.Body.String()
-	if strings.Count(body, ">Browser session</p>") != 2 || !strings.Contains(body, "This browser") || !strings.Contains(body, "do not store browser names, IP addresses, or locations") {
-		t.Fatalf("account page does not show privacy-preserving session inventory: %s", body)
-	}
-	match := regexp.MustCompile(`name="session_id" value="([^"]+)"`).FindStringSubmatch(body)
-	if len(match) != 2 || !strings.HasPrefix(match[1], "ses_") {
-		t.Fatalf("other session form has no opaque ID: %v", match)
-	}
-
-	forged := httptest.NewRequest(http.MethodPost, "http://localhost:8080/account/sessions/revoke", strings.NewReader(url.Values{"session_id": {match[1]}}.Encode()))
-	forged.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	forged.Header.Set("Origin", "https://evil.example")
-	forged.AddCookie(currentCookie)
-	forgedResponse := httptest.NewRecorder()
-	handler.ServeHTTP(forgedResponse, forged)
-	if forgedResponse.Code != http.StatusForbidden {
-		t.Fatalf("cross-origin revoke status = %d, want forbidden", forgedResponse.Code)
-	}
-	if response := requestHandler(t, handler, http.MethodGet, "/account", "", otherCookie); response.Code != http.StatusOK {
-		t.Fatalf("cross-origin revoke ended other session: %d", response.Code)
-	}
-
-	revoke := requestHandler(t, handler, http.MethodPost, "/account/sessions/revoke", url.Values{"session_id": {match[1]}}.Encode(), currentCookie)
-	if revoke.Code != http.StatusSeeOther || revoke.Header().Get("Location") != "/account?session_revoked=1" {
-		t.Fatalf("revoke status/location/body = %d %q %s", revoke.Code, revoke.Header().Get("Location"), revoke.Body.String())
-	}
-	if response := requestHandler(t, handler, http.MethodGet, "/account", "", otherCookie); response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/login" {
-		t.Fatalf("revoked browser status/location = %d %q", response.Code, response.Header().Get("Location"))
-	}
-	if response := requestHandler(t, handler, http.MethodGet, "/account?session_revoked=1", "", currentCookie); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "other browser session was signed out") {
-		t.Fatalf("current browser after revoke status/body = %d %s", response.Code, response.Body.String())
-	}
-
-	thirdCookie := login()
-	currentSessions, err := runtime.Sessions.List(testContext(t), account.ID, currentCookie.Value)
-	if err != nil || len(currentSessions) != 2 {
-		t.Fatalf("sessions before bulk revoke = %+v, %v", currentSessions, err)
-	}
-	currentID := currentSessions[0].ID
-	if !currentSessions[0].Current {
-		currentID = currentSessions[1].ID
-	}
-	currentRevoke := requestHandler(t, handler, http.MethodPost, "/account/sessions/revoke", url.Values{"session_id": {currentID}}.Encode(), currentCookie)
-	if currentRevoke.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("current session revoke status = %d, want unprocessable", currentRevoke.Code)
-	}
-
-	revokeOthers := requestHandler(t, handler, http.MethodPost, "/account/sessions/revoke-others", "confirm=1", currentCookie)
-	if revokeOthers.Code != http.StatusSeeOther || revokeOthers.Header().Get("Location") != "/account?other_sessions_revoked=1" {
-		t.Fatalf("bulk revoke status/location = %d %q", revokeOthers.Code, revokeOthers.Header().Get("Location"))
-	}
-	if response := requestHandler(t, handler, http.MethodGet, "/account", "", thirdCookie); response.Code != http.StatusSeeOther {
-		t.Fatalf("bulk-revoked browser status = %d, want redirect", response.Code)
-	}
-	if response := requestHandler(t, handler, http.MethodGet, "/account?other_sessions_revoked=1", "", currentCookie); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "other browser sessions were signed out") {
-		t.Fatalf("current browser after bulk revoke status/body = %d %s", response.Code, response.Body.String())
-	}
-}
-
 func completeAuthorization(t *testing.T, handler http.Handler, verifier string, cookie *http.Cookie) string {
 	return completeAuthorizationForScopes(t, handler, verifier, cookie, "openid")
 }
 
-func completeAuthorizationForScopes(t *testing.T, handler http.Handler, verifier string, cookie *http.Cookie, scopes string) string {
+func completeAuthorizationForScopes(t *testing.T, handler http.Handler, verifier string, cookie *http.Cookie, scopes string, resources ...string) string {
 	t.Helper()
 	challenge := "7w_YNF9DSfIdPf_pRjSq646_kPr-2-o9NAl16JGghdM"
 	if verifier != "" && verifier != strings.Repeat("v", 43) {
 		t.Fatal("test verifier and challenge fixture diverged")
 	}
 	query := url.Values{"client_id": {"test-client"}, "redirect_uri": {"http://localhost:9999/callback"}, "response_type": {"code"}, "scope": {scopes}, "state": {"state-value"}, "nonce": {"nonce-value"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}}
+	if len(resources) > 0 {
+		query["resource"] = resources
+	}
 	if verifier == "" {
 		query.Del("code_challenge")
 		query.Del("code_challenge_method")
@@ -834,7 +754,7 @@ func completeAuthorizationForScopes(t *testing.T, handler http.Handler, verifier
 		}
 		cookie = cookies[0]
 	}
-	consent := requestHandler(t, handler, http.MethodPost, "http://localhost:8080/oidc/consent", url.Values{"id": {requestID}, "decision": {"allow"}, "consent_version": {"2"}}.Encode(), cookie)
+	consent := requestHandler(t, handler, http.MethodPost, "http://localhost:8080/oidc/consent", url.Values{"id": {requestID}, "decision": {"allow"}, "consent_version": {"4"}}.Encode(), cookie)
 	if consent.Code != http.StatusSeeOther {
 		t.Fatalf("consent status/body = %d %s", consent.Code, consent.Body.String())
 	}
@@ -855,8 +775,11 @@ func redeemCode(t *testing.T, handler http.Handler, code, verifier string) *http
 }
 
 type oidcTokens struct {
-	AccessToken string `json:"access_token"`
-	IDToken     string `json:"id_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	RefreshToken string `json:"refresh_token"`
+	AccessToken  string `json:"access_token"`
+	IDToken      string `json:"id_token"`
+	Scope        string `json:"scope"`
 }
 
 func issueOIDCTokens(t *testing.T, handler http.Handler, code, verifier string) oidcTokens {
@@ -1382,6 +1305,18 @@ func TestEmailChangePreservesAccountAndInvalidatesSessionsAcrossRestart(t *testi
 	}
 	if _, err := replayed.EmailChange.Complete(testContext(t), account.ID, flow); !errors.Is(err, emailchange.ErrInvalidFlow) {
 		t.Fatalf("reused email change error = %v, want ErrInvalidFlow", err)
+	}
+	// After replay, the timeline decrypts the original and the new address.
+	timeline, _, err := replayed.Accounts.Timeline(testContext(t), account.ID, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	details := map[accounts.TimelineKind]string{}
+	for _, entry := range timeline {
+		details[entry.Kind] = entry.Detail
+	}
+	if details[accounts.TimelineAccountCreated] != "before@example.com" || details[accounts.TimelineEmailChanged] != "after@example.com" {
+		t.Fatalf("timeline email details = %v", details)
 	}
 }
 
@@ -2078,7 +2013,7 @@ func startTestRuntimeWithOptions(
 	emailChangeOptions []emailchange.Option,
 ) (*Runtime, context.CancelFunc, <-chan error) {
 	t.Helper()
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	var runtime *Runtime
 	var err error
 	if sender == nil {
@@ -2088,6 +2023,28 @@ func startTestRuntimeWithOptions(
 	}
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
+	}
+	// These workflow tests inject the mail acceptance boundary directly. This
+	// permits deterministic acceptance failures and commit interleavings. Queue
+	// transport, restart, privacy, and retry behavior use production wiring in
+	// mail_jobs_test.go.
+	if sender != nil {
+		js, openErr := jetstream.New(runtime.connection.NATS)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		stores, openErr := storage.OpenStores(t.Context(), js, 1)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		key, openErr := keyvault.New(stores.Keys).WorkflowKey(t.Context())
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		runtime.Registration = registration.New(stores.RuntimeState, key, sender, runtime.Accounts, runtime.SiteSettings)
+		runtime.PasswordReset = passwordreset.New(stores.RuntimeState, key, sender, runtime.Accounts, runtime.SiteSettings)
+		runtime.EmailChange = emailchange.New(stores.RuntimeState, key, sender, runtime.Accounts, runtime.Authentication, runtime.SiteSettings, emailChangeOptions...)
+		clear(key)
 	}
 	runContext, cancel := context.WithCancel(context.Background())
 	runErrors := make(chan error, 1)
@@ -2105,7 +2062,7 @@ func startTestRuntimeWithOptions(
 
 func startTestRuntimeWithIssuerOptions(t *testing.T, cfg config.Config, issuerOptions ...issuer.Option) (*Runtime, context.CancelFunc, <-chan error) {
 	t.Helper()
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	runtime, err := newRuntimeWithIssuerOptions(testContext(t), cfg, logger, &capturingSender{}, issuerOptions...)
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
@@ -2310,80 +2267,6 @@ func eventCount(t *testing.T, runtime *Runtime) uint64 {
 	return info.State.Msgs
 }
 
-// A stopped inventory used to cancel projectors without releasing Serve's
-// readiness wait, hiding the underlying NATS error until external cancellation.
-func TestServeReturnsInventoryStartupFailure(t *testing.T) {
-	for _, missingTier := range []bool{false, true} {
-		t.Run(fmt.Sprintf("missing_tier=%v", missingTier), func(t *testing.T) {
-			cfg := embeddedTestConfig(t)
-			cfg.HTTP = config.HTTPConfig{BindAddress: "127.0.0.1:0", PublicURL: "http://localhost:8080"}
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			runtime, err := New(testContext(t), cfg, logging.Events{Logger: logger})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer runtime.Close()
-			js, err := jetstream.New(runtime.connection.NATS)
-			if err != nil {
-				t.Fatal(err)
-			}
-			stream, err := js.Stream(testContext(t), "KV_"+storage.RuntimeStateBucket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			info, err := stream.Info(testContext(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			info.Config.MaxConsumers = 1
-			if _, err := js.UpdateStream(testContext(t), info.Config); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := stream.CreateConsumer(testContext(t), jetstream.ConsumerConfig{Name: "occupy-quota", AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
-				t.Fatal(err)
-			}
-			if missingTier {
-				runtime.Sessions = sessions.New(failingInventoryKV{}, js, make([]byte, 32), runtime.Accounts.AuthenticationVersion)
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() { done <- serveRuntime(ctx, cfg, logger, runtime) }()
-			select {
-			case err := <-done:
-				var apiErr nats.JetStreamError
-				if !errors.As(err, &apiErr) {
-					t.Fatalf("lost NATS API error: %v", err)
-				}
-				if missingTier && apiErr.APIError().ErrorCode != 10120 {
-					t.Fatalf("NATS error code = %d", apiErr.APIError().ErrorCode)
-				}
-				if missingTier && !strings.Contains(err.Error(), "R1 tier") {
-					t.Fatalf("missing quota hint: %v", err)
-				}
-				if !missingTier && !strings.Contains(err.Error(), "maximum consumers limit reached") {
-					t.Fatalf("lost consumer limit error: %v", err)
-				}
-				if !strings.Contains(err.Error(), "watch browser sessions") {
-					t.Fatalf("lost inventory context: %v", err)
-				}
-			case <-time.After(3 * time.Second):
-				cancel()
-				err := <-done
-				t.Fatalf("startup waited for external cancellation: %v", err)
-			}
-		})
-	}
-}
-
-// Missing R1 tiers on an R3 deployment produce this server API error. Inject
-// only Watch's failure; run the real inventory and projection lifecycles.
-type failingInventoryKV struct{ jetstream.KeyValue }
-
-func (failingInventoryKV) Watch(context.Context, string, ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
-	return nil, &nats.APIError{Code: 400, ErrorCode: 10120, Description: "no JetStream default or applicable tiered limit present"}
-}
-
 func TestGrantKeyLossFailsClosedAndAllowsRevocation(t *testing.T) {
 	runtime, cancel, errs := startTestRuntime(t, embeddedTestConfig(t))
 	defer stopTestRuntime(t, runtime, cancel, errs)
@@ -2391,7 +2274,7 @@ func TestGrantKeyLossFailsClosedAndAllowsRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	grant, err := runtime.Authorizations.Authorize(testContext(t), account.ID, authorizations.Client{ID: "client-one", Name: "Client One", Host: "client.example"}, []string{"openid"})
+	grant, err := runtime.Authorizations.Authorize(testContext(t), account.ID, authorizations.Client{ID: "client-one", Name: "Client One", Host: "client.example"}, []string{"openid"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2408,7 +2291,7 @@ func TestGrantKeyLossFailsClosedAndAllowsRevocation(t *testing.T) {
 	if err := stores.Keys.Purge(testContext(t), event.GetOidcGrantAuthorized().GetUserKeyRef()); err != nil {
 		t.Fatal(err)
 	}
-	if covered, err := runtime.Authorizations.Covers(testContext(t), account.ID, "client-one", []string{"openid"}); err == nil || covered {
+	if _, covered, err := runtime.Authorizations.CoveringGrant(testContext(t), account.ID, "client-one", []string{"openid"}, ""); err == nil || covered {
 		t.Fatal("automatic consent accepted missing metadata key")
 	}
 	if _, err := runtime.Authorizations.List(testContext(t), account.ID); err == nil {
@@ -2465,7 +2348,7 @@ func TestOIDCFreshnessEnforcedAcrossHTTPAndRestart(t *testing.T) {
 			target, body := path, ""
 			if method == http.MethodPost {
 				target = "/oidc/consent"
-				body = url.Values{"id": {id}, "decision": {"allow"}, "consent_version": {"2"}}.Encode()
+				body = url.Values{"id": {id}, "decision": {"allow"}, "consent_version": {"4"}}.Encode()
 			}
 			response := requestHandler(t, handler, method, target, body, cookie)
 			if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/login?id="+id {
@@ -2482,7 +2365,7 @@ func TestOIDCFreshnessEnforcedAcrossHTTPAndRestart(t *testing.T) {
 		t.Fatalf("valid existing session = %d", response.Code)
 	}
 	parsed, _ := url.Parse(recentEnough)
-	approved := requestHandler(t, handler, http.MethodPost, "/oidc/consent", url.Values{"id": {parsed.Query().Get("id")}, "decision": {"allow"}, "consent_version": {"2"}}.Encode(), cookie)
+	approved := requestHandler(t, handler, http.MethodPost, "/oidc/consent", url.Values{"id": {parsed.Query().Get("id")}, "decision": {"allow"}, "consent_version": {"4"}}.Encode(), cookie)
 	callback := requestHandler(t, handler, http.MethodGet, approved.Header().Get("Location"), "", cookie)
 	redirect, _ := url.Parse(callback.Header().Get("Location"))
 	tokens := issueOIDCTokens(t, handler, redirect.Query().Get("code"), strings.Repeat("v", 43))
@@ -2683,8 +2566,9 @@ func TestDiscoveryReflectsUnregisteredClientAdmission(t *testing.T) {
 				t.Fatalf("discovery status: %d", response.Code)
 			}
 			var metadata struct {
-				CIMD    bool     `json:"client_id_metadata_document_supported"`
-				Methods []string `json:"token_endpoint_auth_methods_supported"`
+				CIMD      bool     `json:"client_id_metadata_document_supported"`
+				Localhost *bool    `json:"localhost_client_id_supported"`
+				Methods   []string `json:"token_endpoint_auth_methods_supported"`
 			}
 			if err := json.Unmarshal(response.Body.Bytes(), &metadata); err != nil {
 				t.Fatal(err)
@@ -2694,6 +2578,22 @@ func TestDiscoveryReflectsUnregisteredClientAdmission(t *testing.T) {
 			}
 			if metadata.CIMD != enabled {
 				t.Fatal("discovery differs from configured CIMD policy")
+			}
+			if enabled {
+				if metadata.Localhost == nil || !*metadata.Localhost {
+					t.Fatal("discovery does not advertise enabled localhost clients")
+				}
+			} else {
+				if metadata.Localhost != nil {
+					t.Fatal("discovery advertises the localhost extension with unregistered clients disabled")
+				}
+				query := url.Values{"client_id": {"http://localhost"}, "redirect_uri": {"http://127.0.0.1:5173/"},
+					"response_type": {"code"}, "scope": {"openid"},
+					"code_challenge": {"7w_YNF9DSfIdPf_pRjSq646_kPr-2-o9NAl16JGghdM"}, "code_challenge_method": {"S256"}}
+				rejected := requestHandler(t, handler, http.MethodGet, "/oauth/authorize?"+query.Encode(), "", nil)
+				if rejected.Code != http.StatusBadRequest || rejected.Header().Get("Location") != "" {
+					t.Fatalf("disabled localhost authorization status/location = %d %q", rejected.Code, rejected.Header().Get("Location"))
+				}
 			}
 		})
 	}

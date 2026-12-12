@@ -3,44 +3,43 @@
 </script>
 
 <script lang="ts">
+  import { page } from '$app/state';
+  import { goto } from '$app/navigation';
+  import { resolve } from '$app/paths';
+  import { prepareFiles } from '$lib/attachments/prepareFiles';
+  import { acknowledgeShare, pendingShare } from '$lib/pwa/incomingShare';
+  import type { ComposerEditorApi } from './editorTypes';
+  import { provideLinkPreview } from '$lib/components/messages/linkPreviewContext';
+  import ComposerStatusRow from './ComposerStatusRow.svelte';
+  import ComposerShortcutHints from './ComposerShortcutHints.svelte';
+  import SlowModeBadge from './SlowModeBadge.svelte';
   import { createMessageAPI } from '@chatto/client/api/messages';
   import { serverUi } from '$lib/state/server/serverUi';
   import { createLinkPreviewAPI } from '@chatto/client/api/linkPreviews';
   import { m } from '$lib/i18n/messages';
   import { useServerScope } from '$lib/state/server/scope.svelte';
-  import { ConfirmDialog, Dialog, FormDialog, CompactActionButton } from '$lib/ui';
-  import { Button, TextArea } from '$lib/ui/form';
+  import { ConfirmDialog, FormDialog, CompactActionButton } from '$lib/ui';
+  import { TextArea } from '$lib/ui/form';
   import { toast } from '$lib/ui/toast';
   import { useRoomMembersStore, getComposerContext } from '$lib/state/room';
   import { shouldAutoFocus } from '$lib/utils/shouldAutoFocus';
   import { timeFormatSettingsFor } from '$lib/utils/formatTime';
-  import { getLocale } from '$lib/i18n/runtime';
-  import {
-    formatSlowModeCountdown,
-    formatSlowModeInterval,
-    slowModeRemainingSeconds as remainingSlowModeSeconds
-  } from '$lib/slowMode';
+  import { slowModeRemainingSeconds as remainingSlowModeSeconds } from '$lib/slowMode';
   import { Code, ConnectError } from '@chatto/client/api/connect';
   import { SvelteDate } from 'svelte/reactivity';
-  import type { Component } from 'svelte';
   import EmojiAutocomplete from './EmojiAutocomplete.svelte';
   import MentionAutocomplete from './MentionAutocomplete.svelte';
+  import RoomAutocomplete from './RoomAutocomplete.svelte';
+  import { roomLinkSources } from './roomLinkSources';
   import ComposerLinkPreview from './ComposerLinkPreview.svelte';
   import ComposerAttachmentPreviews from './ComposerAttachmentPreviews.svelte';
   import ComposerFormattingToolbar from './ComposerFormattingToolbar.svelte';
   import ComposerToolbar from './ComposerToolbar.svelte';
   import ComposerModeIndicators from './ComposerModeIndicators.svelte';
   import { MessageComposerState, type MessageComposerProps } from './messageComposerState.svelte';
-  import type { ComposerEditorProps } from './editorTypes';
-  import { userPreferences, type ComposerEditorKind } from '$lib/state/userPreferences.svelte';
-
-  const editorLoaders: Record<
-    ComposerEditorKind,
-    () => Promise<{ default: Component<ComposerEditorProps> }>
-  > = {
-    visual: () => import('./TipTapEditor.svelte'),
-    markdown: () => import('./MarkdownEditor.svelte')
-  };
+  import { userPreferences } from '$lib/state/userPreferences.svelte';
+  import { loadEditor } from './loadEditor';
+  import Deadline from '$lib/lifecycle/Deadline.svelte';
   const serverScope = useServerScope();
   const stores = serverScope.store;
   const serverInfo = stores.serverInfo;
@@ -67,21 +66,26 @@
     showCreateThread = false,
     createThreadRequired = false,
     createThreadDefault = false,
-    getRecentThreadRootCandidate = () => null,
+    getLatestThreadRootCandidate = () => null,
+    onOpenLatestThread,
     threadsEncouraged = false,
-    mentionPriorityUserIds
+    mentionPriorityUserIds,
+    inputStatus
   }: MessageComposerProps = $props();
 
   const clock = new SvelteDate();
-  let optimisticPost = $state<{ roomId: string; createdAt: number } | null>(null);
-  const slowModeInterval = $derived(formatSlowModeInterval(slowModeSeconds, getLocale()));
+  let optimisticPost = $state<{
+    roomId: string;
+    threadId: string | undefined;
+    createdAt: number;
+  } | null>(null);
   const authoritativeNextPostAt = $derived(
     slowModeNextPostAt ? Date.parse(slowModeNextPostAt) : Number.NaN
   );
   const slowModeDeadline = $derived.by<number | null>(() => {
     if (slowModeSeconds <= 0 || slowModeBypassed) return null;
     const optimisticDeadline =
-      optimisticPost?.roomId === roomId
+      optimisticPost?.roomId === roomId && optimisticPost.threadId === inThread
         ? optimisticPost.createdAt + slowModeSeconds * 1000
         : Number.NaN;
     const deadlines = [authoritativeNextPostAt, optimisticDeadline].filter(Number.isFinite);
@@ -94,7 +98,8 @@
     )
   );
   const slowModeBlocked = $derived(slowModeRemainingSeconds > 0);
-  const editorModule = $derived(editorLoaders[userPreferences.composerEditor]());
+  let slowModeBadge: { highlight: () => void } | undefined = $state();
+  const editorModule = $derived(loadEditor(userPreferences.composerEditor));
   const composerId = $props.id();
   const formattingToolbarId = `${composerId}-formatting-toolbar`;
   let descriptionAttachmentIndex = $state<number | null>(null);
@@ -130,18 +135,23 @@
 
   const userSettings = $derived(timeFormatSettingsFor(stores.currentUser.user?.settings));
   const composerContext = getComposerContext();
-  const replyState = composerContext.replyState;
+  const replyState = $derived(composerContext.replyState);
   const membersStore = useRoomMembersStore();
+  provideLinkPreview(
+    (href) => composer.linkPreviews.previews.get(href),
+    (href) => composer.linkPreviews.fetchingURLs.has(href)
+  );
   const composer = new MessageComposerState({
+    draftReplies: serverUi(stores).draftReplies,
     getRoomId: () => roomId,
     getThreadRootEventId: () => inThread,
     getCanPost: () => canPost,
     getCanAttach: () => canAttach,
     getSlowModeBlocked: () => slowModeBlocked,
+    onSlowModeBlocked: () => slowModeBadge?.highlight(),
     getCanCreateThread: () => showCreateThread,
     getCreateThreadRequired: () => createThreadRequired,
     getCreateThreadDefault: () => createThreadDefault,
-    getRecentThreadRootCandidate: () => getRecentThreadRootCandidate(),
     getAutoFocus: () => autoFocus,
     getComposerSendMode: () => userPreferences.composerSendMode,
     getPlaceholder: () => placeholder,
@@ -150,7 +160,8 @@
       onTyping,
       onMessageSent: (event) => {
         clock.setTime(Date.now());
-        if (event) optimisticPost = { roomId, createdAt: Date.parse(event.createdAt) };
+        if (event)
+          optimisticPost = { roomId, threadId: inThread, createdAt: Date.parse(event.createdAt) };
         onMessageSent?.(event);
       },
       onThreadMessageSent,
@@ -164,6 +175,7 @@
     },
     context: composerContext,
     getMembers: () => membersStore().members,
+    isUserDeactivated: (userId) => stores.projection.users.isDeactivated(userId),
     getMentionPriorityUserIds: () => mentionPriorityUserIds,
     get membersStore() {
       return membersStore();
@@ -174,6 +186,44 @@
     getMessageAPI: () => serverScope.connection.getAPI(createMessageAPI),
     getLinkPreviewAPI: () => serverScope.connection.getAPI(createLinkPreviewAPI)
   });
+  // The latest room thread, unless the draft already has a destination.
+  const latestThread = $derived(
+    inThread || composer.isEditing || replyState.messageEventId
+      ? null
+      : getLatestThreadRootCandidate()
+  );
+  // Suggest the thread while the user writes a room draft, not on an empty composer.
+  const latestThreadSuggestion = $derived(
+    latestThread && composer.canSubmit && latestThread.expiresAt > clock.getTime()
+      ? latestThread.threadRootEventId
+      : null
+  );
+
+  async function editorReady(api: ComposerEditorApi) {
+    composer.handleEditorReady(api);
+    const id = page.state?.incomingShare;
+    const delivery = pendingShare(id);
+    if (!delivery || inThread || delivery.store !== stores || delivery.roomId !== roomId) return;
+
+    // Preparation may outlive the editor, account, or navigation that started it.
+    const current = () =>
+      pendingShare(page.state?.incomingShare) === delivery &&
+      serverScope.isCurrent() &&
+      composer.editorApi === api &&
+      roomId === delivery.roomId;
+    try {
+      const files = await prepareFiles(delivery.share.files);
+      if (!current()) return;
+      if (composer.acceptShare(delivery.share.text, files)) {
+        acknowledgeShare(delivery);
+        return;
+      }
+    } catch {
+      if (!current()) return;
+      toast.error(m('common.action_unavailable'));
+    }
+    await goto(resolve('/share'), { replaceState: true, state: { incomingShare: id } });
+  }
 
   let expandedDraft = $state(false);
   const emptyDraft = $derived(composer.message.length === 0);
@@ -230,6 +280,7 @@
     }
   }}
 >
+  <ComposerShortcutHints disabled={composer.inputDisabled} />
   <ComposerLinkPreview state={composer.linkPreviews} />
   <ComposerAttachmentPreviews
     attachments={composer.attachments}
@@ -238,26 +289,6 @@
     onremove={(index) => composer.attachments.removeFile(index)}
     ondescription={openAttachmentDescription}
   />
-
-  {#if slowModeSeconds > 0}
-    <p class="px-0.5 text-xs text-muted" data-testid="slow-mode-status" aria-live="polite">
-      {#if slowModeBypassed}
-        {m('composer.slow_mode_bypassed', { interval: slowModeInterval })}
-      {:else if slowModeBlocked}
-        {m('composer.slow_mode_waiting', {
-          countdown: formatSlowModeCountdown(slowModeRemainingSeconds)
-        })}
-      {:else}
-        {m('composer.slow_mode_ready', { interval: slowModeInterval })}
-      {/if}
-    </p>
-  {/if}
-
-  {#if threadsEncouraged && replyState.messageEventId && !inThread}
-    <p class="px-0.5 text-xs text-muted" data-testid="threads-encouraged-hint">
-      {m('composer.threads_encouraged')}
-    </p>
-  {/if}
 
   {#if canAttach && !composer.isEditing}
     <input
@@ -279,120 +310,151 @@
     />
   {/if}
 
-  <div
-    data-testid="composer-input-surface"
-    class="relative chat-input-surface min-w-0 px-2.5 py-1.5"
-    class:opacity-50={composer.inputDisabled}
-  >
-    <ComposerModeIndicators
-      inReplyTo={replyState.messageEventId ?? undefined}
-      replyDisplayName={replyState.actorDisplayName || undefined}
-      replyIdentity={replyState.actorIdentity}
-      replyExcerpt={replyState.excerpt || undefined}
-      isEditing={composer.isEditing}
-      {expandedDraft}
-      oncancelreply={() => replyState.cancelReply()}
-      oncanceledit={() => composer.cancelEdit()}
-    />
-    <div
-      class={[
-        'grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-1',
-        !expandedDraft &&
-          '@min-[560px]/composer:flex @min-[560px]/composer:items-end @min-[560px]/composer:mobile-presentation:items-center'
-      ]}
-    >
-      {#if composer.autocomplete.emoji}
-        <EmojiAutocomplete
-          bind:this={composer.autocomplete.emojiRef}
-          query={composer.autocomplete.emoji.query}
-          onSelect={(emoji) => composer.autocomplete.selectEmoji(emoji)}
-          onClose={() => composer.autocomplete.closeEmoji()}
-        />
-      {/if}
-
-      {#if composer.autocomplete.mention}
-        <MentionAutocomplete
-          bind:this={composer.autocomplete.mentionRef}
-          query={composer.autocomplete.mention.query}
-          members={composer.mentionCandidates}
-          roles={composer.mentionRoles}
-          prioritizedUserIds={composer.mentionPriorityUserIds}
-          onSelect={(login, viaTab) => composer.autocomplete.selectMention(login, viaTab)}
-          onClose={() => composer.autocomplete.closeMention()}
-        />
-      {/if}
-
-      <CompactActionButton
-        wrapperClass={[
-          'mobile-presentation:pill-button-group-touch',
-          !expandedDraft && '@min-[560px]/composer:desktop-presentation:mb-1'
-        ]}
-        label={m('composer.formatting_options')}
-        type="button"
-        onpointerdown={(event) => event.preventDefault()}
-        onclick={() =>
-          (userPreferences.composerFormattingToolbarVisible =
-            !userPreferences.composerFormattingToolbarVisible)}
-        aria-controls={formattingToolbarId}
-        aria-expanded={userPreferences.composerFormattingToolbarVisible}
-        aria-pressed={userPreferences.composerFormattingToolbarVisible}
-        title={m('composer.formatting_options')}
-        class={[
-          'text-sm font-semibold',
-          userPreferences.composerFormattingToolbarVisible
-            ? 'bg-surface-emphasized text-text'
-            : 'text-muted hover:bg-surface-emphasized hover:text-text'
-        ]}
-      >
-        <span aria-hidden="true">Aa</span>
-      </CompactActionButton>
-
-      <div
-        {@attach observeEditorHeight}
-        class={[
-          '-order-1 col-span-2 min-h-9 min-w-0 flex-1 px-0.5 py-0.5',
-          !expandedDraft && '@min-[560px]/composer:order-none'
-        ]}
-        data-testid="composer-editor-row"
-      >
-        {#await editorModule}
-          <div class="min-h-8 min-w-0" aria-hidden="true"></div>
-        {:then { default: Editor }}
-          <Editor
-            placeholder={composer.currentPlaceholder}
-            editable={!composer.inputDisabled}
-            autofocus={autoFocus && shouldAutoFocus()}
-            testid={composer.testid}
-            onUpdate={(text) => composer.handleEditorUpdate(text)}
-            onKeyDown={(event) => composer.handleEditorKeyDown(event)}
-            onPaste={(event) => composer.handlePaste(event)}
-            onFormattingStateChange={(formatting) => (composer.formattingState = { ...formatting })}
-            onIndentStateChange={(state) => (composer.indentState = { ...state })}
-            onReady={(api) => composer.handleEditorReady(api)}
-            onDestroy={(api) => composer.handleEditorDestroyed(api)}
-          />
-        {/await}
-      </div>
-
-      <ComposerToolbar
-        editorApi={composer.editorApi}
-        inputDisabled={composer.inputDisabled}
-        {canAttach}
-        isEditing={composer.isEditing}
-        canSubmit={composer.canSubmit}
-        fileInputElement={composer.fileInputElement}
-        effectiveTimezone={userSettings.effectiveTimezone}
-        showCreateThread={showCreateThread && !composer.isEditing && !inThread}
-        createThread={createThreadRequired || composer.createThread}
-        {createThreadRequired}
-        onToggleCreateThread={() => (composer.createThread = !composer.createThread)}
-        showAlsoSendToChannel={(showAlsoSendToChannel && !composer.isEditing) ||
-          composer.showEditEchoToggle}
-        {echoToConversation}
-        alsoSendToChannel={composer.alsoSendToChannel}
-        onToggleAlsoSendToChannel={() => (composer.alsoSendToChannel = !composer.alsoSendToChannel)}
-        onsubmit={() => composer.submit()}
+  <!-- The shared status row stays outside the dimmed input surface. -->
+  <div class="relative min-w-0">
+    <ComposerStatusRow>
+      {@render inputStatus?.()}
+      <SlowModeBadge
+        bind:this={slowModeBadge}
+        seconds={slowModeSeconds}
+        remaining={slowModeRemainingSeconds}
+        bypassed={slowModeBypassed}
       />
+    </ComposerStatusRow>
+    <div
+      data-testid="composer-input-surface"
+      class="relative chat-input-surface min-w-0 px-2.5 py-1.5"
+      class:opacity-50={composer.inputDisabled}
+    >
+      <ComposerModeIndicators
+        {latestThreadSuggestion}
+        threadsEncouraged={threadsEncouraged && !inThread}
+        onopenlatestthread={(threadRootEventId) => {
+          composer.moveDraftToThread(threadRootEventId);
+          onOpenLatestThread?.(threadRootEventId);
+        }}
+        inReplyTo={replyState.messageEventId ?? undefined}
+        replyDisplayName={replyState.actorDisplayName || undefined}
+        replyIdentity={replyState.actorIdentity}
+        replyExcerpt={replyState.excerpt || undefined}
+        isEditing={composer.isEditing}
+        {expandedDraft}
+        oncancelreply={() => replyState.cancelReply()}
+        oncanceledit={() => composer.cancelEdit()}
+      />
+      <div
+        class={[
+          'grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-1',
+          !expandedDraft &&
+            '@min-[400px]/composer:flex @min-[400px]/composer:items-end @min-[400px]/composer:comfortable-density:items-center'
+        ]}
+      >
+        {#if composer.autocomplete.emoji}
+          <EmojiAutocomplete
+            bind:this={composer.autocomplete.emojiRef}
+            query={composer.autocomplete.emoji.query}
+            results={composer.autocomplete.emoji.results}
+            onSelect={(emoji) => composer.autocomplete.selectEmoji(emoji)}
+            onClose={() => composer.autocomplete.closeEmoji()}
+          />
+        {/if}
+
+        {#if composer.autocomplete.mention}
+          <MentionAutocomplete
+            bind:this={composer.autocomplete.mentionRef}
+            query={composer.autocomplete.mention.query}
+            members={composer.mentionCandidates}
+            roles={composer.mentionRoles}
+            prioritizedUserIds={composer.mentionPriorityUserIds}
+            onSelect={(login) => composer.autocomplete.selectMention(login)}
+            onClose={() => composer.autocomplete.closeMention()}
+          />
+        {/if}
+
+        {#if composer.autocomplete.room}
+          <RoomAutocomplete
+            bind:this={composer.autocomplete.roomRef}
+            query={composer.autocomplete.room.query}
+            sources={roomLinkSources(serverScope.serverId)}
+            onSelect={(url) => composer.autocomplete.selectRoom(url)}
+            onClose={() => composer.autocomplete.closeRoom()}
+          />
+        {/if}
+
+        <CompactActionButton
+          touchFriendly
+          wrapperClass={expandedDraft ? undefined : '@min-[400px]/composer:compact-density:mb-1'}
+          label={m('composer.formatting_options')}
+          type="button"
+          onpointerdown={(event) => event.preventDefault()}
+          onclick={() =>
+            (userPreferences.composerFormattingToolbarVisible =
+              !userPreferences.composerFormattingToolbarVisible)}
+          aria-controls={formattingToolbarId}
+          aria-expanded={userPreferences.composerFormattingToolbarVisible}
+          aria-pressed={userPreferences.composerFormattingToolbarVisible}
+          title={m('composer.formatting_options')}
+          class={[
+            'text-sm font-semibold',
+            userPreferences.composerFormattingToolbarVisible
+              ? 'bg-surface-emphasized text-text'
+              : 'text-muted hover:bg-surface-emphasized hover:text-text'
+          ]}
+        >
+          <span aria-hidden="true">Aa</span>
+        </CompactActionButton>
+
+        <div
+          {@attach observeEditorHeight}
+          class={[
+            '-order-1 col-span-2 min-h-9 min-w-0 flex-1 px-0.5 py-0.5',
+            !expandedDraft && '@min-[400px]/composer:order-none'
+          ]}
+          data-testid="composer-editor-row"
+        >
+          {#await editorModule}
+            <div class="min-h-8 min-w-0" aria-hidden="true"></div>
+          {:then { default: Editor }}
+            <Editor
+              placeholder={composer.currentPlaceholder}
+              editable={composer.editorEditable}
+              readOnly={composer.submission.loading}
+              autofocus={autoFocus && shouldAutoFocus()}
+              testid={composer.testid}
+              onUpdate={(text) => composer.handleEditorUpdate(text)}
+              onKeyDown={(event) => composer.handleEditorKeyDown(event)}
+              onPaste={(event) => composer.handlePaste(event)}
+              onFormattingStateChange={(formatting) =>
+                (composer.formattingState = { ...formatting })}
+              onIndentStateChange={(state) => (composer.indentState = { ...state })}
+              onReady={editorReady}
+              onDestroy={(api) => composer.handleEditorDestroyed(api)}
+            />
+          {/await}
+        </div>
+
+        <ComposerToolbar
+          serverId={serverScope.serverId}
+          editorApi={composer.editorApi}
+          inputDisabled={composer.inputDisabled}
+          {canAttach}
+          isEditing={composer.isEditing}
+          canSubmit={composer.canSubmit}
+          fileInputElement={composer.fileInputElement}
+          timeSettings={userSettings}
+          showCreateThread={showCreateThread && !composer.isEditing && !inThread}
+          createThread={createThreadRequired || composer.createThread}
+          {createThreadRequired}
+          onToggleCreateThread={() => (composer.createThread = !composer.createThread)}
+          showAlsoSendToChannel={(showAlsoSendToChannel && !composer.isEditing) ||
+            composer.showEditEchoToggle}
+          {echoToConversation}
+          alsoSendToChannel={composer.alsoSendToChannel}
+          onToggleAlsoSendToChannel={() =>
+            (composer.alsoSendToChannel = !composer.alsoSendToChannel)}
+          onsubmit={() => composer.submit()}
+        />
+      </div>
     </div>
   </div>
 </div>
@@ -432,30 +494,7 @@
   </FormDialog>
 {/if}
 
-{#if composer.pendingThreadDestinationConfirmation}
-  <Dialog
-    visible
-    size="md"
-    title={m('composer.recent_thread_confirm_title')}
-    onclose={() => composer.cancelThreadDestinationConfirmation()}
-  >
-    <p class="text-muted">{m('composer.recent_thread_confirm_body')}</p>
-
-    {#snippet dismissAction()}
-      <Button variant="secondary" onclick={() => composer.cancelThreadDestinationConfirmation()}>
-        {m('common.cancel')}
-      </Button>
-    {/snippet}
-    {#snippet secondaryActions()}
-      <Button variant="secondary" onclick={() => composer.postAsNewRoot()}>
-        {m('composer.post_as_new_message')}
-      </Button>
-    {/snippet}
-    {#snippet primaryAction()}
-      <Button defaultAction variant="action" onclick={() => composer.postInRecentThread()}>
-        <span aria-hidden="true" class="iconify icon-[uil--comment-alt-lines]"></span>
-        {m('composer.continue_in_thread')}
-      </Button>
-    {/snippet}
-  </Dialog>
+{#if latestThread}
+  <!-- Refresh the clock when the suggestion expires, so the hint disappears. -->
+  <Deadline at={latestThread.expiresAt} onreached={() => clock.setTime(Date.now())} />
 {/if}

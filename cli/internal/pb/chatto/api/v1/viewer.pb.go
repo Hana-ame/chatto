@@ -79,12 +79,65 @@ func (TimeFormat) EnumDescriptor() ([]byte, []int) {
 	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{0}
 }
 
+// Protected roles used to evaluate this preview.
+type PrivilegedPermissionPreview_Basis int32
+
+const (
+	// The role configuration is unknown. Clients must ignore this preview.
+	PrivilegedPermissionPreview_BASIS_UNSPECIFIED PrivilegedPermissionPreview_Basis = 0
+	// All assigned protected roles are active. Sent while Shield Mode is off.
+	PrivilegedPermissionPreview_BASIS_ALL_PROTECTED_ROLES_ACTIVE PrivilegedPermissionPreview_Basis = 1
+	// No protected roles are active. Sent while Shield Mode is on.
+	PrivilegedPermissionPreview_BASIS_NO_PROTECTED_ROLES_ACTIVE PrivilegedPermissionPreview_Basis = 2
+)
+
+// Enum value maps for PrivilegedPermissionPreview_Basis.
+var (
+	PrivilegedPermissionPreview_Basis_name = map[int32]string{
+		0: "BASIS_UNSPECIFIED",
+		1: "BASIS_ALL_PROTECTED_ROLES_ACTIVE",
+		2: "BASIS_NO_PROTECTED_ROLES_ACTIVE",
+	}
+	PrivilegedPermissionPreview_Basis_value = map[string]int32{
+		"BASIS_UNSPECIFIED":                0,
+		"BASIS_ALL_PROTECTED_ROLES_ACTIVE": 1,
+		"BASIS_NO_PROTECTED_ROLES_ACTIVE":  2,
+	}
+)
+
+func (x PrivilegedPermissionPreview_Basis) Enum() *PrivilegedPermissionPreview_Basis {
+	p := new(PrivilegedPermissionPreview_Basis)
+	*p = x
+	return p
+}
+
+func (x PrivilegedPermissionPreview_Basis) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PrivilegedPermissionPreview_Basis) Descriptor() protoreflect.EnumDescriptor {
+	return file_chatto_api_v1_viewer_proto_enumTypes[1].Descriptor()
+}
+
+func (PrivilegedPermissionPreview_Basis) Type() protoreflect.EnumType {
+	return &file_chatto_api_v1_viewer_proto_enumTypes[1]
+}
+
+func (x PrivilegedPermissionPreview_Basis) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PrivilegedPermissionPreview_Basis.Descriptor instead.
+func (PrivilegedPermissionPreview_Basis) EnumDescriptor() ([]byte, []int) {
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{7, 0}
+}
+
 // Server-level display settings for the authenticated user.
 type UserSettings struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Optional IANA timezone override. Absent means no choice has been recorded.
 	// Empty means the user explicitly chose the browser's local timezone.
-	// Both use browser-local time; only absence permits automatic device reporting.
+	// Both use browser-local time. Save a named zone only after an explicit user choice.
 	Timezone *string `protobuf:"bytes,1,opt,name=timezone,proto3,oneof" json:"timezone,omitempty"`
 	// Preferred time format.
 	TimeFormat TimeFormat `protobuf:"varint,2,opt,name=time_format,json=timeFormat,proto3,enum=chatto.api.v1.TimeFormat" json:"time_format,omitempty"`
@@ -155,13 +208,19 @@ type ViewerUser struct {
 	// Current user's display settings.
 	Settings *UserSettings `protobuf:"bytes,8,opt,name=settings,proto3" json:"settings,omitempty"`
 	// Whether the authenticated user may delete this account.
+	// New clients use actions.delete_account and fall back to this field only
+	// when that action is absent.
+	//
+	// Deprecated: Marked as deprecated in chatto/api/v1/viewer.proto.
 	ViewerCanDeleteAccount bool `protobuf:"varint,9,opt,name=viewer_can_delete_account,json=viewerCanDeleteAccount,proto3" json:"viewer_can_delete_account,omitempty"`
 	// Last time a login credential changed, when known.
 	LastLoginChange *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=last_login_change,json=lastLoginChange,proto3" json:"last_login_change,omitempty"`
 	// Public user fields for the authenticated user.
 	Profile *User `protobuf:"bytes,11,opt,name=profile,proto3" json:"profile,omitempty"`
 	// Whether this account currently has a password sign-in credential.
-	HasPassword   bool `protobuf:"varint,12,opt,name=has_password,json=hasPassword,proto3" json:"has_password,omitempty"`
+	HasPassword bool `protobuf:"varint,12,opt,name=has_password,json=hasPassword,proto3" json:"has_password,omitempty"`
+	// Self-service account action snapshots. Absent on older servers.
+	Actions       *AccountActions `protobuf:"bytes,13,opt,name=actions,proto3" json:"actions,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -210,6 +269,7 @@ func (x *ViewerUser) GetSettings() *UserSettings {
 	return nil
 }
 
+// Deprecated: Marked as deprecated in chatto/api/v1/viewer.proto.
 func (x *ViewerUser) GetViewerCanDeleteAccount() bool {
 	if x != nil {
 		return x.ViewerCanDeleteAccount
@@ -236,6 +296,13 @@ func (x *ViewerUser) GetHasPassword() bool {
 		return x.HasPassword
 	}
 	return false
+}
+
+func (x *ViewerUser) GetActions() *AccountActions {
+	if x != nil {
+		return x.Actions
+	}
+	return nil
 }
 
 // Permission-derived capabilities for the authenticated user.
@@ -388,13 +455,14 @@ func (x *ServerViewerState) GetHasUnreadRooms() bool {
 // State of explicit privileged-mode activation for this authenticated session.
 type PrivilegedModeState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Whether the user has an elevation-required permission entitlement. This
-	// includes owner entitlement and explicit allows at any supported scope.
+	// Whether the user has an assigned protected role.
 	Available bool `protobuf:"varint,1,opt,name=available,proto3" json:"available,omitempty"`
-	// Whether elevated permissions are effective for this session now.
+	// Whether protected roles have been activated for this session now.
 	Active bool `protobuf:"varint,2,opt,name=active,proto3" json:"active,omitempty"`
 	// Absolute activation deadline. Present only while privileged mode is active.
-	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	ExpiresAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	// Present when this server supports selective activation, even when no roles are available.
+	RoleSelection *PrivilegedRoleSelection `protobuf:"bytes,4,opt,name=role_selection,json=roleSelection,proto3" json:"role_selection,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -450,6 +518,133 @@ func (x *PrivilegedModeState) GetExpiresAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *PrivilegedModeState) GetRoleSelection() *PrivilegedRoleSelection {
+	if x != nil {
+		return x.RoleSelection
+	}
+	return nil
+}
+
+// Protected roles that the caller can select for this session.
+type PrivilegedRoleSelection struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Assigned protected roles. An empty list means there are no roles to activate.
+	AvailableRoles []string `protobuf:"bytes,1,rep,name=available_roles,json=availableRoles,proto3" json:"available_roles,omitempty"`
+	// Alternative grants for Settings discovery. Absent for users without protected roles and on older servers.
+	PermissionPreview *PrivilegedPermissionPreview `protobuf:"bytes,2,opt,name=permission_preview,json=permissionPreview,proto3" json:"permission_preview,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *PrivilegedRoleSelection) Reset() {
+	*x = PrivilegedRoleSelection{}
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrivilegedRoleSelection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrivilegedRoleSelection) ProtoMessage() {}
+
+func (x *PrivilegedRoleSelection) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrivilegedRoleSelection.ProtoReflect.Descriptor instead.
+func (*PrivilegedRoleSelection) Descriptor() ([]byte, []int) {
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *PrivilegedRoleSelection) GetAvailableRoles() []string {
+	if x != nil {
+		return x.AvailableRoles
+	}
+	return nil
+}
+
+func (x *PrivilegedRoleSelection) GetPermissionPreview() *PrivilegedPermissionPreview {
+	if x != nil {
+		return x.PermissionPreview
+	}
+	return nil
+}
+
+// Permission and capability decisions for the role configuration identified by basis.
+// Use effective viewer decisions for access to resources and actions.
+type PrivilegedPermissionPreview struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Server-level permission decisions for that role state.
+	ViewerPermissions *ServerViewerPermissions `protobuf:"bytes,1,opt,name=viewer_permissions,json=viewerPermissions,proto3" json:"viewer_permissions,omitempty"`
+	// Capability decisions for that role state.
+	Grants []*CapabilityGrant `protobuf:"bytes,2,rep,name=grants,proto3" json:"grants,omitempty"`
+	// Ignore the preview if the basis is unknown or does not match the current Shield Mode state.
+	Basis         PrivilegedPermissionPreview_Basis `protobuf:"varint,3,opt,name=basis,proto3,enum=chatto.api.v1.PrivilegedPermissionPreview_Basis" json:"basis,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrivilegedPermissionPreview) Reset() {
+	*x = PrivilegedPermissionPreview{}
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrivilegedPermissionPreview) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrivilegedPermissionPreview) ProtoMessage() {}
+
+func (x *PrivilegedPermissionPreview) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrivilegedPermissionPreview.ProtoReflect.Descriptor instead.
+func (*PrivilegedPermissionPreview) Descriptor() ([]byte, []int) {
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *PrivilegedPermissionPreview) GetViewerPermissions() *ServerViewerPermissions {
+	if x != nil {
+		return x.ViewerPermissions
+	}
+	return nil
+}
+
+func (x *PrivilegedPermissionPreview) GetGrants() []*CapabilityGrant {
+	if x != nil {
+		return x.Grants
+	}
+	return nil
+}
+
+func (x *PrivilegedPermissionPreview) GetBasis() PrivilegedPermissionPreview_Basis {
+	if x != nil {
+		return x.Basis
+	}
+	return PrivilegedPermissionPreview_BASIS_UNSPECIFIED
+}
+
 // Request for the authenticated viewer snapshot.
 type GetViewerRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -459,7 +654,7 @@ type GetViewerRequest struct {
 
 func (x *GetViewerRequest) Reset() {
 	*x = GetViewerRequest{}
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[6]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -471,7 +666,7 @@ func (x *GetViewerRequest) String() string {
 func (*GetViewerRequest) ProtoMessage() {}
 
 func (x *GetViewerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[6]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -484,7 +679,7 @@ func (x *GetViewerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetViewerRequest.ProtoReflect.Descriptor instead.
 func (*GetViewerRequest) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{6}
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{8}
 }
 
 // Authenticated viewer snapshot needed by application shells.
@@ -506,7 +701,7 @@ type GetViewerResponse struct {
 
 func (x *GetViewerResponse) Reset() {
 	*x = GetViewerResponse{}
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[7]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -518,7 +713,7 @@ func (x *GetViewerResponse) String() string {
 func (*GetViewerResponse) ProtoMessage() {}
 
 func (x *GetViewerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[7]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -531,7 +726,7 @@ func (x *GetViewerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetViewerResponse.ProtoReflect.Descriptor instead.
 func (*GetViewerResponse) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{7}
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetViewerResponse) GetUser() *ViewerUser {
@@ -569,7 +764,7 @@ func (x *GetViewerResponse) GetPrivilegedMode() *PrivilegedModeState {
 	return nil
 }
 
-// Request to activate all currently entitled elevation-required permissions.
+// Request to activate all assigned protected roles.
 type ActivatePrivilegedModeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -578,7 +773,7 @@ type ActivatePrivilegedModeRequest struct {
 
 func (x *ActivatePrivilegedModeRequest) Reset() {
 	*x = ActivatePrivilegedModeRequest{}
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[8]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -590,7 +785,7 @@ func (x *ActivatePrivilegedModeRequest) String() string {
 func (*ActivatePrivilegedModeRequest) ProtoMessage() {}
 
 func (x *ActivatePrivilegedModeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[8]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -603,7 +798,7 @@ func (x *ActivatePrivilegedModeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActivatePrivilegedModeRequest.ProtoReflect.Descriptor instead.
 func (*ActivatePrivilegedModeRequest) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{8}
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{10}
 }
 
 // Result of activating privileged mode for the current session.
@@ -621,7 +816,7 @@ type ActivatePrivilegedModeResponse struct {
 
 func (x *ActivatePrivilegedModeResponse) Reset() {
 	*x = ActivatePrivilegedModeResponse{}
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[9]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -633,7 +828,7 @@ func (x *ActivatePrivilegedModeResponse) String() string {
 func (*ActivatePrivilegedModeResponse) ProtoMessage() {}
 
 func (x *ActivatePrivilegedModeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[9]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -646,7 +841,7 @@ func (x *ActivatePrivilegedModeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActivatePrivilegedModeResponse.ProtoReflect.Descriptor instead.
 func (*ActivatePrivilegedModeResponse) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{9}
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ActivatePrivilegedModeResponse) GetPrivilegedMode() *PrivilegedModeState {
@@ -670,7 +865,117 @@ func (x *ActivatePrivilegedModeResponse) GetViewerPermissions() *ServerViewerPer
 	return nil
 }
 
-// Request to deactivate all elevation-required permissions for this session.
+// Request to activate grants from specific protected roles.
+type ActivatePrivilegedRolesRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// One or more assigned protected roles. An empty selection returns INVALID_ARGUMENT for an eligible user.
+	RoleNames     []string `protobuf:"bytes,1,rep,name=role_names,json=roleNames,proto3" json:"role_names,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ActivatePrivilegedRolesRequest) Reset() {
+	*x = ActivatePrivilegedRolesRequest{}
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActivatePrivilegedRolesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActivatePrivilegedRolesRequest) ProtoMessage() {}
+
+func (x *ActivatePrivilegedRolesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActivatePrivilegedRolesRequest.ProtoReflect.Descriptor instead.
+func (*ActivatePrivilegedRolesRequest) Descriptor() ([]byte, []int) {
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ActivatePrivilegedRolesRequest) GetRoleNames() []string {
+	if x != nil {
+		return x.RoleNames
+	}
+	return nil
+}
+
+// Result of activating privileged mode for the current session.
+type ActivatePrivilegedRolesResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Current privileged-mode state after activation.
+	PrivilegedMode *PrivilegedModeState `protobuf:"bytes,1,opt,name=privileged_mode,json=privilegedMode,proto3" json:"privileged_mode,omitempty"`
+	// Permission-derived capabilities that are effective after activation.
+	Capabilities *ViewerCapabilities `protobuf:"bytes,2,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	// Effective server permission decisions after activation.
+	ViewerPermissions *ServerViewerPermissions `protobuf:"bytes,3,opt,name=viewer_permissions,json=viewerPermissions,proto3" json:"viewer_permissions,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ActivatePrivilegedRolesResponse) Reset() {
+	*x = ActivatePrivilegedRolesResponse{}
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActivatePrivilegedRolesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActivatePrivilegedRolesResponse) ProtoMessage() {}
+
+func (x *ActivatePrivilegedRolesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActivatePrivilegedRolesResponse.ProtoReflect.Descriptor instead.
+func (*ActivatePrivilegedRolesResponse) Descriptor() ([]byte, []int) {
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ActivatePrivilegedRolesResponse) GetPrivilegedMode() *PrivilegedModeState {
+	if x != nil {
+		return x.PrivilegedMode
+	}
+	return nil
+}
+
+func (x *ActivatePrivilegedRolesResponse) GetCapabilities() *ViewerCapabilities {
+	if x != nil {
+		return x.Capabilities
+	}
+	return nil
+}
+
+func (x *ActivatePrivilegedRolesResponse) GetViewerPermissions() *ServerViewerPermissions {
+	if x != nil {
+		return x.ViewerPermissions
+	}
+	return nil
+}
+
+// Request to deactivate all selected protected roles for this session.
 type DeactivatePrivilegedModeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -679,7 +984,7 @@ type DeactivatePrivilegedModeRequest struct {
 
 func (x *DeactivatePrivilegedModeRequest) Reset() {
 	*x = DeactivatePrivilegedModeRequest{}
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[10]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -691,7 +996,7 @@ func (x *DeactivatePrivilegedModeRequest) String() string {
 func (*DeactivatePrivilegedModeRequest) ProtoMessage() {}
 
 func (x *DeactivatePrivilegedModeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[10]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -704,7 +1009,7 @@ func (x *DeactivatePrivilegedModeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeactivatePrivilegedModeRequest.ProtoReflect.Descriptor instead.
 func (*DeactivatePrivilegedModeRequest) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{10}
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{14}
 }
 
 // Result of deactivating privileged mode for the current session.
@@ -722,7 +1027,7 @@ type DeactivatePrivilegedModeResponse struct {
 
 func (x *DeactivatePrivilegedModeResponse) Reset() {
 	*x = DeactivatePrivilegedModeResponse{}
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[11]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -734,7 +1039,7 @@ func (x *DeactivatePrivilegedModeResponse) String() string {
 func (*DeactivatePrivilegedModeResponse) ProtoMessage() {}
 
 func (x *DeactivatePrivilegedModeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_api_v1_viewer_proto_msgTypes[11]
+	mi := &file_chatto_api_v1_viewer_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -747,7 +1052,7 @@ func (x *DeactivatePrivilegedModeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeactivatePrivilegedModeResponse.ProtoReflect.Descriptor instead.
 func (*DeactivatePrivilegedModeResponse) Descriptor() ([]byte, []int) {
-	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{11}
+	return file_chatto_api_v1_viewer_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DeactivatePrivilegedModeResponse) GetPrivilegedMode() *PrivilegedModeState {
@@ -775,23 +1080,24 @@ var File_chatto_api_v1_viewer_proto protoreflect.FileDescriptor
 
 const file_chatto_api_v1_viewer_proto_rawDesc = "" +
 	"\n" +
-	"\x1achatto/api/v1/viewer.proto\x12\rchatto.api.v1\x1a\x1fchatto/api/v1/permissions.proto\x1a\x19chatto/api/v1/users.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb7\x01\n" +
+	"\x1achatto/api/v1/viewer.proto\x12\rchatto.api.v1\x1a\x1fchatto/api/v1/permissions.proto\x1a#chatto/api/v1/account_actions.proto\x1a\x19chatto/api/v1/users.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb7\x01\n" +
 	"\fUserSettings\x12\x1f\n" +
 	"\btimezone\x18\x01 \x01(\tH\x00R\btimezone\x88\x01\x01\x12:\n" +
 	"\vtime_format\x18\x02 \x01(\x0e2\x19.chatto.api.v1.TimeFormatR\n" +
 	"timeFormat\x12*\n" +
 	"\x0eshare_timezone\x18\x03 \x01(\bH\x01R\rshareTimezone\x88\x01\x01B\v\n" +
 	"\t_timezoneB\x11\n" +
-	"\x0f_share_timezone\"\x93\x03\n" +
+	"\x0f_share_timezone\"\xd0\x03\n" +
 	"\n" +
 	"ViewerUser\x12,\n" +
 	"\x12has_verified_email\x18\a \x01(\bR\x10hasVerifiedEmail\x127\n" +
-	"\bsettings\x18\b \x01(\v2\x1b.chatto.api.v1.UserSettingsR\bsettings\x129\n" +
-	"\x19viewer_can_delete_account\x18\t \x01(\bR\x16viewerCanDeleteAccount\x12F\n" +
+	"\bsettings\x18\b \x01(\v2\x1b.chatto.api.v1.UserSettingsR\bsettings\x12=\n" +
+	"\x19viewer_can_delete_account\x18\t \x01(\bB\x02\x18\x01R\x16viewerCanDeleteAccount\x12F\n" +
 	"\x11last_login_change\x18\n" +
 	" \x01(\v2\x1a.google.protobuf.TimestampR\x0flastLoginChange\x12-\n" +
 	"\aprofile\x18\v \x01(\v2\x13.chatto.api.v1.UserR\aprofile\x12!\n" +
-	"\fhas_password\x18\f \x01(\bR\vhasPasswordJ\x04\b\x01\x10\aR\x02idR\x05loginR\fdisplay_nameR\n" +
+	"\fhas_password\x18\f \x01(\bR\vhasPassword\x127\n" +
+	"\aactions\x18\r \x01(\v2\x1d.chatto.api.v1.AccountActionsR\aactionsJ\x04\b\x01\x10\aR\x02idR\x05loginR\fdisplay_nameR\n" +
 	"avatar_urlR\rcustom_statusR\x0fpresence_status\"\x8b\x01\n" +
 	"\x12ViewerCapabilities\x126\n" +
 	"\x06grants\x18\x01 \x03(\v2\x1e.chatto.api.v1.CapabilityGrantR\x06grants\x12=\n" +
@@ -799,12 +1105,24 @@ const file_chatto_api_v1_viewer_proto_rawDesc = "" +
 	"\x17ServerViewerPermissions\x12@\n" +
 	"\vpermissions\x18\x01 \x03(\v2\x1e.chatto.api.v1.PermissionGrantR\vpermissions\"=\n" +
 	"\x11ServerViewerState\x12(\n" +
-	"\x10has_unread_rooms\x18\x01 \x01(\bR\x0ehasUnreadRooms\"\x86\x01\n" +
+	"\x10has_unread_rooms\x18\x01 \x01(\bR\x0ehasUnreadRooms\"\xd5\x01\n" +
 	"\x13PrivilegedModeState\x12\x1c\n" +
 	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x16\n" +
 	"\x06active\x18\x02 \x01(\bR\x06active\x129\n" +
 	"\n" +
-	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"\x12\n" +
+	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12M\n" +
+	"\x0erole_selection\x18\x04 \x01(\v2&.chatto.api.v1.PrivilegedRoleSelectionR\rroleSelection\"\x9d\x01\n" +
+	"\x17PrivilegedRoleSelection\x12'\n" +
+	"\x0favailable_roles\x18\x01 \x03(\tR\x0eavailableRoles\x12Y\n" +
+	"\x12permission_preview\x18\x02 \x01(\v2*.chatto.api.v1.PrivilegedPermissionPreviewR\x11permissionPreview\"\xdf\x02\n" +
+	"\x1bPrivilegedPermissionPreview\x12U\n" +
+	"\x12viewer_permissions\x18\x01 \x01(\v2&.chatto.api.v1.ServerViewerPermissionsR\x11viewerPermissions\x126\n" +
+	"\x06grants\x18\x02 \x03(\v2\x1e.chatto.api.v1.CapabilityGrantR\x06grants\x12F\n" +
+	"\x05basis\x18\x03 \x01(\x0e20.chatto.api.v1.PrivilegedPermissionPreview.BasisR\x05basis\"i\n" +
+	"\x05Basis\x12\x15\n" +
+	"\x11BASIS_UNSPECIFIED\x10\x00\x12$\n" +
+	" BASIS_ALL_PROTECTED_ROLES_ACTIVE\x10\x01\x12#\n" +
+	"\x1fBASIS_NO_PROTECTED_ROLES_ACTIVE\x10\x02\"\x12\n" +
 	"\x10GetViewerRequest\"\xbd\x03\n" +
 	"\x11GetViewerResponse\x12-\n" +
 	"\x04user\x18\x01 \x01(\v2\x19.chatto.api.v1.ViewerUserR\x04user\x12E\n" +
@@ -814,6 +1132,13 @@ const file_chatto_api_v1_viewer_proto_rawDesc = "" +
 	"\x0fprivileged_mode\x18\a \x01(\v2\".chatto.api.v1.PrivilegedModeStateR\x0eprivilegedModeJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x1eserver_notification_preferenceR\x1droom_notification_preferences\"\x1f\n" +
 	"\x1dActivatePrivilegedModeRequest\"\x8b\x02\n" +
 	"\x1eActivatePrivilegedModeResponse\x12K\n" +
+	"\x0fprivileged_mode\x18\x01 \x01(\v2\".chatto.api.v1.PrivilegedModeStateR\x0eprivilegedMode\x12E\n" +
+	"\fcapabilities\x18\x02 \x01(\v2!.chatto.api.v1.ViewerCapabilitiesR\fcapabilities\x12U\n" +
+	"\x12viewer_permissions\x18\x03 \x01(\v2&.chatto.api.v1.ServerViewerPermissionsR\x11viewerPermissions\"?\n" +
+	"\x1eActivatePrivilegedRolesRequest\x12\x1d\n" +
+	"\n" +
+	"role_names\x18\x01 \x03(\tR\troleNames\"\x8c\x02\n" +
+	"\x1fActivatePrivilegedRolesResponse\x12K\n" +
 	"\x0fprivileged_mode\x18\x01 \x01(\v2\".chatto.api.v1.PrivilegedModeStateR\x0eprivilegedMode\x12E\n" +
 	"\fcapabilities\x18\x02 \x01(\v2!.chatto.api.v1.ViewerCapabilitiesR\fcapabilities\x12U\n" +
 	"\x12viewer_permissions\x18\x03 \x01(\v2&.chatto.api.v1.ServerViewerPermissionsR\x11viewerPermissions\"!\n" +
@@ -827,12 +1152,13 @@ const file_chatto_api_v1_viewer_proto_rawDesc = "" +
 	"\x17TIME_FORMAT_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10TIME_FORMAT_AUTO\x10\x01\x12\x17\n" +
 	"\x13TIME_FORMAT_12_HOUR\x10\x02\x12\x17\n" +
-	"\x13TIME_FORMAT_24_HOUR\x10\x032\xd3\x02\n" +
+	"\x13TIME_FORMAT_24_HOUR\x10\x032\xcd\x03\n" +
 	"\rViewerService\x12N\n" +
 	"\tGetViewer\x12\x1f.chatto.api.v1.GetViewerRequest\x1a .chatto.api.v1.GetViewerResponse\x12u\n" +
-	"\x16ActivatePrivilegedMode\x12,.chatto.api.v1.ActivatePrivilegedModeRequest\x1a-.chatto.api.v1.ActivatePrivilegedModeResponse\x12{\n" +
-	"\x18DeactivatePrivilegedMode\x12..chatto.api.v1.DeactivatePrivilegedModeRequest\x1a/.chatto.api.v1.DeactivatePrivilegedModeResponseB\xa7\x01\n" +
-	"\x11com.chatto.api.v1B\vViewerProtoP\x01Z/hmans.de/chatto/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
+	"\x16ActivatePrivilegedMode\x12,.chatto.api.v1.ActivatePrivilegedModeRequest\x1a-.chatto.api.v1.ActivatePrivilegedModeResponse\x12x\n" +
+	"\x17ActivatePrivilegedRoles\x12-.chatto.api.v1.ActivatePrivilegedRolesRequest\x1a..chatto.api.v1.ActivatePrivilegedRolesResponse\x12{\n" +
+	"\x18DeactivatePrivilegedMode\x12..chatto.api.v1.DeactivatePrivilegedModeRequest\x1a/.chatto.api.v1.DeactivatePrivilegedModeResponseB\xb8\x01\n" +
+	"\x11com.chatto.api.v1B\vViewerProtoP\x01Z@github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
 
 var (
 	file_chatto_api_v1_viewer_proto_rawDescOnce sync.Once
@@ -846,57 +1172,74 @@ func file_chatto_api_v1_viewer_proto_rawDescGZIP() []byte {
 	return file_chatto_api_v1_viewer_proto_rawDescData
 }
 
-var file_chatto_api_v1_viewer_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chatto_api_v1_viewer_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_chatto_api_v1_viewer_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_chatto_api_v1_viewer_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_chatto_api_v1_viewer_proto_goTypes = []any{
 	(TimeFormat)(0),                          // 0: chatto.api.v1.TimeFormat
-	(*UserSettings)(nil),                     // 1: chatto.api.v1.UserSettings
-	(*ViewerUser)(nil),                       // 2: chatto.api.v1.ViewerUser
-	(*ViewerCapabilities)(nil),               // 3: chatto.api.v1.ViewerCapabilities
-	(*ServerViewerPermissions)(nil),          // 4: chatto.api.v1.ServerViewerPermissions
-	(*ServerViewerState)(nil),                // 5: chatto.api.v1.ServerViewerState
-	(*PrivilegedModeState)(nil),              // 6: chatto.api.v1.PrivilegedModeState
-	(*GetViewerRequest)(nil),                 // 7: chatto.api.v1.GetViewerRequest
-	(*GetViewerResponse)(nil),                // 8: chatto.api.v1.GetViewerResponse
-	(*ActivatePrivilegedModeRequest)(nil),    // 9: chatto.api.v1.ActivatePrivilegedModeRequest
-	(*ActivatePrivilegedModeResponse)(nil),   // 10: chatto.api.v1.ActivatePrivilegedModeResponse
-	(*DeactivatePrivilegedModeRequest)(nil),  // 11: chatto.api.v1.DeactivatePrivilegedModeRequest
-	(*DeactivatePrivilegedModeResponse)(nil), // 12: chatto.api.v1.DeactivatePrivilegedModeResponse
-	(*timestamppb.Timestamp)(nil),            // 13: google.protobuf.Timestamp
-	(*User)(nil),                             // 14: chatto.api.v1.User
-	(*CapabilityGrant)(nil),                  // 15: chatto.api.v1.CapabilityGrant
-	(*PermissionGrant)(nil),                  // 16: chatto.api.v1.PermissionGrant
+	(PrivilegedPermissionPreview_Basis)(0),   // 1: chatto.api.v1.PrivilegedPermissionPreview.Basis
+	(*UserSettings)(nil),                     // 2: chatto.api.v1.UserSettings
+	(*ViewerUser)(nil),                       // 3: chatto.api.v1.ViewerUser
+	(*ViewerCapabilities)(nil),               // 4: chatto.api.v1.ViewerCapabilities
+	(*ServerViewerPermissions)(nil),          // 5: chatto.api.v1.ServerViewerPermissions
+	(*ServerViewerState)(nil),                // 6: chatto.api.v1.ServerViewerState
+	(*PrivilegedModeState)(nil),              // 7: chatto.api.v1.PrivilegedModeState
+	(*PrivilegedRoleSelection)(nil),          // 8: chatto.api.v1.PrivilegedRoleSelection
+	(*PrivilegedPermissionPreview)(nil),      // 9: chatto.api.v1.PrivilegedPermissionPreview
+	(*GetViewerRequest)(nil),                 // 10: chatto.api.v1.GetViewerRequest
+	(*GetViewerResponse)(nil),                // 11: chatto.api.v1.GetViewerResponse
+	(*ActivatePrivilegedModeRequest)(nil),    // 12: chatto.api.v1.ActivatePrivilegedModeRequest
+	(*ActivatePrivilegedModeResponse)(nil),   // 13: chatto.api.v1.ActivatePrivilegedModeResponse
+	(*ActivatePrivilegedRolesRequest)(nil),   // 14: chatto.api.v1.ActivatePrivilegedRolesRequest
+	(*ActivatePrivilegedRolesResponse)(nil),  // 15: chatto.api.v1.ActivatePrivilegedRolesResponse
+	(*DeactivatePrivilegedModeRequest)(nil),  // 16: chatto.api.v1.DeactivatePrivilegedModeRequest
+	(*DeactivatePrivilegedModeResponse)(nil), // 17: chatto.api.v1.DeactivatePrivilegedModeResponse
+	(*timestamppb.Timestamp)(nil),            // 18: google.protobuf.Timestamp
+	(*User)(nil),                             // 19: chatto.api.v1.User
+	(*AccountActions)(nil),                   // 20: chatto.api.v1.AccountActions
+	(*CapabilityGrant)(nil),                  // 21: chatto.api.v1.CapabilityGrant
+	(*PermissionGrant)(nil),                  // 22: chatto.api.v1.PermissionGrant
 }
 var file_chatto_api_v1_viewer_proto_depIdxs = []int32{
 	0,  // 0: chatto.api.v1.UserSettings.time_format:type_name -> chatto.api.v1.TimeFormat
-	1,  // 1: chatto.api.v1.ViewerUser.settings:type_name -> chatto.api.v1.UserSettings
-	13, // 2: chatto.api.v1.ViewerUser.last_login_change:type_name -> google.protobuf.Timestamp
-	14, // 3: chatto.api.v1.ViewerUser.profile:type_name -> chatto.api.v1.User
-	15, // 4: chatto.api.v1.ViewerCapabilities.grants:type_name -> chatto.api.v1.CapabilityGrant
-	16, // 5: chatto.api.v1.ServerViewerPermissions.permissions:type_name -> chatto.api.v1.PermissionGrant
-	13, // 6: chatto.api.v1.PrivilegedModeState.expires_at:type_name -> google.protobuf.Timestamp
-	2,  // 7: chatto.api.v1.GetViewerResponse.user:type_name -> chatto.api.v1.ViewerUser
-	3,  // 8: chatto.api.v1.GetViewerResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
-	4,  // 9: chatto.api.v1.GetViewerResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
-	5,  // 10: chatto.api.v1.GetViewerResponse.viewer_state:type_name -> chatto.api.v1.ServerViewerState
-	6,  // 11: chatto.api.v1.GetViewerResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
-	6,  // 12: chatto.api.v1.ActivatePrivilegedModeResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
-	3,  // 13: chatto.api.v1.ActivatePrivilegedModeResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
-	4,  // 14: chatto.api.v1.ActivatePrivilegedModeResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
-	6,  // 15: chatto.api.v1.DeactivatePrivilegedModeResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
-	3,  // 16: chatto.api.v1.DeactivatePrivilegedModeResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
-	4,  // 17: chatto.api.v1.DeactivatePrivilegedModeResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
-	7,  // 18: chatto.api.v1.ViewerService.GetViewer:input_type -> chatto.api.v1.GetViewerRequest
-	9,  // 19: chatto.api.v1.ViewerService.ActivatePrivilegedMode:input_type -> chatto.api.v1.ActivatePrivilegedModeRequest
-	11, // 20: chatto.api.v1.ViewerService.DeactivatePrivilegedMode:input_type -> chatto.api.v1.DeactivatePrivilegedModeRequest
-	8,  // 21: chatto.api.v1.ViewerService.GetViewer:output_type -> chatto.api.v1.GetViewerResponse
-	10, // 22: chatto.api.v1.ViewerService.ActivatePrivilegedMode:output_type -> chatto.api.v1.ActivatePrivilegedModeResponse
-	12, // 23: chatto.api.v1.ViewerService.DeactivatePrivilegedMode:output_type -> chatto.api.v1.DeactivatePrivilegedModeResponse
-	21, // [21:24] is the sub-list for method output_type
-	18, // [18:21] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	2,  // 1: chatto.api.v1.ViewerUser.settings:type_name -> chatto.api.v1.UserSettings
+	18, // 2: chatto.api.v1.ViewerUser.last_login_change:type_name -> google.protobuf.Timestamp
+	19, // 3: chatto.api.v1.ViewerUser.profile:type_name -> chatto.api.v1.User
+	20, // 4: chatto.api.v1.ViewerUser.actions:type_name -> chatto.api.v1.AccountActions
+	21, // 5: chatto.api.v1.ViewerCapabilities.grants:type_name -> chatto.api.v1.CapabilityGrant
+	22, // 6: chatto.api.v1.ServerViewerPermissions.permissions:type_name -> chatto.api.v1.PermissionGrant
+	18, // 7: chatto.api.v1.PrivilegedModeState.expires_at:type_name -> google.protobuf.Timestamp
+	8,  // 8: chatto.api.v1.PrivilegedModeState.role_selection:type_name -> chatto.api.v1.PrivilegedRoleSelection
+	9,  // 9: chatto.api.v1.PrivilegedRoleSelection.permission_preview:type_name -> chatto.api.v1.PrivilegedPermissionPreview
+	5,  // 10: chatto.api.v1.PrivilegedPermissionPreview.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
+	21, // 11: chatto.api.v1.PrivilegedPermissionPreview.grants:type_name -> chatto.api.v1.CapabilityGrant
+	1,  // 12: chatto.api.v1.PrivilegedPermissionPreview.basis:type_name -> chatto.api.v1.PrivilegedPermissionPreview.Basis
+	3,  // 13: chatto.api.v1.GetViewerResponse.user:type_name -> chatto.api.v1.ViewerUser
+	4,  // 14: chatto.api.v1.GetViewerResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
+	5,  // 15: chatto.api.v1.GetViewerResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
+	6,  // 16: chatto.api.v1.GetViewerResponse.viewer_state:type_name -> chatto.api.v1.ServerViewerState
+	7,  // 17: chatto.api.v1.GetViewerResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
+	7,  // 18: chatto.api.v1.ActivatePrivilegedModeResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
+	4,  // 19: chatto.api.v1.ActivatePrivilegedModeResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
+	5,  // 20: chatto.api.v1.ActivatePrivilegedModeResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
+	7,  // 21: chatto.api.v1.ActivatePrivilegedRolesResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
+	4,  // 22: chatto.api.v1.ActivatePrivilegedRolesResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
+	5,  // 23: chatto.api.v1.ActivatePrivilegedRolesResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
+	7,  // 24: chatto.api.v1.DeactivatePrivilegedModeResponse.privileged_mode:type_name -> chatto.api.v1.PrivilegedModeState
+	4,  // 25: chatto.api.v1.DeactivatePrivilegedModeResponse.capabilities:type_name -> chatto.api.v1.ViewerCapabilities
+	5,  // 26: chatto.api.v1.DeactivatePrivilegedModeResponse.viewer_permissions:type_name -> chatto.api.v1.ServerViewerPermissions
+	10, // 27: chatto.api.v1.ViewerService.GetViewer:input_type -> chatto.api.v1.GetViewerRequest
+	12, // 28: chatto.api.v1.ViewerService.ActivatePrivilegedMode:input_type -> chatto.api.v1.ActivatePrivilegedModeRequest
+	14, // 29: chatto.api.v1.ViewerService.ActivatePrivilegedRoles:input_type -> chatto.api.v1.ActivatePrivilegedRolesRequest
+	16, // 30: chatto.api.v1.ViewerService.DeactivatePrivilegedMode:input_type -> chatto.api.v1.DeactivatePrivilegedModeRequest
+	11, // 31: chatto.api.v1.ViewerService.GetViewer:output_type -> chatto.api.v1.GetViewerResponse
+	13, // 32: chatto.api.v1.ViewerService.ActivatePrivilegedMode:output_type -> chatto.api.v1.ActivatePrivilegedModeResponse
+	15, // 33: chatto.api.v1.ViewerService.ActivatePrivilegedRoles:output_type -> chatto.api.v1.ActivatePrivilegedRolesResponse
+	17, // 34: chatto.api.v1.ViewerService.DeactivatePrivilegedMode:output_type -> chatto.api.v1.DeactivatePrivilegedModeResponse
+	31, // [31:35] is the sub-list for method output_type
+	27, // [27:31] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_chatto_api_v1_viewer_proto_init() }
@@ -905,6 +1248,7 @@ func file_chatto_api_v1_viewer_proto_init() {
 		return
 	}
 	file_chatto_api_v1_permissions_proto_init()
+	file_chatto_api_v1_account_actions_proto_init()
 	file_chatto_api_v1_users_proto_init()
 	file_chatto_api_v1_viewer_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
@@ -912,8 +1256,8 @@ func file_chatto_api_v1_viewer_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chatto_api_v1_viewer_proto_rawDesc), len(file_chatto_api_v1_viewer_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   12,
+			NumEnums:      2,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

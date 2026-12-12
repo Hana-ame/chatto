@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "實驗",
+      "title": "實驗性功能",
+      "new_message_header": "新版訊息標頭"
+    },
+    "desktop": {
+      "title": "更新",
+      "subtitle": "此安裝的更新",
+      "updates": "應用程式更新",
+      "unavailable": "此安裝不支援自動更新。",
+      "version": "已安裝版本：{version}",
+      "ready_link": "更新已就緒",
+      "restart_warning": "重新啟動會結束進行中的通話和螢幕分享。",
+      "restart": "重新啟動以更新",
+      "check": "檢查更新",
+      "preferences": "更新偏好設定",
+      "automatic": "自動檢查並下載",
+      "channel": "發布頻道",
+      "stable": "穩定版",
+      "beta": "測試版",
+      "channel_help": "穩定版自動更新會在36小時內逐步發布。手動檢查和測試版不受此延遲限制。切換至穩定版不會安裝較舊版本。",
+      "privacy": "更新會連線至GitHub，GitHub會收到你的IP位址和更新請求。Chatto不會傳送帳號或已連線伺服器的資訊。",
+      "status": {
+        "idle": "已準備好檢查更新。",
+        "checking": "正在檢查更新…",
+        "downloading": "正在下載更新…",
+        "ready": "已準備好重新啟動。",
+        "current": "此頻道沒有較新的更新。",
+        "error": "更新操作失敗，請重試。",
+        "changed": "可用版本已變更，請重新檢查。",
+        "installing": "正在準備重新啟動…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "管理密碼、電子郵件地址和登入方式。",
+        "profile": "更新名稱、頭像和個人檔案詳細資料。",
+        "time": "選擇此伺服器為你顯示日期與時間的方式",
+        "notifications": "設定通知接收方式",
+        "language": "選擇此瀏覽器使用的語言與地區用語。",
+        "bots": "建立 API 帳戶並準確控制他們可以執行的操作",
+        "general": "伺服器識別資訊、品牌與訊息",
+        "neighbors": "在你的公開目錄中推廣友好的 Chatto 伺服器",
+        "members": "檢視及管理伺服器成員與角色",
+        "registration": "控制新帳戶如何加入此伺服器。",
+        "invitations": "建立和管理邀請碼。",
+        "rooms": "建立、編輯、整理及封存聊天室",
+        "moderation": "檢視生效中的聊天室暫停加入紀錄",
+        "roles": "管理角色及其成員。",
+        "permissions": "管理伺服器全域的角色預設值",
+        "security": "註冊限制與帳號保護",
+        "appearance": "透過色彩、佈景主題和顯示選項自訂應用程式。",
+        "composer": "選擇訊息編輯器和傳送訊息的方式。",
+        "voice": "設定麥克風、喇叭和通話偏好。",
+        "system": "檢查伺服器狀態、儲存空間和背景工作。",
+        "event_log": "瀏覽伺服器事件並調查變更。",
+        "jobs": "檢視背景工作並重試失敗的工作。"
+      },
+      "title": "總覽",
+      "shield_active": "特權模式已啟用",
+      "shield_notice": "若要使用你在此伺服器上的額外權限，請使用名稱旁的盾牌按鈕啟用特權模式。"
+    },
     "nav": {
       "title": "設定",
       "back_to_server": "返回伺服器",
@@ -31,7 +93,7 @@
         "drop_title": "拖放圖片",
         "drop_subtitle": "上傳為您的大頭貼",
         "alt": "您的大頭貼",
-        "description": "上傳大頭貼。圖片將調整為 256x256 像素。",
+        "description": "上傳大頭貼。圖片將調整為 512x512 像素。",
         "uploading": "正在上傳...",
         "upload": "上傳大頭貼",
         "change": "更換大頭貼",
@@ -118,7 +180,7 @@
       "conflict": "你編輯時此個人檔案已被變更。請重新載入頁面，然後再次儲存變更。",
       "save_button": "儲存變更",
       "bio": {
-        "label": "個人簡介",
+        "label": "簡介",
         "description": "最多 {max} 個字元，顯示在你的個人資料中。",
         "placeholder": "簡單介紹一下自己",
         "too_long": "簡介不能超過 {max} 個字元。"
@@ -141,6 +203,21 @@
         "dark": {
           "label": "深色",
           "description": "在此瀏覽器使用深色介面"
+        }
+      },
+      "animations": {
+        "title": "動畫",
+        "automatic": {
+          "label": "自動",
+          "description": "遵循系統的減少動態效果偏好設定"
+        },
+        "enabled": {
+          "label": "啟用",
+          "description": "一律顯示動畫"
+        },
+        "disabled": {
+          "label": "停用",
+          "description": "顯示變更時不使用動畫"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "推播通知",
         "not_supported": "此瀏覽器不支援推播通知。",
+        "server_unconfigured": "此伺服器無法使用推播通知。伺服器管理員尚未設定推播通知。",
         "ios_home_screen_title": "將 Chatto 加入主畫面",
         "ios_home_screen_description": "在支援的 iOS/iPadOS 版本中，請將 Chatto 加入主畫面，並從 App 圖示開啟，以啟用推播通知。",
         "blocked_title": "推播通知已封鎖",
@@ -283,13 +361,6 @@
         "label": "此裝置上的推播通知",
         "description": "{device} · 套用到此裝置上的所有伺服器。",
         "setup_failed": "無法設定推播通知：{reason}"
-      },
-      "push_prompt": {
-        "title": "啟用推播通知",
-        "message": "即使 Chatto 已關閉，也能收到私訊、提及及回覆的通知。",
-        "enable": "啟用",
-        "enabled": "推播通知已啟用",
-        "not_now": "稍後再說"
       },
       "sound": {
         "title": "通知音效",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "繼承",
           "off": "關閉",
-          "badge": "徽章",
-          "badge_hint": "只會新增表示未讀的灰色圓點。不會建立通知、播放音效或傳送推播通知。",
-          "notification": "通知",
+          "badge": "未讀圓點",
+          "badge_hint": "只會新增表示未讀的圓點。不會建立通知、播放音效或傳送推播通知。",
+          "notification": "應用程式內通知",
           "push_notification": "推播通知"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "已關注的討論串",
           "reaction": "對你訊息的回應",
           "activity": "動態",
+          "direct_call": "私訊通話",
+          "room_call": "房間通話",
           "room_invitation": "房間邀請"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "當你的上線狀態不是離線時使用 @here 的訊息。",
           "all": "在你已加入的房間中使用 @all 的訊息。",
           "followed_thread": "你所關注討論串中的新回覆。",
-          "reaction": "其他成員新增到你訊息上的回應。"
+          "reaction": "其他成員新增到你訊息上的回應。",
+          "direct_call": "在私訊對話中發起的通話。",
+          "room_call": "在頻道房間中發起的通話。",
+          "room_invitation": "加入房間的邀請。"
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "密碼",
         "add_description": "新增密碼，即可直接登入並中斷最後一個 SSO 供應商的連結。",
         "change_description": "變更直接登入所使用的密碼。",
+        "sso_managed": "此伺服器使用單一登入（SSO），因此你無法新增或變更密碼。請在你的身分識別供應商處管理登入資訊。",
         "current_label": "目前密碼",
         "current_required": "請輸入目前密碼。",
         "add_button": "新增密碼",
@@ -442,6 +519,9 @@
         "already_set": "此帳號已有密碼。"
       },
       "sso": {
+        "username_unavailable": "無法指派登入供應商的使用者名稱。請聯絡伺服器營運者。",
+        "username_managed": "你的使用者名稱由登入供應商管理，無法在此修改。",
+        "unlink_disabled": "伺服器營運者不允許解除與此供應商的連結。",
         "popup_blocked": "請允許此網站的彈出式視窗，然後再試一次連結。",
         "account_mismatch": "請在此伺服器登入正確的帳號，然後從原本的視窗重新開始連結。",
         "provider_unavailable": "此登入服務供應商已無法使用。",
@@ -453,7 +533,19 @@
         "not_linked": "未連結",
         "link_button": "連結",
         "link_failed": "無法連結登入供應商",
+        "linked_close": "{provider} 已連結。你可以關閉此視窗。",
+        "link_confirm_body": "連結後，你可以使用 {provider} 登入 Chatto。",
+        "close_window": "關閉視窗",
         "fresh_auth_required": "請重新登入後再連結其他供應商。",
+        "sso_fresh_auth_required": "為了你的安全，變更登入方式前請重新登入。請登出，透過你的登入提供者重新登入，然後再試一次。",
+        "reverification_failed": "Chatto 無法確認你的登入。請再試一次。",
+        "reverification_mismatch": "你登入所用的身分屬於另一個帳號。請使用已連結到此帳號的身分。",
+        "reverify_modal": {
+          "title": "確認是你本人",
+          "link_body": "要連結 {provider}，Chatto 需要先確認是你本人。請使用已連結到此帳號的提供者重新登入。之後 Chatto 會繼續連結 {provider}。",
+          "disconnect_body": "要中斷 {provider} 的連結，Chatto 需要先確認是你本人。請使用已連結到此帳號的提供者重新登入。之後你可以確認中斷連結。",
+          "action": "使用 {provider} 重新登入"
+        },
         "provider_unconfigured": "已不再設定此供應商",
         "disconnect_button": "中斷連結",
         "disconnecting": "正在中斷連結...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "無法中斷供應商連結",
-          "body": "{provider} 是您唯一的登入方式。請先新增密碼或連結其他供應商。"
+          "body": "中斷與 {provider} 的連結前，請先設定此伺服器支援的其他登入方式。"
         },
         "fresh_auth_modal": {
-          "title": "確認密碼",
-          "body": "連結 {provider} 前，請輸入目前密碼。",
-          "action": "繼續"
+          "title": "連結 {provider}？",
+          "body": "連結後，你可以使用 {provider} 登入 Chatto。請輸入你目前的 Chatto 密碼以繼續。",
+          "password": "Chatto 密碼"
         },
         "disconnect_fresh_auth_modal": {
           "title": "確認密碼",
@@ -499,6 +591,8 @@
       "subtitle": "建立 API 帳戶並準確控制他們可以執行的操作",
       "singular": "機器人",
       "list_title": "機器人帳號",
+      "deactivated": "已停用",
+      "deactivated_notice": "此機器人已停用。在管理員重新啟用之前，伺服器會拒絕其 API 金鑰和傳入 Webhook。",
       "loading": "正在載入機器人...",
       "empty_title": "還沒有機器人",
       "empty_body": "當整合需要自己的身分和權限時創建機器人。",

@@ -7,12 +7,14 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/evtstream"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 func TestAdminOAuthClientServiceLifecycleAndAuthorization(t *testing.T) {
@@ -51,6 +53,16 @@ func TestAdminOAuthClientServiceLifecycleAndAuthorization(t *testing.T) {
 	}
 	if _, err := env.adminOAuthClients.GetOAuthClient(ctx, connect.NewRequest(&adminv1.GetOAuthClientRequest{ClientId: "https://missing.example/client.json"})); err == nil || errorCode(err) != connect.CodeNotFound {
 		t.Fatalf("missing GetOAuthClient error = %v, want not found", err)
+	}
+	reset, err := env.adminOAuthClients.UpdateOAuthClientPolicy(ctx, connect.NewRequest(&adminv1.UpdateOAuthClientPolicyRequest{
+		ClientId:   clientID,
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"policy"}},
+	}))
+	if err != nil {
+		t.Fatalf("reset OAuth policy: %v", err)
+	}
+	if reset.Msg.GetOauthClient().GetPolicy() != adminv1.OauthClientPolicy_OAUTH_CLIENT_POLICY_DEFAULT {
+		t.Fatal("selected absent policy must reset to DEFAULT")
 	}
 }
 
@@ -92,13 +104,7 @@ func TestAdminOAuthClientServicePreservesFutureEnumValues(t *testing.T) {
 			},
 		},
 	}
-	if _, err := env.core.EventPublisher.AppendAtFilter(
-		env.ctx,
-		aggregate.SubjectFor(sourceEvent),
-		sourceEvent,
-		aggregate.AllEventsFilter(),
-		sequence,
-	); err != nil {
+	if _, err := env.core.EventPublisher.AppendAt(env.ctx, aggregate.SubjectFor(sourceEvent), sourceEvent, events.ExpectFilterSeq(aggregate.AllEventsFilter(), sequence)); err != nil {
 		t.Fatalf("append future OAuth source: %v", err)
 	}
 	sequence, err = env.core.EventPublisher.LastSubjectSeq(env.ctx, aggregate.AllEventsFilter())
@@ -119,13 +125,7 @@ func TestAdminOAuthClientServicePreservesFutureEnumValues(t *testing.T) {
 			},
 		},
 	}
-	if _, err := env.core.EventPublisher.AppendAtFilter(
-		env.ctx,
-		aggregate.SubjectFor(event),
-		event,
-		aggregate.AllEventsFilter(),
-		sequence,
-	); err != nil {
+	if _, err := env.core.EventPublisher.AppendAt(env.ctx, aggregate.SubjectFor(event), event, events.ExpectFilterSeq(aggregate.AllEventsFilter(), sequence)); err != nil {
 		t.Fatalf("append future OAuth policy: %v", err)
 	}
 

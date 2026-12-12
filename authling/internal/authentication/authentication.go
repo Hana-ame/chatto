@@ -4,17 +4,13 @@ package authentication
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/storage"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/storage"
 )
 
 const (
@@ -25,10 +21,6 @@ const (
 
 // ErrBusy indicates that this process has no password-verification capacity.
 var ErrBusy = errors.New("authentication capacity exhausted")
-
-type attemptCounter struct {
-	Count int `json:"count"`
-}
 
 type accountAuthenticator interface {
 	AuthenticateLocal(context.Context, string, string) (accounts.Account, error)
@@ -45,18 +37,16 @@ type limitState struct {
 
 // Service applies distributed attempt limits around local credentials.
 type Service struct {
-	kv       jetstream.KeyValue
-	js       jetstream.JetStream
+	kv       storage.KeyValue
 	key      []byte
 	accounts accountAuthenticator
 	slots    chan struct{}
 }
 
 // New constructs the local authentication boundary.
-func New(kv jetstream.KeyValue, js jetstream.JetStream, key []byte, accountService accountAuthenticator) *Service {
+func New(kv storage.KeyValue, key []byte, accountService accountAuthenticator) *Service {
 	return &Service{
 		kv:       kv,
-		js:       js,
 		key:      append([]byte(nil), key...),
 		accounts: accountService,
 		slots:    make(chan struct{}, maxConcurrentPassword),
@@ -189,53 +179,20 @@ func (s *Service) acquirePasswordSlot(ctx context.Context) (func(), error) {
 }
 
 func (s *Service) readLimit(ctx context.Context, key string) (limitState, error) {
-	entry, err := s.kv.Get(ctx, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
-		return limitState{key: key}, nil
-	}
+	count, revision, err := storage.ReadCounter(ctx, s.kv, key)
 	if err != nil {
 		return limitState{}, err
 	}
-	var counter attemptCounter
-	if json.Unmarshal(entry.Value(), &counter) != nil || counter.Count < 1 {
-		return limitState{}, fmt.Errorf("decode password attempt counter")
-	}
-	return limitState{key: key, revision: entry.Revision(), limited: counter.Count >= maxFailedAttempts}, nil
+	return limitState{key: key, revision: revision, limited: count >= maxFailedAttempts}, nil
 }
 
+// recordFailure counts one failed attempt. A counter at the limit stays
+// unchanged. A storage failure is returned without a retry.
 func (s *Service) recordFailure(ctx context.Context, key string) error {
-	for range 16 {
-		entry, err := s.kv.Get(ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
-			data, _ := json.Marshal(attemptCounter{Count: 1})
-			_, createErr := s.kv.Create(ctx, key, data, jetstream.KeyTTL(attemptWindow))
-			if createErr == nil {
-				return nil
-			}
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var counter attemptCounter
-		if json.Unmarshal(entry.Value(), &counter) != nil || counter.Count < 1 {
-			return fmt.Errorf("decode password attempt counter")
-		}
-		if counter.Count >= maxFailedAttempts {
-			return nil
-		}
-		counter.Count++
-		data, _ := json.Marshal(counter)
-		_, updateErr := storage.UpdateKeyWithTTL(ctx, s.js, storage.RuntimeStateBucket, key, data, entry.Revision(), attemptWindow)
-		if updateErr == nil {
-			return nil
-		}
-	}
-	return fmt.Errorf("update login attempt counter after repeated conflicts")
+	_, err := storage.IncrementCounter(ctx, s.kv, key, maxFailedAttempts, attemptWindow)
+	return err
 }
 
 func (s *Service) attemptKey(namespace, identifier string) string {
-	digest := hmac.New(sha256.New, s.key)
-	_, _ = digest.Write([]byte(namespace + "\x00" + identifier))
-	return "login-limit." + base64.RawURLEncoding.EncodeToString(digest.Sum(nil))
+	return storage.DigestKey("login-limit.", s.key, namespace+"\x00"+identifier)
 }

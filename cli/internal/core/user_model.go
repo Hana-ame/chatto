@@ -3,15 +3,21 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/parallel"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 var errContentKeyProjectionUnavailable = errors.New("content key projection is unavailable")
@@ -43,7 +49,7 @@ func (s *UserContentSnapshot) Deleted() bool {
 // HydratedUserContent contains the public user state that was captured in one
 // UserContentSnapshot. Presence is runtime state and is not included.
 type HydratedUserContent struct {
-	User        *evtv1.User
+	User        *readmodel.User
 	Avatar      *evtv1.AssetRecord
 	Preferences *evtv1.ServerUserPreferences
 }
@@ -70,14 +76,11 @@ func (m *UserModel) waitForContentKeys(ctx context.Context, pos events.StreamPos
 	return waitForPositionAll(ctx, pos, waitForProjection("content key", m.contentKeys.Projector()))
 }
 
+// waitForUsersCurrent waits until the Users projection has applied the newest
+// event on subjects. It does not wait for the User Auth projection. A caller
+// that also reads User Auth state waits for it separately.
 func (m *UserModel) waitForUsersCurrent(ctx context.Context, name string, subjects ...string) error {
-	if m.publisher == nil || m.users.Projector() == nil {
-		return nil
-	}
-	if err := waitForProjectionSubjectsCurrent(ctx, m.publisher, name, m.users.Projector(), subjects...); err != nil {
-		return err
-	}
-	return m.waitForUserAuthCurrent(ctx, name)
+	return m.waitForUserProjectionsCurrent(ctx, name, subjects, nil)
 }
 
 func (m *UserModel) waitForUserAuth(ctx context.Context, pos events.StreamPosition) error {
@@ -87,11 +90,78 @@ func (m *UserModel) waitForUserAuth(ctx context.Context, pos events.StreamPositi
 	return waitForPositionAll(ctx, pos, waitForProjection("user auth", m.auth.Projector()))
 }
 
+// waitForUserAuthCurrent waits until the User Auth projection is current for
+// all users and all of its subject filters. Each filter is a wildcard read on
+// the EVT stream leader. Use it only where a read depends on the state of
+// users that the caller cannot name, such as a lookup or a uniqueness check
+// across all users. Otherwise use waitForUserAuthSubjectsCurrent with the
+// subjects that can change the read.
 func (m *UserModel) waitForUserAuthCurrent(ctx context.Context, name string) error {
-	if m.publisher == nil || m.auth.Projector() == nil || m.auth.Projection() == nil {
+	if m.auth.Projection() == nil {
 		return nil
 	}
-	return waitForProjectionSubjectsCurrent(ctx, m.publisher, name+" auth", m.auth.Projector(), m.auth.Projection().Subjects()...)
+	return m.waitForUserProjectionsCurrent(ctx, name+" auth", nil, m.auth.Projection().Subjects())
+}
+
+// waitForUserAuthSubjectsCurrent waits until the User Auth projection has
+// applied the newest event on subjects.
+func (m *UserModel) waitForUserAuthSubjectsCurrent(ctx context.Context, name string, subjects ...string) error {
+	return m.waitForUserProjectionsCurrent(ctx, name+" auth", nil, subjects)
+}
+
+// waitForUserProjectionsCurrent waits until the Users projection has applied
+// the newest event on usersSubjects and the User Auth projection has applied
+// the newest event on authSubjects. It reads the position of each distinct
+// subject once, and it reads all of them concurrently. Then it waits for the
+// two projections concurrently. Thus, the wait costs about two round trips to
+// the EVT stream leader, whatever the number of subjects. A projection that
+// is not wired is not waited for.
+func (m *UserModel) waitForUserProjectionsCurrent(ctx context.Context, name string, usersSubjects, authSubjects []string) error {
+	if m.publisher == nil {
+		return nil
+	}
+	if m.users.Projector() == nil {
+		usersSubjects = nil
+	}
+	if m.auth.Projector() == nil || m.auth.Projection() == nil {
+		authSubjects = nil
+	}
+	subjects := make([]string, 0, len(usersSubjects)+len(authSubjects))
+	for _, subject := range slices.Concat(usersSubjects, authSubjects) {
+		if !slices.Contains(subjects, subject) {
+			subjects = append(subjects, subject)
+		}
+	}
+	positions, err := parallel.Map(ctx, 0, subjects, func(ctx context.Context, _ int, subject string) (events.StreamPosition, error) {
+		return m.publisher.LastSubjectPosition(ctx, subject)
+	})
+	if err != nil {
+		return fmt.Errorf("read %s projection target seq: %w", name, err)
+	}
+	newest := func(subset []string) events.StreamPosition {
+		var newest events.StreamPosition
+		for i, subject := range subjects {
+			if positions[i].Seq > newest.Seq && slices.Contains(subset, subject) {
+				newest = positions[i]
+			}
+		}
+		return newest
+	}
+	waits, waitCtx := errgroup.WithContext(ctx)
+	wait := func(projectionName string, projector *events.Projector, pos events.StreamPosition) {
+		if pos.IsZero() {
+			return
+		}
+		waits.Go(func() error {
+			if err := projector.WaitFor(waitCtx, pos); err != nil {
+				return fmt.Errorf("wait for %s %s projection: %w", name, projectionName, err)
+			}
+			return nil
+		})
+	}
+	wait("users", m.users.Projector(), newest(usersSubjects))
+	wait("user auth", m.auth.Projector(), newest(authSubjects))
+	return waits.Wait()
 }
 
 func (m *UserModel) waitForContentKeysCurrent(ctx context.Context, userID string) error {
@@ -130,7 +200,14 @@ func (m *UserModel) contentKeyAtEpoch(userID string, purpose evtv1.UserDEKPurpos
 	return event, ok, nil
 }
 
-func (m *UserModel) user(ctx context.Context, userID string) (*evtv1.User, bool, error) {
+// contentKeysShredded reports whether the content keys of userID are gone
+// from the content-key projection. It reports true when the projection is not
+// available, so that a caller does not use a cached decryption.
+func (m *UserModel) contentKeysShredded(userID string) bool {
+	return m.contentKeys.Projection() == nil || m.contentKeys.Projection().UserShredded(userID)
+}
+
+func (m *UserModel) user(ctx context.Context, userID string) (*readmodel.User, bool, error) {
 	return m.users.Projection().GetContext(ctx, userID)
 }
 
@@ -170,23 +247,23 @@ func (c *ChattoCore) HydrateUserContentSnapshot(ctx context.Context, snapshot *U
 	return result, true, nil
 }
 
-func (m *UserModel) userReference(ctx context.Context, userID string) (*evtv1.User, bool, error) {
+func (m *UserModel) userReference(ctx context.Context, userID string) (*readmodel.User, bool, error) {
 	return m.users.Projection().GetReferenceContext(ctx, userID)
 }
 
-func (m *UserModel) userReferences(ctx context.Context, userIDs []string) ([]*evtv1.User, error) {
+func (m *UserModel) userReferences(ctx context.Context, userIDs []string) ([]*readmodel.User, error) {
 	return m.users.Projection().GetReferencesContext(ctx, userIDs)
 }
 
-func (m *UserModel) userByLogin(ctx context.Context, login string) (*evtv1.User, bool, error) {
+func (m *UserModel) userByLogin(ctx context.Context, login string) (*readmodel.User, bool, error) {
 	return m.users.Projection().GetByLoginContext(ctx, login)
 }
 
-func (m *UserModel) userByEmail(ctx context.Context, email string) (*evtv1.User, bool, error) {
+func (m *UserModel) userByEmail(ctx context.Context, email string) (*readmodel.User, bool, error) {
 	return m.users.Projection().GetByEmailContext(ctx, email)
 }
 
-func (m *UserModel) userByExternalIdentity(ctx context.Context, issuer, subject string) (*evtv1.User, bool, error) {
+func (m *UserModel) userByExternalIdentity(ctx context.Context, issuer, subject string) (*readmodel.User, bool, error) {
 	userID, ok := m.auth.Projection().ExternalIdentityOwnerID(issuer, subject)
 	if !ok {
 		return nil, false, nil
@@ -194,7 +271,7 @@ func (m *UserModel) userByExternalIdentity(ctx context.Context, issuer, subject 
 	return m.users.Projection().GetContext(ctx, userID)
 }
 
-func (m *UserModel) userByExternalIdentityForAuthentication(ctx context.Context, issuer, subject string) (*evtv1.User, uint64, bool, error) {
+func (m *UserModel) userByExternalIdentityForAuthentication(ctx context.Context, issuer, subject string) (*readmodel.User, uint64, bool, error) {
 	userID, authGeneration, ok := m.auth.Projection().ExternalIdentityAuthentication(issuer, subject)
 	if !ok {
 		return nil, 0, false, nil
@@ -233,6 +310,10 @@ func (m *UserModel) authGeneration(userID string) (uint64, bool) {
 
 func (m *UserModel) matchBotAPIKeyCredential(userID string, verifier []byte) (BotAPIKeyCredential, bool) {
 	return m.auth.Projection().MatchBotAPIKeyCredential(userID, verifier)
+}
+
+func (m *UserModel) botAPIKeyAccess(botID string) (string, bool) {
+	return m.auth.Projection().BotAPIKeyAccess(botID)
 }
 
 func (m *UserModel) botAPIKeyCredentials(userID string) []BotAPIKeyCredential {
@@ -282,21 +363,24 @@ func (m *UserModel) loginChangedAt(userID string) time.Time {
 	return m.users.Projection().LoginChangedAt(userID)
 }
 
-func (m *UserModel) allUsers(ctx context.Context) ([]*evtv1.User, error) {
+func (m *UserModel) allUsers(ctx context.Context) ([]*readmodel.User, error) {
 	return m.users.Projection().UsersContext(ctx)
 }
 
-// adminDirectoryCandidates avoids profile reads for timestamp-ordered users.
-// Legacy users without timestamps still need their login for the fallback sort.
-func (m *UserModel) adminDirectoryCandidates(ctx context.Context, search string) ([]*evtv1.User, error) {
+// directoryCandidates returns the active users that a directory page is
+// selected from. With a search, it returns complete profiles, because the
+// search matches names. Without a search, it avoids profile reads: each user
+// has only its ID and creation time. Legacy users without a creation time also
+// have their login, which the fallback sort needs.
+func (m *UserModel) directoryCandidates(ctx context.Context, search string) ([]*readmodel.User, error) {
 	if strings.TrimSpace(search) != "" {
 		return m.allUsers(ctx)
 	}
 	ctx = WithDEKRequestCache(ctx)
 	entries := m.users.Projection().ActiveDirectoryMetadata()
-	users := make([]*evtv1.User, 0, len(entries))
+	users := make([]*readmodel.User, 0, len(entries))
 	for _, entry := range entries {
-		user := &evtv1.User{Id: entry.ID, CreatedAt: entry.CreatedAt}
+		user := &readmodel.User{Id: entry.ID, CreatedAt: entry.CreatedAt}
 		if entry.CreatedAt == nil {
 			legacy, ok, err := m.users.Projection().GetContext(ctx, entry.ID)
 			if err != nil {
@@ -336,6 +420,10 @@ func (m *UserModel) userCount() int {
 	return m.users.Projection().Count()
 }
 
+func (m *UserModel) deactivated(userID string) bool {
+	return m.users.Projection().Deactivated(userID)
+}
+
 func (m *UserModel) botIDsOwnedBy(ownerUserID string) []string {
 	return m.users.Projection().BotIDsOwnedBy(ownerUserID)
 }
@@ -346,4 +434,16 @@ func (m *UserModel) botIDs() []string {
 
 func (m *UserModel) isBotAndOwner(userID string) (bool, string, bool) {
 	return m.users.Projection().IsBotAndOwner(userID)
+}
+
+// activeHumanIDs returns current human account IDs without decrypting profiles.
+func (m *UserModel) activeHumanIDs() []string {
+	ids := m.users.Projection().AllActiveIDs()
+	result := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if isBot, _, exists := m.users.Projection().IsBotAndOwner(id); exists && !isBot {
+			result = append(result, id)
+		}
+	}
+	return result
 }

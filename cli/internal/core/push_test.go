@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"strings"
 	"sync"
 	"testing"
+
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -654,13 +656,11 @@ func TestConcurrentPushEndpointOwnershipClaimsHaveOneWinner(t *testing.T) {
 	var wg sync.WaitGroup
 
 	for _, userID := range users {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_, err := core.SavePushSubscription(ctx, userID, endpoint, "key", "auth", "browser")
 			errs <- err
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -702,13 +702,11 @@ func TestConcurrentSameUserPushSavesKeepLatestRecordActive(t *testing.T) {
 	var wg sync.WaitGroup
 
 	for _, auth := range []string{"auth-a", "auth-b"} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_, err := core.SavePushSubscription(ctx, userID, endpoint, "key", auth, "browser")
 			errs <- err
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -796,7 +794,7 @@ func TestDeleteAllUserPushSubscriptions(t *testing.T) {
 
 	t.Run("deletes all subscriptions for user", func(t *testing.T) {
 		// Create multiple subscriptions
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			endpoint := "https://push.example.com/device" + string(rune('a'+i))
 			_, _ = core.SavePushSubscription(ctx, userID, endpoint, "key", "auth", "browser")
 		}
@@ -814,7 +812,7 @@ func TestDeleteAllUserPushSubscriptions(t *testing.T) {
 		if len(subs) != 0 {
 			t.Errorf("Expected 0 remaining, got %d", len(subs))
 		}
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			endpoint := "https://push.example.com/device" + string(rune('a'+i))
 			owned, err := core.PushSubscriptionOwnedByUser(ctx, userID, endpoint)
 			if err != nil {
@@ -857,7 +855,7 @@ func TestDeleteAllUserPushSubscriptionsRetainsRecoverableRecordWhenOwnerReleaseF
 	if err := core.pushSubscriptionCleanup.reconcileDeletedAccountPushState(ctx); err != nil {
 		t.Fatalf("reconcile malformed owner: %v", err)
 	}
-	if _, err := core.storage.runtimeStateKV.Get(ctx, ownerKey); !isPushRuntimeStateKeyAbsent(err) {
+	if _, err := core.storage.runtimeStateKV.Get(ctx, ownerKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("undecodable endpoint owner was not repaired: %v", err)
 	}
 
@@ -868,10 +866,10 @@ func TestDeleteAllUserPushSubscriptionsRetainsRecoverableRecordWhenOwnerReleaseF
 	if deleted != 1 {
 		t.Fatalf("retry deleted = %d, want 1", deleted)
 	}
-	if _, err := core.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(userID, endpoint)); !isPushRuntimeStateKeyAbsent(err) {
+	if _, err := core.storage.runtimeStateKV.Get(ctx, pushSubscriptionKey(userID, endpoint)); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("subscription remains after retry: %v", err)
 	}
-	if _, err := core.storage.runtimeStateKV.Get(ctx, ownerKey); !isPushRuntimeStateKeyAbsent(err) {
+	if _, err := core.storage.runtimeStateKV.Get(ctx, ownerKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("endpoint owner remains after retry: %v", err)
 	}
 }

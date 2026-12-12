@@ -2,7 +2,10 @@ package events_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,7 +15,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	. "hmans.de/chatto/pkg/events"
+	. "github.com/chattocorp/chatto/pkg/events"
 )
 
 func TestEncodedEventLogPreservesOpaqueRecord(t *testing.T) {
@@ -22,7 +25,7 @@ func TestEncodedEventLogPreservesOpaqueRecord(t *testing.T) {
 	subject := "evt.compatibility.record.created"
 	data := []byte{0x00, 0xff, 0x10, 0x80, 0x01}
 
-	seq, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: "opaque-1", Data: data}, 0)
+	seq, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: "opaque-1", Data: data}, ExpectSubjectSeq(0))
 	if err != nil {
 		t.Fatalf("AppendAt: %v", err)
 	}
@@ -37,12 +40,13 @@ func TestEncodedEventLogPreservesOpaqueRecord(t *testing.T) {
 		t.Fatalf("Nats-Msg-Id = %q, want opaque-1", got)
 	}
 
-	records, lastSeq, err := eventLog.SubjectRecordsAfter(ctx, subject, 0)
+	page, err := eventLog.SubjectRecordsAfterPage(ctx, subject, 0, 10, 0)
 	if err != nil {
-		t.Fatalf("SubjectRecordsAfter: %v", err)
+		t.Fatalf("SubjectRecordsAfterPage: %v", err)
 	}
-	if len(records) != 1 || lastSeq != seq {
-		t.Fatalf("records=%d lastSeq=%d, want 1 and %d", len(records), lastSeq, seq)
+	records := page.Records
+	if len(records) != 1 || page.LastSequence != seq || page.More {
+		t.Fatalf("records=%d lastSeq=%d more=%v, want 1, %d, and false", len(records), page.LastSequence, page.More, seq)
 	}
 	if records[0].Subject != subject || records[0].Sequence != seq || records[0].ID != "opaque-1" || !bytes.Equal(records[0].Data, data) {
 		t.Fatalf("record = %+v, want subject=%q sequence=%d data=%x", records[0], subject, seq, data)
@@ -94,6 +98,95 @@ func TestEncodedEventLogConcurrentStreamAndSubjectPositions(t *testing.T) {
 	}
 }
 
+func TestEncodedEventLogConcurrentSharedStreamReaders(t *testing.T) {
+	js, stream := setupTestStream(t)
+	ctx := testContext(t)
+	first := NewEncodedEventLog(js, stream, testLogger())
+	second := NewEncodedEventLog(js, stream, testLogger())
+	reader, err := NewStreamMessageReader(stream, StreamMessageReaderOptions{})
+	if err != nil {
+		t.Fatalf("NewStreamMessageReader: %v", err)
+	}
+	const subject = "evt.compatibility.shared.created"
+	data := []byte("shared record")
+	seq, err := first.AppendEventually(ctx, subject, EncodedRecord{ID: "shared-1", Data: data})
+	if err != nil {
+		t.Fatalf("AppendEventually: %v", err)
+	}
+
+	// Both log instances and the uncached reader use the same SDK handle,
+	// as they do in application wiring. An instance-local lock cannot protect it.
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for _, log := range []*EncodedEventLog{first, second} {
+		workers.Go(func() {
+			<-start
+			for range 100 {
+				if got, err := log.LastStreamSeq(ctx); err != nil || got != seq {
+					t.Errorf("LastStreamSeq = %d, %v; want %d, nil", got, err, seq)
+					return
+				}
+			}
+		})
+	}
+	for range 2 {
+		workers.Go(func() {
+			<-start
+			for range 100 {
+				record, err := reader.Message(ctx, seq)
+				if err != nil {
+					t.Errorf("Message: %v", err)
+					return
+				}
+				if record.Sequence != seq || record.Subject != subject || !bytes.Equal(record.Data, data) {
+					t.Errorf("Message = %+v; want sequence %d, subject %q, data %q", record, seq, subject, data)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+}
+
+func TestEncodedEventLogLastStreamSeqFreshnessAndErrors(t *testing.T) {
+	js, stream := setupTestStream(t)
+	ctx := testContext(t)
+	log := NewEncodedEventLog(js, stream, testLogger())
+	assertTail := func(want uint64) {
+		t.Helper()
+		if got, err := log.LastStreamSeq(ctx); err != nil || got != want {
+			t.Fatalf("LastStreamSeq = %d, %v; want %d, nil", got, err, want)
+		}
+	}
+	assertTail(0)
+	for i := 1; i <= 2; i++ {
+		seq, err := log.AppendEventually(ctx, "evt.compatibility.tail", EncodedRecord{ID: fmt.Sprintf("tail-%d", i)})
+		if err != nil {
+			t.Fatalf("AppendEventually: %v", err)
+		}
+		assertTail(seq)
+	}
+	for seq := uint64(1); seq <= 2; seq++ {
+		if err := stream.DeleteMsg(ctx, seq); err != nil {
+			t.Fatalf("DeleteMsg(%d): %v", seq, err)
+		}
+	}
+	assertTail(2)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if seq, err := log.LastStreamSeq(cancelled); seq != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled LastStreamSeq = %d, %v; want 0, context.Canceled", seq, err)
+	}
+	if err := js.DeleteStream(ctx, stream.CachedInfo().Config.Name); err != nil {
+		t.Fatalf("DeleteStream: %v", err)
+	}
+	if seq, err := log.LastStreamSeq(ctx); seq != 0 || !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("missing LastStreamSeq = %d, %v; want 0, ErrStreamNotFound", seq, err)
+	}
+}
+
 func TestEncodedEventLogAppliesPerRecordTTL(t *testing.T) {
 	js, stream := setupTestStream(t)
 	eventLog := NewEncodedEventLog(js, stream, testLogger())
@@ -103,7 +196,7 @@ func TestEncodedEventLogAppliesPerRecordTTL(t *testing.T) {
 		ID:   "expiring-1",
 		Data: []byte("temporary"),
 		TTL:  time.Second,
-	}, 0)
+	}, ExpectSubjectSeq(0))
 	if err != nil {
 		t.Fatalf("AppendAt: %v", err)
 	}
@@ -130,7 +223,7 @@ func TestSubjectRecordsAfterPageBoundsRecordsAndBytes(t *testing.T) {
 	eventLog := NewEncodedEventLog(js, stream, testLogger())
 	ctx := testContext(t)
 	subject := "evt.compatibility.page.created"
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := eventLog.AppendEventually(ctx, subject, EncodedRecord{
 			ID:   "page-" + strconv.Itoa(i),
 			Data: []byte("data"),
@@ -187,7 +280,7 @@ func TestSubjectRecordsAfterPageSplitsHistoryAtByteBudget(t *testing.T) {
 	subject := "evt.compatibility.page.bytes"
 	payload := bytes.Repeat([]byte("x"), 100)
 	var want []uint64
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		sequence, err := eventLog.AppendEventually(ctx, subject, EncodedRecord{
 			ID:   "bytes-" + strconv.Itoa(i),
 			Data: payload,
@@ -275,40 +368,22 @@ func TestSubjectRecordsAfterPageRejectsUnboundedLimits(t *testing.T) {
 	}
 }
 
-func TestEncodedEventLogAppendAtFilterUsesWildcardTail(t *testing.T) {
+func TestEncodedEventLogAppendAtUsesWildcardTail(t *testing.T) {
 	js, stream := setupTestStream(t)
 	eventLog := NewEncodedEventLog(js, stream, testLogger())
 	ctx := testContext(t)
 	filter := "evt.compatibility.*"
 
-	firstSeq, err := eventLog.AppendAtFilter(
-		ctx,
-		"evt.compatibility.first",
-		EncodedRecord{ID: "first", Data: []byte("first")},
-		filter,
-		0,
-	)
+	firstSeq, err := eventLog.AppendAt(ctx, "evt.compatibility.first", EncodedRecord{ID: "first", Data: []byte("first")}, ExpectFilterSeq(filter, 0))
 	if err != nil {
-		t.Fatalf("first AppendAtFilter: %v", err)
+		t.Fatalf("first AppendAt: %v", err)
 	}
-	if _, err := eventLog.AppendAtFilter(
-		ctx,
-		"evt.compatibility.second",
-		EncodedRecord{ID: "second", Data: []byte("second")},
-		filter,
-		0,
-	); !errors.Is(err, ErrConflict) {
+	if _, err := eventLog.AppendAt(ctx, "evt.compatibility.second", EncodedRecord{ID: "second", Data: []byte("second")}, ExpectFilterSeq(filter, 0)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale wildcard append error = %v, want ErrConflict", err)
 	}
-	secondSeq, err := eventLog.AppendAtFilter(
-		ctx,
-		"evt.compatibility.second",
-		EncodedRecord{ID: "second", Data: []byte("second")},
-		filter,
-		firstSeq,
-	)
+	secondSeq, err := eventLog.AppendAt(ctx, "evt.compatibility.second", EncodedRecord{ID: "second", Data: []byte("second")}, ExpectFilterSeq(filter, firstSeq))
 	if err != nil {
-		t.Fatalf("current wildcard AppendAtFilter: %v", err)
+		t.Fatalf("current wildcard AppendAt: %v", err)
 	}
 	stored, err := stream.GetMsg(ctx, secondSeq)
 	if err != nil {
@@ -328,10 +403,9 @@ func TestEncodedEventLogAtomicBatchPreservesBytesAndOrder(t *testing.T) {
 	ctx := testContext(t)
 	entries := []EncodedBatchEntry{
 		{
-			Subject:     "evt.compatibility.batch.first",
-			Record:      EncodedRecord{ID: "batch-first", Data: []byte{0x00, 0x01}},
-			HasOCC:      true,
-			ExpectedSeq: 0,
+			Subject: "evt.compatibility.batch.first",
+			Record:  EncodedRecord{ID: "batch-first", Data: []byte{0x00, 0x01}},
+			Expect:  ExpectSubjectSeq(0),
 		},
 		{
 			Subject: "evt.compatibility.batch.second",
@@ -358,7 +432,7 @@ func TestEncodedEventLogAtomicBatchPreservesBytesAndOrder(t *testing.T) {
 			t.Fatalf("entry %d Nats-Msg-Id = %q, want %q", i, got, entries[i].Record.ID)
 		}
 	}
-	entries[0].ExpectedSeq = seqs[0]
+	entries[0].Expect = ExpectSubjectSeq(seqs[0])
 	if _, err := eventLog.AppendBatch(ctx, entries); !errors.Is(err, ErrDuplicateBatchMessageID) {
 		t.Fatalf("idempotent batch retry error = %v, want ErrDuplicateBatchMessageID", err)
 	}
@@ -373,7 +447,7 @@ func TestEncodedEventLogRejectsMissingRecordIDAndUnguardedBatch(t *testing.T) {
 	eventLog := NewEncodedEventLog(js, stream, testLogger())
 	ctx := testContext(t)
 
-	if _, err := eventLog.AppendAt(ctx, "evt.compatibility.invalid", EncodedRecord{Data: []byte("data")}, 0); !errors.Is(err, ErrInvalidEncodedRecord) {
+	if _, err := eventLog.AppendAt(ctx, "evt.compatibility.invalid", EncodedRecord{Data: []byte("data")}, ExpectSubjectSeq(0)); !errors.Is(err, ErrInvalidEncodedRecord) {
 		t.Fatalf("missing ID error = %v, want ErrInvalidEncodedRecord", err)
 	}
 	if _, err := eventLog.AppendBatch(ctx, []EncodedBatchEntry{{
@@ -388,13 +462,12 @@ func TestEncodedEventLogRejectsMissingRecordIDAndUnguardedBatch(t *testing.T) {
 			Record:  EncodedRecord{ID: "first", Data: []byte("first")},
 		},
 		{
-			Subject:           "evt.compatibility.second",
-			Record:            EncodedRecord{ID: "second", Data: []byte("second")},
-			HasStreamOCC:      true,
-			ExpectedStreamSeq: 0,
+			Subject: "evt.compatibility.second",
+			Record:  EncodedRecord{ID: "second", Data: []byte("second")},
+			Expect:  ExpectStreamSeq(0),
 		},
-	}); !errors.Is(err, ErrInvalidBatchOCC) {
-		t.Fatalf("misplaced stream OCC error = %v, want ErrInvalidBatchOCC", err)
+	}); !errors.Is(err, ErrInvalidOCC) {
+		t.Fatalf("misplaced stream OCC error = %v, want ErrInvalidOCC", err)
 	}
 }
 
@@ -403,21 +476,19 @@ func TestEncodedEventLogReportsAmbiguousMultiGuardConflict(t *testing.T) {
 	eventLog := NewEncodedEventLog(js, stream, testLogger())
 	ctx := testContext(t)
 
-	if _, err := eventLog.AppendAt(ctx, "evt.compatibility.guarded.second", EncodedRecord{ID: "seed-second", Data: []byte("seed")}, 0); err != nil {
+	if _, err := eventLog.AppendAt(ctx, "evt.compatibility.guarded.second", EncodedRecord{ID: "seed-second", Data: []byte("seed")}, ExpectSubjectSeq(0)); err != nil {
 		t.Fatalf("seed second subject: %v", err)
 	}
 	_, err := eventLog.AppendBatch(ctx, []EncodedBatchEntry{
 		{
-			Subject:     "evt.compatibility.guarded.first",
-			Record:      EncodedRecord{ID: "guarded-first", Data: []byte("first")},
-			HasOCC:      true,
-			ExpectedSeq: 0,
+			Subject: "evt.compatibility.guarded.first",
+			Record:  EncodedRecord{ID: "guarded-first", Data: []byte("first")},
+			Expect:  ExpectSubjectSeq(0),
 		},
 		{
-			Subject:     "evt.compatibility.guarded.second",
-			Record:      EncodedRecord{ID: "guarded-second", Data: []byte("second")},
-			HasOCC:      true,
-			ExpectedSeq: 0,
+			Subject: "evt.compatibility.guarded.second",
+			Record:  EncodedRecord{ID: "guarded-second", Data: []byte("second")},
+			Expect:  ExpectSubjectSeq(0),
 		},
 	})
 	if !errors.Is(err, ErrConflict) {
@@ -434,19 +505,16 @@ func TestEncodedEventLogReportsAmbiguousDualGuardConflict(t *testing.T) {
 	ctx := testContext(t)
 	subject := "evt.compatibility.dual-guard"
 
-	streamSeq, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: "dual-guard-seed", Data: []byte("seed")}, 0)
+	streamSeq, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: "dual-guard-seed", Data: []byte("seed")}, ExpectSubjectSeq(0))
 	if err != nil {
 		t.Fatalf("seed guarded subject: %v", err)
 	}
 
 	_, err = eventLog.AppendBatch(ctx, []EncodedBatchEntry{
 		{
-			Subject:           subject,
-			Record:            EncodedRecord{ID: "dual-guard-first", Data: []byte("first")},
-			HasOCC:            true,
-			ExpectedSeq:       0,
-			HasStreamOCC:      true,
-			ExpectedStreamSeq: streamSeq,
+			Subject: subject,
+			Record:  EncodedRecord{ID: "dual-guard-first", Data: []byte("first")},
+			Expect:  ExpectSubjectSeq(0).AndStreamSeq(streamSeq),
 		},
 		{
 			Subject: "evt.compatibility.dual-guard.second",
@@ -461,5 +529,229 @@ func TestEncodedEventLogReportsAmbiguousDualGuardConflict(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "OCC guards") {
 		t.Fatalf("AppendBatch error = %q, want ambiguous guard context", err)
+	}
+}
+
+// NATS stores the Nats-Expected-* headers with each message. Each guard kind
+// must keep sending exactly its headers.
+func TestAppendAtStoresGuardHeaders(t *testing.T) {
+	js, stream := setupTestStream(t)
+	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	ctx := testContext(t)
+	streamSeq, err := eventLog.LastStreamSeq(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name    string
+		subject string
+		expect  func(streamSeq uint64) Expectation
+		want    map[string]string
+	}{
+		{"subject", "evt.guards.subject.created", func(uint64) Expectation { return ExpectSubjectSeq(0) }, map[string]string{
+			"Nats-Expected-Last-Subject-Sequence": "0",
+		}},
+		{"filter", "evt.guards.filter.created", func(uint64) Expectation { return ExpectFilterSeq("evt.guards.filter.>", 0) }, map[string]string{
+			"Nats-Expected-Last-Subject-Sequence":         "0",
+			"Nats-Expected-Last-Subject-Sequence-Subject": "evt.guards.filter.>",
+		}},
+		{"stream", "evt.guards.stream.created", ExpectStreamSeq, nil},
+		{"subject and stream", "evt.guards.dual.created", func(seq uint64) Expectation { return ExpectSubjectSeq(0).AndStreamSeq(seq) }, map[string]string{
+			"Nats-Expected-Last-Subject-Sequence": "0",
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			seq, err := eventLog.AppendAt(ctx, test.subject, EncodedRecord{ID: "guard-" + test.name, Data: []byte("x")}, test.expect(streamSeq))
+			if err != nil {
+				t.Fatalf("AppendAt: %v", err)
+			}
+			want := map[string]string{}
+			maps.Copy(want, test.want)
+			if strings.Contains(test.name, "stream") {
+				want["Nats-Expected-Last-Sequence"] = strconv.FormatUint(streamSeq, 10)
+			}
+			if got := storedGuardHeaders(t, stream, seq); !maps.Equal(got, want) {
+				t.Fatalf("stored guard headers = %v, want %v", got, want)
+			}
+			streamSeq = seq
+		})
+	}
+}
+
+// A subject mutation boundary on the records' own subject sends the shorter
+// own-subject header, for a single record and for the guarded first batch
+// record. A wildcard boundary keeps the filter header.
+func TestExecuteMutationStoresSubjectBoundaryHeaders(t *testing.T) {
+	js, stream := setupTestStream(t)
+	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	ctx := testContext(t)
+	const subject = "evt.guards.mutation.created"
+	var subjectTail uint64
+	for _, records := range [][]string{{"single"}, {"batch-first", "batch-second"}} {
+		result, err := eventLog.ExecuteMutation(ctx, AtSubject(subject), func(_ context.Context, attempt MutationAttempt) ([]EncodedMutationEntry, error) {
+			entries := make([]EncodedMutationEntry, len(records))
+			for i, id := range records {
+				entries[i] = EncodedMutationEntry{Subject: subject, Record: EncodedRecord{ID: id, Data: []byte(id)}}
+			}
+			return entries, nil
+		})
+		if err != nil {
+			t.Fatalf("ExecuteMutation %v: %v", records, err)
+		}
+		want := map[string]string{"Nats-Expected-Last-Subject-Sequence": strconv.FormatUint(subjectTail, 10)}
+		if got := storedGuardHeaders(t, stream, result.Sequences[0]); !maps.Equal(got, want) {
+			t.Fatalf("records %v: stored guard headers = %v, want %v", records, got, want)
+		}
+		if len(records) > 1 {
+			if got := storedGuardHeaders(t, stream, result.Sequences[1]); len(got) != 0 {
+				t.Fatalf("unguarded batch record stored guard headers %v", got)
+			}
+		}
+		subjectTail = result.Sequences[len(result.Sequences)-1]
+	}
+
+	result, err := eventLog.ExecuteMutation(ctx, AtSubject("evt.guards.mutation.>"), func(context.Context, MutationAttempt) ([]EncodedMutationEntry, error) {
+		return []EncodedMutationEntry{{Subject: subject, Record: EncodedRecord{ID: "wildcard", Data: []byte("w")}}}, nil
+	})
+	if err != nil {
+		t.Fatalf("ExecuteMutation wildcard: %v", err)
+	}
+	want := map[string]string{
+		"Nats-Expected-Last-Subject-Sequence":         strconv.FormatUint(subjectTail, 10),
+		"Nats-Expected-Last-Subject-Sequence-Subject": "evt.guards.mutation.>",
+	}
+	if got := storedGuardHeaders(t, stream, result.Sequences[0]); !maps.Equal(got, want) {
+		t.Fatalf("wildcard boundary stored guard headers = %v, want %v", got, want)
+	}
+}
+
+// AppendEventually publishes without a guard: concurrent writers on one
+// subject never conflict, the stored record has no guard headers, and a retry
+// with the same ID returns the stored sequence.
+func TestAppendEventuallyPublishesWithoutGuard(t *testing.T) {
+	js, stream := setupTestStream(t)
+	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	ctx := testContext(t)
+	const subject = "evt.unguarded.single.created"
+
+	const writers = 20
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			_, err := eventLog.AppendEventually(ctx, subject, EncodedRecord{ID: fmt.Sprintf("unguarded-%d", i), Data: []byte("x")})
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent AppendEventually: %v", err)
+		}
+	}
+
+	seq, err := eventLog.AppendEventually(ctx, subject, EncodedRecord{ID: "unguarded-retry", Data: []byte("x")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := storedGuardHeaders(t, stream, seq); len(got) != 0 {
+		t.Fatalf("unguarded record stored guard headers %v", got)
+	}
+	retried, err := eventLog.AppendEventually(ctx, subject, EncodedRecord{ID: "unguarded-retry", Data: []byte("x")})
+	if err != nil || retried != seq {
+		t.Fatalf("retry = %d, %v; want stored sequence %d", retried, err, seq)
+	}
+}
+
+// An unguarded mutation runs its decision once and commits without guard
+// headers. A single record reports a duplicate ID as not committed; several
+// records commit as one atomic batch. AppendBatch still rejects an unguarded
+// batch.
+func TestExecuteMutationUnguarded(t *testing.T) {
+	js, stream := setupTestStream(t)
+	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	ctx := testContext(t)
+	const subject = "evt.unguarded.mutation.created"
+	mutate := func(ids ...string) (MutationResult, error) {
+		decisions := 0
+		result, err := eventLog.ExecuteMutation(ctx, Unguarded(), func(context.Context, MutationAttempt) ([]EncodedMutationEntry, error) {
+			decisions++
+			entries := make([]EncodedMutationEntry, len(ids))
+			for i, id := range ids {
+				entries[i] = EncodedMutationEntry{Subject: subject, Record: EncodedRecord{ID: id, Data: []byte(id)}}
+			}
+			return entries, nil
+		})
+		if decisions != 1 {
+			t.Fatalf("decision ran %d times, want 1", decisions)
+		}
+		return result, err
+	}
+
+	single, err := mutate("single")
+	if err != nil || !single.Committed || len(single.Sequences) != 1 {
+		t.Fatalf("single = %+v, %v; want one committed record", single, err)
+	}
+	duplicate, err := mutate("single")
+	if err != nil || duplicate.Committed || duplicate.Sequences[0] != single.Sequences[0] {
+		t.Fatalf("duplicate = %+v, %v; want the stored sequence, not committed", duplicate, err)
+	}
+	batch, err := mutate("batch-first", "batch-second")
+	if err != nil || !batch.Committed || len(batch.Sequences) != 2 || batch.Sequences[1] != batch.Sequences[0]+1 {
+		t.Fatalf("batch = %+v, %v; want two adjacent committed records", batch, err)
+	}
+	for _, seq := range append(single.Sequences, batch.Sequences...) {
+		if got := storedGuardHeaders(t, stream, seq); len(got) != 0 {
+			t.Fatalf("unguarded mutation seq %d stored guard headers %v", seq, got)
+		}
+	}
+	if _, err := eventLog.AppendBatch(ctx, []EncodedBatchEntry{
+		{Subject: subject, Record: EncodedRecord{ID: "direct-first"}},
+		{Subject: subject, Record: EncodedRecord{ID: "direct-second"}},
+	}); !errors.Is(err, ErrMissingOCC) {
+		t.Fatalf("AppendBatch without a guard = %v, want ErrMissingOCC", err)
+	}
+}
+
+func storedGuardHeaders(t *testing.T, stream jetstream.Stream, seq uint64) map[string]string {
+	t.Helper()
+	stored, err := stream.GetMsg(testContext(t), seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for key := range stored.Header {
+		if strings.HasPrefix(key, "Nats-Expected-") {
+			got[key] = stored.Header.Get(key)
+		}
+	}
+	return got
+}
+
+func TestAppendAtRejectsMissingGuard(t *testing.T) {
+	js, stream := setupTestStream(t)
+	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	if _, err := eventLog.AppendAt(testContext(t), "evt.guards.none", EncodedRecord{ID: "none"}, Expectation{}); !errors.Is(err, ErrMissingOCC) {
+		t.Fatalf("AppendAt without a guard = %v, want ErrMissingOCC", err)
+	}
+	if _, err := eventLog.AppendAt(testContext(t), "evt.guards.none", EncodedRecord{ID: "none"}, ExpectFilterSeq("", 0)); !errors.Is(err, ErrInvalidOCC) {
+		t.Fatalf("AppendAt with an empty filter = %v, want ErrInvalidOCC", err)
+	}
+}
+
+// A filter guard on the record's own subject becomes the own-subject header
+// and still rejects a stale sequence.
+func TestExactSubjectFilterGuardStillConflicts(t *testing.T) {
+	js, stream := setupTestStream(t)
+	eventLog := NewEncodedEventLog(js, stream, testLogger())
+	ctx := testContext(t)
+	const subject = "evt.guards.exact.created"
+	if _, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: "exact-first", Data: []byte("1")}, ExpectFilterSeq(subject, 0)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := eventLog.AppendAt(ctx, subject, EncodedRecord{ID: "exact-stale", Data: []byte("2")}, ExpectFilterSeq(subject, 0))
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale exact-subject filter guard = %v, want ErrConflict", err)
 	}
 }

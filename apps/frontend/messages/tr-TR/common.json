@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "Kaynak",
+    "code_render": "Görünüm",
+    "code_render_failed": "Önizleme kullanılamıyor. Kaynak hâlâ kullanılabilir.",
+    "keyboard_shortcuts": {
+      "description": "Sık kullanılan işlemler için tuş seçin",
+      "system": "Sistem genelinde kısayollar",
+      "push_to_talk": "Bas konuş",
+      "toggle_mute": "Mikrofonu kapat veya aç",
+      "record": "Bir tuşla birlikte {modifier} veya {alternative} tuşuna basın",
+      "unavailable": "Kısayol kullanılamıyor. Başka bir tuş birleşimi seçin.",
+      "reset": "Sıfırla",
+      "title": "Klavye kısayolları",
+      "app": "Uygulama",
+      "undo": "Geri al",
+      "redo": "Yinele",
+      "new_line": "Yeni satır",
+      "edit_last": "Son mesajı düzenle (boş taslak)",
+      "complete": "Bahsetmeyi veya emojiyi tamamla"
+    },
+    "action_unavailable": "Bu işlem şu anda kullanılamıyor.",
+    "edit": "Düzenle",
+    "copy_failed": "Panoya kopyalanamadı. Metni seçin ve elle kopyalayın.",
     "cancel": "İptal",
     "close_sidebar": "Kenar çubuğunu kapat",
     "or": "veya",
@@ -21,13 +43,14 @@
     "password_placeholder": "Şifreniz",
     "email_placeholder": "sen@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "En az 8 karakter",
+    "password_bytes_placeholder": "Bir parola seçin",
     "password_confirm_placeholder": "Şifreyi tekrar girin",
     "validation": {
       "email": "Lütfen geçerli bir e-posta adresi girin",
-      "password_min": "En az 8 karakter olmalı",
+      "password_min_bytes": "Parola çok kısa",
+      "password_max": "Parola çok uzun",
       "username_min": "En az 2 karakter olmalı",
-      "username_max": "En fazla 32 karakter olmalı",
+      "username_max": "En fazla {max} karakter olmalı",
       "username_charset": "Yalnızca harfler, sayılar, noktalar, kısa çizgiler, alt çizgiler",
       "username_end_alphanumeric": "Bir harf veya rakamla bitmeli",
       "username_no_consecutive_periods": "Ardışık periyotlara izin verilmez",
@@ -53,6 +76,11 @@
     "saved": "Kaydedildi!",
     "rooms": "Odalar",
     "copy_to_clipboard": "Panoya kopyala",
-    "copied_to_clipboard": "Panoya kopyalandı"
+    "copied_to_clipboard": "Panoya kopyalandı",
+    "user_search_placeholder": "Oturum açma bilgilerine veya görünen ada göre arayın...",
+    "no_users": "Kullanıcı bulunamadı",
+    "user_id": "Kullanıcı Kimliği",
+    "reason": "Sebep",
+    "message_of_the_day": "Günün Mesajı"
   }
 }

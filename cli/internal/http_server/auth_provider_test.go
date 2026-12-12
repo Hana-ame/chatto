@@ -4,16 +4,24 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
@@ -22,9 +30,8 @@ import (
 	josejwt "github.com/go-jose/go-jose/v4/jwt"
 	"github.com/markbates/goth"
 	gothgithub "github.com/markbates/goth/providers/github"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/evtstream"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestProviderScopesForOIDC(t *testing.T) {
@@ -87,14 +94,14 @@ func TestVerifiedEmailFromGothUser(t *testing.T) {
 		runtime := &authProviderRuntime{config: config.AuthProviderConfig{Type: config.AuthProviderTypeDiscord}}
 		unverified := runtime.verifiedEmailFromGothUser(t.Context(), goth.User{
 			Email:   "User@Example.com",
-			RawData: map[string]interface{}{"verified": false},
+			RawData: map[string]any{"verified": false},
 		})
 		if unverified != "" {
 			t.Fatalf("unverified discord email = %q, want empty", unverified)
 		}
 		verified := runtime.verifiedEmailFromGothUser(t.Context(), goth.User{
 			Email:   "User@Example.com",
-			RawData: map[string]interface{}{"verified": true},
+			RawData: map[string]any{"verified": true},
 		})
 		if verified != "user@example.com" {
 			t.Fatalf("verified discord email = %q, want normalized email", verified)
@@ -105,14 +112,14 @@ func TestVerifiedEmailFromGothUser(t *testing.T) {
 		runtime := &authProviderRuntime{config: config.AuthProviderConfig{Type: config.AuthProviderTypeGoogle}}
 		unverified := runtime.verifiedEmailFromGothUser(t.Context(), goth.User{
 			Email:   "User@Example.com",
-			RawData: map[string]interface{}{"verified_email": false},
+			RawData: map[string]any{"verified_email": false},
 		})
 		if unverified != "" {
 			t.Fatalf("unverified google email = %q, want empty", unverified)
 		}
 		verified := runtime.verifiedEmailFromGothUser(t.Context(), goth.User{
 			Email:   "User@Example.com",
-			RawData: map[string]interface{}{"verified_email": true},
+			RawData: map[string]any{"verified_email": true},
 		})
 		if verified != "user@example.com" {
 			t.Fatalf("verified google email = %q, want normalized email", verified)
@@ -125,6 +132,48 @@ func TestVerifiedEmailFromGothUser(t *testing.T) {
 			t.Fatalf("gitlab verified email = %q, want empty", got)
 		}
 	})
+}
+
+func TestManagedOAuthUsernameFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, providerType, profile, want string
+	}{
+		{"github login", "github", `{"id":1,"login":"github-user","name":"Display Name","email":"other@example.com"}`, "github-user"},
+		{"gitlab username", "gitlab", `{"id":1,"username":"gitlab-user","name":"Display Name","email":"other@example.com"}`, "gitlab-user"},
+		{"discord username", "discord", `{"id":"1","username":"discord-user","global_name":"Display Name","email":"other@example.com"}`, "discord-user"},
+		{"google verified email", "google", `{"id":"1","name":"Alice","email":"Account.Name@example.com","verified_email":true}`, "account.name"},
+		{"google unverified email", "google", `{"id":"1","name":"Alice","email":"account@example.com","verified_email":false}`, ""},
+		{"google missing email", "google", `{"id":"1","name":"Alice"}`, ""},
+		{"google malformed email", "google", `{"id":"1","name":"Alice","email":"account","verified_email":true}`, ""},
+		{"github missing login", "github", `{"id":1,"name":"Alice","email":"other@example.com"}`, ""},
+		{"gitlab missing username", "gitlab", `{"id":1,"name":"Alice","email":"other@example.com"}`, ""},
+		{"discord missing username", "discord", `{"id":"1","global_name":"Alice","email":"other@example.com"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime, err := newAuthProviderRuntime(config.AuthProviderConfig{
+				ID: tc.providerType, Type: tc.providerType, ClientID: "id", ClientSecret: "secret", ManageUsernames: true,
+			}, "http://chat.example/callback")
+			require.NoError(t, err)
+			// Exercise Goth's actual JSON mappings; its common field names differ
+			// between providers and are not a username contract on their own.
+			runtime.httpClient.Transport = handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(req.URL.Path, "/emails") {
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				_, _ = w.Write([]byte(tc.profile))
+			})}
+			session, err := runtime.goth.UnmarshalSession(`{"AccessToken":"test-access-token"}`)
+			require.NoError(t, err)
+			user, err := runtime.goth.FetchUser(session)
+			require.NoError(t, err)
+			verifiedEmail := runtime.verifiedEmailFromGothUser(t.Context(), user)
+			require.Equal(t, tc.want, runtime.managedUsernameFromGothUser(user, verifiedEmail))
+			runtime.config.ManageUsernames = false
+			require.Empty(t, runtime.managedUsernameFromGothUser(user, verifiedEmail))
+		})
+	}
 }
 
 func TestFetchGitHubVerifiedPrimaryEmail(t *testing.T) {
@@ -143,12 +192,69 @@ func TestFetchGitHubVerifiedPrimaryEmail(t *testing.T) {
 	gothgithub.EmailURL = server.URL
 	t.Cleanup(func() { gothgithub.EmailURL = oldEmailURL })
 
-	email, err := fetchGitHubVerifiedPrimaryEmail(t.Context(), "token-1")
+	email, err := fetchGitHubVerifiedPrimaryEmail(t.Context(), newProviderHTTPClient(), "token-1")
 	if err != nil {
 		t.Fatalf("fetchGitHubVerifiedPrimaryEmail: %v", err)
 	}
 	if email != "primary@example.com" {
 		t.Fatalf("email = %q, want normalized primary email", email)
+	}
+}
+
+// Provider denial shows the error on the login page. It keeps a safe return
+// path and does not accept an unvalidated callback state or an external URL.
+func TestProviderDenialReturnsToLogin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := newNoEmailOIDCIssuer(t, "client-id")
+	defer issuer.Close()
+	ts, client, _ := setupTestHTTPServerWithHook(t, func(s *HTTPServer) {
+		s.config.Auth.Providers = []config.AuthProviderConfig{{
+			ID: "test-provider", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: issuer.URL(),
+			ClientID: "client-id", ClientSecret: "client-secret",
+		}}
+		s.setupOIDCRoutes()
+	})
+	const returnPath = "/chat/room"
+	for _, tc := range []struct {
+		name, returnPath, wantRedirect, wantError string
+		badState                                  bool
+	}{
+		{"return path", returnPath, returnPath, "provider_denied", false},
+		{"no return path", "", "", "provider_denied", false},
+		{"external return path", "https://attacker.invalid/callback", "", "provider_denied", false},
+		{"invalid state", returnPath, "", "provider_failed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := startNoEmailOIDC(t, client, ts.URL, "test-provider", url.Values{"redirect": {tc.returnPath}})
+			state := authStateFromLocation(t, start)
+			if tc.badState {
+				state = "wrong-state"
+			}
+			callback := ts.URL + "/auth/providers/test-provider/callback?" + url.Values{
+				"state": {state}, "error": {"access_denied"},
+			}.Encode()
+			response, err := client.Get(callback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			location, err := url.Parse(response.Header.Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != http.StatusTemporaryRedirect || location.Path != "/login" || location.Query().Get("error") != tc.wantError || location.Query().Get("redirect") != tc.wantRedirect {
+				t.Fatalf("denial return = %d %q, want /login with %s and redirect %q", response.StatusCode, location, tc.wantError, tc.wantRedirect)
+			}
+			// The state is consumed even on denial; a replay cannot use it.
+			replay, err := client.Get(callback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replay.Body.Close()
+			if got := replay.Header.Get("Location"); got != "/login?error=provider_failed" {
+				t.Fatalf("replayed denial return = %q", got)
+			}
+		})
 	}
 }
 
@@ -177,7 +283,7 @@ func TestOIDCProviderWithoutEmailAutoProvisionLinkAndLogin(t *testing.T) {
 			ClientID:      "client-id",
 			ClientSecret:  "client-secret",
 			RequestEmail:  &requestEmail,
-			AutoProvision: boolPtr(true),
+			AutoProvision: new(true),
 		}}
 		s.setupOIDCRoutes()
 		s.setupOAuthRoutes()
@@ -223,7 +329,7 @@ func TestOIDCProviderWithoutEmailAutoProvisionLinkAndLogin(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
 		"redirect_uri":          {redirectURI},
-		"code_challenge":        {core.GenerateCodeChallenge(verifier)},
+		"code_challenge":        {testutil.GenerateCodeChallenge(verifier)},
 		"code_challenge_method": {"S256"},
 		"state":                 {state},
 	}.Encode())
@@ -355,6 +461,37 @@ func TestOIDCProviderWithoutEmailAutoProvisionLinkAndLogin(t *testing.T) {
 	}
 
 	issuer.SetSubject("subject-conflict")
+	// Failed account-link authorization returns the error to the link's saved path.
+	const linkReturn = "/chat/-/settings/account?link_complete=1"
+	for _, tc := range []struct{ providerError, wantError string }{
+		{"access_denied", "provider_denied"},
+		{"", "provider_failed"},
+	} {
+		failedStart, err := chattoCore.CreatePendingExternalIdentityLinkStart(t.Context(), "oidc-no-email", linkReturn, linkUser.Id)
+		if err != nil {
+			t.Fatalf("create failed link start: %v", err)
+		}
+		failedLocation := startNoEmailOIDC(t, client, ts.URL, "oidc-no-email", url.Values{
+			"intent": {"link"}, "link_start": {failedStart},
+		})
+		issuer.tokenCheck = func(*http.Request) bool { return false }
+		failedResponse, err := client.Get(ts.URL + "/auth/providers/oidc-no-email/callback?" + url.Values{
+			"state": {authStateFromLocation(t, failedLocation)}, "error": {tc.providerError}, "code": {"test-code"},
+		}.Encode())
+		if err != nil {
+			t.Fatalf("fail provider authorization: %v", err)
+		}
+		failedResponse.Body.Close()
+		issuer.tokenCheck = nil
+		failedReturn, err := url.Parse(failedResponse.Header.Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failedReturn.Path != "/chat/-/settings/account" || failedReturn.Query().Get("link_complete") != "1" || failedReturn.Query().Get("error") != tc.wantError {
+			t.Fatalf("failed link return = %q, want account settings with %s", failedReturn, tc.wantError)
+		}
+	}
+
 	conflictToken, err := chattoCore.CreatePendingExternalIdentityCreateFlow(t.Context(), core.PendingExternalIdentityFlow{
 		ProviderID:    "oidc-no-email",
 		ProviderType:  config.AuthProviderTypeOpenIDConnect,
@@ -426,7 +563,7 @@ func TestOIDCAutoProvisionRequiresAndRedeemsInvitation(t *testing.T) {
 
 	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(s *HTTPServer) {
 		s.config.Webserver.URL = "http://chat.example"
-		s.config.Auth.AccountCreationPolicy = config.AccountCreationPolicyInviteOnly
+		setTestRegistrationAdmission(t, s.core, true)
 		s.config.Auth.Providers = []config.AuthProviderConfig{{
 			ID:            "oidc-invited",
 			Type:          config.AuthProviderTypeOpenIDConnect,
@@ -435,7 +572,7 @@ func TestOIDCAutoProvisionRequiresAndRedeemsInvitation(t *testing.T) {
 			ClientID:      "client-id",
 			ClientSecret:  "client-secret",
 			RequestEmail:  &requestEmail,
-			AutoProvision: boolPtr(true),
+			AutoProvision: new(true),
 		}}
 		s.setupOIDCRoutes()
 	})
@@ -447,22 +584,20 @@ func TestOIDCAutoProvisionRequiresAndRedeemsInvitation(t *testing.T) {
 	if err := chattoCore.AssignAdminRole(t.Context(), admin.Id); err != nil {
 		t.Fatalf("AssignAdminRole: %v", err)
 	}
-	maxUses := uint32(1)
-	invitation, err := chattoCore.CreateInvitation(t.Context(), admin.Id, &maxUses, nil)
+	invitation, err := chattoCore.CreateInvitationCode(t.Context(), admin.Id, "")
 	if err != nil {
 		t.Fatalf("CreateInvitation: %v", err)
 	}
-	bindResp, err := client.Get(ts.URL + chattoCore.InvitationLinkPath(invitation.ID))
-	if err != nil {
-		t.Fatalf("GET invite link: %v", err)
-	}
-	bindResp.Body.Close()
-	if bindResp.StatusCode != http.StatusSeeOther || bindResp.Header.Get("Location") != "/register?invited=1" {
-		t.Fatalf("GET invite link = %d %q", bindResp.StatusCode, bindResp.Header.Get("Location"))
-	}
+	admissionID := acceptTestInvitation(t, client, ts.URL, chattoCore.InvitationCode(invitation.ID), "")["admissionId"]
 
 	issuer.SetSubject("subject-invited-create")
-	createToken := completeNoEmailOIDCHandshake(t, client, ts.URL, "oidc-invited", "/chat")
+	admittedStart := startNoEmailOIDC(t, client, ts.URL, "oidc-invited", url.Values{"redirect": {"/chat"}, "admission": {admissionID}})
+	admittedLocation := finishNoEmailOIDCCallback(t, client, ts.URL, "oidc-invited", authStateFromLocation(t, admittedStart))
+	admittedURL, err := url.Parse(admittedLocation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createToken := admittedURL.Query().Get("token")
 	flow, err := chattoCore.GetPendingExternalIdentityCreateFlow(t.Context(), createToken)
 	if err != nil {
 		t.Fatalf("GetPendingExternalIdentityCreateFlow: %v", err)
@@ -474,15 +609,15 @@ func TestOIDCAutoProvisionRequiresAndRedeemsInvitation(t *testing.T) {
 		t.Fatalf("CreateUserForExternalIdentity: %v", err)
 	}
 	state, err := chattoCore.GetInvitation(t.Context(), admin.Id, invitation.ID)
-	if err != nil || state.UseCount != 1 {
+	if err != nil || !state.Used {
 		t.Fatalf("invitation after SSO signup = %+v, %v; want one use", state, err)
 	}
 
 	issuer.SetSubject("subject-missing-invite")
 	startLocation := startNoEmailOIDC(t, client, ts.URL, "oidc-invited", url.Values{"redirect": {"/chat"}})
 	location := finishNoEmailOIDCCallback(t, client, ts.URL, "oidc-invited", authStateFromLocation(t, startLocation))
-	if location != "/login?error=invalid_invitation" {
-		t.Fatalf("uninvited auto-provision Location = %q, want invalid invitation", location)
+	if !strings.HasPrefix(location, "/register?external_identity=") {
+		t.Fatalf("uninvited auto-provision Location = %q, want invitation gate", location)
 	}
 }
 
@@ -504,7 +639,7 @@ func TestOIDCProviderWithoutEmailIgnoresUserInfoFailure(t *testing.T) {
 			ClientID:      "client-id",
 			ClientSecret:  "client-secret",
 			RequestEmail:  &requestEmail,
-			AutoProvision: boolPtr(true),
+			AutoProvision: new(true),
 		}}
 		s.setupOIDCRoutes()
 	})
@@ -520,6 +655,238 @@ func TestOIDCProviderWithoutEmailIgnoresUserInfoFailure(t *testing.T) {
 	}
 	if issuer.UserInfoRequests() == 0 {
 		t.Fatal("expected attempted userinfo fallback")
+	}
+}
+
+// The group restriction applies to new identities, to linked accounts at each
+// sign-in, and to identity links.
+func TestProviderGroupRestrictionAppliesToEverySignInAndLink(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := newNoEmailOIDCIssuer(t, "client-id")
+	defer issuer.Close()
+	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(s *HTTPServer) {
+		s.config.Webserver.URL = "http://chat.example"
+		s.config.Auth.Providers = []config.AuthProviderConfig{{
+			ID: "restricted", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: issuer.URL(),
+			ClientID: "client-id", ClientSecret: "client-secret", AutoProvision: new(true),
+			AllowedGroups: []string{"chat-users"},
+		}}
+		s.setupOIDCRoutes()
+	})
+	inGroup := func(group string) {
+		issuer.tokenClaims = map[string]any{"name": "Restricted User", "preferred_username": "restricted", "groups": []any{group}}
+	}
+	const denied = "/login?error=provider_access_denied"
+
+	issuer.SetSubject("restricted-new")
+	inGroup("other")
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "restricted", "/chat"); location != denied {
+		t.Fatalf("new identity outside group Location = %q, want %q", location, denied)
+	}
+	inGroup("chat-users")
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "restricted", "/chat"); !strings.HasPrefix(location, "/sso/confirm?") {
+		t.Fatalf("new identity in group Location = %q, want account confirmation", location)
+	}
+
+	linked, err := chattoCore.CreateUser(t.Context(), core.SystemActorID, "restricted-linked", "Restricted Linked", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chattoCore.LinkExternalIdentity(t.Context(), "restricted", config.AuthProviderTypeOpenIDConnect, issuer.URL(), "restricted-linked", linked.Id); err != nil {
+		t.Fatal(err)
+	}
+	issuer.SetSubject("restricted-linked")
+	inGroup("other")
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "restricted", "/chat"); location != denied {
+		t.Fatalf("linked account outside group Location = %q, want %q", location, denied)
+	}
+	inGroup("chat-users")
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "restricted", "/chat"); location != "/chat" {
+		t.Fatalf("linked account in group Location = %q, want /chat", location)
+	}
+
+	target, err := chattoCore.CreateUser(t.Context(), core.SystemActorID, "restricted-target", "Restricted Target", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkStart, err := chattoCore.CreatePendingExternalIdentityLinkStart(t.Context(), "restricted", "/chat/-/settings/account", target.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer.SetSubject("restricted-link")
+	inGroup("other")
+	linkLocation := startNoEmailOIDC(t, client, ts.URL, "restricted", url.Values{"intent": {"link"}, "link_start": {linkStart}})
+	if location := finishNoEmailOIDCCallback(t, client, ts.URL, "restricted", authStateFromLocation(t, linkLocation)); location != "/chat/-/settings/account?error=provider_access_denied" {
+		t.Fatalf("link outside group Location = %q, want account settings error", location)
+	}
+	if identities, err := chattoCore.ExternalIdentitiesForUser(t.Context(), target.Id); err != nil || len(identities) != 0 {
+		t.Fatalf("ExternalIdentitiesForUser = %v, %v; want no link", identities, err)
+	}
+}
+
+// Hash-only links become usable alternatives after a verified sign-in, without
+// requiring a groups claim or group-role mappings.
+func TestOIDCLoginCompletesLegacyLinkWithoutGroupRoles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := newNoEmailOIDCIssuer(t, "client-id")
+	defer issuer.Close()
+	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(s *HTTPServer) {
+		s.config.Auth.DirectLogin = new(false)
+		s.config.Webserver.URL = "http://chat.example"
+		s.config.Auth.Providers = []config.AuthProviderConfig{{
+			ID: "company", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: issuer.URL(),
+			ClientID: "client-id", ClientSecret: "client-secret",
+		}}
+		s.setupOIDCRoutes()
+	})
+	ctx := t.Context()
+	user, err := chattoCore.CreateUser(ctx, core.SystemActorID, "legacy-login", "Legacy Login", "")
+	require.NoError(t, err)
+	issuer.SetSubject("legacy-subject")
+	digest := sha256.Sum256([]byte(issuer.URL() + ":legacy-subject"))
+	hash := hex.EncodeToString(digest[:])
+	legacy := &evtv1.Event{
+		Id: core.NewEventID(), ActorId: core.SystemActorID, CreatedAt: timestamppb.Now(),
+		Event: &evtv1.Event_UserOidcSubjectLinked{UserOidcSubjectLinked: &evtv1.UserOIDCSubjectLinkedEvent{
+			UserId: user.Id, SubjectHash: hash,
+		}},
+	}
+	_, err = chattoCore.EventPublisher.AppendEventually(ctx, evtstream.UserAggregate(user.Id).SubjectFor(legacy), legacy)
+	require.NoError(t, err)
+	// The next guarded user mutation catches up the legacy event before returning.
+	github, err := chattoCore.LinkExternalIdentityAs(ctx, core.SystemActorID, "github", "github", "github", "github-subject", user.Id)
+	require.NoError(t, err)
+	policy := core.ExternalIdentitySignInPolicy{Issuers: []string{issuer.URL(), "github"}}
+	require.ErrorIs(t, chattoCore.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, github.SubjectHash, policy), core.ErrExternalIdentityLastMethod)
+	for range 2 {
+		require.Equal(t, "/chat", completeNoEmailOIDCLogin(t, client, ts.URL, "company", "/chat"))
+	}
+	identities, err := chattoCore.ExternalIdentitiesForUser(ctx, user.Id)
+	require.NoError(t, err)
+	index := slices.IndexFunc(identities, func(identity core.ExternalIdentity) bool { return identity.SubjectHash == hash })
+	require.NotEqual(t, -1, index)
+	require.Equal(t, issuer.URL(), identities[index].Issuer)
+	require.Equal(t, "company", identities[index].ProviderID)
+	require.True(t, policy.CanDisconnect(github.SubjectHash, identities, false))
+	require.NoError(t, chattoCore.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, github.SubjectHash, policy))
+	linkedEvents, _, err := chattoCore.EventPublisher.SubjectEvents(ctx, evtstream.UserAggregate(user.Id).Subject(evtstream.EventUserExternalIdentityLinked))
+	require.NoError(t, err)
+	require.Len(t, linkedEvents, 2, "one GitHub link and one idempotent OIDC completion")
+}
+
+// group_roles applies at sign-in, at identity links, and carries the groups
+// to account creation. Only provider assignments are revoked.
+func TestProviderGroupRolesSyncAtSignInAndLink(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := newNoEmailOIDCIssuer(t, "client-id")
+	defer issuer.Close()
+	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(s *HTTPServer) {
+		s.config.Webserver.URL = "http://chat.example"
+		s.config.Auth.Providers = []config.AuthProviderConfig{{
+			ID: "company", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: issuer.URL(),
+			ClientID: "client-id", ClientSecret: "client-secret", AutoProvision: new(true),
+			GroupRoles: "chat-mods:moderator",
+		}}
+		s.setupOIDCRoutes()
+	})
+	inGroups := func(groups ...any) {
+		// A present, empty list differs from a missing claim.
+		issuer.tokenClaims = map[string]any{"name": "Group User", "preferred_username": "group-user", "groups": append([]any{}, groups...)}
+	}
+	hasModerator := func(userID string) bool {
+		t.Helper()
+		roles, err := chattoCore.GetUserRoles(t.Context(), userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(roles, core.RoleModerator)
+	}
+
+	// A new identity carries its mapped groups, and no others, to account creation.
+	issuer.SetSubject("group-new")
+	inGroups("chat-mods", "unmapped-team")
+	location := completeNoEmailOIDCLogin(t, client, ts.URL, "company", "/chat")
+	confirmURL, err := url.Parse(location)
+	if err != nil || confirmURL.Path != "/sso/confirm" {
+		t.Fatalf("new identity Location = %q, want account confirmation", location)
+	}
+	flow, err := chattoCore.GetPendingExternalIdentityCreateFlow(t.Context(), confirmURL.Query().Get("token"))
+	if err != nil || !flow.GroupsKnown || !slices.Equal(flow.Groups, []string{"chat-mods"}) {
+		t.Fatalf("pending flow groups = %v (known %v), %v", flow.Groups, flow.GroupsKnown, err)
+	}
+
+	// Sign-in grants and later revokes the provider assignment.
+	user, err := chattoCore.CreateUser(t.Context(), core.SystemActorID, "group-linked", "Group Linked", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chattoCore.LinkExternalIdentity(t.Context(), "company", config.AuthProviderTypeOpenIDConnect, issuer.URL(), "group-linked", user.Id); err != nil {
+		t.Fatal(err)
+	}
+	issuer.SetSubject("group-linked")
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "company", "/chat"); location != "/chat" || !hasModerator(user.Id) {
+		t.Fatalf("sign-in in group Location = %q, moderator = %v", location, hasModerator(user.Id))
+	}
+	inGroups()
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "company", "/chat"); location != "/chat" || hasModerator(user.Id) {
+		t.Fatalf("sign-in without group Location = %q, moderator = %v", location, hasModerator(user.Id))
+	}
+
+	// Linking the provider grants the role to the linked account.
+	target, err := chattoCore.CreateUser(t.Context(), core.SystemActorID, "group-target", "Group Target", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkStart, err := chattoCore.CreatePendingExternalIdentityLinkStart(t.Context(), "company", "/chat/-/settings/account", target.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer.SetSubject("group-link")
+	inGroups("chat-mods")
+	linkLocation := startNoEmailOIDC(t, client, ts.URL, "company", url.Values{"intent": {"link"}, "link_start": {linkStart}})
+	if location := finishNoEmailOIDCCallback(t, client, ts.URL, "company", authStateFromLocation(t, linkLocation)); location != "/chat/-/settings/account" || !hasModerator(target.Id) {
+		t.Fatalf("link Location = %q, moderator = %v", location, hasModerator(target.Id))
+	}
+}
+
+// A denied sign-in revokes the roles that the provider gave and grants none.
+func TestProviderGroupRolesRevokedWhenSignInDenied(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := newNoEmailOIDCIssuer(t, "client-id")
+	defer issuer.Close()
+	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(s *HTTPServer) {
+		s.config.Webserver.URL = "http://chat.example"
+		s.config.Auth.Providers = []config.AuthProviderConfig{{
+			ID: "company", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: issuer.URL(),
+			ClientID: "client-id", ClientSecret: "client-secret",
+			AllowedGroups: []string{"chat-users"}, GroupRoles: "chat-mods:moderator",
+		}}
+		s.setupOIDCRoutes()
+	})
+	user, err := chattoCore.CreateUser(t.Context(), core.SystemActorID, "denied-member", "Denied Member", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chattoCore.LinkExternalIdentity(t.Context(), "company", config.AuthProviderTypeOpenIDConnect, issuer.URL(), "denied-member", user.Id); err != nil {
+		t.Fatal(err)
+	}
+	issuer.SetSubject("denied-member")
+	hasModerator := func() bool {
+		t.Helper()
+		roles, err := chattoCore.GetUserRoles(t.Context(), user.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(roles, core.RoleModerator)
+	}
+	issuer.tokenClaims = map[string]any{"name": "Denied", "preferred_username": "denied", "groups": []any{"chat-users", "chat-mods"}}
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "company", "/chat"); location != "/chat" || !hasModerator() {
+		t.Fatalf("allowed sign-in Location = %q, moderator = %v", location, hasModerator())
+	}
+	// Still in the mapped group, but no longer allowed to sign in.
+	issuer.tokenClaims = map[string]any{"name": "Denied", "preferred_username": "denied", "groups": []any{"chat-mods"}}
+	if location := completeNoEmailOIDCLogin(t, client, ts.URL, "company", "/chat"); location != "/login?error=provider_access_denied" || hasModerator() {
+		t.Fatalf("denied sign-in Location = %q, moderator = %v", location, hasModerator())
 	}
 }
 
@@ -660,6 +1027,15 @@ func startNoEmailOIDC(t *testing.T, client *http.Client, baseURL, providerID str
 	if scope := authURL.Query().Get("scope"); scope != "openid profile" {
 		t.Fatalf("provider start scope = %q, want openid profile", scope)
 	}
+	if authURL.Query().Get("nonce") == "" {
+		t.Fatalf("provider start Location = %q, missing nonce", location)
+	}
+	// Visit the issuer as the browser would, so it binds the nonce to the code.
+	authorizeResp, err := client.Get(location)
+	if err != nil {
+		t.Fatalf("GET issuer authorization: %v", err)
+	}
+	authorizeResp.Body.Close()
 	return location
 }
 
@@ -716,6 +1092,12 @@ type noEmailOIDCIssuer struct {
 	tokenCheck       func(*http.Request) bool
 	extraKeys        []any
 	omitSigningKey   bool
+	// nonce is the ID-token nonce. Authorization requests replace it.
+	nonce string
+	// blockPath names an endpoint that does not answer before Close.
+	blockPath       string
+	blockedRequests atomic.Int32
+	release         chan struct{}
 }
 
 func newNoEmailOIDCIssuer(t *testing.T, clientID string) *noEmailOIDCIssuer {
@@ -728,12 +1110,15 @@ func newNoEmailOIDCIssuer(t *testing.T, clientID string) *noEmailOIDCIssuer {
 		key:      key,
 		clientID: clientID,
 		subject:  "subject",
+		nonce:    "test-nonce",
+		release:  make(chan struct{}),
 	}
 	issuer.server = httptest.NewServer(http.HandlerFunc(issuer.ServeHTTP))
 	return issuer
 }
 
 func (i *noEmailOIDCIssuer) Close() {
+	close(i.release)
 	i.server.Close()
 }
 
@@ -750,6 +1135,11 @@ func (i *noEmailOIDCIssuer) UserInfoRequests() int {
 }
 
 func (i *noEmailOIDCIssuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if i.blockPath != "" && r.URL.Path == i.blockPath {
+		i.blockedRequests.Add(1)
+		<-i.release
+		return
+	}
 	switch r.URL.Path {
 	case "/.well-known/openid-configuration":
 		w.Header().Set("Content-Type", "application/json")
@@ -765,6 +1155,7 @@ func (i *noEmailOIDCIssuer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(metadata)
 	case "/authorize":
+		i.nonce = r.URL.Query().Get("nonce")
 		http.Redirect(w, r, r.URL.Query().Get("redirect_uri")+"?state="+url.QueryEscape(r.URL.Query().Get("state"))+"&code=test-code", http.StatusTemporaryRedirect)
 	case "/token":
 		i.tokenRequests++
@@ -834,13 +1225,13 @@ func (i *noEmailOIDCIssuer) idToken(_ context.Context) string {
 	if profileClaims == nil {
 		profileClaims = map[string]any{"name": "No Email User", "preferred_username": "no-email-user"}
 	}
-	raw, err := josejwt.Signed(signer).Claims(claims).Claims(profileClaims).Serialize()
+	builder := josejwt.Signed(signer).Claims(claims).Claims(profileClaims)
+	if i.nonce != "" {
+		builder = builder.Claims(map[string]any{"nonce": i.nonce})
+	}
+	raw, err := builder.Serialize()
 	if err != nil {
 		panic(err)
 	}
 	return raw
-}
-
-func boolPtr(value bool) *bool {
-	return &value
 }

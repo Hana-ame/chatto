@@ -5,9 +5,9 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 type permissionService struct {
@@ -45,15 +45,16 @@ func (s *permissionService) GetRolePermissionMatrix(ctx context.Context, req *co
 	if err != nil {
 		return nil, err
 	}
-	query, err := permissionScopeQuery(req.Msg.GetPage(), req.Msg.GetScope())
+	query, err := permissionScopeQuery(nil, req.Msg.GetScope())
 	if err != nil {
 		return nil, err
 	}
+	query.All = true
 	matrix, err := s.api.core.GetRolePermissionMatrixPage(ctx, caller.UserID, req.Msg.GetRoleName(), req.Msg.GetIncludeDirectMessageScope(), query)
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&adminv1.GetRolePermissionMatrixResponse{Matrix: apiRolePermissionMatrix(matrix), Page: apiPermissionScopePage(matrix.Page)}), nil
+	return connect.NewResponse(&adminv1.GetRolePermissionMatrixResponse{Matrix: apiRolePermissionMatrix(matrix)}), nil
 }
 
 func (s *permissionService) ListRolePermissionDecisions(ctx context.Context, req *connect.Request[adminv1.ListRolePermissionDecisionsRequest]) (*connect.Response[adminv1.ListRolePermissionDecisionsResponse], error) {
@@ -82,15 +83,16 @@ func (s *permissionService) GetUserPermissionMatrix(ctx context.Context, req *co
 	if err != nil {
 		return nil, err
 	}
-	query, err := permissionScopeQuery(req.Msg.GetPage(), req.Msg.GetScope())
+	query, err := permissionScopeQuery(nil, req.Msg.GetScope())
 	if err != nil {
 		return nil, err
 	}
+	query.All = true
 	matrix, err := s.api.core.GetUserPermissionMatrixPage(ctx, caller.UserID, req.Msg.GetUserId(), req.Msg.GetIncludeDirectMessageScope(), query)
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&adminv1.GetUserPermissionMatrixResponse{Matrix: apiUserPermissionMatrix(matrix), Page: apiPermissionScopePage(matrix.Page)}), nil
+	return connect.NewResponse(&adminv1.GetUserPermissionMatrixResponse{Matrix: apiUserPermissionMatrix(matrix)}), nil
 }
 
 func (s *permissionService) ListUserPermissionDecisions(ctx context.Context, req *connect.Request[adminv1.ListUserPermissionDecisionsRequest]) (*connect.Response[adminv1.ListUserPermissionDecisionsResponse], error) {
@@ -264,12 +266,13 @@ func apiTierRoles(matrix *core.TierRoles) *adminv1.TierRoles {
 			InheritedAllows:  append([]string(nil), role.InheritedAllows...),
 			InheritedDenials: append([]string(nil), role.InheritedDenials...),
 			Role: &apiv1.Role{
-				Name:        role.RoleName,
-				DisplayName: role.DisplayName,
-				Description: role.Description,
-				IsSystem:    role.IsSystem,
-				Position:    role.Position,
-				Pingable:    role.Pingable,
+				Name:               role.RoleName,
+				DisplayName:        role.DisplayName,
+				Description:        role.Description,
+				IsSystem:           role.IsSystem,
+				Position:           role.Position,
+				Pingable:           role.Pingable,
+				RequiresShieldMode: role.RequiresShieldMode,
 			},
 		})
 	}
@@ -395,13 +398,11 @@ func apiPermissionMatrixCells(cells []core.PermissionMatrixCell) []*adminv1.Perm
 	out := make([]*adminv1.PermissionMatrixCell, 0, len(cells))
 	for _, cell := range cells {
 		mapped := &adminv1.PermissionMatrixCell{
-			Permission: cell.Permission,
-			ScopeId:    cell.ScopeID,
-			Override:   apiPermissionDecision(cell.Override),
-			Effective:  apiPermissionDecision(cell.Effective),
-		}
-		if cell.AllowPermitted != nil {
-			mapped.AllowPermitted = cell.AllowPermitted
+			Permission:     cell.Permission,
+			ScopeId:        cell.ScopeID,
+			Override:       apiPermissionDecision(cell.Override),
+			Effective:      apiPermissionDecision(cell.Effective),
+			AllowPermitted: cell.AllowPermitted,
 		}
 		out = append(out, mapped)
 	}

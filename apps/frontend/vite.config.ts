@@ -3,22 +3,21 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import { sveltekit } from '@sveltejs/kit/vite';
-import {
-  defaultClientConditions,
-  defaultServerConditions,
-  defineConfig,
-  type Plugin,
-  type UserConfig
-} from 'vite';
+import { defineConfig, type Plugin, type UserConfig } from 'vite';
 
-import { catalogSections, isPublicCatalogSection } from './src/lib/i18n/catalogSections.js';
+import { catalogSections, catalogBoundary } from './src/lib/i18n/catalogSections.js';
+import {
+  readChangelog,
+  releaseHighlights as parseReleaseHighlights,
+  UNRELEASED
+} from '../../tools/changelog.mjs';
 
 // Backend target for dev proxy. Set CHATTO_BACKEND_URL to proxy to a remote
 // backend (e.g. "https://dev.chatto.run") instead of a local one.
 const backendTarget =
   process.env.CHATTO_BACKEND_URL ||
   `http://localhost:${process.env.CHATTO_WEBSERVER_PORT || '4000'}`;
-const tiptapDeps = ['@tiptap/pm/state'];
+const tiptapDeps = ['@tiptap/pm/state', '@tiptap/pm/history'];
 const highlightLanguageMetadataModule = 'virtual:chatto-highlight-language-metadata';
 const resolvedHighlightLanguageMetadataModule = `\0${highlightLanguageMetadataModule}`;
 
@@ -27,13 +26,11 @@ function localeCatalogChunkName(moduleId: string): string | null {
   if (!match) return null;
 
   const [, locale, section] = match;
-  if (locale === 'en-GB') return null;
   if (!catalogSections.includes(section as (typeof catalogSections)[number])) return null;
 
-  const boundary = isPublicCatalogSection(section as (typeof catalogSections)[number])
-    ? 'public'
-    : 'chat';
-  return `lingua-${locale}-${boundary}`;
+  const boundary = catalogBoundary(section as (typeof catalogSections)[number]);
+  if (locale === 'en-GB' && boundary !== 'management' && boundary !== 'help') return null;
+  return `translatto-${locale}-${boundary}`;
 }
 
 function normalizeHighlightLanguageToken(value: string): string | null {
@@ -135,6 +132,44 @@ function highlightLanguageMetadata(): Plugin {
   };
 }
 
+const releaseHighlightsModule = 'virtual:chatto-release-highlights';
+const resolvedReleaseHighlightsModule = `\0${releaseHighlightsModule}`;
+const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
+
+/**
+ * Provide the highlights of each release from the root `CHANGELOG.md` and the
+ * pending notes in `.sweet/`, so the app bundles only the highlights and not
+ * the complete changelog.
+ */
+function releaseHighlights(): Plugin {
+  return {
+    name: 'chatto-release-highlights',
+    buildStart() {
+      // Watch the directory for new notes without importing it into the virtual module.
+      this.addWatchFile(`${repositoryRoot}.sweet`);
+    },
+    hotUpdate({ file, modules }) {
+      if (!file.startsWith(`${repositoryRoot}.sweet/`) || !file.endsWith('.md')) return;
+      const guide = this.environment.moduleGraph.getModuleById(resolvedReleaseHighlightsModule);
+      if (guide) return [...modules, guide];
+    },
+    resolveId(id) {
+      return id === releaseHighlightsModule ? resolvedReleaseHighlightsModule : null;
+    },
+    load(id) {
+      if (id !== resolvedReleaseHighlightsModule) return null;
+      for (const file of ['CHANGELOG.md', '.sweet.config.yml']) {
+        this.addWatchFile(`${repositoryRoot}${file}`);
+      }
+      const releases = parseReleaseHighlights(readChangelog(repositoryRoot)).map(
+        ({ version, highlights }) =>
+          version === UNRELEASED ? { highlights } : { version, highlights }
+      );
+      return `export default ${JSON.stringify(releases)};`;
+    }
+  };
+}
+
 async function createTestConfig(): Promise<NonNullable<UserConfig['test']>> {
   const [{ playwright }, { storybookTest }] = await Promise.all([
     import('@vitest/browser-playwright'),
@@ -160,7 +195,7 @@ async function createTestConfig(): Promise<NonNullable<UserConfig['test']>> {
           deps: {
             optimizer: {
               web: {
-                include: [...tiptapDeps]
+                include: [...tiptapDeps, 'pele']
               }
             }
           }
@@ -173,6 +208,7 @@ async function createTestConfig(): Promise<NonNullable<UserConfig['test']>> {
           environment: 'node',
           include: ['src/**/*.{test,spec}.{js,ts}'],
           exclude: ['src/**/*.svelte.{test,spec}.{js,ts}'],
+          setupFiles: ['./vitest-setup-server.ts'],
           testTimeout: 10000 // CI is slower with Svelte module transforms
         }
       },
@@ -187,7 +223,8 @@ async function createTestConfig(): Promise<NonNullable<UserConfig['test']>> {
           name: 'storybook',
           browser: {
             enabled: true,
-            provider: playwright(),
+            // Avoid measuring text contrast during motion-aware entrance transitions.
+            provider: playwright({ contextOptions: { reducedMotion: 'reduce' } }),
             headless: !process.env.SHOW_BROWSER,
             instances: [{ browser: 'chromium' }]
           }
@@ -209,7 +246,13 @@ export default defineConfig(async ({ command }) => {
 
   return {
     clearScreen: false,
-    plugins: [tailwindcss(), highlightLanguageMetadata(), sveltekit(), ...servePlugins],
+    plugins: [
+      tailwindcss(),
+      highlightLanguageMetadata(),
+      releaseHighlights(),
+      sveltekit(),
+      ...servePlugins
+    ],
     build: {
       reportCompressedSize: false,
       rolldownOptions: {
@@ -221,10 +264,6 @@ export default defineConfig(async ({ command }) => {
       }
     },
     resolve: {
-      // Workspace packages expose their TypeScript source under this
-      // condition, so the frontend builds and hot-reloads them without a
-      // separate package build.
-      conditions: ['@chatto/source', ...defaultClientConditions],
       alias: {
         // The lowlight package root re-exports `all`, which imports every
         // highlight.js grammar. We only need createLowlight, so point bundling
@@ -233,7 +272,6 @@ export default defineConfig(async ({ command }) => {
       }
     },
     ssr: {
-      resolve: { conditions: ['@chatto/source', ...defaultServerConditions] },
       // TipTap is browser-only but imported in Svelte components that are
       // compiled for SSR. Bundle them into the SSR output to avoid
       // "could not be resolved" warnings (the code paths are guarded by
@@ -247,14 +285,16 @@ export default defineConfig(async ({ command }) => {
       ]
     },
     optimizeDeps: {
-      include: [...tiptapDeps]
+      // Prepare the lazy worker dependency before a first diagram can trigger
+      // a Vite reload. This affects development/tests, not production loading.
+      include: [...tiptapDeps, 'pele']
     },
     server: {
       // Proxy some URL routes to the Go backend process in development.
       port: process.env.VITE_PORT ? parseInt(process.env.VITE_PORT) : undefined,
       host: true,
       allowedHosts: ['fatso.fritz.box', '.orb.local'],
-      // Regional Lingua catalogs live beside the Svelte source tree so the
+      // Regional Translatto catalogs live beside the Svelte source tree so the
       // public and chat section imports can remain independently lazy.
       fs: {
         allow: [

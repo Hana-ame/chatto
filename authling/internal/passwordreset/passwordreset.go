@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,11 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/email"
+	"github.com/chattocorp/chatto/authling/internal/runtimejson"
+	"github.com/chattocorp/chatto/authling/internal/storage"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/email"
-	"hmans.de/authling/internal/runtimejson"
-	"hmans.de/authling/internal/storage"
 )
 
 const FlowTTL = 15 * time.Minute
@@ -48,11 +47,10 @@ type flowState struct {
 // Service coordinates expiring recovery state, email delivery, and durable
 // password changes without exposing whether an address has an account.
 type Service struct {
-	kv              jetstream.KeyValue
-	js              jetstream.JetStream
+	kv              storage.KeyValue
 	key             []byte
 	sender          email.Sender
-	siteName        string // Public service name used only in email copy.
+	site            email.SiteIdentity
 	accounts        *accounts.Service
 	deliveryBudget  *storage.DeliveryBudget
 	deliverySlots   chan struct{}
@@ -60,15 +58,14 @@ type Service struct {
 }
 
 // New constructs the password-reset workflow.
-func New(kv jetstream.KeyValue, js jetstream.JetStream, key []byte, sender email.Sender, accountService *accounts.Service, siteName string) *Service {
+func New(kv storage.KeyValue, key []byte, sender email.Sender, accountService *accounts.Service, site email.SiteIdentity) *Service {
 	return &Service{
 		kv:       kv,
-		js:       js,
 		key:      append([]byte(nil), key...),
 		sender:   sender,
-		siteName: siteName,
+		site:     site,
 		accounts: accountService,
-		deliveryBudget: storage.NewDeliveryBudget(kv, js, storage.DeliveryPolicy{
+		deliveryBudget: storage.NewDeliveryBudget(kv, storage.DeliveryPolicy{
 			GlobalKey:      "password-reset-limit.global",
 			GlobalLimit:    maxGlobalDeliveredCodes,
 			RecipientLimit: maxDeliveredCodes,
@@ -85,17 +82,20 @@ func (s *Service) PasswordMinimumLength() int { return s.accounts.PasswordMinimu
 // Start creates an opaque recovery flow and sends a six-digit code. Existing
 // and absent addresses take the same externally observable delivery path.
 func (s *Service) Start(ctx context.Context, rawEmail string) (string, error) {
+	siteName, err := s.site.Name(ctx)
+	if err != nil {
+		return "", err
+	}
 	normalized, err := normalizeAndValidateEmail(rawEmail)
 	if err != nil {
 		return "", err
 	}
 	// Bound accepted work even when SMTP or a later storage operation fails.
 	// Global admission comes first to bound the number of address counters.
-	if err := storage.AdmitRequest(ctx, s.kv, s.js, "password-reset-admission.global", maxGlobalDeliveredCodes, FlowTTL); err != nil {
+	if err := storage.AdmitRequest(ctx, s.kv, "password-reset-admission.global", maxGlobalDeliveredCodes, FlowTTL); err != nil {
 		return "", err
 	}
-	admissionKey := "password-reset-admission." + base64.RawURLEncoding.EncodeToString(keyedDigest(s.key, "admission\x00"+normalized))
-	if err := storage.AdmitRequest(ctx, s.kv, s.js, admissionKey, maxDeliveredCodes, FlowTTL); err != nil {
+	if err := storage.AdmitRequest(ctx, s.kv, s.admissionKey(normalized), maxDeliveredCodes, FlowTTL); err != nil {
 		return "", err
 	}
 	token, err := randomToken(32)
@@ -121,7 +121,7 @@ func (s *Service) Start(ctx context.Context, rawEmail string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("record password reset request: %w", err)
 	}
-	state := flowState{Target: target, CodeDigest: keyedDigest(s.key, "code\x00"+token+"\x00"+code), ExpiresAt: time.Now().UTC().Add(FlowTTL)}
+	state := flowState{Target: target, CodeDigest: storage.KeyedDigest(s.key, "code\x00"+token+"\x00"+code), ExpiresAt: time.Now().UTC().Add(FlowTTL)}
 	key := s.flowKey(token)
 	data, err := s.seal(key, state)
 	if err != nil {
@@ -130,8 +130,8 @@ func (s *Service) Start(ctx context.Context, rawEmail string) (string, error) {
 	if _, err := s.kv.Create(ctx, key, data, jetstream.KeyTTL(FlowTTL)); err != nil {
 		return "", fmt.Errorf("store password reset flow: %w", err)
 	}
-	body := fmt.Sprintf("Your %s password reset code is %s.\n\nIt expires in 15 minutes. If you did not request this, you can ignore this message.\n", s.siteName, code)
-	if err := s.send(ctx, email.Message{To: normalized, Subject: "Your " + s.siteName + " password reset code", Body: body}); err != nil {
+	body := fmt.Sprintf("Your %s password reset code is %s.\n\nIt expires 15 minutes after the request. If you did not request this, you can ignore this message.\n", siteName, code)
+	if err := s.send(ctx, email.Message{ExpiresAt: state.ExpiresAt, To: normalized, Subject: "Your " + siteName + " password reset code", Body: body}); err != nil {
 		_ = s.kv.Delete(ctx, key)
 		return "", fmt.Errorf("deliver password reset code: %w", err)
 	}
@@ -147,7 +147,7 @@ func (s *Service) Verify(ctx context.Context, token, code string) error {
 	if err != nil || !time.Now().Before(state.ExpiresAt) || state.Verified || state.WrongAttempts >= maxWrongAttempts {
 		return ErrInvalidCode
 	}
-	want := keyedDigest(s.key, "code\x00"+token+"\x00"+strings.TrimSpace(code))
+	want := storage.KeyedDigest(s.key, "code\x00"+token+"\x00"+strings.TrimSpace(code))
 	if !hmac.Equal(state.CodeDigest, want) {
 		state.WrongAttempts++
 		if _, updateErr := s.update(ctx, key, entry.Revision(), state); updateErr != nil {
@@ -202,7 +202,7 @@ func (s *Service) Complete(ctx context.Context, token, password string) (account
 }
 
 func (s *Service) flowKey(token string) string {
-	return "password-reset." + base64.RawURLEncoding.EncodeToString(keyedDigest(s.key, "flow\x00"+token))
+	return storage.DigestKey("password-reset.", s.key, "flow\x00"+token)
 }
 
 func (s *Service) seal(key string, state flowState) ([]byte, error) {
@@ -230,15 +230,20 @@ func (s *Service) update(ctx context.Context, key string, revision uint64, state
 	if remaining <= 0 {
 		return 0, ErrInvalidFlow
 	}
-	updated, err := storage.UpdateKeyWithTTL(ctx, s.js, storage.RuntimeStateBucket, key, data, revision, remaining)
+	updated, err := s.kv.UpdateWithTTL(ctx, key, data, revision, remaining)
 	if err != nil {
 		return 0, ErrInvalidFlow
 	}
 	return updated, nil
 }
 
+// admissionKey is the request admission counter for one normalized address.
+func (s *Service) admissionKey(normalized string) string {
+	return storage.DigestKey("password-reset-admission.", s.key, "admission\x00"+normalized)
+}
+
 func (s *Service) deliveryKey(address string) string {
-	return "password-reset-limit." + base64.RawURLEncoding.EncodeToString(keyedDigest(s.key, "delivery\x00"+address))
+	return storage.DigestKey("password-reset-limit.", s.key, "delivery\x00"+address)
 }
 
 func (s *Service) send(ctx context.Context, message email.Message) error {
@@ -260,12 +265,6 @@ func normalizeAndValidateEmail(raw string) (string, error) {
 		return "", ErrInvalidEmail
 	}
 	return value, nil
-}
-
-func keyedDigest(key []byte, value string) []byte {
-	h := hmac.New(sha256.New, key)
-	_, _ = h.Write([]byte(value))
-	return h.Sum(nil)
 }
 
 func randomToken(size int) (string, error) {

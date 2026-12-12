@@ -12,6 +12,7 @@ Hi. We're here to develop a feature, or make a change, that the user has asked y
   - Writing code
   - Running tests
   - Code review
+- Simplification Pass
 - Final Head Gate
 - Loop:
   - Publish a Pull Request
@@ -66,6 +67,7 @@ It is imperative to note that the three steps "Writing Code", "Running tests" an
 
 - If you're working on a branch/in a PR, make a commit before having the review done. This allows us to see how the code evolves across multiple reviews and commits. Create individual commits for each fix you make.
 - Record the exact reviewed HEAD SHA, target base, diff scope, findings, and dispositions in the context file. Review the complete target-base-to-HEAD diff; an incremental review of only the latest fix is not a final review.
+- Fetch the target branch first, and diff against the remote branch (for example `origin/main...HEAD`). The local `main` can be stale and add unrelated changes to the diff.
 - Perform an adversarial review of the changes. Please consult any skills related to this for guidance. Specifically, review the changes for the following:
   - Code correctness (the changes do what they are supposed to do, and don't break existing functionality)
   - Performance impact (avoid significant performance regressions!)
@@ -77,6 +79,10 @@ It is imperative to note that the three steps "Writing Code", "Running tests" an
 - Run an appropriate race detector or concurrency-focused test when the change introduces or materially alters concurrent behavior and the project supports one.
 - Treat every commit, merge, rebase, generated-artifact update, or other HEAD mutation as invalidating all previous clean verdicts.
 - Repeat the last three steps, including this one, until the code review comes up empty, or only reports findings you don't find necessary to address.
+
+### Simplification Pass
+
+- Now it's time to review the changes we've made for potential simplification, consolidation, cleaning up, or other improvements. Apply these where feasible.
 
 ### Final Head Gate
 

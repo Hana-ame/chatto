@@ -6,12 +6,14 @@ import (
 	"context"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
-	"hmans.de/chatto/internal/pb/chatto/operator/v1/operatorv1connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1/operatorv1connect"
 )
 
-func (a *API) operatorSeedHandlers(options []connect.HandlerOption) []Handler {
+func (a *API) operatorSeedHandlers() []Handler {
+	// Seed requests can carry a bounded avatar pool, including JSON's base64 overhead.
+	options := handlerOptionsWithReadMax(core.MaxSeedAvatarBytes*4/3+MaxRequestMessageBytes, a.config.Webserver)
 	path, handler := operatorv1connect.NewOperatorSeedServiceHandler(&operatorSeedService{api: a}, options...)
 	return []Handler{{ServicePath: path, Handler: handler, AuthPolicy: AuthPolicyPublic}}
 }
@@ -20,11 +22,13 @@ type operatorSeedService struct{ api *API }
 
 func (s *operatorSeedService) SeedData(ctx context.Context, req *connect.Request[operatorv1.SeedDataRequest]) (*connect.Response[operatorv1.SeedDataResponse], error) {
 	r, err := s.api.core.SeedData(ctx, core.SeedOptions{Seed: req.Msg.Seed,
-		Users: int(req.Msg.Users), Rooms: int(req.Msg.Rooms), Messages: int(req.Msg.Messages), ThreadReplies: int(req.Msg.ThreadReplies)})
+		Users: int(req.Msg.Users), Rooms: int(req.Msg.Rooms), Messages: int(req.Msg.Messages), ThreadReplies: int(req.Msg.ThreadReplies),
+		AvatarImages:          req.Msg.AvatarImages,
+		NotificationRecipient: req.Msg.NotificationRecipient, Notifications: int(req.Msg.Notifications), NotificationDays: int(req.Msg.NotificationDays)})
 	if err != nil {
 		return nil, err
 	}
-	response := &operatorv1.SeedDataResponse{Version: r.Version, Seed: r.Seed}
+	response := &operatorv1.SeedDataResponse{Version: r.Version, Seed: r.Seed, NotificationCount: int32(r.NotificationCount)}
 	for _, user := range r.Users {
 		response.Users = append(response.Users, &operatorv1.SeedUser{Id: user.ID, Login: user.Login, DisplayName: user.DisplayName})
 	}

@@ -26,13 +26,16 @@ export const register = '/register';
 export const registerComplete = (token: string) => `/register/complete?token=${token}`;
 export const forgotPassword = '/forgot-password';
 export const resetPassword = (token: string) => `/reset-password?token=${token}`;
-export const loginResetSuccess = '/login?reset=success';
+export const passwordLogin = '/login/password';
+export const loginResetSuccess = '/login/password?reset=success';
 
 // --- Chat routes (home instance) ---
 
 export const chat = `/chat/${HOME}`;
 
 export const room = (roomId: string) => `/chat/${HOME}/${roomId}`;
+/** A user's profile and the viewing user's direct conversation. */
+export const user = (userId: string) => `/chat/${HOME}/user/${userId}`;
 export const thread = (roomId: string, threadId: string) => `/chat/${HOME}/${roomId}/${threadId}`;
 export const messageLink = (roomId: string, messageId: string) =>
   `/chat/${HOME}/${roomId}/m/${messageId}`;
@@ -57,9 +60,10 @@ export const serverAdmin = (sub?: string) =>
   sub ? `/chat/${HOME}/manage/server/${sub}` : `/chat/${HOME}/manage/server`;
 export const serverAdminGeneral = serverAdmin('general');
 export const serverAdminRooms = `/chat/${HOME}/manage/rooms`;
+export const serverAdminRoles = serverAdmin('roles');
 export const serverAdminPermissions = serverAdmin('permissions');
-export const serverAdminPermissionsNew = serverAdmin('permissions/new');
-export const serverAdminPermission = (roleName: string) => serverAdmin(`permissions/${roleName}`);
+export const serverAdminRoleNew = serverAdmin('roles/new');
+export const serverAdminRole = (roleName: string) => serverAdmin(`roles/${roleName}`);
 export const serverAdminMembers = serverAdmin('members');
 export const serverAdminMember = (userId: string) => serverAdmin(`members/${userId}`);
 export const serverAdminMemberDelete = (userId: string) => serverAdmin(`members/${userId}/delete`);
@@ -80,12 +84,15 @@ export const settingsAccount = `/chat/${HOME}/settings/account`;
 export const settingsVerifyEmail = `/chat/${HOME}/settings/account/verify-email`;
 export const settingsNotifications = `/chat/${HOME}/settings/notifications`;
 export const settingsTime = `/chat/${HOME}/settings/time`;
+export const settingsOverview = `/chat/${HOME}/settings/overview`;
 export const settingsAppearance = `/chat/${HOME}/settings/appearance`;
 export const settingsLanguage = `/chat/${HOME}/settings/language`;
 export const settingsComposer = `/chat/${HOME}/settings/composer`;
 // Legacy App Preferences routes remain available as authenticated redirects
 // and as the standalone no-server fallback.
 export const appPreferences = '/chat/preferences';
+export const appPreferencesExperiments = '/chat/preferences/experiments';
+export const appPreferencesAppearance = '/chat/preferences/appearance';
 export const appPreferencesLanguage = '/chat/preferences/language';
 export const appPreferencesComposer = '/chat/preferences/composer';
 
@@ -98,10 +105,10 @@ export const notifications = '/chat/notifications';
 export const patterns = {
   /** Any chat route after login redirect (home instance routes or instance-agnostic pages) */
   chatRedirect: /\/chat\/(-|notifications|preferences)/,
-  /** Any room page: /chat/-/{roomId} (channels and DMs share this shape post-#330 phase 3). */
-  anyRoom: /\/chat\/-\/(?!manage$)[a-zA-Z0-9]+$/,
+  /** A channel conversation or a user page. */
+  anyRoom: /\/chat\/-\/(?:user\/)?(?!manage$)[a-zA-Z0-9]+$/,
   /** Any thread page: /chat/-/{roomId}/{threadId} */
-  anyThread: /\/chat\/-\/(?!manage\/)[a-zA-Z0-9]+\/[a-zA-Z0-9]+$/,
+  anyThread: /\/chat\/-\/(?:user\/)?(?!manage\/)[a-zA-Z0-9]+\/[a-zA-Z0-9]+$/,
   /** Any admin user page: /chat/-/manage/server/members/{id} */
   anyAdminUser: /\/chat\/-\/manage\/server\/members\/[a-zA-Z0-9]+/,
   /** Any bot overview page: /chat/-/manage/server/bots/{id} */

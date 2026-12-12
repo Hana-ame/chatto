@@ -1,6 +1,6 @@
 ---
 title: API Compatibility
-description: Plan for API changes while Chatto is pre-1.0, and migrate integrations from Chatto 0.4 to 0.5.
+description: Plan for API changes while Chatto is pre-1.0, and migrate integrations from Chatto 0.4.26 to 0.5.
 ---
 
 import { Aside, Steps } from "@astrojs/starlight/components";
@@ -71,8 +71,8 @@ curl -s https://chat.example.com/api/connect/chatto.discovery.v1.ServerDiscovery
 The response also contains `login` and `setup_required`.
 
 - Keep an explicit minimum server version in your client, and compare it with
-  `profile.version`. Discovery has no feature flags and no list of supported
-  methods.
+  `profile.version`. Use `ServerDiscoveryService.ListFeatures` for features
+  that the server advertises.
 - Generate your client from the `proto/` directory of the release tag that
   you target, for example `v0.5.0`. A client from newer source can fail on an
   older server, and an older client can fail on a newer server.
@@ -81,8 +81,68 @@ The response also contains `login` and `setup_required`.
 - Request realtime protocol version `4`. A server that does not support the
   requested version closes with `REALTIME_CLOSE_CODE_UNSUPPORTED_PROTOCOL`.
 
-The bundled web client uses the same approach. The 0.5 client does not connect
-to 0.4 servers.
+The 0.5 bundled web client does not connect to remote 0.4 servers. Select
+**Server information** in the server menu to see the server version. Its
+**Compatibility** section shows known feature limitations and the required
+server versions. Follow its upgrade recommendation if one appears.
+
+## Private-room history
+
+Check for `privateRoomHistory` in `ServerDiscoveryService.ListFeatures` before
+you use private-room history controls. After every serving replica supports
+the feature, a private-room invitation or manager add shares only
+conversations that start after the recipient joins by default. To share
+earlier conversations, send `include_history: true` in
+`CreateRoomInvitation` or `AddMember`. The caller must be a member who can
+read the complete history without privileged mode.
+
+## Sign-out scope
+
+Normal sign-out revokes only the presented session. It does not send a
+user-wide realtime termination signal. Close the client's socket and clear its
+local authentication after sign-out. Clients that relied on the user-wide
+termination frame after plain logout must close their own socket instead.
+Other sessions of the user stay valid.
+
+For an explicit global sign-out, send `allSessions: true` in the JSON body of
+`POST /auth/logout` or the same-origin, CSRF-protected
+`POST /auth/browser/logout`. Keep `refreshToken` when using a renewable bearer
+session. A valid general-purpose credential is sufficient; fresh authentication and
+privileged mode are not required. This ends the user's sessions and OAuth app
+authorizations on that server. Bot API keys are unchanged. If no presented credential
+is valid, global sign-out returns HTTP 401 and does not revoke other sessions.
+Resource-scoped OAuth credentials cannot authorize global sign-out. A scoped
+refresh token can still end its own session with plain sign-out. Ask the user to sign in again
+before retrying. Do not report global sign-out as
+successful after an error. Plain sign-out remains idempotent.
+
+Offer global sign-out only when the unfiltered
+`ServerDiscoveryService.ListFeatures` catalog contains `allSessionsSignOut`.
+Older servers ignore the `allSessions` JSON field. A missing catalog or entry means the
+client must hide the action. Existing plain sign-out calls need no wire change.
+
+Credential validation has the following delay bounds. After ordinary logout, an HTTP
+read from a lagging runtime-state replica can accept the deleted credential
+until that replica catches up. Global revocation has the same maximum
+60-second auth generation check window as a password change on updated
+replicas. Remaining receive-only realtime sockets end within the credential
+check interval of one minute. On a replica that is behind, add that window. The global action also sends an immediate,
+best-effort termination signal. Older replicas do not enforce the global
+revocation fact until upgraded.
+
+## Account deletion and cached content
+
+When a user account is deleted, the server deletes the user's profile and the
+content of the messages that the user posted. The server does not close
+realtime connections for this. A client that keeps message content must
+discard it when it gets `UserAccountDeletedEvent`: the profile of that user,
+and the body, attachments, and link previews of each loaded message of that
+user. Read a timeline again to get its current rows.
+
+One account deletion can send the event more than one time for the same user.
+A resume across an account deletion delivers the event and does not select a
+snapshot. Clients that relied on a forced reconnect and a new snapshot after
+an account deletion must handle the event instead.
 
 ## Before upgrading
 
@@ -98,7 +158,39 @@ to 0.4 servers.
 
 </Steps>
 
+## Incoming calls during a rolling upgrade
+
+When a member has an incoming-call occurrence, a replica running Chatto 0.6.0
+returns `UNIMPLEMENTED` for the entire notification list. This includes pages
+that would only contain older notifications. An upgraded replica can serve the
+list. Keep the last successful result until a list request succeeds. Operators
+can restore consistent list access by completing the rollout.
+
+## Browser cookie upgrades in 0.6
+
+Chatto 0.6 removes `POST /auth/browser/session/migrate`. Browsers that still
+have only a Chatto 0.4 session cookie must sign in again. Existing Chatto 0.5
+browser sessions keep their normal login, renewal, logout, and realtime behavior.
+
+## Shield Mode role selection in 0.6
+
+Direct account grants apply without Shield Mode. To activate grants from
+protected roles, read `privileged_mode.role_selection.available_roles` from
+`ViewerService.GetViewer`. Send one or more selected names in the `role_names`
+field of `ViewerService.ActivatePrivilegedRoles`. An empty list of available
+roles means the user has no roles to activate.
+
+Clients without a role picker can continue to call
+`ViewerService.ActivatePrivilegedMode` to select all assigned protected roles
+when starting an activation. A retry during the active window keeps the
+original selection and deadline, even if role assignments have changed.
+Deactivate before choosing a different set of roles. See
+[Privileged mode](/guides/operations/permissions/#privileged-mode).
+
 ## Migrate from 0.4 to 0.5
+
+This migration starts from **0.4.26**, the last stable 0.4 release. It describes
+the changes needed for 0.5, without intermediate beta migration steps.
 
 Chatto 0.5 has breaking changes in the public API and in the realtime protocol.
 Regenerate every client from the 0.5 protobufs. Regeneration shows most
@@ -111,17 +203,19 @@ to a mix of 0.4 and 0.5 servers. See the
 
 | Area | What changed | What to do |
 | ---- | ------------ | ---------- |
+| Thread participants | Participant previews, counts, and `ListThreadParticipants` contain distinct current reply authors. | To show all thread participants, add the root message author and remove duplicates. The root author is first in the preview if they have a current reply, so the preview is sufficient to adjust the total count. |
+| Direct messages | `StartDM` rejects new conversations with more than two distinct participants, including the caller, with `INVALID_ARGUMENT`. Existing group DMs remain accessible. | Use a channel room for new group conversations. User pages use `/chat/<server>/user/<userId>`; old one-to-one DM URLs redirect there. |
 | Realtime | 0.5 accepts only protocol 4. The protocol 1 frames, such as `hello`, `subscribe_events`, `ping`, and `error`, are removed. | Send one `RealtimeSubscribe` with protocol version `4`. Handle `snapshot`, `event`, `caught_up`, `heartbeat`, and `close`. See [Realtime](/guides/integrations/realtime-protocol/). |
 | Human sessions | Access tokens are short-lived. A rotating refresh credential renews them. 0.5 rejects bearer tokens from 0.4. | Sign in again once. Store `refresh_token` and renew at `/oauth/token` before `expires_in` ends. `CreateExternalIdentityAccountResponse` also returns these fields. A browser client on a different origin must use OAuth. See [Chatto API](/guides/integrations/chatto-api/). |
 | Privileged mode | Administrative and moderation permissions are inactive until the user activates them. | Call `ViewerService.ActivatePrivilegedMode` before administrative or moderation calls. Activation lasts 15 minutes and does not extend. See [Privileged mode](/guides/operations/permissions/#privileged-mode). |
-| Message access | Channel messages and realtime message delivery require `message.read`. Upgraded servers do not grant it automatically. | Make sure that the operator grants `message.read`. Without it, message reads fail with a permission error. |
+| Message access | Channel messages and realtime message delivery require `message.read`. An upgraded 0.4 server grants it to `everyone` one time. Bots need a direct grant. | Make sure that your account has `message.read`. Without it, message reads fail with a permission error. |
 | Notifications | `NotificationService` uses notification occurrences. `ListNotifications`, `GetNotification`, `BatchGetNotifications`, `DismissNotification`, `DismissAllNotifications`, `HasNotifications`, `ListRoomNotifications`, and `ListRoomNotificationCounts` are removed. | Use `ListNotificationOccurrences`, `GetNotificationOccurrence`, `BatchGetNotificationOccurrences`, `MarkNotificationRead`, and the `Delete…NotificationOccurrence…` methods. Read `unread_count` and `room_unread_counts` from the list response. |
-| Notification settings | `NotificationPreferencesService` and its notification levels are removed. `GetViewer` no longer returns notification preferences. | Use `NotificationPolicyService` with an explicit `NotificationPolicyScope`: server, room group, or room. JSON responses show delivery modes 2 and 3 as `SILENT` and `ALERT`. `IN_APP_NOTIFICATION` and `PUSH_NOTIFICATION` are aliases for these values. |
+| Notification settings | `NotificationPreferencesService` and its notification levels are removed. `GetViewer` no longer returns notification preferences. | Use `NotificationPolicyService` with an explicit `NotificationPolicyScope`: server, room group, or room. See [Notification policy](/guides/operations/notifications-web-push/#notification-policy). |
 | Room members | `RoomService.ListMembers` returns `user_ids`, not member rows. | Load profiles with `UserService.BatchGetUsers`, at most 100 IDs for each call. Advance the offset by the number of returned IDs. |
 | Admin members | `AdminUserService.ListMembers` returns `user_ids` and `page`, without member rows or roles. | Load rows and role summaries with `AdminUserService.BatchGetMembers`, at most 100 IDs for each call. |
 | Role members | `AdminRoleService.GetRole` no longer returns `users`. | Page through `AdminRoleService.ListMembers` (default 20, maximum 100). It requires `role.assign`. |
 | Room directory | `RoomDirectoryService.ListRooms` returns pages (default 50, maximum 100) and accepts `archive_filter`, which defaults to active rooms. It also returns accessible empty DMs. | Read pages until `page.hasMore` is false. Set `ROOM_ARCHIVE_FILTER_ARCHIVED` or `ROOM_ARCHIVE_FILTER_ALL` to get archived rooms. Hide a DM when `has_message_history` is false. |
-| Permission matrices | `AdminPermissionService` matrix and decision-list methods return pages of scopes. | See [Page through permission matrices](#page-through-permission-matrices). |
+| Permission reads | `AdminPermissionService` decision lists now return pages of scopes. | See [Read permission decisions](#read-permission-decisions). |
 | Followed threads | In `ListFollowedThreadsRequest`, `unread_only` moved from field 4 to field 5. Field 4 is now `include_direct_message_threads`. The JSON names do not change. | Regenerate binary clients. An old binary client that sends `unread_only` gets DM threads instead of the unread filter. |
 | Thread state | `ThreadViewerState.has_unread` is now `has_unread_replies`. `FollowThread` and `UnfollowThread` no longer return `following`. `MarkThreadAsReadResponse.previous_read_at` is now `previous_last_read_at`, and the response adds `last_read_at`. | Update the names, including the JSON names `hasUnreadReplies` and `previousLastReadAt`. Read `state.following`. |
 | Room moderation | `BanMember`, `UnbanMember`, `ListBans`, and `RoomBan` are removed. | Use `RemoveUser`, `LiftSuspension`, `ListSuspensions`, and `RoomSuspension`. `RemoveUser` requires a reason. Omit the suspension to let the user rejoin, or set `suspension_expires_at` or `suspend_indefinitely`. Universal rooms require a suspension. Existing bans show as suspensions. |
@@ -134,6 +228,7 @@ to a mix of 0.4 and 0.5 servers. See the
 | Generated files | `UserService` moved from `member_directory.proto` to `user_service.proto`. | Update imports that use the generated file name. |
 | Error codes | A username change during the 30-day cooldown returns `FAILED_PRECONDITION`. An unknown permission in `SetRolePermission` or `SetUserPermission` returns `INVALID_ARGUMENT`. Both returned `INTERNAL` before. | Handle these as request errors. Do not retry them unchanged. |
 | Updates | All resource `Update*` RPCs accept `update_mask`. | See [Resource updates in 0.5](#resource-updates-in-05). |
+| Upload limits | `ServerRuntimeConfig.max_video_upload_size` is deprecated and reports the same value as `max_upload_size`. | Use `max_upload_size` to validate every attachment, including GIFs and videos. Check video upload enablement separately. |
 
 ### Renamed methods
 
@@ -188,19 +283,18 @@ sharing, and keeps the time format:
 
 Generated clients use snake_case paths, such as `share_timezone`.
 
-### Page through permission matrices
+### Read permission decisions
 
-`GetRolePermissionMatrix`, `GetUserPermissionMatrix`,
-`ListRolePermissionDecisions`, and `ListUserPermissionDecisions` return pages of
-scopes: 20 by default, and 100 at most. A client that expects one complete
-response shows an incomplete configuration.
+`ListRolePermissionDecisions` and `ListUserPermissionDecisions` return pages of
+scopes: 20 by default, and 100 at most. In 0.4.26, these methods returned all
+decisions in one response. Add pagination to read the complete result.
 
 ```json
 { "roleName": "moderator", "page": { "limit": 20, "offset": 0 } }
 ```
 
-- Advance `offset` by the number of returned scopes, not decisions. Matrix
-  scopes are in `matrix.scopes`. Decision-list scopes are in `scopes`.
+- For decision lists, advance `offset` by the number of entries in `scopes`,
+  not the number of decisions.
 - Repeat with the same filters while `page.hasMore` is true. Pages are live
   reads, so remove duplicates by scope and permission.
 - To read one scope, add

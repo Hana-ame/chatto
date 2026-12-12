@@ -1,6 +1,6 @@
 # Instructions for Agents Working in `apps/frontend/`
 
-Frontend work uses SvelteKit, Svelte 5 runes, Tailwind 4, Lingua JSON i18n,
+Frontend work uses SvelteKit, Svelte 5 runes, Tailwind 4, Translatto JSON i18n,
 generated protobuf clients, Vitest browser tests, Playwright end-to-end tests,
 and Storybook.
 
@@ -12,7 +12,35 @@ The rules below add frontend-specific requirements.
 
 Do not generate playground links for code written into this repository.
 
+## Frontend Review
+
+**Inset Frame** is the canonical name for the raised rim and recessed content
+used by menus, palettes, dialog trays, and previews. See `docs/GLOSSARY.md` at the repository
+root and **Inset Frame** in `DESIGN_SYSTEM.md`. `inset-frame` and `inset-content`
+own the shared geometry and finish. Menu and preview utilities compose them;
+do not copy their border, radius, fill, or lighting into a feature component.
+Use `ContextMenu`/`MenuSection` for menu behavior and preview utilities for
+content. Keep both in the **UI/Inset Frame** Storybook comparison when changing
+the shared treatment.
+
+For images, files, embeds, composer thumbnails, and link hover cards, use the
+preview primitives in `src/styles/content.css`. Read the **Preview surfaces** section in
+`DESIGN_SYSTEM.md` and the **UI/Preview frames** Storybook collection before
+adding a preview surface. Use `preview-frame` for the outer frame,
+`preview-content` for inset content, and `preview-thumbnail` for compact media.
+Do not introduce a separate border, outline, or card recipe for these surfaces.
+Keep native link/button semantics, media sizing, consent, loading, and actions
+with their existing owners. Full-size viewers and identity avatars are separate
+primitives. The design-system check rejects the retired `embed-frame` utility.
+
+Use [chatto-frontend-review](../../.agents/skills/chatto-frontend-review/SKILL.md)
+for every review of frontend code, including self-review before completing a
+change. It owns the review rules for side effects, reactivity, and lifecycle
+behavior. Apply those rules when choosing an implementation too.
+
 ## Architecture
+
+Use [chatto-experiments](../../.agents/skills/chatto-experiments/SKILL.md) when adding, reviewing, adopting, or retiring a client feature in App Preferences → Experiments.
 
 - Prefer store classes and small components. Stores own the data lifecycle.
   Components render state and call named store methods.
@@ -37,8 +65,8 @@ Do not generate playground links for code written into this repository.
   format them with `errorMessage()` where you show them.
 - Component-local `$state` is fine for UI-only state such as open/closed, hover,
   focus, draft text, and drag position.
-- Component render DTOs live in focused modules under `$lib/render`, or under
-  `@chatto/client/timeline` when client stores produce them; keep them narrow
+- Component render DTOs live in focused modules under `$lib/render`, or in the
+  client's `src/timeline/` directory when client stores produce them; keep them narrow
   and normalize generated protobuf data at API boundaries.
 - The URL is the source of truth for the active server. Pass explicit `serverId`
   values through helpers rather than relying on a global current server.
@@ -56,6 +84,14 @@ Do not generate playground links for code written into this repository.
   instead.
 - Use Svelte `createContext` for context APIs, and prefer context over mutable
   singletons for URL-derived state.
+- The room route `src/routes/chat/[serverId]/[roomId]/` has this layout.
+  `Room.svelte` is the shell: room data, header, room sidebar, and navigation.
+  `formats/` contains one directory for each Room Format.
+  `formats/roomFormatView.ts` selects the main view for a format. Formats can
+  share a view: Chat and Call rooms both use `formats/chat/ChatRoomView.svelte`,
+  and `formats/call/` contains only the call-pane rules. Shared parts are in
+  `timeline/`, `thread/`, `messages/`, and `sidebar/`. Put behavior that
+  applies to only one format into that format's directory, not into the shell.
 - Reusable leaf render components, especially timeline rows, must not acquire
   app-shell UI context solely to navigate or open sidebars. Accept callback
   props from the owning route or room component so app-shell responsibilities
@@ -65,9 +101,6 @@ Do not generate playground links for code written into this repository.
   Introduce custom Rolldown chunk groups only for a measured need, and verify
   that they do not pull lazy dependencies into representative initial route
   graphs; Rolldown groups matched modules' dependencies recursively by default.
-- When a frontend change alters imports of interaction components guarded by
-  the production bundle check, run `mise build-frontend`; lint and component
-  tests do not exercise the production route graph.
 - When a host can improve a browser operation, expose a narrow optional
   capability through a focused `$lib/desktop` adapter and feature-detect that
   capability at the point of use. Keep the browser implementation as the
@@ -90,6 +123,13 @@ Do not generate playground links for code written into this repository.
   debounce timers, request timeouts, animation scheduling, and timers owned by
   stores or protocol lifecycles with those owners; the headless components are
   specifically for behavior whose lifetime follows conditional markup.
+- The ESLint rule `chatto/no-reactive-escape-hatches` rejects new `$effect`,
+  `$effect.pre`, `$effect.root`, and `untrack` calls. Existing uses are in the
+  baseline `eslint/reactive-escape-hatches.json`. When a new use is necessary,
+  put `// reactive-escape-hatch: <reason>` directly before it. Do not use
+  `eslint-disable` for this rule, and do not add new uses to the baseline.
+  `pnpm lint` fails when the baseline does not match the real count; after you
+  remove uses, run `pnpm lint:ratchet --update` and commit the baseline.
 - Do not mirror SvelteKit `load` data into stores from component `$effect`; set
   the store in the owner that already has the data.
 - Wrap async/context getters in `$derived` when their result must update.
@@ -121,9 +161,12 @@ Do not generate playground links for code written into this repository.
 
 - Use the per-server compatibility state in `@chatto/client/server/compatibility` for
   version-skew warnings and the supported-version check. The client has one
-  `MINIMUM_SUPPORTED_SERVER_VERSION` and does not gate individual features by
-  server version. When the client needs a newer server feature, raise the
-  minimum instead of adding a per-feature gate (FDR-031). Do not conflate
+  derived `MINIMUM_SUPPORTED_SERVER_VERSION` for full feature support and a
+  `MINIMUM_CONNECTABLE_SERVER_VERSION` for connection eligibility. Versions
+  between them and unknown custom versions may connect with a warning. The
+  origin bypasses version checks. Record optional feature requirements in
+  `SERVER_FEATURE_REQUIREMENTS` and explain known limitations beside the feature.
+  Do not raise the connection floor for an optional feature (FDR-031). Do not conflate
   version support with enabled server features or viewer permissions.
 - Use the app's connection surface from
   `@chatto/client/server/serverConnection` for Connect base URLs,
@@ -142,10 +185,9 @@ Do not generate playground links for code written into this repository.
   metadata write replace them from a whole-registry in-memory snapshot; merge
   authoritative security fields at compatibility-adapter boundaries.
 - Treat an intentionally dormant inactive-server transport as healthy retained
-  state, not as a failed connection. A server-gutter icon has two states,
-  normal and warning. Only a failed attempt (transport, auth, protocol, or
-  compatibility) shows the warning, and only a successful attempt removes it.
-  Connection attempts in progress do not change the state (FDR-031).
+  state. An older server that can still connect has no version badge. Fade unreachable and fully incompatible
+  servers to 30% opacity. Use an amber key for a required sign-in. Connection attempts in progress do not change the
+  marker (FDR-031).
 - `@chatto/client/timeline/timelineEvents` contains the hand-owned timeline presentation
   model. Realtime handlers consume the generated public `RealtimeEvent`
   catalogue directly. Do not add a second frontend event taxonomy or calls for
@@ -163,9 +205,15 @@ Do not generate playground links for code written into this repository.
 
 ## UI And Styling
 
+- Whatto Chatto (`apps/whatto-chatto/`) compiles the components in
+  `src/lib/ui/` and the stylesheets for its design-system tour. A change to the
+  properties of a component that the tour shows fails its type check; correct
+  the demo in `apps/whatto-chatto/src/lib/design/demos/` in the same change.
 - Read [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) before changing visible UI. It is
   the canonical guide for choosing components, semantic utilities, tokens, and
   Storybook coverage.
+- Follow [Action labels](DESIGN_SYSTEM.md#action-labels) when adding or changing
+  actions in menus, action sheets, or buttons.
 - Use Tailwind 4 utilities and established components; avoid one-off CSS.
 - Keep `src/app.css` scoped to Tailwind's `source('./')` detection root. Production
   CSS must not scan frontend E2E tests, scripts, or build configuration outside
@@ -199,8 +247,9 @@ Do not generate playground links for code written into this repository.
 - Every `svelte-ignore a11y_*` comment needs a separate comment directly above
   it that states why the element stays accessible.
 - Render loading, empty, and error states inside the panel or list area that
-  they replace, with `LoadingFog`, `EmptyState`, and `Hint`. Do not leave a
-  blank area while the first page loads.
+  they replace, with `LoadingDots`, `EmptyState`, and `Hint`. Do not leave a
+  blank area while the first page loads. Use `LoadingFog` only for pending
+  images, video, and other media.
 - Do not use `{@html}` directly in feature components. Render trusted markdown
   HTML through `$lib/ui/MarkdownHtml.svelte`, which is the reviewed exception.
 - Use `<SkeletonImg>` instead of `<img class="skeleton">`.
@@ -213,6 +262,15 @@ Do not generate playground links for code written into this repository.
 - Prefer native browser scrolling for scrollable regions and galleries; do not
   intercept wheel, touch, or pointer scrolling unless the interaction is
   explicitly custom and approved.
+- Scrollable content must use the shared edge gradients. Use `ScrollFader` for
+  Svelte viewports. Generated Markdown code blocks must use the same
+  `scroll-edge-fade` styling and `trackScrollEdges` tracking. This includes
+  Source panels and horizontally scrolling ANSI output. Show fades only at
+  edges with more content, match the owning surface, and keep headers clear.
+- Composer code blocks must never scroll internally. Expand them to fit their
+  content and wrap long lines without changing the source. The composer owns
+  scrolling and its edge fades; do not add a nested code viewport.
+  In the visual composer, keep code-block headers limited to the language selector.
 - App-wide pan gestures must yield to horizontal scrollers, form and media
   controls, custom drag surfaces, and browser top-layer UI such as dialogs,
   popovers, and fullscreen elements. Mark custom surfaces with the gesture's
@@ -220,6 +278,12 @@ Do not generate playground links for code written into this repository.
 - Do not double-nest `Panel`.
 - `PaneHeader` actions are icon affordances. Put primary actions such as Save,
   Cancel, and Create in the page body or form area.
+- For a detail page with navigation in the sidebar, show its parent-route
+  `PaneHeader` back link in the narrow drawer layout only. Use
+  `sidebarNav.isMobile` to match the shared sidebar breakpoint, including narrow
+  desktop windows. Omit the link when the sidebar and content are side by side.
+  Check both layouts and click the narrow-layout back link before completing
+  the change. Do not remove the link from both layouts to fix the desktop view.
 - Use forms for input groups with submit buttons: real `<form>`, submit button,
   native validation, and Enter-to-submit.
 - Keep modal footer actions visible, horizontal, and `justify-end gap-2`.
@@ -262,15 +326,26 @@ Do not generate playground links for code written into this repository.
   with two or more words. Translate the message. If the identical text is
   correct in that locale, add the key and locale to
   `src/lib/i18n/identicalTranslations.ts`.
+- Server texts, such as transactional email, use the same catalogs in a
+  `server/` subdirectory of each locale (ADR-129). The web app does not load
+  them. Translate them for every complete locale with the same form of
+  address, then run `mise sync-server-messages`. Requests that cause server
+  text send the app locale as `Accept-Language`.
 - Import product messages from `$lib/i18n/messages`; keep the framework-neutral
-  JSON runtime in `packages/lingua` free of Chatto-specific catalogs and policy.
+  JSON runtime in `packages/translatto` free of Chatto-specific catalogs and policy.
 - Catalogs are ordinary nested JSON and require no compilation. The British
-  English source is bundled as the synchronous fallback. SvelteKit layout
-  loads own the coarse non-base catalog boundaries: the root layout loads the
-  public shell and `/chat` loads the complete selected locale. Catalog loading
-  must not block a global navigation hook. Production builds coalesce the
-  section imports into at most a public and chat payload per non-base locale;
-  keep the bundle check enforcing that request boundary. Keys ending in
+  English source for shared sections is bundled as the synchronous fallback.
+  Management-only sections (`admin`, `rbac`, and `server_settings`) load on
+  entry to `/chat/[serverId]/manage/...`, including their English fallback.
+  Keep messages used by chat in shared sections; permission descriptions used
+  by bot profiles belong in `permissions`, not `rbac`.
+  SvelteKit layout loads own the public, chat, and management catalog groups.
+  Each layout loads its own group; do not track child routes in the chat load.
+  The completed-navigation handler deactivates management catalogs on exit.
+  Catalog loading must not block a global navigation hook. Production builds
+  keep each locale's management payload separate from public and chat payloads.
+  Keep the groups in `catalogSections.js` aligned with the literal Vite globs.
+  Keys ending in
   `_count` or `.count` contain CLDR plural objects and receive `{ count }`. Keys
   ending in `_html` or `.html` are only rendered through the reviewed sanitizing
   HTML boundary.
@@ -382,17 +457,27 @@ Do not generate playground links for code written into this repository.
 
 ## Testing
 
-- Review visible frontend changes in a browser using Chrome DevTools MCP.
+- Review visible frontend changes with an available browser tool suited to
+  the task, such as Playwright MCP or Chrome DevTools MCP. Also run the
+  relevant automated tests.
 - `mise dev` creates development bootstrap users. Sign in as `alice` (server
-  owner) or `bob` with the password `foobar123`. The `dev-stack-backend` task
-  in the root `mise.toml` defines these users.
+  owner) or `bob` with the password `foobar123`. `cli/chatto.toml` defines
+  these users. Use `mise dev-full` for features that need email, LiveKit,
+  Authling, or replies from TestBot.
 - Format every frontend file that you change with Prettier. Claude Code and
   Codex hooks format each file after an edit. If you change files in a different
   way, run `mise x -- pnpm exec prettier --write <paths>` from the repository
   root before you finish.
 - Do not run frontend checks, tests, builds, or other commands that invoke
   SvelteKit sync concurrently in the same checkout. They share generated
-  `.svelte-kit` state and can produce transient missing-type failures.
+  `.svelte-kit` state. Concurrent commands can cause missing-type failures or
+  produce a broken SPA whose HTML and JavaScript use different startup
+  identifiers. Run these commands in sequence. The build checks the adapted
+  HTML and client payload identifiers before it can be cached or embedded.
+  This includes Playwright runs: their global setup can rebuild the frontend
+  before tests start. Wait for the run to finish before starting frontend
+  type checks. If commands overlap and generated types are missing, run the
+  checks again after the build finishes; do not suppress the diagnostics.
 - `mise test-frontend` runs the frontend suite.
 - The server, browser-component, and Storybook Vitest projects run sequentially
   to bound peak memory while still executing the complete suite.
@@ -403,12 +488,20 @@ Do not generate playground links for code written into this repository.
 - Pure functions/classes can use Node Vitest. Mounted Svelte components,
   DOM/CSS/localStorage/drag behavior, context, and `$effect` runtime behavior
   need browser/component tests.
+- Do not give one call-order mock (`mockResolvedValueOnce` chains) to work
+  that runs concurrently, such as registration on several servers. The order
+  can change between runs. Give each caller its own mock, or select the result
+  from the call arguments.
 - Keep debounce assertions independent of browser-suite scheduling: use fake
   timers or dispatch the complete input value synchronously instead of timing
   multi-keystroke `userEvent.type` calls against the production delay.
 - Before you change the classes or markup of a shared component or utility,
   search all specs, including route and e2e specs, for the old class names,
   test IDs, and labels. Specs of other components often assert on them.
+- Before you change when the app sends a request, search all specs, including
+  `e2e/`, for the name of that RPC. Some tests assert that a screen does not
+  send a request, for example `UserService/ListUsers`. Such a test keeps a
+  design rule; find the FDR or ADR for the rule before you change the test.
 - Hover styles only apply where `(hover: hover)` matches, and the headless
   browser in CI reports no hover support. Test hover styles with
   `it.skipIf(!matchMedia('(hover: hover)').matches)`, and test keyboard focus
@@ -453,6 +546,10 @@ Do not generate playground links for code written into this repository.
   option. A spec with a hand-written store mock replaces
   `$lib/state/server/serverUi` with `serverUiIsStore` from
   `$lib/test-utils/serverUiMock`.
+- `vitest-setup-server.ts` replaces `fetch` in the Node specs. A request that
+  a spec does not stub fails immediately, so no spec reaches the network.
+  Stub `fetch`, or the client module that sends the request, in each spec
+  that needs a response.
 - `vitest-setup-client.ts` imports `@chatto/client/svelte` and
   `$lib/query/client` before each browser spec. Because of this, `vi.mock` of
   `$lib/query/client`, `$lib/query/queryClient`, or
@@ -494,10 +591,11 @@ mise compare-e2e-performance -- \
   /tmp/chatto-performance-candidate.json
 ```
 
-  Do not compare results from different machines, fixture sizes, measurement
-  versions, or sample counts. Use `CHATTO_E2E_PERF_SAMPLES` only when both runs
-  use the same value. Inspect the raw samples and min/max statistics when a
-  median moves unexpectedly; do not optimize against a single observation.
+Do not compare results from different machines, fixture sizes, measurement
+versions, or sample counts. Use `CHATTO_E2E_PERF_SAMPLES` only when both runs
+use the same value. Inspect the raw samples and min/max statistics when a
+median moves unexpectedly; do not optimize against a single observation.
+
 - Prefer targeted e2e runs before the full suite:
 
 ```sh

@@ -8,11 +8,12 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	projectionv1 "hmans.de/chatto/internal/pb/chatto/core/projection/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	projectionv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
 )
 
-var roomTimelineSnapshotContractID = snapshotContractID("v9", &projectionv1.RoomTimelineProjectionSnapshot{})
+// v11 excludes import reconciliation facts from the visible timeline.
+var roomTimelineSnapshotContractID = snapshotContractID("v11", &projectionv1.RoomTimelineProjectionSnapshot{})
 
 func (*RoomTimelineProjection) SnapshotContractID() string {
 	return roomTimelineSnapshotContractID
@@ -44,7 +45,7 @@ func (p *RoomTimelineProjection) Snapshot() ([]byte, error) {
 	bodyIDs := make([]string, 0, len(p.bodyStates)+len(p.orphanBodyStates))
 	for _, entry := range p.entries {
 		if entry.bodyIndex != 0 && p.bodyStates[entry.bodyIndex-1].currentSequence != 0 {
-			bodyIDs = append(bodyIDs, p.eventIDs.id(entry.event))
+			bodyIDs = append(bodyIDs, p.eventIDs.Resolve(entry.event))
 		}
 	}
 	for id := range p.orphanBodyStates {
@@ -57,8 +58,8 @@ func (p *RoomTimelineProjection) Snapshot() ([]byte, error) {
 			MessageEventId:      id,
 			BodyEventSequences:  appendBodySequences(nil, p.bodyHistoryLocked(id), state.currentSequence),
 			CurrentBodySequence: state.currentSequence,
-			CurrentBodyEventId:  p.bodyEventIDs.string(state.currentEventID),
-			AuthorId:            p.users.id(state.author),
+			CurrentBodyEventId:  p.bodyEventIDs.String(state.currentEventID),
+			AuthorId:            p.users.Resolve(state.author),
 			AttachmentCount:     state.attachmentCount(),
 			Active:              state.active(),
 		}
@@ -151,8 +152,8 @@ func (p *RoomTimelineProjection) Restore(data []byte) error {
 		restored.indexEventLocked(index)
 		if entry.IsMessagePost() {
 			restored.messagePostsByRoom[entry.RoomID] = append(restored.messagePostsByRoom[entry.RoomID], uint32(index))
-			if entry.EchoOfEventID == "" && !entry.HistoricalImport && entry.ActorID != "" {
-				restored.latestOriginalPostAt[roomActorKey{roomID: entry.RoomID, actorID: entry.ActorID}] = entry.CreatedAt
+			if entry.InThreadEventID == "" && entry.EchoOfEventID == "" && !entry.HistoricalImport && entry.ActorID != "" {
+				restored.latestRootPostAt[roomActorKey{roomID: entry.RoomID, actorID: entry.ActorID}] = entry.CreatedAt
 			}
 			if entry.EchoOfEventID != "" {
 				restored.echoLinks[entry.EchoOfEventID] = append(restored.echoLinks[entry.EchoOfEventID], entry.EventID)
@@ -194,8 +195,8 @@ func (p *RoomTimelineProjection) Restore(data []byte) error {
 		}
 		restored.putBodyStateLocked(id, timelineBodyState{
 			currentSequence: row.GetCurrentBodySequence(),
-			currentEventID:  restored.bodyEventIDs.add(row.GetCurrentBodyEventId()),
-			author:          restored.users.intern(row.GetAuthorId()),
+			currentEventID:  restored.bodyEventIDs.Add(row.GetCurrentBodyEventId()),
+			author:          restored.users.Intern(row.GetAuthorId()),
 			flags:           flags,
 		})
 		restored.putBodyHistoryLocked(id, append([]uint64(nil), sequences[:len(sequences)-1]...))

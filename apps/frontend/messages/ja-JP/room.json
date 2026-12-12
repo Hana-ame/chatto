@@ -1,6 +1,44 @@
 {
   "room": {
+    "format": {
+      "label": "ルーム形式",
+      "chat": "チャット",
+      "call": "通話",
+      "description": "ルームの構成を選択します。"
+    },
+    "notice": {
+      "title": "ルームのお知らせ",
+      "dismiss": "閉じる",
+      "body": "お知らせ（Markdown）",
+      "too_long": "お知らせは空白を含めて最大 {max} 文字です。",
+      "help": "修正を保存しても、お知らせは再表示されません。告知すると、端末で閉じたメンバーにも再表示されます。",
+      "conflict": "編集中にこのお知らせが変更されました。下書きは保持されています。必要に応じてコピーし、現在のお知らせを読み込んでから再度保存してください。",
+      "reload": "現在のお知らせを読み込む",
+      "save": "更新",
+      "republish": "告知",
+      "clear": "削除",
+      "clear_confirm_title": "ルームのお知らせを削除しますか？",
+      "clear_confirm_description": "ルームの全員に対して、公開中のお知らせが直ちに削除されます。未保存の変更は公開されません。",
+      "empty": "お知らせはまだ公開されていません。",
+      "load_failed": "お知らせを読み込めませんでした。",
+      "edit": "お知らせを編集"
+    },
+    "information": {
+      "description": "説明",
+      "created": "作成日時",
+      "title": "ルーム情報",
+      "basic": "概要",
+      "pinned_messages": "ピン留めされたメッセージ",
+      "threads": "スレッド",
+      "slow_mode": "低速モード",
+      "channel_slow_mode": "チャンネルの低速モード",
+      "thread_slow_mode": "スレッドの低速モード",
+      "slow_mode_off": "オフ"
+    },
     "create": {
+      "private_permanence": "非公開ルームは、作成後も非公開のままです。",
+      "private_label": "非公開ルーム",
+      "private_description": "招待を承諾するか、ルームの管理者に追加されると参加できます。",
       "title": "新しいルームを作成する",
       "description": "ルームはサーバー内の会話です。",
       "name_placeholder": "ルーム名を入力してください",
@@ -33,10 +71,13 @@
       "access_denied": "このルームに参加する権限がありません。"
     },
     "leave": {
-      "title": "退室",
-      "action": "退室",
-      "prompt": "#{room} を退会してもよろしいですか?後で再参加できます。",
-      "failed": "ルームから退出できませんでした"
+      "title": "ルームから退出",
+      "action": "ルームから退出",
+      "prompt": "#{room} を退会してもよろしいですか?",
+      "failed": "ルームから退出できませんでした",
+      "join_later": "後で再参加できます。",
+      "need_invite": "このルームに参加するには、新しい招待が必要になります。",
+      "rejoin_unknown": "再参加には新しい招待が必要になる場合があります。"
     },
     "directory": {
       "universal_title": "ユニバーサルルームは自動的に参加します",
@@ -59,7 +100,14 @@
       "join_group_failed": "グループに参加できませんでした",
       "left": "左 #{room}",
       "left_generic": "部屋を出ました",
-      "leave_confirm": "#{room} を退会してもよろしいですか?"
+      "leave_confirm": "#{room} を退会してもよろしいですか?",
+      "invited": "招待済み",
+      "filter_label": "ルームを表示",
+      "filter_all": "すべて",
+      "filter_not_joined": "未参加",
+      "empty_joined": "まだどのルームにも参加していません。",
+      "empty_not_joined": "参加できるすべてのルームに参加しています。",
+      "new": "新着"
     },
     "server": {
       "remove_title": "サーバーを削除",
@@ -73,7 +121,8 @@
       "beginning": "ここから会話が始まります。",
       "read_denied": "このルームのメッセージを読む権限がありません。",
       "limited_empty": "読める会話はまだありません。",
-      "loading": "メッセージを読み込んでいます..."
+      "loading": "メッセージを読み込んでいます...",
+      "load_failed": "メッセージを読み込めませんでした。"
     },
     "message": {
       "empty": "まだメッセージはありません",
@@ -97,7 +146,8 @@
         "edit": "メッセージを編集",
         "more": "その他のアクション",
         "edit_short": "編集",
-        "copy_text": "テキストをコピー",
+        "copy_text": "メッセージのテキストをコピー",
+        "copy_selected_text": "選択したテキストをコピー",
         "copy_text_failed": "テキストをコピーできませんでした",
         "copy_link": "リンクをコピー",
         "copy_message_link": "メッセージのリンクをコピー",
@@ -106,7 +156,8 @@
         "message_link_copied": "メッセージのリンクをコピーしました",
         "copy_link_failed": "リンクをコピーできませんでした",
         "image_copied": "画像をコピーしました",
-        "copy_image_failed": "画像をコピーできませんでした"
+        "copy_image_failed": "画像をコピーできませんでした",
+        "view_reactions": "リアクションを表示"
       },
       "meta": {
         "echo": "エコー",
@@ -124,6 +175,7 @@
         "reaction_users_more": "+ {count} 詳細",
         "copy_link_title": "クリックしてこのメッセージへのリンクをコピーします",
         "in_reply_to": "への返信",
+        "from_thread": "スレッドから",
         "reply_preview_fallback": "メッセージ",
         "deleted": "このメッセージは削除されました。"
       },
@@ -168,6 +220,7 @@
       "delete_label": "添付ファイルを削除",
       "delete_failed": "添付ファイルの削除に失敗しました",
       "view_label": "{filename}を表示",
+      "save_or_share": "保存または共有…",
       "download_label": "{filename}をダウンロード",
       "image_refresh_failed": "画像リンクを更新できませんでした",
       "download_refresh_failed": "ダウンロードリンクを更新できませんでした",
@@ -235,7 +288,7 @@
       "unpin_prompt": "このメッセージのピン留めを解除してもよろしいですか？",
       "loading": "ピン留めされたメッセージを読み込み中...",
       "empty_title": "ピン留めされたメッセージはありません",
-      "empty_description": "ルーム管理者は重要なメッセージをここにピン留めできます。",
+      "empty_description": "ピン留めされたメッセージがここに表示されます。",
       "error_title": "ピン留めされたメッセージを利用できません",
       "error_description": "ピン留めされたメッセージを読み込めませんでした。しばらくしてからもう一度お試しください。",
       "update_failed": "ピン留めされたメッセージを更新できませんでした"
@@ -246,6 +299,7 @@
     "thread": {
       "title": "#{room} のスレッド",
       "back_to_room": "部屋に戻る",
+      "participants": "スレッドの参加者 ({count})",
       "follow": "スレッドをフォローする",
       "unfollow": "スレッドのフォローを解除",
       "close": "スレッドを閉じる",
@@ -255,6 +309,89 @@
     "jump_to_present": "現在へジャンプ",
     "jump_failed": "そのメッセージにジャンプできませんでした。",
     "unread_separator": "新しいメッセージ",
-    "close_extras": "密室エクストラ"
+    "close_extras": "密室エクストラ",
+    "dm": {
+      "deactivated_user_notice": "このアカウントは無効化されています。ユーザーはメッセージを読んだり返信したりできません。",
+      "deleted_user_notice": "相手のユーザーは削除されました。"
+    },
+    "management": {
+      "room_name_too_long": "ルーム名は 30 文字を超えることはできません",
+      "room_name_invalid": "ルーム名に改行や制御文字を含めることはできません",
+      "create_room": "ルームを作成",
+      "reorder_groups_failed": "グループの並べ替えに失敗しました: {error}",
+      "room_created": "ルームが作成されました",
+      "link_updated": "リンクを更新しました",
+      "link_created": "リンクが作成されました",
+      "save_link_failed": "リンクの保存に失敗しました: {error}",
+      "group_deleted": "グループが削除されました",
+      "delete_group_failed": "グループの削除に失敗しました: {error}",
+      "link_deleted": "リンクが削除されました",
+      "delete_link_failed": "リンクの削除に失敗しました: {error}",
+      "room_archived": "ルームがアーカイブされました",
+      "archive_room_failed": "ルームのアーカイブに失敗しました: {error}",
+      "drag_room": "ドラッグしてルームを並べ替えます",
+      "drag_link": "ドラッグしてリンクを並べ替えます",
+      "drag_group": "ドラッグしてグループを並べ替えます",
+      "new_room": "ルームを作成",
+      "new_link": "リンクを作成",
+      "delete_group": "グループの削除",
+      "edit_link": "リンクを編集",
+      "delete_link": "リンクを削除",
+      "create_link": "リンクを作成",
+      "label": "ラベル",
+      "url": "URL",
+      "link_url_placeholder": "https://docs.example.com または /docs",
+      "delete_group_prompt": "セット {name} を削除してもよろしいですか?",
+      "delete_link_prompt": "{label} を削除してもよろしいですか?",
+      "archive_room": "ルームをアーカイブ",
+      "archive_room_prompt": "#{room} をアーカイブしてもよろしいですか?メンバーはこのルームにアクセスできなくなります。",
+      "group_created": "グループが作成されました",
+      "create_group_failed": "グループの作成に失敗しました: {error}",
+      "group_name": "グループ名",
+      "group_name_placeholder": "例: 一般、プロジェクト、チーム",
+      "create_group": "グループの作成",
+      "new_group": "新しいグループ",
+      "threading_mode_required": "必須",
+      "threading_mode_encouraged": "推奨",
+      "threading_mode_enabled": "有効",
+      "threading_mode_disabled": "無効"
+    },
+    "moderation": {
+      "removing": "退出処理中...",
+      "remove_action": "ルームから退出させる",
+      "lift_title": "{user}の参加停止を解除",
+      "lift": "参加停止を解除",
+      "lifting": "解除中...",
+      "no_suspension": "参加停止なし — 再参加可能",
+      "indefinite": "無期限",
+      "remove_title": "{user}をルームから退出させる",
+      "suspension_period": "参加停止期間"
+    },
+    "history": {
+      "include": "過去の会話も共有する",
+      "include_description": "チェックを外すと、新しいメンバーが参加した後に始まった会話だけを共有します。",
+      "new_only": "新しいメンバーは、参加後に始まった会話を読めます。",
+      "included": "この招待には過去の会話へのアクセスが含まれます。",
+      "upgrade_required": "非公開ルームの履歴を管理するには、このサーバーを更新してください。"
+    },
+    "invitation": {
+      "invite": "メンバーを招待",
+      "invited": "招待されています",
+      "sent": "招待を送信しました",
+      "expires": "有効期限：{date}",
+      "unavailable": "現在この招待を承諾できません。辞退することはできます。",
+      "accept": "招待を承諾",
+      "decline": "辞退",
+      "title": "#{room}にメンバーを招待",
+      "description": "招待するユーザーを選んでください。招待されたユーザーには通知が届き、7日以内に承諾または辞退できます。",
+      "members": "メンバー",
+      "send": "招待を送信",
+      "failed": "{name}さんを招待できませんでした：{error}",
+      "already_member": "すでにこのルームに参加しています",
+      "invited_by": "招待者：",
+      "decline_title": "招待を辞退しますか？",
+      "decline_join_later": "このルームには後で参加できます。",
+      "decline_need_invite": "このルームに参加するには、新しい招待が必要になります。"
+    }
   }
 }

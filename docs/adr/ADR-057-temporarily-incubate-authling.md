@@ -20,23 +20,23 @@ the architecture should not make future process-level composition impossible.
 
 Temporarily incubate Authling in this repository as a separate Go module under
 `authling/`. The repository-level `go.work` file composes the Chatto, Authling,
-shared `pkg/events/`, shared `pkg/natsruntime/`, shared `pkg/datacrypto/`, and
-shared `pkg/appconfig/` modules for local development without merging their
+shared `pkg/events/`, shared `pkg/jetstreamutil/`, shared `pkg/natsruntime/`,
+shared `pkg/datacrypto/`, and shared `pkg/appconfig/` modules for local development without merging their
 module or package boundaries.
 
 Authling is a separate product and executable. It owns its configuration,
 application composition, HTTP surface, lifecycle, and NATS credentials. It
 must not import Chatto domain packages or any package beneath Chatto's
 `internal` directories. Reusable event-sourcing mechanics live behind the
-independently versioned but unstable `hmans.de/chatto/pkg/events` module
-boundary described by ADR-056. Reusable embedded NATS lifecycle mechanics live
-in the separate `hmans.de/chatto/pkg/natsruntime` module described by ADR-058.
-Reusable authenticated-encryption primitives live in the separate
-`hmans.de/chatto/pkg/datacrypto` module described by ADR-060.
-Reusable TOML and environment configuration loading lives in the separate
-`hmans.de/chatto/pkg/appconfig` module described by ADR-061.
-Authling should consume shared modules only when a concrete use case needs
-them.
+independently versioned but unstable `github.com/chattocorp/chatto/pkg/events`
+module boundary described by ADR-056. Reusable embedded NATS lifecycle mechanics
+live in the separate `github.com/chattocorp/chatto/pkg/natsruntime` module
+described by ADR-058. Reusable authenticated-encryption primitives live in the
+separate `github.com/chattocorp/chatto/pkg/datacrypto` module described by
+ADR-060. Reusable TOML and environment configuration loading lives in the
+separate `github.com/chattocorp/chatto/pkg/appconfig` module described by
+ADR-061. Authling should consume shared modules only when a concrete use case
+needs them.
 
 Authling always operates through a dedicated NATS account. A future embedding
 adapter may let another process construct and mount Authling's runtime, but the
@@ -44,18 +44,19 @@ adapter must supply Authling's own NATS connection and preserve the same
 application boundary as the standalone executable. Chatto does not embed
 Authling initially.
 
-Chatto, Authling, and the shared modules have independent Release Please
-components, versions, changelogs, release pull requests, and tags:
+Chatto, Authling, and the shared modules have independent Sweet Release
+manifests, versions, changelogs, release pull requests, and tags:
 
-- Chatto remains the root component and uses `v<version>` tags. Its release
-  component excludes commits whose files are entirely under `authling/`,
-  `pkg/events/`, `pkg/natsruntime/`, `pkg/datacrypto/`, `pkg/appconfig/`, or
-  `.agents/skills/`.
+- Chatto remains the root release unit and uses `v<version>` tags. Authors add
+  explicit notes for each affected unit; commit paths do not select releases.
 - Authling uses the `authling/` component and `authling/v<version>` tags. The
   slash follows Go's nested-module tag convention and keeps module versions
   consumable through normal Go tooling.
 - The events framework uses the `pkg/events/` component and
   `pkg/events/v<version>` tags, matching its nested-module repository path.
+- The JetStream utilities module uses the `pkg/jetstreamutil/` component and
+  `pkg/jetstreamutil/v<version>` tags, matching its nested-module repository
+  path.
 - The embedded NATS runtime uses the `pkg/natsruntime/` component and
   `pkg/natsruntime/v<version>` tags, matching its nested-module repository
   path.
@@ -64,14 +65,15 @@ components, versions, changelogs, release pull requests, and tags:
 - The application-configuration module uses the `pkg/appconfig/` component and
   `pkg/appconfig/v<version>` tags, matching its nested-module repository path.
 
-Release Please does not infer dependencies between Go workspace modules. A
-change to a shared module that requires a new Chatto or Authling version must
-also update that consumer's module dependency or another file under the
-consumer's component, making its release explicit.
+Sweet does not infer dependencies between Go workspace modules. A shared-module
+change that requires a new consumer version must also update that dependency
+and include a consumer release note. See [ADR-122](ADR-122-changeset-driven-releases.md).
 
-Authling uses its intended standalone module identity, `hmans.de/authling`,
-while incubating here. Its module path must not inherit Chatto's namespace;
-moving repositories must not require an import-path migration.
+Authling uses the module path `github.com/chattocorp/chatto/authling` while it
+is in this repository. All Go module paths match their repository location, so
+the Go toolchain can fetch them without a vanity-domain service. When Authling
+moves to its own repository, change its module path to the new repository
+location. Authling has no external Go consumers, so this change is internal.
 
 Co-location ends when all of the following are true:
 

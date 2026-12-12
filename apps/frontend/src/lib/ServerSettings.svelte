@@ -3,7 +3,6 @@
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { serverIdToSegment } from '$lib/navigation';
-  import { untrack } from 'svelte';
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { createSessionGuard, type SessionSnapshot } from '$lib/state/server/sessionGuard.svelte';
   import {
@@ -21,13 +20,20 @@
   import { createMutation, createQuery, queryClient } from '$lib/query/client';
   import { m } from '$lib/i18n/messages';
 
-  import { Panel, Hint, LoadingFog } from '$lib/ui';
+  import { FormSection, Panel, Hint, LoadingDots } from '$lib/ui';
   import { TextInput, TextArea, Button, FormError } from '$lib/ui/form';
+  import MarkdownEditorField from '$lib/components/composer/MarkdownEditorField.svelte';
+  import { userPreferences } from '$lib/state/userPreferences.svelte';
   import { toast } from '$lib/ui/toast';
   import { dropZone } from '$lib/dom/dropZone.svelte';
   import DropZoneOverlay from '$lib/dom/DropZoneOverlay.svelte';
 
-  const MAX_SERVER_DESCRIPTION_BYTES = 500;
+  // Server limits from cli/internal/core/errors.go. The server counts UTF-8
+  // bytes and `maxlength` counts characters, so text with many multibyte
+  // characters can pass here and fail on save with a validation error.
+  const MAX_DESCRIPTION_LENGTH = 500;
+  const MAX_MOTD_LENGTH = 1000;
+  const MAX_WELCOME_MESSAGE_LENGTH = 10000;
 
   const serverScope = useServerScope();
   const session = createSessionGuard(serverScope);
@@ -41,10 +47,9 @@
   type AssetVariables = SettingsMutationScope & { operation: AssetOperation; file?: File };
 
   const settingsQuery = createQuery(() => {
-    const serverId = serverScope.serverId;
     const connection = serverScope.connection;
     return {
-      queryKey: adminQueryKeys.serverSettings(serverId, connection),
+      queryKey: adminQueryKeys.serverSettings(serverScope),
       queryFn: ({ signal }) => getAuthenticatedServerState(connection.apiConfig, { signal }),
       refetchOnMount: 'always' as const
     };
@@ -54,15 +59,17 @@
   const loading = $derived(settingsQuery.isPending && snapshot === null);
   const loaded = $derived(snapshot?.viewerCanManageServer ?? false);
 
-  // Form state
-  let name = $state('');
-  let description = $state('');
-  let motd = $state('');
-  let welcomeMessage = $state('');
-  let originalName = $state('');
-  let originalDescription = $state('');
-  let originalMotd = $state('');
-  let originalWelcomeMessage = $state('');
+  // Explicit edits override query snapshots until saved or reverted.
+  let draft = $state<Partial<EditableServerConfig>>({});
+  const name = $derived(draft.name ?? snapshot?.name ?? '');
+  const description = $derived(draft.description ?? snapshot?.description ?? '');
+  const motd = $derived(draft.motd ?? snapshot?.motd ?? '');
+  const welcomeMessage = $derived(draft.welcomeMessage ?? snapshot?.welcomeMessage ?? '');
+
+  function edit(field: keyof EditableServerConfig, value: string) {
+    // A pending save can replace the snapshot, so keep even a revert as an edit.
+    draft[field] = !saving && value === (snapshot?.[field] ?? '') ? undefined : value;
+  }
 
   // Logo state
   const logoUrl = $derived(snapshot?.logoUrl ?? null);
@@ -84,31 +91,11 @@
     return undefined;
   });
   const changed = $derived(
-    name !== originalName ||
-      description !== originalDescription ||
-      motd !== originalMotd ||
-      welcomeMessage !== originalWelcomeMessage
+    name !== (snapshot?.name ?? '') ||
+      description !== (snapshot?.description ?? '') ||
+      motd !== (snapshot?.motd ?? '') ||
+      welcomeMessage !== (snapshot?.welcomeMessage ?? '')
   );
-
-  // Query snapshots are external state. Reconcile each pristine field independently so a
-  // background refresh cannot erase a draft in another field.
-  $effect(() => {
-    const next = snapshot;
-    if (!next) return;
-    untrack(() => {
-      const nextDescription = next.description ?? '';
-      const nextMotd = next.motd ?? '';
-      const nextWelcomeMessage = next.welcomeMessage ?? '';
-      if (name === originalName) name = next.name;
-      if (description === originalDescription) description = nextDescription;
-      if (motd === originalMotd) motd = nextMotd;
-      if (welcomeMessage === originalWelcomeMessage) welcomeMessage = nextWelcomeMessage;
-      originalName = next.name;
-      originalDescription = nextDescription;
-      originalMotd = nextMotd;
-      originalWelcomeMessage = nextWelcomeMessage;
-    });
-  });
 
   $effect(() => {
     if (!snapshot || snapshot.viewerCanManageServer || !serverScope.isCurrent()) return;
@@ -120,7 +107,7 @@
     const snapshot = session.snapshot();
     return {
       ...snapshot,
-      queryKey: adminQueryKeys.serverSettings(snapshot.serverId, snapshot.connection)
+      queryKey: adminQueryKeys.serverSettings(snapshot)
     };
   }
 
@@ -148,19 +135,13 @@
         mergeEditableProfile(current, profile)
       );
 
-      const nextDescription = profile.description ?? '';
-      const nextMotd = profile.motd ?? '';
-      const nextWelcomeMessage = profile.welcomeMessage ?? '';
-      if (name.trim() === variables.input.name) name = profile.name;
-      if (description.trim() === variables.input.description) description = nextDescription;
-      if (motd === variables.input.motd) motd = nextMotd;
+      // Clear only submitted values; a newer edit must survive the response.
+      if (name.trim() === variables.input.name) delete draft.name;
+      if (description.trim() === variables.input.description) delete draft.description;
+      if (motd === variables.input.motd) delete draft.motd;
       if (welcomeMessage === variables.input.welcomeMessage) {
-        welcomeMessage = nextWelcomeMessage;
+        delete draft.welcomeMessage;
       }
-      originalName = profile.name;
-      originalDescription = nextDescription;
-      originalMotd = nextMotd;
-      originalWelcomeMessage = nextWelcomeMessage;
       toast.success(m('common.saved'));
     }
   }));
@@ -232,25 +213,10 @@
 
   // Keep the form serialized even if a privacy generation fences the pending result.
   const saving = $derived(saveMutation.isPending);
-  const uploadingLogo = $derived(
-    assetMutation.isPending &&
-      session.isCurrent(assetMutation.variables) &&
-      assetMutation.variables.operation === 'upload-logo'
-  );
-  const deletingLogo = $derived(
-    assetMutation.isPending &&
-      session.isCurrent(assetMutation.variables) &&
-      assetMutation.variables.operation === 'delete-logo'
-  );
-  const uploadingBanner = $derived(
-    assetMutation.isPending &&
-      session.isCurrent(assetMutation.variables) &&
-      assetMutation.variables.operation === 'upload-banner'
-  );
-  const deletingBanner = $derived(
-    assetMutation.isPending &&
-      session.isCurrent(assetMutation.variables) &&
-      assetMutation.variables.operation === 'delete-banner'
+  const activeAssetOperation = $derived(
+    assetMutation.isPending && session.isCurrent(assetMutation.variables)
+      ? assetMutation.variables.operation
+      : null
   );
   const error = $derived.by(() => {
     if (settingsQuery.error) {
@@ -262,9 +228,14 @@
     return null;
   });
 
+  /** The Markdown editors show the limit but, unlike inputs, cannot enforce it. */
+  const messagesTooLong = $derived(
+    [...welcomeMessage].length > MAX_WELCOME_MESSAGE_LENGTH || [...motd].length > MAX_MOTD_LENGTH
+  );
+
   function handleSave(e: Event) {
     e.preventDefault();
-    if (nameError || !changed || saving) return;
+    if (nameError || messagesTooLong || !changed || saving) return;
     saveMutation.mutate({
       ...mutationScope(),
       input: {
@@ -276,7 +247,8 @@
     });
   }
 
-  function uploadLogoFile(file: File) {
+  function uploadAsset(file: File | undefined, operation: 'upload-logo' | 'upload-banner') {
+    if (!file) return;
     if (!file.type.startsWith('image/')) {
       toast.error(m('server_settings.invalid_image'));
       return;
@@ -288,18 +260,12 @@
     }
 
     if (!assetMutation.isPending) {
-      assetMutation.mutate({ ...mutationScope(), operation: 'upload-logo', file });
+      assetMutation.mutate({ ...mutationScope(), operation, file });
     }
   }
 
-  function handleLogoUpload(event: Event) {
-    const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
-    if (file) uploadLogoFile(file);
-  }
-
   const logoDropZone = dropZone({
-    onDrop: (files) => uploadLogoFile(files[0]),
+    onDrop: (files) => uploadAsset(files[0], 'upload-logo'),
     onDragStateChange: (dragging) => (isDraggingLogo = dragging),
     acceptedTypes: ['image/*']
   });
@@ -309,30 +275,8 @@
     assetMutation.mutate({ ...mutationScope(), operation: 'delete-logo' });
   }
 
-  function uploadBannerFile(file: File) {
-    if (!file.type.startsWith('image/')) {
-      toast.error(m('server_settings.invalid_image'));
-      return;
-    }
-
-    if (file.size > 10 * 1024 * 1024) {
-      toast.error(m('server_settings.image_too_large'));
-      return;
-    }
-
-    if (!assetMutation.isPending) {
-      assetMutation.mutate({ ...mutationScope(), operation: 'upload-banner', file });
-    }
-  }
-
-  function handleBannerUpload(event: Event) {
-    const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
-    if (file) uploadBannerFile(file);
-  }
-
   const bannerDropZone = dropZone({
-    onDrop: (files) => uploadBannerFile(files[0]),
+    onDrop: (files) => uploadAsset(files[0], 'upload-banner'),
     onDragStateChange: (dragging) => (isDraggingBanner = dragging),
     acceptedTypes: ['image/*']
   });
@@ -344,47 +288,61 @@
 </script>
 
 {#if loading}
-  <LoadingFog class="h-64 w-full" label={m('server_settings.loading')} />
+  <LoadingDots class="h-64 w-full" label={m('server_settings.loading')} />
 {:else if loaded}
   <div class="flex flex-col gap-6">
     <!-- Server Details Form -->
     <Panel title={m('server_settings.general')} icon="iconify icon-[uil--edit]">
       <form onsubmit={handleSave} class="flex flex-col gap-4">
-        <TextInput
-          id="name"
-          label={m('server_settings.name_label')}
-          bind:value={name}
-          required
-          disabled={saving}
-          error={nameError}
-        />
+        <!-- Profile: how the server presents itself in lists and link previews. -->
+        <FormSection title={m('server_settings.profile_section')}>
+          <div class="flex flex-col gap-4">
+            <TextInput
+              id="name"
+              label={m('server_settings.name_label')}
+              bind:value={() => name, (value) => edit('name', value)}
+              required
+              disabled={saving}
+              error={nameError}
+            />
 
-        <TextArea
-          id="description"
-          label={m('server_settings.description_label')}
-          bind:value={description}
-          maxBytes={MAX_SERVER_DESCRIPTION_BYTES}
-          disabled={saving}
-          rows={2}
-          description={m('server_settings.description_help')}
-        />
+            <TextArea
+              id="description"
+              label={m('server_settings.description_label')}
+              bind:value={() => description, (value) => edit('description', value)}
+              maxlength={MAX_DESCRIPTION_LENGTH}
+              disabled={saving}
+              rows={2}
+              description={m('server_settings.description_help')}
+            />
+          </div>
+        </FormSection>
 
-        <TextInput
-          id="motd"
-          label={m('server_settings.motd_label')}
-          bind:value={motd}
-          disabled={saving}
-          description={m('server_settings.motd_help')}
-        />
+        <!-- Messages: what people read when they sign in and while they chat. -->
+        <FormSection title={m('server_settings.messages_section')} bordered>
+          <div class="flex flex-col gap-4">
+            <!-- The composer editors show Chatto room and server links as pills, as messages do. -->
+            <MarkdownEditorField
+              editorKind={userPreferences.composerEditor}
+              label={m('server_settings.welcome_message_label')}
+              testid="server-welcome-message-editor"
+              bind:value={() => welcomeMessage, (value) => edit('welcomeMessage', value)}
+              maxlength={MAX_WELCOME_MESSAGE_LENGTH}
+              disabled={saving}
+              description={m('server_settings.welcome_message_help')}
+            />
 
-        <TextArea
-          id="welcome-message"
-          label={m('server_settings.welcome_message_label')}
-          bind:value={welcomeMessage}
-          rows={3}
-          disabled={saving}
-          description={m('server_settings.welcome_message_help')}
-        />
+            <MarkdownEditorField
+              editorKind={userPreferences.composerEditor}
+              label={m('common.message_of_the_day')}
+              testid="server-motd-editor"
+              bind:value={() => motd, (value) => edit('motd', value)}
+              maxlength={MAX_MOTD_LENGTH}
+              disabled={saving}
+              description={m('server_settings.motd_help')}
+            />
+          </div>
+        </FormSection>
 
         {#if error}
           <FormError {error} />
@@ -394,7 +352,7 @@
           <Button
             type="submit"
             loading={saving}
-            disabled={!changed || !name.trim() || !!nameError}
+            disabled={!changed || !name.trim() || !!nameError || messagesTooLong}
             loadingText={m('server_settings.saving')}
           >
             <span aria-hidden="true" class="iconify icon-[uil--check]"></span>
@@ -442,11 +400,11 @@
               accept="image/*"
               class="hidden"
               bind:this={logoFileInput}
-              onchange={handleLogoUpload}
+              onchange={(event) => uploadAsset(event.currentTarget.files?.[0], 'upload-logo')}
             />
             <Button
               onclick={() => logoFileInput?.click()}
-              loading={uploadingLogo}
+              loading={activeAssetOperation === 'upload-logo'}
               disabled={assetMutation.isPending}
               loadingText={m('server_settings.uploading')}
             >
@@ -459,7 +417,7 @@
               <Button
                 variant="danger-secondary"
                 onclick={handleLogoDelete}
-                loading={deletingLogo}
+                loading={activeAssetOperation === 'delete-logo'}
                 disabled={assetMutation.isPending}
                 loadingText={m('server_settings.removing')}
               >
@@ -515,11 +473,11 @@
               accept="image/*"
               class="hidden"
               bind:this={bannerFileInput}
-              onchange={handleBannerUpload}
+              onchange={(event) => uploadAsset(event.currentTarget.files?.[0], 'upload-banner')}
             />
             <Button
               onclick={() => bannerFileInput?.click()}
-              loading={uploadingBanner}
+              loading={activeAssetOperation === 'upload-banner'}
               disabled={assetMutation.isPending}
               loadingText={m('server_settings.uploading')}
             >
@@ -534,7 +492,7 @@
               <Button
                 variant="danger-secondary"
                 onclick={handleBannerDelete}
-                loading={deletingBanner}
+                loading={activeAssetOperation === 'delete-banner'}
                 disabled={assetMutation.isPending}
                 loadingText={m('server_settings.removing')}
               >

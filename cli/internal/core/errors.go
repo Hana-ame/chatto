@@ -4,10 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/chattocorp/chatto/cli/internal/config"
 )
 
 // Sentinel errors for common error conditions in ChattoCore.
 var (
+	// ErrMessageIdempotencyConflict means a caller reused a live send key with
+	// a different room or request. The new request has not been applied.
+	ErrMessageIdempotencyConflict = errors.New("message send key was reused with different arguments")
 	// ErrNotFound is returned when a requested resource does not exist.
 	ErrNotFound = errors.New("not found")
 
@@ -40,13 +45,12 @@ var (
 	// admin password-reset path for their own account.
 	ErrAdminCannotSetOwnPassword = errors.New("cannot set your own password through admin user management")
 
-	// ErrNotSpaceMember is returned when a user attempts to access a space
-	// they are not a member of.
-	ErrNotSpaceMember = errors.New("not a member of this space")
-
 	// ErrNotRoomMember is returned when a user attempts to access a room
 	// they are not a member of.
 	ErrNotRoomMember = errors.New("not a member of this room")
+
+	// ErrCallParticipantLimit means a new admission would exceed the server quota.
+	ErrCallParticipantLimit = errors.New("This server has reached its call participant limit. Try again later.")
 
 	// ErrCallParticipationRequired is returned when an operation requires the
 	// user to be a participant in the active call generation.
@@ -106,6 +110,15 @@ var (
 	// ErrMessageTooLong is returned when a message body exceeds the maximum length.
 	ErrMessageTooLong = errors.New("message body exceeds maximum length")
 
+	// ErrInvalidCredentials is returned when a password login fails because
+	// of the submitted login name, email address, or password. Other errors
+	// of a password check are storage or availability failures.
+	ErrInvalidCredentials = errors.New("invalid credentials")
+
+	// ErrRateLimited is returned when a rate limit denies a request. A
+	// *RateLimitedError carries the retry time.
+	ErrRateLimited = errors.New("rate limited")
+
 	// ErrSlowModeActive is returned when a user attempts to post before the
 	// room's per-user posting interval has elapsed.
 	ErrSlowModeActive = errors.New("slow mode is active")
@@ -124,13 +137,6 @@ var (
 	// ErrDescriptionTooLong is returned when a description exceeds the maximum length.
 	ErrDescriptionTooLong = errors.New("description exceeds maximum length")
 
-	// ErrSpaceNameTooLong is returned when a space name exceeds the maximum length.
-	ErrSpaceNameTooLong = errors.New("space name exceeds maximum length")
-
-	// ErrAdminCannotLeaveSpace is returned when a space admin tries to leave the space.
-	// Admins must transfer or remove their admin role before leaving.
-	ErrAdminCannotLeaveSpace = errors.New("space admin cannot leave: transfer or remove admin role first")
-
 	// ErrCannotLeaveDMConversation is returned when a user tries to leave a DM room.
 	// DM conversations are permanent and cannot be left.
 	ErrCannotLeaveDMConversation = errors.New("cannot leave DM conversations")
@@ -148,8 +154,8 @@ var (
 	// ErrLoginTooShort is returned when a login is shorter than MinLoginLength.
 	ErrLoginTooShort = errors.New("username must be at least 2 characters")
 
-	// ErrLoginTooLong is returned when a login exceeds MaxLoginLength.
-	ErrLoginTooLong = errors.New("username cannot exceed 32 characters")
+	// ErrLoginTooLong is returned when a login exceeds the configured maximum.
+	ErrLoginTooLong = errors.New("username is too long")
 
 	// ErrLoginInvalidCharacter is returned when a login contains characters
 	// outside the allowed set (letters, digits, periods, underscores, hyphens).
@@ -158,7 +164,7 @@ var (
 	// ErrHumanAccountRequired is returned when a human-only operation targets a bot.
 	ErrHumanAccountRequired = errors.New("operation requires a human account")
 	// ErrPrivilegedModeUnavailable means the current user has no
-	// elevation-required permission to activate.
+	// protected role to activate.
 	ErrPrivilegedModeUnavailable = errors.New("privileged mode is not available")
 
 	// ErrBotOwnerPermissionCeiling is returned when a requested bot grant would
@@ -182,7 +188,7 @@ var (
 	ErrReactionLimitExceeded = errors.New("reaction limit reached")
 
 	// ErrServerNotBootstrapped is returned by API-layer helpers that need
-	// the deployment's primary space ID before its bootstrap has run.
+	// server state before the server bootstrap has run.
 	ErrServerNotBootstrapped = errors.New("instance not bootstrapped")
 
 	// ErrRoomArchived is returned when an operation is rejected because the
@@ -191,11 +197,9 @@ var (
 	ErrRoomArchived = errors.New("room is archived")
 
 	// ErrPasswordTooShort is returned when a password is shorter than MinPasswordLength.
-	ErrPasswordTooShort = fmt.Errorf("password must be at least %d characters long", MinPasswordLength)
+	ErrPasswordTooShort = fmt.Errorf("password must be at least %d bytes long", MinPasswordLength)
 
 	// ErrPasswordTooLong is returned when a password exceeds MaxPasswordLength.
-	// bcrypt silently truncates input at 72 bytes, so we cap above that to ensure
-	// the entire user-provided password contributes to the hash and to bound work.
 	ErrPasswordTooLong = fmt.Errorf("password cannot exceed %d bytes", MaxPasswordLength)
 )
 
@@ -210,6 +214,18 @@ func (e *SlowModeActiveError) Error() string {
 }
 
 func (e *SlowModeActiveError) Unwrap() error { return ErrSlowModeActive }
+
+// RateLimitedError reports a denial by a rate limit (ADR-131) and the time
+// after which a retry can succeed. It matches ErrRateLimited.
+type RateLimitedError struct {
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitedError) Error() string {
+	return fmt.Sprintf("rate limited, retry after %s", e.RetryAfter)
+}
+
+func (e *RateLimitedError) Unwrap() error { return ErrRateLimited }
 
 // InvalidArgumentError carries a caller-safe validation message while still
 // matching ErrInvalidArgument through errors.Is.
@@ -249,14 +265,11 @@ const (
 	// MaxDisplayNameLength is the maximum length of a user's display name in characters.
 	MaxDisplayNameLength = 32
 
-	// MaxDescriptionLength is the maximum length of space/room descriptions in bytes.
+	// MaxDescriptionLength is the maximum length of room descriptions in bytes.
 	MaxDescriptionLength = 2000
 
-	// MaxSpaceNameLength is the maximum length of a space name in bytes.
-	MaxSpaceNameLength = 42
-
 	// MaxLoginLength is the maximum length of a user login in characters.
-	MaxLoginLength = 32
+	MaxLoginLength = config.LoginLengthCeiling
 
 	// MinLoginLength is the minimum length of a user login in characters.
 	MinLoginLength = 2
@@ -268,10 +281,8 @@ const (
 	MinPasswordLength = 8
 
 	// MaxPasswordLength is the maximum length of a password in bytes.
-	// bcrypt silently truncates input at 72 bytes; capping above that prevents
-	// surprising hash collisions on long passwords sharing the same prefix while
-	// still leaving room for passphrases.
-	MaxPasswordLength = 128
+	// Go bcrypt rejects passwords longer than 72 bytes. Never truncate passwords.
+	MaxPasswordLength = 72
 
 	// MaxServerNameLength is the maximum length of a runtime-editable server name in bytes.
 	MaxServerNameLength = 80

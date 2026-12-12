@@ -1,3 +1,4 @@
+import { roomHeaderAction } from './pages/RoomPage';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { TIMEOUTS, POLLING_INTERVALS } from './constants';
 import { createAndLoginTestUser } from './fixtures/testUser';
@@ -59,6 +60,42 @@ async function openQuickSwitcher(page: Page): Promise<Locator> {
 test.describe('message search', () => {
   test.describe.configure({ timeout: 60_000 });
 
+  test('keeps the author and a shortened date on one line in the narrow search sidebar', async ({
+    page,
+    chatPage,
+    roomPage
+  }) => {
+    const user = await createAndLoginTestUser(page);
+    await page.goto('/chat/preferences/experiments');
+    await page.getByText('New message header', { exact: true }).click();
+    await chatPage.goto();
+    await chatPage.enterRoom('general');
+    await roomPage.sendMessage('Sidebar timestamp example');
+    await (await roomHeaderAction(page, 'Search in this room')).click();
+
+    const input = page.getByTestId('room-search-query');
+    const result = page.locator('[data-room-search-result-id]', {
+      hasText: 'Sidebar timestamp example'
+    });
+    await expect(async () => {
+      await input.fill('Sidebar timestamp example');
+      await input.press('Enter');
+      await expect(result).toBeVisible({ timeout: TIMEOUTS.UI_FAST });
+    }).toPass({ timeout: TIMEOUTS.POLLING_EXTENDED, intervals: [...POLLING_INTERVALS] });
+
+    const date = result.locator('time');
+    await expect(result).toHaveAttribute('title', (await date.innerText()).trim());
+    const author = await result.getByText(user.displayName, { exact: true }).boundingBox();
+    const timestamp = await date.boundingBox();
+    const row = await result.boundingBox();
+    expect(row!.width).toBeLessThanOrEqual(256);
+    expect(author!.width).toBeGreaterThan(16);
+    expect(timestamp!.width).toBeGreaterThan(0);
+    expect(timestamp!.y).toBeLessThan(author!.y + author!.height);
+    expect(timestamp!.x + timestamp!.width).toBeLessThanOrEqual(row!.x + row!.width);
+    expect(await date.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  });
+
   test('room search takes focus on desktop open but not after reload', async ({
     page,
     chatPage
@@ -67,14 +104,22 @@ test.describe('message search', () => {
     await chatPage.goto();
     await chatPage.enterRoom('general');
 
-    const toggle = page.getByRole('button', { name: 'Search in this room', exact: true });
-    await toggle.click();
+    const searchToggle = () => roomHeaderAction(page, 'Search in this room');
+    // Chrome already loaded server availability. Opening another search session
+    // must reuse it rather than show a second loading state.
+    const statusRequests: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('.MessageSearchService/GetStatus')) {
+        statusRequests.push(request.url());
+      }
+    });
+    await (await searchToggle()).click();
     const input = page.getByTestId('room-search-query');
     await expect(input).toBeFocused();
 
-    await page
-      .getByRole('button', { name: 'Search in this room', exact: true, pressed: true })
-      .click();
+    const activeToggle = await searchToggle();
+    await expect(activeToggle).toHaveAttribute('aria-pressed', 'true');
+    await activeToggle.click();
     await expect(input).toHaveCount(0);
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+/' : 'Control+/');
     await expect(input).toBeFocused();
@@ -84,10 +129,30 @@ test.describe('message search', () => {
     await expect(input).toBeVisible();
     await expect(input).not.toBeFocused();
 
+    await openSearch(page);
+    await page.goBack();
+    await expect(input).toBeVisible();
+    expect(statusRequests).toHaveLength(0);
+
     await page.reload();
     await expect(input).toBeVisible();
     await expect(page.getByTestId('message-input')).toBeFocused();
     await expect(input).not.toBeFocused();
+    await expect(input).toBeEnabled();
+    // The initial realtime privacy reset can fence an in-flight status response
+    // and require a retry. Once startup settles, all search views must reuse it.
+    expect(statusRequests.length).toBeGreaterThan(0);
+    const requestsAfterReload = statusRequests.length;
+    await (await searchToggle()).click();
+    await expect(input).toHaveCount(0);
+    await (await searchToggle()).click();
+    await expect(input).toBeFocused();
+    await expect(input).toBeEnabled();
+    await openSearch(page);
+    await page.goBack();
+    await expect(input).toBeVisible();
+    await expect(input).toBeEnabled();
+    expect(statusRequests).toHaveLength(requestsAfterReload);
   });
 
   test('room search takes focus on mobile button and shortcut opens', async ({
@@ -178,8 +243,8 @@ test.describe('message search', () => {
       await chatPage.expectRoomHeaderVisible(roomName);
 
       const roomURL = page.url();
-      await page.getByTitle('Leave room').click();
-      await page.getByRole('dialog').getByRole('button', { name: 'Leave Room' }).click();
+      await (await roomHeaderAction(page, 'Leave room')).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Leave room' }).click();
       await page.waitForURL((url) => url.href !== roomURL, {
         timeout: TIMEOUTS.REALTIME_EVENT
       });

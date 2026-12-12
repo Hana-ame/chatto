@@ -1,4 +1,4 @@
-module hmans.de/authling
+module github.com/chattocorp/chatto/authling
 
 go 1.26.0
 
@@ -6,20 +6,23 @@ tool google.golang.org/protobuf/cmd/protoc-gen-go
 
 require (
 	github.com/a-h/templ v0.3.1020
+	github.com/chattocorp/chatto/pkg/appconfig v0.0.0
+	github.com/chattocorp/chatto/pkg/datacrypto v0.0.0
+	github.com/chattocorp/chatto/pkg/events v0.0.0
+	github.com/chattocorp/chatto/pkg/jetstreamutil v0.0.0
+	github.com/chattocorp/chatto/pkg/jobs v0.0.0
+	github.com/chattocorp/chatto/pkg/natsruntime v0.0.0
 	github.com/go-jose/go-jose/v4 v4.1.5
 	github.com/nats-io/nats-server/v2 v2.14.7
-	github.com/nats-io/nats.go v1.54.0
+	github.com/nats-io/nats.go v1.56.0
 	github.com/rs/cors v1.11.1
 	github.com/wneessen/go-mail v0.8.1
 	github.com/zitadel/oidc/v3 v3.51.8
 	golang.org/x/crypto v0.57.0
+	golang.org/x/image v0.46.0
 	golang.org/x/sync v0.23.0
 	golang.org/x/text v0.42.0
 	google.golang.org/protobuf v1.36.12
-	hmans.de/chatto/pkg/appconfig v0.0.0
-	hmans.de/chatto/pkg/datacrypto v0.0.0
-	hmans.de/chatto/pkg/events v0.0.0
-	hmans.de/chatto/pkg/natsruntime v0.0.0
 )
 
 tool github.com/a-h/templ/cmd/templ
@@ -65,10 +68,14 @@ require (
 	golang.org/x/tools v0.49.0 // indirect
 )
 
-replace hmans.de/chatto/pkg/events => ../pkg/events
+replace github.com/chattocorp/chatto/pkg/events => ../pkg/events
 
-replace hmans.de/chatto/pkg/appconfig => ../pkg/appconfig
+replace github.com/chattocorp/chatto/pkg/jetstreamutil => ../pkg/jetstreamutil
 
-replace hmans.de/chatto/pkg/datacrypto => ../pkg/datacrypto
+replace github.com/chattocorp/chatto/pkg/jobs => ../pkg/jobs
 
-replace hmans.de/chatto/pkg/natsruntime => ../pkg/natsruntime
+replace github.com/chattocorp/chatto/pkg/appconfig => ../pkg/appconfig
+
+replace github.com/chattocorp/chatto/pkg/datacrypto => ../pkg/datacrypto
+
+replace github.com/chattocorp/chatto/pkg/natsruntime => ../pkg/natsruntime

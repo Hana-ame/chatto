@@ -1,6 +1,13 @@
 import {
+  hasAutoLinkPrefix,
+  hasAllowedLinkProtocol,
+  isAllowedMarkdownLink
+} from '$lib/markdownLinks';
+import {
   Extension,
   InputRule,
+  markInputRule,
+  markPasteRule,
   mergeAttributes,
   type MarkdownParseHelpers,
   type MarkdownRendererHelpers,
@@ -9,12 +16,22 @@ import {
 import type { Node as ProseMirrorNode, Schema } from '@tiptap/pm/model';
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
+import Bold, {
+  starInputRegex,
+  starPasteRegex,
+  underscoreInputRegex,
+  underscorePasteRegex
+} from '@tiptap/extension-bold';
+import Underline from '@tiptap/extension-underline';
 import Link from '@tiptap/extension-link';
+import { inlinePills } from './inlinePills';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import { Markdown } from '@tiptap/markdown';
 import Placeholder from '@tiptap/extension-placeholder';
-import { lowlight } from '$lib/codeHighlighting';
+import { lowlight, normalizeCodeLanguage, resolveCodeLanguage } from '$lib/codeHighlighting';
+import { createCodeLanguageDetectionPlugin } from './codeLanguageDetection';
 import { isDefaultEmptyDocument, isHttpMarkdownAutolink } from './markdown';
+import { FootnoteDefinition, FootnoteReference } from './footnotes';
 
 const markdownLinkInputRegex = /(^|\s)\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/;
 const markdownAutolinkInputRegex = /(^|\s)<(https?:\/\/[^\s<>]+)>$/i;
@@ -22,9 +39,60 @@ const codeFenceLineRegex = /^```([\w-]+)?$/;
 const markdownBulletListLineRegex = /^[ \t]{0,3}[-+*]\s(.*)$/;
 const markdownOrderedListLineRegex = /^[ \t]{0,3}(\d{1,9})[.)]\s(.*)$/;
 
+/** Use the Markdown parser's emphasis boundaries, including its code exclusions. */
+const ComposerBold = Bold.extend({
+  parseMarkdown(token, helpers) {
+    const content = helpers.parseInline(token.tokens ?? []);
+    if (!token.raw?.startsWith('__')) return helpers.applyMark('bold', content);
+    // Inline code excludes other marks in the editor schema. Keep its text
+    // literal even when a surrounding underline span contains it.
+    return content.map((node) =>
+      node.type === 'text' && !node.marks?.some((mark) => mark.type === 'code')
+        ? { ...node, marks: [...(node.marks ?? []), { type: 'underline' }] }
+        : node
+    );
+  },
+  addInputRules() {
+    return [markInputRule({ find: starInputRegex, type: this.type })];
+  },
+  addPasteRules() {
+    return [markPasteRule({ find: starPasteRegex, type: this.type })];
+  }
+});
+
+/** Underline uses double underscores; strong tokens are parsed by ComposerBold. */
+const ComposerUnderline = Underline.extend({
+  // An undefined field inherits Tiptap's ++ tokenizer. Override it explicitly;
+  // ComposerBold handles the standard parser's double-underscore tokens.
+  markdownTokenizer: {
+    name: 'underline',
+    level: 'inline',
+    tokenize: () => undefined
+  },
+  renderMarkdown: (node, helpers) => `__${helpers.renderChildren(node)}__`,
+  addInputRules() {
+    return [markInputRule({ find: underscoreInputRegex, type: this.type })];
+  },
+  addPasteRules() {
+    return [markPasteRule({ find: underscorePasteRegex, type: this.type })];
+  }
+});
+
+/** Tiptap must only decorate saved languages, never guess during rendering. */
+const editorCodeHighlighting = {
+  ...lowlight,
+  registered: (language: string) => lowlight.registered(resolveCodeLanguage(language) ?? language),
+  highlight: (language: string, value: string) =>
+    lowlight.highlight(resolveCodeLanguage(language) ?? language, value),
+  highlightAuto: () => ({ type: 'root' as const, children: [] })
+};
+
 export const ComposerCodeBlockLowlight = CodeBlockLowlight.extend({
+  addProseMirrorPlugins() {
+    return [...(this.parent?.() ?? []), createCodeLanguageDetectionPlugin()];
+  },
   renderHTML({ node, HTMLAttributes }) {
-    const language = node.attrs.language || 'text';
+    const language = normalizeCodeLanguage(node.attrs.language);
 
     return [
       'pre',
@@ -45,11 +113,29 @@ export const ComposerCodeBlockLowlight = CodeBlockLowlight.extend({
 const markdownAutolinkAttribute = 'markdownAutolink';
 const closedMarkdownAutolink = 'closed';
 const unclosedMarkdownAutolink = 'unclosed';
+const bareMarkdownAutolink = 'bare';
 
 function isMarkdownAutolinkToken(token: MarkdownToken): boolean {
   const raw = token.raw ?? '';
   return isHttpMarkdownAutolink(raw) && raw.slice(1, -1) === (token.href ?? '');
 }
+
+/** Consume unsupported URIs as text before Marked can link a nested web URL. */
+const UnsupportedLinkProtocol = Extension.create({
+  name: 'unsupportedLinkProtocol',
+  markdownTokenizer: {
+    name: 'unsupportedLinkProtocol',
+    level: 'inline',
+    start: (source) => source.search(/[a-z][a-z0-9+.-]*:/i),
+    tokenize(source) {
+      const raw = source.match(/^[a-z][a-z0-9+.-]*:(?:https?:\/\/|www\.)[^\s<>]*/i)?.[0];
+      if (raw && !hasAllowedLinkProtocol(raw)) {
+        return { type: 'unsupportedLinkProtocol', raw };
+      }
+    }
+  },
+  parseMarkdown: (token) => ({ type: 'text', text: token.raw ?? '' })
+});
 
 export const ComposerLink = Link.extend({
   inclusive: false,
@@ -57,6 +143,8 @@ export const ComposerLink = Link.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      // Preserve author intent even when an explicit label is the URL itself.
+      explicitLabel: { default: false, rendered: false },
       [markdownAutolinkAttribute]: {
         default: false,
         rendered: false
@@ -65,10 +153,23 @@ export const ComposerLink = Link.extend({
   },
 
   parseMarkdown(token: MarkdownToken, helpers: MarkdownParseHelpers) {
+    // Marked also detects bare domains and email addresses when restoring Markdown.
+    const raw = token.raw ?? '';
+    if (
+      !isAllowedMarkdownLink(token.href ?? '') ||
+      (!raw.startsWith('[') && !raw.startsWith('<') && !hasAutoLinkPrefix(raw))
+    ) {
+      return helpers.parseInline(token.tokens ?? []);
+    }
     return helpers.applyMark('link', helpers.parseInline(token.tokens ?? []), {
       href: token.href,
       title: token.title || null,
-      [markdownAutolinkAttribute]: isMarkdownAutolinkToken(token) ? closedMarkdownAutolink : false
+      explicitLabel: raw.startsWith('['),
+      [markdownAutolinkAttribute]: isMarkdownAutolinkToken(token)
+        ? closedMarkdownAutolink
+        : raw.startsWith('[')
+          ? false
+          : bareMarkdownAutolink
     });
   },
 
@@ -82,6 +183,9 @@ export const ComposerLink = Link.extend({
     }
 
     if (node.attrs?.[markdownAutolinkAttribute] === unclosedMarkdownAutolink && !title) return text;
+
+    // Automatic URLs must stay automatic when sent or switched to source mode.
+    if (node.attrs?.[markdownAutolinkAttribute] === bareMarkdownAutolink && !title) return text;
 
     return title ? `[${text}](${href} "${title}")` : `[${text}](${href})`;
   }
@@ -225,7 +329,7 @@ export const MarkdownLinkInputRule = Extension.create({
 
           tr.delete(from, to);
           tr.insertText(label, from);
-          tr.addMark(from, from + label.length, linkType.create({ href }));
+          tr.addMark(from, from + label.length, linkType.create({ href, explicitLabel: true }));
           tr.removeStoredMark(linkType);
         }
       })
@@ -316,15 +420,26 @@ export const NormalizeMarkdownAutolinks = Extension.create({
             }
 
             const currentAutolink = link.attrs[markdownAutolinkAttribute];
-            const isPlainURLLink =
-              node.text === link.attrs.href && node.marks.length === 1 && !link.attrs.title;
+            const hasURLText =
+              (node.text === link.attrs.href || `http://${node.text}` === link.attrs.href) &&
+              !link.attrs.title;
+            const isPlainURLLink = hasURLText && node.marks.length === 1;
             let nextAutolink:
-              false | typeof closedMarkdownAutolink | typeof unclosedMarkdownAutolink = false;
+              | false
+              | typeof closedMarkdownAutolink
+              | typeof unclosedMarkdownAutolink
+              | typeof bareMarkdownAutolink = false;
 
             if (currentAutolink === closedMarkdownAutolink && isPlainURLLink) {
               nextAutolink = closedMarkdownAutolink;
-            } else if (isPlainURLLink && hasUnescapedOpeningAngleBefore(position)) {
+            } else if (
+              isPlainURLLink &&
+              !link.attrs.explicitLabel &&
+              hasUnescapedOpeningAngleBefore(position)
+            ) {
               nextAutolink = unclosedMarkdownAutolink;
+            } else if (hasURLText && !link.attrs.explicitLabel) {
+              nextAutolink = bareMarkdownAutolink;
             }
 
             if (currentAutolink === nextAutolink) return;
@@ -497,19 +612,31 @@ export const ClearMarksOnEmptyDocument = Extension.create({
 });
 
 /** Build the complete, deliberately constrained extension set for the composer. */
-export function createComposerExtensions(placeholder: string) {
+export function createComposerExtensions(placeholder: string, context?: Map<unknown, unknown>) {
+  const link = context
+    ? ComposerLink.extend({
+        addProseMirrorPlugins() {
+          return [...(this.parent?.() ?? []), inlinePills(context)];
+        }
+      })
+    : ComposerLink;
   return [
     StarterKit.configure({
       // Keep the composer subset aligned with the rendered message markdown.
       codeBlock: false,
-      strike: false,
+      bold: false,
       underline: false,
       horizontalRule: false,
       trailingNode: false,
       link: false
     }),
-    ComposerLink.configure({
+    ComposerBold.configure(),
+    ComposerUnderline.configure(),
+    link.configure({
       autolink: true,
+      shouldAutoLink: hasAutoLinkPrefix,
+      isAllowedUri: (url, { defaultValidate }) =>
+        (hasAutoLinkPrefix(url) || isAllowedMarkdownLink(url)) && defaultValidate(url),
       linkOnPaste: true,
       openOnClick: false,
       enableClickSelection: true
@@ -519,7 +646,10 @@ export function createComposerExtensions(placeholder: string) {
         breaks: true
       }
     }),
-    ComposerCodeBlockLowlight.configure({ lowlight }),
+    UnsupportedLinkProtocol.configure(),
+    FootnoteReference.configure(),
+    FootnoteDefinition.configure(),
+    ComposerCodeBlockLowlight.configure({ lowlight: editorCodeHighlighting }),
     SelectedTextInlineCodeShortcut.configure(),
     MarkdownLinkInputRule.configure(),
     MarkdownAutolinkInputRule.configure(),

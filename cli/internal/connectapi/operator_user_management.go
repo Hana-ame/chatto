@@ -5,27 +5,70 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
 )
 
 type operatorUserService struct {
 	api *API
 }
 
+func (s *operatorUserService) GetLoginPolicy(context.Context, *connect.Request[operatorv1.GetLoginPolicyRequest]) (*connect.Response[operatorv1.GetLoginPolicyResponse], error) {
+	return connect.NewResponse(&operatorv1.GetLoginPolicyResponse{MaxLoginLength: uint32(s.api.core.LoginLengthLimit())}), nil
+}
+
+func (s *operatorUserService) ImportUserAvatar(ctx context.Context, req *connect.Request[operatorv1.ImportUserAvatarRequest]) (*connect.Response[operatorv1.ImportUserAvatarResponse], error) {
+	if err := s.api.core.ImportHistoricalUserAvatar(ctx, req.Msg.GetOperationKey(), req.Msg.GetUserId(), req.Msg.GetImage()); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&operatorv1.ImportUserAvatarResponse{}), nil
+}
+
+func (s *operatorUserService) ImportUser(ctx context.Context, req *connect.Request[operatorv1.ImportUserRequest]) (*connect.Response[operatorv1.ImportUserResponse], error) {
+	user, err := s.api.core.ImportHistoricalUser(ctx, req.Msg.GetOperationKey(), core.HistoricalUserInput{
+		Login: req.Msg.GetLogin(), DisplayName: req.Msg.GetDisplayName(), Email: req.Msg.GetVerifiedEmail(),
+		BotOwnerID: req.Msg.GetBotOwnerUserId(), Deactivated: req.Msg.GetDeactivated(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.api.core.AdminGetUser(ctx, user.Id)
+	if err != nil {
+		return nil, err
+	}
+	member, err := operatorAdminMember(ctx, s.api, view)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&operatorv1.ImportUserResponse{Member: member}), nil
+}
+
 func (s *operatorUserService) CreateUser(ctx context.Context, req *connect.Request[operatorv1.CreateUserRequest]) (*connect.Response[operatorv1.CreateUserResponse], error) {
 	if strings.TrimSpace(req.Msg.GetLogin()) == "" {
 		return nil, invalidArgument("login is required")
 	}
-	created, err := s.api.core.AdminCreateUserAs(ctx, core.SystemActorID, core.AdminCreateUserRequest{
-		Login:         req.Msg.GetLogin(),
-		DisplayName:   req.Msg.GetDisplayName(),
-		Password:      req.Msg.GetPassword(),
-		VerifiedEmail: req.Msg.GetVerifiedEmail(),
-		RoleNames:     req.Msg.GetRoleNames(),
-	})
+	var created *core.AdminUserView
+	var err error
+	if req.Msg.GetOperationKey() != "" {
+		if req.Msg.GetPassword() != "" || len(req.Msg.GetRoleNames()) != 0 {
+			return nil, invalidArgument("keyed historical creation cannot set passwords or roles")
+		}
+		user, createErr := s.api.core.CreateHistoricalOperatorUser(ctx, req.Msg.GetOperationKey(), req.Msg.GetLogin(), req.Msg.GetDisplayName(), req.Msg.GetVerifiedEmail())
+		err = createErr
+		if err == nil {
+			created, err = s.api.core.AdminGetUser(ctx, user.Id)
+		}
+	} else {
+		created, err = s.api.core.AdminCreateUserAs(ctx, core.SystemActorID, core.AdminCreateUserRequest{
+			Login:         req.Msg.GetLogin(),
+			DisplayName:   req.Msg.GetDisplayName(),
+			Password:      req.Msg.GetPassword(),
+			VerifiedEmail: req.Msg.GetVerifiedEmail(),
+			RoleNames:     req.Msg.GetRoleNames(),
+		})
+	}
 	if err != nil {
 		return nil, err
 	}

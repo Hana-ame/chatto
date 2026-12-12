@@ -6,17 +6,17 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/key_material/v1"
 	"strings"
+
+	keymaterialv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/key_material/v1"
 
 	"github.com/charmbracelet/log"
 	gonanoid "github.com/matoous/go-nanoid/v2"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/jetstreamutil"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 const (
@@ -71,7 +71,7 @@ type LegacyKeyProvider interface {
 
 // Builtin is Chatto's default in-process KMS.
 type Builtin struct {
-	kv     *events.KeyValue
+	kv     *jetstreamutil.KeyValue
 	logger *log.Logger
 }
 
@@ -80,13 +80,18 @@ var _ LegacyKeyProvider = (*Builtin)(nil)
 var _ CallKeyStore = (*Builtin)(nil)
 
 // NewBuiltin creates a KV-backed KMS. The KV bucket should be ENCRYPTION_KEYS.
-func NewBuiltin(kv *events.KeyValue, logger *log.Logger) *Builtin {
+func NewBuiltin(kv *jetstreamutil.KeyValue, logger *log.Logger) *Builtin {
 	if logger == nil {
 		logger = log.WithPrefix("kms.Builtin")
 	}
 	return &Builtin{kv: kv, logger: logger}
 }
 
+// LegacyUserKeyRef returns the key of a user's raw 32-byte legacy key. Only
+// message bodies written before envelope encryption use it, and new writes
+// never do. Upgrades and key-bearing backups must keep it while those bodies
+// stay readable. Crypto-shredding must remove it together with the user's
+// current KEK.
 func LegacyUserKeyRef(userID string) string {
 	return "user." + userID
 }
@@ -237,7 +242,7 @@ func (b *Builtin) CreateKey(ctx context.Context, owner string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		keyRef, err := newKeyRef()
 		if err != nil {
 			return "", err

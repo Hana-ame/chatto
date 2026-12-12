@@ -4,13 +4,15 @@ name = "Chatto"
 [setup]
 script = "mise setup"
 
-[cleanup]
-script = "exec tools/stop-workspace-dev.sh"
-
 [[actions]]
-name = "Dev stack"
+name = "Chatto"
 icon = "run"
 command = "exec mise dev"
+
+[[actions]]
+name = "Full dev stack"
+icon = "run"
+command = "exec mise dev-full"
 
 [[actions]]
 name = "Vite frontend"

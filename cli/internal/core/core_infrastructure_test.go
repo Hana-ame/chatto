@@ -8,12 +8,13 @@ import (
 
 	"github.com/charmbracelet/log"
 
-	"hmans.de/chatto/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/config"
 )
 
 func TestEVTReadCacheConfigLogsEffectiveDefaults(t *testing.T) {
 	var output bytes.Buffer
 	logger := log.New(&output)
+	logger.SetLevel(log.DebugLevel)
 	logger.SetFormatter(log.JSONFormatter)
 
 	readerConfig := evtReadCacheConfig(config.CoreConfig{}, logger)
@@ -24,7 +25,7 @@ func TestEVTReadCacheConfigLogsEffectiveDefaults(t *testing.T) {
 		t.Fatalf("cache maximum bytes = %d, want 256 MiB", readerConfig.CacheMaxBytes)
 	}
 
-	var entry map[string]interface{}
+	var entry map[string]any
 	if err := json.Unmarshal(output.Bytes(), &entry); err != nil {
 		t.Fatalf("decode startup log: %v", err)
 	}
@@ -36,13 +37,14 @@ func TestEVTReadCacheConfigLogsEffectiveDefaults(t *testing.T) {
 func TestEVTReadCacheConfigMapsUnlimitedBytesToFrameworkZero(t *testing.T) {
 	var output bytes.Buffer
 	logger := log.New(&output)
+	logger.SetLevel(log.DebugLevel)
 	logger.SetFormatter(log.JSONFormatter)
 	limit := config.ByteSizeLimit(-1)
 	readerConfig := evtReadCacheConfig(config.CoreConfig{EVTReadCacheMaxBytes: &limit}, logger)
 	if readerConfig.CacheMaxBytes != 0 {
 		t.Fatalf("framework cache maximum bytes = %d, want 0", readerConfig.CacheMaxBytes)
 	}
-	var entry map[string]interface{}
+	var entry map[string]any
 	if err := json.Unmarshal(output.Bytes(), &entry); err != nil {
 		t.Fatalf("decode startup log: %v", err)
 	}

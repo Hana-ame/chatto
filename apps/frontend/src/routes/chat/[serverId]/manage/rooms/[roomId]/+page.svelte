@@ -2,17 +2,18 @@
 @component
 
 General section of a room: its name and description, visibility, Slow Mode,
-and Threading Mode, each in its own panel. The name and description submit
-together; the other settings save as soon as they change. A viewer who cannot
+Room Format, Threading Mode, and membership activity, each in its own form with Save and Discard actions. A viewer who cannot
 change the settings goes to the Members section instead.
 -->
 <script lang="ts">
   import { errorMessage } from '$lib/utils/errorMessage';
+  import FeatureCompatibilityNotice from '$lib/components/chat/FeatureCompatibilityNotice.svelte';
   import { serverUi } from '$lib/state/server/serverUi';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import type { AdminManagedRoom } from '$lib/api/adminRoomLayout';
   import { createRoomCommandAPI } from '@chatto/client/api/rooms';
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
   import { m } from '$lib/i18n/messages';
   import { serverIdToSegment } from '$lib/navigation';
   import { adminQueryKeys } from '$lib/query/admin';
@@ -20,18 +21,30 @@ change the settings goes to the Members section instead.
   import { createMutation, queryClient } from '$lib/query/client';
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { toast } from '$lib/ui/toast';
-  import type { RoomSettingsPatch } from './roomSettings';
+  import { Panel } from '$lib/ui';
+  import { Select } from '$lib/ui/form';
+  import UnsavedChangesGuard from '$lib/components/UnsavedChangesGuard.svelte';
+  import { applyRoomSettingsResponse, type RoomSettingsPatch } from './roomSettings';
   import RoomNameSettingsPanel from './RoomNameSettingsPanel.svelte';
   import RoomSlowModeSettingsPanel from './RoomSlowModeSettingsPanel.svelte';
   import RoomThreadingModeSettingsPanel from './RoomThreadingModeSettingsPanel.svelte';
   import RoomVisibilitySettingsPanel from './RoomVisibilitySettingsPanel.svelte';
+  import RoomMembershipEventsSettingsPanel from './RoomMembershipEventsSettingsPanel.svelte';
   import { useRoomManagement, type RoomMutationScope } from './roomManagementContext';
 
   const serverScope = useServerScope();
   const detail = useRoomManagement();
-  /** Increases after a saved name or description, so the name form reseeds its drafts. */
-  let detailsRevision = $state(0);
-
+  /** Each section exposes its current draft state directly to the navigation guard. */
+  type SettingsSection = { hasChanges(): boolean };
+  const formatOptions = $derived([
+    { value: 'chat', label: m('room.format.chat') },
+    { value: 'call', label: m('room.format.call') }
+  ]);
+  let nameSection = $state<SettingsSection>();
+  let visibilitySection = $state<SettingsSection>();
+  let slowModeSection = $state<SettingsSection>();
+  let threadingSection = $state<SettingsSection>();
+  let membershipEventsSection = $state<SettingsSection>();
   type UpdateRoomVariables = RoomMutationScope & { patch: RoomSettingsPatch };
 
   // Only managers can change the settings. Other viewers of the page may
@@ -58,30 +71,13 @@ change the settings goes to the Members section instead.
     onSuccess: (updated, variables) => {
       if (!detail.isCurrentRoom(variables)) return;
       if (detail.canApplyRoomSnapshot(variables)) {
-        // Panels save concurrently, and each response describes the whole
-        // room. Apply only the fields of this patch, so an older response
-        // cannot restore a value that another panel changed. Realtime room
-        // refreshes reconcile the other fields.
         const { patch } = variables;
         queryClient.setQueryData<AdminManagedRoom | null>(
-          adminQueryKeys.room(variables.serverId, variables.connection, variables.roomId),
-          (current) =>
-            current
-              ? {
-                  ...current,
-                  ...('name' in patch && { name: updated.name }),
-                  ...('description' in patch && { description: updated.description || null }),
-                  ...('universal' in patch && { isUniversal: updated.universal }),
-                  ...('slowModeSeconds' in patch && { slowModeSeconds: updated.slowModeSeconds }),
-                  ...('threadingMode' in patch && { threadingMode: updated.threadingMode })
-                }
-              : current
+          adminQueryKeys.room(variables, variables.roomId),
+          (current) => (current ? applyRoomSettingsResponse(current, updated, patch) : current)
         );
-        if ('name' in variables.patch || 'description' in variables.patch) {
-          detailsRevision += 1;
-        }
       }
-      invalidateAdminRoomLayoutQueries(variables.serverId, variables.connection, variables.roomId);
+      invalidateAdminRoomLayoutQueries(variables, variables.roomId);
       void serverUi(serverScope.store).adminRoomLayout.refresh();
       toast.success(m('admin.rooms_admin.room_updated'));
     },
@@ -109,15 +105,67 @@ change the settings goes to the Members section instead.
       // The mutation reports the failure.
       return false;
     }
-    return detail.isCurrentRoom(variables);
+    return detail.isCurrentRoom(variables) && detail.canManageRoom;
   }
 </script>
 
+<UnsavedChangesGuard
+  enabled={detail.canManageRoom}
+  hasChanges={() =>
+    [
+      nameSection,
+      visibilitySection,
+      slowModeSection,
+      threadingSection,
+      membershipEventsSection
+    ].some((section) => section?.hasChanges())}
+/>
+
 {#if detail.canManageRoom}
-  {#key `${detail.room.id}:${detailsRevision}`}
-    <RoomNameSettingsPanel room={detail.room} onSave={saveSettings} />
+  {#key detail.room.id}
+    <RoomNameSettingsPanel bind:this={nameSection} room={detail.room} onSave={saveSettings} />
+    {#if detail.room.format === RoomFormat.CHAT || detail.room.format === RoomFormat.CALL}
+      <Panel title={m('room.format.label')} icon="iconify icon-[uil--setting]">
+        <Select
+          id="room-format"
+          label={m('room.format.label')}
+          labelHidden
+          description={m('room.format.description')}
+          options={formatOptions}
+          value={detail.room.format === RoomFormat.CALL ? 'call' : 'chat'}
+          onValueChange={async (value) => {
+            await saveSettings({ format: value === 'call' ? RoomFormat.CALL : RoomFormat.CHAT });
+          }}
+        />
+      </Panel>
+    {/if}
+    <RoomVisibilitySettingsPanel
+      bind:this={visibilitySection}
+      room={detail.room}
+      onSave={saveSettings}
+    />
+    <RoomSlowModeSettingsPanel
+      bind:this={slowModeSection}
+      room={detail.room}
+      onSave={saveSettings}
+    />
+    {#if detail.room.threadSlowModeSeconds === undefined}
+      <FeatureCompatibilityNotice
+        serverSegment={serverIdToSegment(serverScope.serverId)}
+        features={serverScope.store.serverInfo.limitedFeatures.filter(
+          (feature) => feature === 'independentSlowMode'
+        )}
+      />
+    {/if}
+    <RoomThreadingModeSettingsPanel
+      bind:this={threadingSection}
+      room={detail.room}
+      onSave={saveSettings}
+    />
+    <RoomMembershipEventsSettingsPanel
+      bind:this={membershipEventsSection}
+      room={detail.room}
+      onSave={saveSettings}
+    />
   {/key}
-  <RoomVisibilitySettingsPanel room={detail.room} onSave={saveSettings} />
-  <RoomSlowModeSettingsPanel room={detail.room} onSave={saveSettings} />
-  <RoomThreadingModeSettingsPanel room={detail.room} onSave={saveSettings} />
 {/if}

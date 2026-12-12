@@ -15,10 +15,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	"hmans.de/chatto/internal/testutil"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 )
 
 type staticOAuthHandler struct{ token string }
@@ -56,7 +56,7 @@ func TestMCPHandlerListsOnlyVisibleRoomsWithScopedToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	group, err := chattoCore.CreateRoomGroup(ctx, core.SystemActorID, "MCP Rooms", "")
+	group, err := chattoCore.RoomLayout().CreateRoomGroup(ctx, core.SystemActorID, "MCP Rooms", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestMCPHandlerListsOnlyVisibleRoomsWithScopedToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	wantTools := []string{"get_server_info", "get_current_user", "list_rooms", "list_room_messages", "post_message", "join_room", "leave_room"}
+	wantTools := []string{"get_server_info", "get_current_user", "list_rooms", "list_room_messages", "post_message", "join_room", "leave_room", "get_user", "add_reaction", "remove_reaction", "get_message", "update_message", "delete_message", "send_direct_message"}
 	if len(tools.Tools) != len(wantTools) {
 		t.Fatalf("tools = %#v, want %v", tools.Tools, wantTools)
 	}
@@ -140,7 +140,7 @@ func TestMCPHandlerListsOnlyVisibleRoomsWithScopedToken(t *testing.T) {
 		"get_current_user":   {"this MCP connection uses", "connected server"},
 		"list_rooms":         {"source of truth for room lists and room counts", "totalCount", "nextAfterRoomId"},
 		"list_room_messages": {"connected Chatto server", "nextBeforeEventId"},
-		"post_message":       {"connected Chatto server", "not idempotent"},
+		"post_message":       {"connected Chatto server", "idempotency_key", "30 minutes"},
 		"join_room":          {"connected Chatto server"},
 		"leave_room":         {"connected Chatto server"},
 	}
@@ -248,7 +248,7 @@ func TestMCPHandlerListsOnlyVisibleRoomsWithScopedToken(t *testing.T) {
 	}
 
 	postResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{
-		"room_id": visible.GetId(), "body": "Hello from MCP",
+		"room_id": visible.GetId(), "body": "Hello from MCP", "idempotency_key": "cdd8d7d2-a6ab-4bb3-a30a-edcc15266d41",
 	}})
 	if err != nil || postResult.IsError {
 		t.Fatalf("CallTool post_message: result=%#v err=%v", postResult, err)
@@ -257,6 +257,117 @@ func TestMCPHandlerListsOnlyVisibleRoomsWithScopedToken(t *testing.T) {
 	decodeStructuredContent(t, postResult.StructuredContent, &posted)
 	if posted.Message.RoomID != visible.GetId() || posted.Message.AuthorID != viewer.GetId() || posted.Message.Body != "Hello from MCP" || posted.Message.ID == "" {
 		t.Fatalf("post_message = %#v", posted)
+	}
+
+	profileResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_user", Arguments: map[string]any{"username": viewer.GetLogin()}})
+	if err != nil || profileResult.IsError {
+		t.Fatalf("profile: %v %#v", err, profileResult)
+	}
+	var profile getUserOutput
+	decodeStructuredContent(t, profileResult.StructuredContent, &profile)
+	if profile.ID != viewer.GetId() || profile.Username != viewer.GetLogin() {
+		t.Fatal("wrong public profile")
+	}
+	replyResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{"room_id": visible.GetId(), "body": "Thread reply", "thread_root_message_id": posted.Message.ID, "in_reply_to_message_id": posted.Message.ID}})
+	if err != nil || replyResult.IsError {
+		t.Fatalf("thread reply: %v %#v", err, replyResult)
+	}
+	var reply postMessageOutput
+	decodeStructuredContent(t, replyResult.StructuredContent, &reply)
+	if reply.Message.ThreadRootMessageID != posted.Message.ID || reply.Message.InReplyToMessageID != posted.Message.ID {
+		t.Fatal("lost thread/reply relationship")
+	}
+	threadResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_room_messages", Arguments: map[string]any{"room_id": visible.GetId(), "thread_root_message_id": posted.Message.ID, "limit": 1}})
+	if err != nil || threadResult.IsError {
+		t.Fatalf("thread read: %v %#v", err, threadResult)
+	}
+	var thread listRoomMessagesOutput
+	decodeStructuredContent(t, threadResult.StructuredContent, &thread)
+	if len(thread.Messages) != 2 || thread.Messages[0].ID != posted.Message.ID || thread.Messages[1].ID != reply.Message.ID {
+		t.Fatalf("thread root and reply missing: %#v", thread)
+	}
+
+	secondReplyResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{"room_id": visible.Id, "body": "Second thread reply", "thread_root_message_id": posted.Message.ID}})
+	if err != nil || secondReplyResult.IsError {
+		t.Fatal("second reply failed", err)
+	}
+	var secondReply postMessageOutput
+	decodeStructuredContent(t, secondReplyResult.StructuredContent, &secondReply)
+	firstPage, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_room_messages", Arguments: map[string]any{"room_id": visible.Id, "thread_root_message_id": posted.Message.ID, "limit": 1}})
+	if err != nil || firstPage.IsError {
+		t.Fatal("first thread page failed", err)
+	}
+	decodeStructuredContent(t, firstPage.StructuredContent, &thread)
+	if thread.NextBeforeEventID != secondReply.Message.ID || len(thread.Messages) != 2 {
+		t.Fatal("thread cursor/root incorrect")
+	}
+	older, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_room_messages", Arguments: map[string]any{"room_id": visible.Id, "thread_root_message_id": posted.Message.ID, "before_event_id": thread.NextBeforeEventID, "limit": 1}})
+	if err != nil || older.IsError {
+		t.Fatal("older thread page failed", err)
+	}
+	var olderPage listRoomMessagesOutput
+	decodeStructuredContent(t, older.StructuredContent, &olderPage)
+	if len(olderPage.Messages) != 1 || olderPage.Messages[0].ID != reply.Message.ID || olderPage.NextBeforeEventID != "" {
+		t.Fatalf("bad older page: %#v", olderPage)
+	}
+	badCursor, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_room_messages", Arguments: map[string]any{"room_id": visible.Id, "thread_root_message_id": posted.Message.ID, "before_event_id": posted.Message.ID}})
+	if err != nil || !badCursor.IsError {
+		t.Fatal("thread accepted non-reply cursor", err)
+	}
+	changedThread, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{"room_id": visible.Id, "body": "Hello from MCP", "thread_root_message_id": posted.Message.ID, "idempotency_key": "cdd8d7d2-a6ab-4bb3-a30a-edcc15266d41"}})
+	if err != nil || !changedThread.IsError {
+		t.Fatal("key replay accepted changed thread", err)
+	}
+	for _, test := range []struct {
+		name    string
+		changed bool
+	}{{"add_reaction", true}, {"add_reaction", false}, {"remove_reaction", true}, {"remove_reaction", false}} {
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: test.name, Arguments: map[string]any{"room_id": visible.GetId(), "message_id": reply.Message.ID, "emoji": "thumbsup"}})
+		if err != nil || result.IsError {
+			t.Fatalf("reaction: %v %#v", err, result)
+		}
+		var reaction reactionOutput
+		decodeStructuredContent(t, result.StructuredContent, &reaction)
+		if reaction.Changed != test.changed {
+			t.Fatalf("%s changed=%v", test.name, reaction.Changed)
+		}
+	}
+	replayResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{
+		"room_id": visible.GetId(), "body": "Hello from MCP", "idempotency_key": "cdd8d7d2-a6ab-4bb3-a30a-edcc15266d41",
+	}})
+	if err != nil || replayResult.IsError {
+		t.Fatalf("replay post_message: result=%#v err=%v", replayResult, err)
+	}
+	var replayed postMessageOutput
+	decodeStructuredContent(t, replayResult.StructuredContent, &replayed)
+	if replayed.Message.ID != posted.Message.ID {
+		t.Fatalf("replay identity = %q, want %q", replayed.Message.ID, posted.Message.ID)
+	}
+	mismatchResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{
+		"room_id": visible.GetId(), "body": "Changed request", "idempotency_key": "cdd8d7d2-a6ab-4bb3-a30a-edcc15266d41",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := assertToolFailure(t, mismatchResult, tools, "post_message")
+	if failure.Code != "idempotency_conflict" || failure.Outcome != "not_applied" || failure.Retry != "never" {
+		t.Fatalf("mismatched send = %#v", failure)
+	}
+	if err := chattoCore.DenyUserRoomPermission(ctx, core.SystemActorID, visible.GetId(), viewer.GetId(), core.PermMessageRead); err != nil {
+		t.Fatal(err)
+	}
+	deniedReplay, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "post_message", Arguments: map[string]any{
+		"room_id": visible.GetId(), "body": "Hello from MCP", "idempotency_key": "cdd8d7d2-a6ab-4bb3-a30a-edcc15266d41",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedFailure := assertToolFailure(t, deniedReplay, tools, "post_message")
+	if deniedFailure.Outcome != "applied" || deniedFailure.Retry != "never" || deniedFailure.RetrySameRequest {
+		t.Fatalf("committed send under revoked read access = %#v", deniedFailure)
+	}
+	if err := chattoCore.GrantUserRoomPermission(ctx, core.SystemActorID, visible.GetId(), viewer.GetId(), core.PermMessageRead); err != nil {
+		t.Fatal(err)
 	}
 
 	messagesResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_room_messages", Arguments: map[string]any{
@@ -280,6 +391,15 @@ func TestMCPHandlerListsOnlyVisibleRoomsWithScopedToken(t *testing.T) {
 	if left.RoomID != visible.GetId() || !left.Left {
 		t.Fatalf("leave_room = %#v", left)
 	}
+	deniedReaction, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "add_reaction", Arguments: map[string]any{"room_id": visible.Id, "message_id": reply.Message.ID, "emoji": "heart"}})
+	if err != nil || !deniedReaction.IsError {
+		t.Fatal("reaction bypassed membership", err)
+	}
+	deniedThread, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_room_messages", Arguments: map[string]any{"room_id": visible.Id, "thread_root_message_id": posted.Message.ID}})
+	if err != nil || !deniedThread.IsError {
+		t.Fatal("thread read bypassed membership", err)
+	}
+
 }
 
 func TestMCPHandlerServesProtocol20260728OverRawHTTP(t *testing.T) {
@@ -297,6 +417,7 @@ func TestMCPHandlerServesProtocol20260728OverRawHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, chattoCore, owner.GetId())
 	bot, err := chattoCore.CreateBot(ctx, owner.GetId(), "raw_mcp_bot", "Raw MCP Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -304,7 +425,7 @@ func TestMCPHandlerServesProtocol20260728OverRawHTTP(t *testing.T) {
 	if err := chattoCore.SetUserPermissionState(ctx, owner.GetId(), bot.User.GetId(), core.PermissionTargetScope{Kind: core.MatrixScopeServer}, core.PermRoomList, core.PermissionStateAllow); err != nil {
 		t.Fatalf("grant bot room.list: %v", err)
 	}
-	group, err := chattoCore.CreateRoomGroup(ctx, core.SystemActorID, "Raw MCP Rooms", "")
+	group, err := chattoCore.RoomLayout().CreateRoomGroup(ctx, core.SystemActorID, "Raw MCP Rooms", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup: %v", err)
 	}
@@ -364,12 +485,60 @@ func TestMCPHandlerServesProtocol20260728OverRawHTTP(t *testing.T) {
 	}`)
 	var discovery struct {
 		Result struct {
-			SupportedVersions []string `json:"supportedVersions"`
+			SupportedVersions []string                   `json:"supportedVersions"`
+			Capabilities      map[string]json.RawMessage `json:"capabilities"`
 		} `json:"result"`
 	}
 	decodeMCPResponse(t, discover, &discovery)
 	if !slices.Contains(discovery.Result.SupportedVersions, "2026-07-28") {
 		t.Fatalf("supportedVersions = %v, want 2026-07-28", discovery.Result.SupportedVersions)
+	}
+	for _, capability := range []string{"prompts", "resources", "logging"} {
+		if _, ok := discovery.Result.Capabilities[capability]; ok {
+			t.Fatalf("unexpected capability %q", capability)
+		}
+	}
+	if tools := string(discovery.Result.Capabilities["tools"]); tools != "{}" {
+		t.Fatalf("tools capability = %s, want no catalog subscription", tools)
+	}
+	for _, method := range []string{"prompts/list", "prompts/get", "resources/list", "resources/read", "resources/templates/list", "completion/complete"} {
+		t.Run(method, func(t *testing.T) {
+			params := map[string]any{"_meta": map[string]any{
+				"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+				"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+			}}
+			name := ""
+			if method == "prompts/get" {
+				name = "unused"
+				params["name"] = name
+			}
+			if method == "resources/read" {
+				name = "test:///unused"
+				params["uri"] = name
+			}
+			body, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 17, "method": method,
+				"params": params,
+			})
+			if err != nil {
+				t.Fatalf("encode unsupported method: %v", err)
+			}
+			request := newRawMCPRequest(bot.APIKey, method, name, string(body))
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			var result struct {
+				ID    int `json:"id"`
+				Error struct {
+					Code int `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+				t.Fatalf("decode unsupported method: %v", err)
+			}
+			if response.Code != http.StatusNotFound || result.ID != 17 || result.Error.Code != -32601 {
+				t.Fatalf("unsupported method status/id/code = %d/%d/%d, want 404/17/-32601", response.Code, result.ID, result.Error.Code)
+			}
+		})
 	}
 
 	list := performRawMCPRequest(t, handler, bot.APIKey, "tools/list", "", `{
@@ -390,7 +559,7 @@ func TestMCPHandlerServesProtocol20260728OverRawHTTP(t *testing.T) {
 		} `json:"result"`
 	}
 	decodeMCPResponse(t, list, &tools)
-	wantTools := []string{"get_server_info", "get_current_user", "list_rooms", "list_room_messages", "post_message", "join_room", "leave_room"}
+	wantTools := []string{"get_server_info", "get_current_user", "list_rooms", "list_room_messages", "post_message", "join_room", "leave_room", "get_user", "add_reaction", "remove_reaction", "get_message", "update_message", "delete_message", "send_direct_message"}
 	if len(tools.Result.Tools) != len(wantTools) {
 		t.Fatalf("tools = %#v, want %v", tools.Result.Tools, wantTools)
 	}
@@ -535,7 +704,7 @@ func TestMCPHandlerServesConfiguredAliasAndRejectsWrongHostAndCrossOriginBrowser
 	}
 }
 
-func TestMCPHandlerRejectsHumanBearerWithoutCompleteMCPGrant(t *testing.T) {
+func TestMCPHandlerRejectsHumanBearerWithoutValidMCPGrant(t *testing.T) {
 	_, nc := testutil.StartSharedNATS(t)
 	chattoCore, err := core.NewChattoCore(context.Background(), nc, config.CoreConfig{
 		SecretKey: "test-core-secret", Assets: config.AssetsConfig{SigningSecret: "test-signing-secret"},
@@ -561,12 +730,14 @@ func TestMCPHandlerRejectsHumanBearerWithoutCompleteMCPGrant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CurrentAuthGeneration: %v", err)
 	}
-	legacyGrant, err := chattoCore.CreateOAuthBearerSessionForClientGrant(ctx, viewer.GetId(), "https://agent.example/client.json", "https://chat.example/mcp", []string{config.MCPRoomsReadScope}, generation)
-	if err != nil {
-		t.Fatalf("CreateOAuthBearerSessionForClientGrant: %v", err)
-	}
-	if _, err := verifier(ctx, legacyGrant.AccessToken, nil); err == nil {
-		t.Fatal("resource-bound bearer without the complete current MCP grant was accepted")
+	for _, scopes := range [][]string{nil, {"unknown"}, {config.MCPRoomsReadScope, "unknown"}} {
+		grant, err := chattoCore.CreateOAuthBearerSessionForClientGrant(ctx, viewer.GetId(), "https://agent.example/client.json", "https://chat.example/mcp", scopes, generation)
+		if err != nil {
+			t.Fatalf("CreateOAuthBearerSessionForClientGrant: %v", err)
+		}
+		if _, err := verifier(ctx, grant.AccessToken, nil); err == nil {
+			t.Fatalf("resource-bound bearer with invalid scopes %v was accepted", scopes)
+		}
 	}
 }
 
@@ -584,6 +755,7 @@ func TestMCPTokenVerifierAcceptsCurrentBotAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	allowBotCreation(t, ctx, chattoCore, owner.GetId())
 	bot, err := chattoCore.CreateBot(ctx, owner.GetId(), "mcp_bot", "MCP Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -618,7 +790,7 @@ func TestMCPHandlerAppliesOwnerPrivilegedModeGate(t *testing.T) {
 	if err := chattoCore.AssignOwnerRole(ctx, owner.GetId()); err != nil {
 		t.Fatalf("AssignOwnerRole: %v", err)
 	}
-	group, err := chattoCore.CreateRoomGroup(ctx, core.SystemActorID, "MCP Owner Rooms", "")
+	group, err := chattoCore.RoomLayout().CreateRoomGroup(ctx, core.SystemActorID, "MCP Owner Rooms", "")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup: %v", err)
 	}
@@ -676,29 +848,14 @@ func TestMCPHandlerAppliesOwnerPrivilegedModeGate(t *testing.T) {
 		t.Fatal("owner MCP session listed a room that only the owner override allows")
 	}
 	// Resource-bound MCP tokens cannot activate privileged mode.
-	if _, err := chattoCore.SetBearerPrivilegedMode(ctx, credentials.AccessToken, true); !errors.Is(err, core.ErrAuthTokenNotFound) {
+	if _, err := chattoCore.SetBearerPrivilegedMode(ctx, credentials.AccessToken, core.ActivateAllPrivilegedRoles); !errors.Is(err, core.ErrAuthTokenNotFound) {
 		t.Fatalf("SetBearerPrivilegedMode error = %v, want ErrAuthTokenNotFound", err)
 	}
 }
 
 func startTestCore(t *testing.T, chattoCore *core.ChattoCore) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- chattoCore.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("ChattoCore did not stop")
-		}
-	})
-	bootCtx, bootCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer bootCancel()
-	if err := chattoCore.WaitForBoot(bootCtx); err != nil {
-		t.Fatalf("WaitForBoot: %v", err)
-	}
+	testutil.StartService(t, "ChattoCore", chattoCore.Run, chattoCore.WaitForBoot)
 }
 
 func roomResultsContain(rooms []roomResult, roomID string) bool {
@@ -775,5 +932,14 @@ func decodeMCPResponse(t *testing.T, response *httptest.ResponseRecorder, target
 	t.Helper()
 	if err := json.Unmarshal(response.Body.Bytes(), target); err != nil {
 		t.Fatalf("decode MCP response: %v: %s", err, response.Body.String())
+	}
+}
+
+// allowBotCreation grants bot.create to one human account. Fresh servers grant
+// it only to admin, so tests that create bots as ordinary members call this.
+func allowBotCreation(t testing.TB, ctx context.Context, c *core.ChattoCore, userID string) {
+	t.Helper()
+	if err := c.GrantUserPermission(ctx, core.SystemActorID, userID, core.PermBotCreate); err != nil {
+		t.Fatalf("grant bot.create: %v", err)
 	}
 }

@@ -9,12 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 func TestMessagePostRejectsAttachmentUploadedByAnotherRoomMember(t *testing.T) {
@@ -92,17 +95,16 @@ func TestDeletingLegacyMessageAliasDoesNotDeleteCanonicalAsset(t *testing.T) {
 }
 
 func TestConcurrentMessagePostsAttachAssetOnceAcrossReplicas(t *testing.T) {
-	chatto, nc := setupTestCore(t)
+	ns, _ := testutil.StartNATS(t)
+	chatto := startReplica(t, ns, testCoreConfig())
 	ctx := testContext(t)
 	user, _, room := setupAttachmentOwnershipUsers(t, chatto, ctx, "attachment-race")
 	attachment := uploadRoomAttachmentForUser(t, chatto, ctx, user.Id, room.Id, "race.png")
 
-	replica, err := NewChattoCore(ctx, nc, config.CoreConfig{
+	replica := startReplica(t, ns, config.CoreConfig{
 		SecretKey: "test-core-secret",
 		Assets:    config.AssetsConfig{SigningSecret: "test-signing-secret"},
 	})
-	require.NoError(t, err)
-	startCoreServices(t, replica)
 
 	cores := []*ChattoCore{chatto, replica}
 	ready := make(chan struct{}, len(cores))
@@ -158,7 +160,7 @@ func TestConcurrentMessagePostsAttachAssetOnceAcrossReplicas(t *testing.T) {
 	require.Equal(t, 1, rejected)
 }
 
-func setupAttachmentOwnershipUsers(t *testing.T, chatto *ChattoCore, ctx context.Context, suffix string) (*evtv1.User, *evtv1.User, *evtv1.Room) {
+func setupAttachmentOwnershipUsers(t *testing.T, chatto *ChattoCore, ctx context.Context, suffix string) (*readmodel.User, *readmodel.User, *readmodel.Room) {
 	t.Helper()
 	victim, err := chatto.CreateUser(ctx, SystemActorID, "av-"+suffix, "Asset Victim", "password123")
 	require.NoError(t, err)
@@ -227,8 +229,9 @@ func appendLegacyAttachmentMessage(t *testing.T, chatto *ChattoCore, ctx context
 	messageSubject := aggregate.SubjectFor(messageEvent)
 	sequences, err := chatto.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{
 		{
-			Subject: bodySubject, Event: bodyEvent, HasOCC: true,
-			ExpectedSeq: roomSeq, FilterSubject: roomFilter,
+			Subject: bodySubject,
+			Event:   bodyEvent,
+			Expect:  events.ExpectFilterSeq(roomFilter, roomSeq),
 		},
 		{Subject: messageSubject, Event: messageEvent},
 	})

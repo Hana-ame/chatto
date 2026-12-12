@@ -5,8 +5,8 @@ export default defineConfig({
   resolve: {
     alias: [
       {
-        find: /^runling\/agents$/,
-        replacement: fileURLToPath(new URL('./src/runtime/agents/index.ts', import.meta.url))
+        find: /^runling\/docker$/,
+        replacement: fileURLToPath(new URL('./src/runtime/docker.ts', import.meta.url))
       },
       {
         find: /^runling$/,

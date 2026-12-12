@@ -15,6 +15,12 @@ import {
 import { presenceStatusOrOffline } from './enumDefaults.js';
 import type { CustomUserStatus } from './userSummary.js';
 import { timeFormatOrAuto } from './timeFormat.js';
+import {
+  usernameChangeAvailabilityFromAPI,
+  type UsernameChangeAvailability,
+  type PasswordChangeAvailability,
+  type AccountDeletionAvailability
+} from './actionAvailability.js';
 
 export type CurrentUser = {
   id: string;
@@ -31,6 +37,13 @@ export type CurrentUser = {
   presenceStatus: PresenceStatus;
   hasVerifiedEmail: boolean;
   hasPassword: boolean;
+  /** Resource-scoped account action snapshots, absent on older servers. */
+  actions?: {
+    changeUsername?: UsernameChangeAvailability;
+    changePassword?: PasswordChangeAvailability;
+    deleteAccount?: AccountDeletionAvailability;
+  };
+  /** Legacy fallback for servers without actions.deleteAccount. */
   viewerCanDeleteAccount: boolean;
   lastLoginChange?: string | null;
   settings?: {
@@ -61,13 +74,17 @@ export type ViewerState = ViewerCapabilities & {
   viewerHasUnreadRooms: boolean;
   privilegedMode: {
     available: boolean;
+    /** Assigned protected roles. Absent on servers with legacy all-role activation. */
+    availableRoles?: string[];
     active: boolean;
     expiresAt: string | null;
   };
 };
 
 export type PrivilegedModeAPI = {
-  activate(): Promise<PrivilegedModeUpdate>;
+  /** Select one or more protected roles for this activation. Omit the argument
+   * to activate all assigned protected roles. */
+  activate(roleNames?: string[]): Promise<PrivilegedModeUpdate>;
   deactivate(): Promise<PrivilegedModeUpdate>;
   refresh(): Promise<GetViewerResponse>;
 };
@@ -81,8 +98,11 @@ export type PrivilegedModeUpdate = {
 export function createPrivilegedModeAPI(config: ConnectAPIConfig): PrivilegedModeAPI {
   const client = createChattoClient(ViewerService, config);
   return {
-    async activate() {
-      const response = await client.activatePrivilegedMode({});
+    async activate(roleNames) {
+      const response =
+        roleNames === undefined
+          ? await client.activatePrivilegedMode({})
+          : await client.activatePrivilegedRoles({ roleNames });
       if (!response.privilegedMode)
         throw new Error('privileged-mode response did not include state');
       if (!response.capabilities || !response.viewerPermissions)
@@ -122,7 +142,7 @@ const capabilityKeys = {
   adminViewSystem: 'admin.view-system',
   adminViewAudit: 'admin.view-audit',
   manageUserPermissions: 'user.manage-permissions',
-  manageInvites: 'user.invite'
+  manageInvites: 'user.manage-invites'
 } as const;
 
 /**
@@ -156,9 +176,6 @@ export function viewerResponseToState(response: GetViewerResponse): ViewerState 
     throw new Error('viewer response did not include a user profile');
   }
   const user = response.user.profile;
-  const grants = mapCapabilityGrants(response.capabilities?.grants);
-  const viewerPermissions = mapPermissionGrants(response.viewerPermissions?.permissions);
-  const can = (capability: string) => grants[capability] ?? false;
   return {
     user: {
       id: user.id,
@@ -179,6 +196,13 @@ export function viewerResponseToState(response: GetViewerResponse): ViewerState 
       presenceStatus: presenceStatusOrOffline(user.presenceStatus),
       hasVerifiedEmail: response.user.hasVerifiedEmail,
       hasPassword: response.user.hasPassword ?? false,
+      actions: response.user.actions
+        ? {
+            changeUsername: usernameChangeAvailabilityFromAPI(response.user.actions.changeUsername),
+            changePassword: response.user.actions.changePassword,
+            deleteAccount: response.user.actions.deleteAccount
+          }
+        : undefined,
       viewerCanDeleteAccount: response.user.viewerCanDeleteAccount ?? false,
       lastLoginChange: response.user.lastLoginChange?.toDate().toISOString() ?? null,
       settings: response.user.settings
@@ -189,6 +213,26 @@ export function viewerResponseToState(response: GetViewerResponse): ViewerState 
           }
         : null
     },
+    ...viewerAuthorizationFromAPI(response.capabilities?.grants, response.viewerPermissions),
+    viewerHasUnreadRooms: response.viewerState?.hasUnreadRooms ?? false,
+    privilegedMode: {
+      availableRoles: response.privilegedMode?.roleSelection?.availableRoles,
+      available: response.privilegedMode?.available ?? false,
+      active: response.privilegedMode?.active ?? false,
+      expiresAt: response.privilegedMode?.expiresAt?.toDate().toISOString() ?? null
+    }
+  };
+}
+
+/** Decode permission and capability decisions from an effective or preview snapshot. */
+export function viewerAuthorizationFromAPI(
+  capabilities: APIViewerCapabilities['grants'] | undefined,
+  permissions: ServerViewerPermissions | undefined
+) {
+  const grants = mapCapabilityGrants(capabilities);
+  const viewerPermissions = mapPermissionGrants(permissions?.permissions);
+  const can = (capability: string) => grants[capability] ?? false;
+  return {
     canViewAdmin: can(capabilityKeys.adminView),
     canStartDMs: can(capabilityKeys.dmStart),
     canAdminViewUsers: can(capabilityKeys.adminViewUsers),
@@ -200,13 +244,7 @@ export function viewerResponseToState(response: GetViewerResponse): ViewerState 
     canAdminViewAudit: can(capabilityKeys.adminViewAudit),
     canManageUserPermissions: can(capabilityKeys.manageUserPermissions),
     canManageInvites: can(capabilityKeys.manageInvites),
-    viewerPermissions,
-    viewerHasUnreadRooms: response.viewerState?.hasUnreadRooms ?? false,
-    privilegedMode: {
-      available: response.privilegedMode?.available ?? false,
-      active: response.privilegedMode?.active ?? false,
-      expiresAt: response.privilegedMode?.expiresAt?.toDate().toISOString() ?? null
-    }
+    viewerPermissions
   };
 }
 

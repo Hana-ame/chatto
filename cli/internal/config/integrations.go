@@ -117,10 +117,12 @@ func (c *PushConfig) IsConfigured() bool {
 	return c.Enabled && c.VAPIDPublicKey != "" && c.VAPIDPrivateKey != "" && c.VAPIDSubject != ""
 }
 
-// VideoConfig controls whether video uploads are accepted and their upload limit.
+// VideoConfig controls whether video uploads are accepted.
 type VideoConfig struct {
-	Enabled       bool              `toml:"enabled" env:"CHATTO_VIDEO_ENABLED" comment:"Allow video uploads and enqueue derivative processing. Requires at least one asset-processing worker."`
-	MaxUploadSize datasize.ByteSize `toml:"max_upload_size,commented" env:"CHATTO_VIDEO_MAX_UPLOAD_SIZE" comment:"Maximum size for video uploads. Supports human-readable formats like '100 MB'. Default: 100 MB."`
+	Enabled bool `toml:"enabled" env:"CHATTO_VIDEO_ENABLED" comment:"Allow video uploads and enqueue derivative processing. Requires at least one asset-processing worker."`
+	// MaxUploadSize is a deprecated migration input. ApplyDefaults combines it
+	// with the general limit by taking the larger value for all files.
+	MaxUploadSize datasize.ByteSize `toml:"max_upload_size,commented" env:"CHATTO_VIDEO_MAX_UPLOAD_SIZE" comment:"Deprecated. Set core.assets.max_upload_size and remove this setting. While present, the larger of the two limits applies to all files."`
 }
 
 // AssetProcessingConfig controls the durable asset-processing worker. Enabled
@@ -141,9 +143,9 @@ type AssetProcessingConfig struct {
 	WebPEnabled *bool `toml:"webp_enabled,commented" env:"CHATTO_ASSET_PROCESSING_WEBP_ENABLED" comment:"Deprecated alias for avif_enabled. Prefer avif_enabled / CHATTO_ASSET_PROCESSING_AVIF_ENABLED."`
 }
 
-// DefaultVideoMaxUploadSize is the default maximum size for video uploads (100 MB).
-const DefaultVideoMaxUploadSize datasize.ByteSize = 100 * datasize.MB
-
+// 【本地改动 2026-12-13 合并上游】上游删除了 DefaultVideoMaxUploadSize 常量
+// （video.max_upload_size 降级为 core.assets.max_upload_size 的迁移输入），
+// fork 无引用，一并删除；AVIFEnabledOrDefault 原样保留。
 // 【本地改动，2026-10-03 恢复】AVIFEnabledOrDefault 报告 room 附件图片上传时
 // 是否重编码为 AVIF，默认 true。故意不参考 worker 的 Enabled：重编码在上传
 // 路径上用普通 ffmpeg 直出，与 durable worker 是否内嵌无关。
@@ -166,26 +168,26 @@ func (c *AssetProcessingConfig) MaxConcurrentJobsOrDefault() int {
 	return c.MaxConcurrentJobs
 }
 
-// MaxUploadSizeOrDefault returns the max video upload size, defaulting to 100 MB.
-func (c *VideoConfig) MaxUploadSizeOrDefault() datasize.ByteSize {
-	if c.MaxUploadSize == 0 {
-		return DefaultVideoMaxUploadSize
-	}
-	return c.MaxUploadSize
-}
-
 // LiveKitConfig contains settings for LiveKit voice call integration.
 // LiveKit is an external media server that handles WebRTC voice/video connections.
 type LiveKitConfig struct {
-	Enabled          bool   `toml:"enabled" env:"CHATTO_LIVEKIT_ENABLED" comment:"Enable LiveKit voice call support. Requires a running LiveKit server."`
-	URL              string `toml:"url" env:"CHATTO_LIVEKIT_URL" comment:"LiveKit server WebSocket URL. Example: ws://localhost:7880 (dev) or wss://livekit.example.com (prod)."`
-	APIKey           string `toml:"api_key" env:"CHATTO_LIVEKIT_API_KEY" comment:"LiveKit API key."`
-	APISecret        string `toml:"api_secret" env:"CHATTO_LIVEKIT_API_SECRET" comment:"LiveKit API secret. NEVER SHARE THIS!"`
-	WebhookURL       string `toml:"webhook_url" env:"CHATTO_LIVEKIT_WEBHOOK_URL" comment:"URL where LiveKit sends webhook events. Defaults to {webserver.url}/webhooks/livekit."`
-	ServerID         string `toml:"server_id,commented" env:"CHATTO_LIVEKIT_SERVER_ID" comment:"Unique identifier for this server, prefixed to LiveKit room names. Required when multiple Chatto servers share the same LiveKit cluster."`
-	InstanceID       string `toml:"instance_id,commented" env:"CHATTO_LIVEKIT_INSTANCE_ID" comment:"Deprecated alias for server_id. Prefer server_id / CHATTO_LIVEKIT_SERVER_ID."`
-	WebhookAPIKey    string `toml:"webhook_api_key,commented" env:"CHATTO_LIVEKIT_WEBHOOK_API_KEY" comment:"API key LiveKit uses to sign webhooks. Falls back to api_key if not set. Required when the webhook signing key differs from the per-server API key."`
-	WebhookAPISecret string `toml:"webhook_api_secret,commented" env:"CHATTO_LIVEKIT_WEBHOOK_API_SECRET" comment:"API secret for webhook signature validation. Falls back to api_secret if not set."`
+	MaxGlobalParticipants *int   `toml:"max_global_participants,commented" env:"CHATTO_LIVEKIT_MAX_GLOBAL_PARTICIPANTS" comment:"Maximum concurrent participants Chatto admits across all calls on this server. -1 = unlimited (default), 0 = no new admissions."`
+	Enabled               bool   `toml:"enabled" env:"CHATTO_LIVEKIT_ENABLED" comment:"Enable LiveKit voice call support. Requires a running LiveKit server."`
+	URL                   string `toml:"url" env:"CHATTO_LIVEKIT_URL" comment:"LiveKit server WebSocket URL. Example: ws://localhost:7880 (dev) or wss://livekit.example.com (prod)."`
+	APIKey                string `toml:"api_key" env:"CHATTO_LIVEKIT_API_KEY" comment:"LiveKit API key."`
+	APISecret             string `toml:"api_secret" env:"CHATTO_LIVEKIT_API_SECRET" comment:"LiveKit API secret. NEVER SHARE THIS!"`
+	ServerID              string `toml:"server_id,commented" env:"CHATTO_LIVEKIT_SERVER_ID" comment:"Unique identifier for this server, prefixed to LiveKit room names. Required when multiple Chatto servers share the same LiveKit cluster."`
+	InstanceID            string `toml:"instance_id,commented" env:"CHATTO_LIVEKIT_INSTANCE_ID" comment:"Deprecated alias for server_id. Prefer server_id / CHATTO_LIVEKIT_SERVER_ID."`
+	WebhookAPIKey         string `toml:"webhook_api_key,commented" env:"CHATTO_LIVEKIT_WEBHOOK_API_KEY" comment:"API key LiveKit uses to sign webhooks. Falls back to api_key if not set. Required when the webhook signing key differs from the per-server API key."`
+	WebhookAPISecret      string `toml:"webhook_api_secret,commented" env:"CHATTO_LIVEKIT_WEBHOOK_API_SECRET" comment:"API secret for webhook signature validation. Falls back to api_secret if not set."`
+}
+
+// MaxGlobalParticipantsOrDefault returns the Chatto admission limit across all rooms.
+func (c *LiveKitConfig) MaxGlobalParticipantsOrDefault() int {
+	if c.MaxGlobalParticipants == nil {
+		return -1
+	}
+	return *c.MaxGlobalParticipants
 }
 
 // WebhookKeyPair returns the key/secret used to validate incoming LiveKit webhooks.

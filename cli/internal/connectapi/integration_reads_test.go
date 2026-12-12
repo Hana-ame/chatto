@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	"github.com/stretchr/testify/require"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 )
 
 func TestIntegrationRelationshipReads(t *testing.T) {
@@ -21,7 +21,7 @@ func TestIntegrationRelationshipReads(t *testing.T) {
 	root := env.post(room.Id, env.viewer.Id, "root", "")
 	ctx := withCaller(env.ctx, env.viewer)
 	var ids []string
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		user, err := env.core.CreateUser(env.ctx, core.SystemActorID, fmt.Sprintf("relationship-reader-%d", i), "Reader", "password")
 		require.NoError(t, err)
 		_, err = env.core.JoinRoom(env.ctx, user.Id, core.KindChannel, user.Id, room.Id)
@@ -32,6 +32,7 @@ func TestIntegrationRelationshipReads(t *testing.T) {
 		require.NoError(t, err)
 	}
 	slices.Sort(ids)
+	participantIDs := ids
 	for _, offset := range []int32{0, 4, 7} {
 		page := &apiv1.PageRequest{Limit: 4, Offset: offset}
 		reactions, err := env.messages.ListReactionUsers(ctx, connect.NewRequest(&apiv1.ListReactionUsersRequest{RoomId: room.Id, MessageEventId: root.Id, Emoji: "thumbsup", Page: page}))
@@ -40,7 +41,7 @@ func TestIntegrationRelationshipReads(t *testing.T) {
 		require.NoError(t, err)
 		want := ids[int(offset):min(int(offset)+4, len(ids))]
 		require.Equal(t, want, reactions.Msg.UserIds)
-		require.Equal(t, want, participants.Msg.UserIds)
+		require.Equal(t, participantIDs[int(offset):min(int(offset)+4, len(participantIDs))], participants.Msg.UserIds)
 		require.EqualValues(t, 7, reactions.Msg.Page.TotalCount)
 		require.EqualValues(t, 7, participants.Msg.Page.TotalCount)
 		require.Equal(t, offset == 0, reactions.Msg.Page.HasMore)
@@ -73,7 +74,7 @@ func TestIntegrationReadMarkers(t *testing.T) {
 	roomState, err := env.rooms.GetRoomReadState(ctx, roomReq)
 	require.NoError(t, err)
 	require.Nil(t, roomState.Msg.State.Marker)
-	_, exists, err := env.core.PeekLastReadEventID(env.ctx, reader.Id, room.Id)
+	_, exists, err := env.core.ReadState().PeekLastReadEventID(env.ctx, reader.Id, room.Id)
 	require.NoError(t, err)
 	require.False(t, exists, "reading must not initialize a marker")
 	threadState, err := env.threads.GetThreadReadState(ctx, threadReq)

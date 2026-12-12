@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Experimenten",
+      "title": "Experimentele functies",
+      "new_message_header": "Nieuwe berichtkop"
+    },
+    "desktop": {
+      "title": "Updates",
+      "subtitle": "Updates voor deze installatie",
+      "updates": "App-updates",
+      "unavailable": "Automatische updates zijn niet beschikbaar in deze installatie.",
+      "version": "Geïnstalleerde versie: {version}",
+      "ready_link": "Update gereed",
+      "restart_warning": "Opnieuw starten beëindigt actieve gesprekken en schermdelen.",
+      "restart": "Herstarten voor update",
+      "check": "Zoeken naar updates",
+      "preferences": "Updatevoorkeuren",
+      "automatic": "Automatisch zoeken en downloaden",
+      "channel": "Releasekanaal",
+      "stable": "Stabiel",
+      "beta": "Bèta",
+      "channel_help": "Automatische stabiele updates worden over 36 uur verspreid. Handmatige controles en Bèta slaan deze wachttijd over. Overschakelen naar Stabiel installeert nooit een oudere versie.",
+      "privacy": "Updates maken contact met GitHub, dat je IP-adres en updateverzoeken ontvangt. Chatto verstuurt geen accountgegevens of informatie over verbonden servers.",
+      "status": {
+        "idle": "Klaar om naar updates te zoeken.",
+        "checking": "Zoeken naar updates…",
+        "downloading": "Update downloaden…",
+        "ready": "Klaar om opnieuw te starten.",
+        "current": "Er is geen nieuwere update beschikbaar op dit kanaal.",
+        "error": "De updateactie is mislukt. Probeer het opnieuw.",
+        "changed": "De beschikbare versie is gewijzigd. Controleer opnieuw.",
+        "installing": "Herstart voorbereiden…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Beheer je wachtwoord, e-mailadressen en aanmeldmethoden.",
+        "profile": "Werk je naam, avatar en profielgegevens bij.",
+        "time": "Kies hoe deze server datums en tijden voor je weergeeft",
+        "notifications": "Configureer hoe u meldingen ontvangt",
+        "language": "Kies de taal en regionale bewoording voor deze browser.",
+        "bots": "Maak API-accounts en beheer precies wat ze kunnen doen",
+        "general": "Serveridentiteit, branding en berichten",
+        "neighbors": "Promoot bevriende Chatto-servers in je openbare gids",
+        "members": "Bekijk en beheer serverleden en hun rollen",
+        "registration": "Bepaal hoe nieuwe accounts lid worden van deze server.",
+        "invitations": "Maak en beheer uitnodigingscodes.",
+        "rooms": "Ruimtes maken, bewerken, ordenen en archiveren",
+        "moderation": "Actieve schorsingen voor kamers bekijken",
+        "roles": "Beheer rollen en hun leden.",
+        "permissions": "Beheer standaardrollen voor de hele server",
+        "security": "Aanmeldingsbeperkingen en accountbescherming",
+        "appearance": "Maak de app persoonlijk met kleuren, thema’s en weergaveopties.",
+        "composer": "Kies je berichteditor en hoe je berichten verstuurt.",
+        "voice": "Stel je microfoon, luidsprekers en gespreksvoorkeuren in.",
+        "system": "Controleer de serverstatus, opslag en achtergrondtaken.",
+        "event_log": "Bekijk servergebeurtenissen en onderzoek wijzigingen.",
+        "jobs": "Bekijk achtergrondtaken en probeer mislukte taken opnieuw."
+      },
+      "title": "Overzicht",
+      "shield_active": "Bevoorrechte modus actief",
+      "shield_notice": "Activeer de bevoorrechte modus met de schildknop naast je naam om je extra rechten op deze server te gebruiken."
+    },
     "nav": {
       "title": "Instellingen",
       "back_to_server": "Terug naar server",
@@ -31,7 +93,7 @@
         "drop_title": "Afbeelding neerzetten",
         "drop_subtitle": "Upload als je avatar",
         "alt": "Je avatar",
-        "description": "Upload een avatar. Het formaat van afbeeldingen wordt gewijzigd naar 256 x 256 pixels.",
+        "description": "Upload een avatar. Het formaat van afbeeldingen wordt gewijzigd naar 512 x 512 pixels.",
         "uploading": "Uploaden...",
         "upload": "Avatar uploaden",
         "change": "Avatar wijzigen",
@@ -118,10 +180,10 @@
       "conflict": "Dit profiel is gewijzigd terwijl je het bewerkte. Laad de pagina opnieuw en sla je wijzigingen daarna opnieuw op.",
       "save_button": "Wijzigingen opslaan",
       "bio": {
-        "label": "Bio",
+        "label": "Over",
         "description": "Tot {max} tekens, zichtbaar in je profiel.",
         "placeholder": "Vertel anderen kort iets over jezelf",
-        "too_long": "De bio mag maximaal {max} tekens bevatten."
+        "too_long": "De tekst mag maximaal {max} tekens bevatten."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Donker",
           "description": "Gebruik de donkere interface in deze browser"
+        }
+      },
+      "animations": {
+        "title": "Animaties",
+        "automatic": {
+          "label": "Automatisch",
+          "description": "Volg de systeemvoorkeur voor minder beweging"
+        },
+        "enabled": {
+          "label": "Ingeschakeld",
+          "description": "Altijd animaties tonen"
+        },
+        "disabled": {
+          "label": "Uitgeschakeld",
+          "description": "Wijzigingen zonder animaties tonen"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Pushmeldingen",
         "not_supported": "Pushmeldingen worden niet ondersteund in deze browser.",
+        "server_unconfigured": "Pushmeldingen zijn niet beschikbaar op deze server. De serverbeheerder heeft ze niet ingesteld.",
         "ios_home_screen_title": "Voeg Chatto toe aan je startscherm",
         "ios_home_screen_description": "Voeg op ondersteunde iOS/iPadOS-versies Chatto toe aan het startscherm en open het via het app-pictogram om pushmeldingen in te schakelen.",
         "blocked_title": "Pushmeldingen geblokkeerd",
@@ -283,13 +361,6 @@
         "label": "Pushmeldingen op dit apparaat",
         "description": "{device} · Geldt voor alle servers op dit apparaat.",
         "setup_failed": "Pushmeldingen konden niet worden ingesteld: {reason}"
-      },
-      "push_prompt": {
-        "title": "Pushmeldingen inschakelen",
-        "message": "Ontvang meldingen over directe berichten, vermeldingen en antwoorden, ook als Chatto gesloten is.",
-        "enable": "Inschakelen",
-        "enabled": "Pushmeldingen ingeschakeld",
-        "not_now": "Niet nu"
       },
       "sound": {
         "title": "Meldingsgeluid",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Overnemen",
           "off": "Uit",
-          "badge": "Markering",
+          "badge": "Bolletje voor ongelezen inhoud",
           "badge_hint": "Voegt alleen een neutraal bolletje voor ongelezen inhoud toe. Maakt geen melding, speelt geen geluid af en verstuurt geen pushmelding.",
-          "notification": "Melding",
+          "notification": "Melding in de app",
           "push_notification": "Pushmelding"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Gevolgde threads",
           "reaction": "Reacties op je berichten",
           "activity": "Activiteit",
+          "direct_call": "Directe oproepen",
+          "room_call": "Ruimteoproepen",
           "room_invitation": "Uitnodigingen voor ruimtes"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Berichten met @here wanneer je aanwezigheidsstatus niet offline is.",
           "all": "Berichten met @all in een ruimte waarvan je lid bent.",
           "followed_thread": "Nieuwe antwoorden in threads die je volgt.",
-          "reaction": "Reacties die andere leden aan je berichten toevoegen."
+          "reaction": "Reacties die andere leden aan je berichten toevoegen.",
+          "direct_call": "Oproepen die in een privégesprek beginnen.",
+          "room_call": "Oproepen die in een kanaalruimte beginnen.",
+          "room_invitation": "Uitnodigingen om deel te nemen aan ruimtes."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Wachtwoord",
         "add_description": "Voeg een wachtwoord toe zodat u direct kunt inloggen en de verbinding met uw laatste SSO-provider kunt verbreken.",
         "change_description": "Wijzig het wachtwoord dat wordt gebruikt voor direct inloggen.",
+        "sso_managed": "U kunt geen wachtwoord toevoegen of wijzigen omdat deze server eenmalige aanmelding (SSO) gebruikt. Beheer uw aanmeldgegevens bij uw identiteitsprovider.",
         "current_label": "Huidig wachtwoord",
         "current_required": "Voer uw huidige wachtwoord in.",
         "add_button": "Wachtwoord toevoegen",
@@ -442,6 +519,9 @@
         "already_set": "Dit account heeft al een wachtwoord."
       },
       "sso": {
+        "username_unavailable": "De gebruikersnaam van je aanmeldprovider kan niet worden toegewezen. Neem contact op met de serverbeheerder.",
+        "username_managed": "Je gebruikersnaam wordt beheerd door je aanmeldprovider en kan hier niet worden gewijzigd.",
+        "unlink_disabled": "De serverbeheerder staat niet toe dat deze provider wordt losgekoppeld.",
         "popup_blocked": "Sta pop-ups voor deze website toe en probeer opnieuw te koppelen.",
         "account_mismatch": "Meld je op deze server aan met het juiste account en start het koppelen opnieuw vanuit het oorspronkelijke venster.",
         "provider_unavailable": "Deze aanmeldprovider is niet meer beschikbaar.",
@@ -453,7 +533,19 @@
         "not_linked": "Niet gekoppeld",
         "link_button": "Link",
         "link_failed": "Kan aanmeldingsprovider niet koppelen",
+        "linked_close": "{provider} is nu gekoppeld. Je kunt dit venster sluiten.",
+        "link_confirm_body": "Na het koppelen kun je met {provider} inloggen bij Chatto.",
+        "close_window": "Venster sluiten",
         "fresh_auth_required": "Log opnieuw in voordat u een andere provider koppelt.",
+        "sso_fresh_auth_required": "Log voor je veiligheid opnieuw in voordat je je aanmeldmethoden wijzigt. Log uit, log in via je aanmeldprovider en probeer het dan opnieuw.",
+        "reverification_failed": "Chatto kon je aanmelding niet bevestigen. Probeer het opnieuw.",
+        "reverification_mismatch": "Je hebt ingelogd met een identiteit die bij een ander account hoort. Gebruik een identiteit die aan dit account is gekoppeld.",
+        "reverify_modal": {
+          "title": "Bevestig dat jij het bent",
+          "link_body": "Om {provider} te koppelen, moet Chatto eerst bevestigen dat jij het bent. Log opnieuw in met een provider die al aan dit account is gekoppeld. Daarna gaat Chatto verder met {provider}.",
+          "disconnect_body": "Om {provider} te ontkoppelen, moet Chatto eerst bevestigen dat jij het bent. Log opnieuw in met een provider die al aan dit account is gekoppeld. Daarna kun je het ontkoppelen bevestigen.",
+          "action": "Opnieuw inloggen met {provider}"
+        },
         "provider_unconfigured": "Provider niet meer geconfigureerd",
         "disconnect_button": "Verbinding verbreken",
         "disconnecting": "Verbinding verbreken...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Provider kan de verbinding niet verbreken",
-          "body": "{provider} is uw enige aanmeldingsmethode. Voeg een wachtwoord toe of koppel eerst een andere provider."
+          "body": "Stel een andere aanmeldmethode in die door deze server wordt ondersteund voordat u {provider} loskoppelt."
         },
         "fresh_auth_modal": {
-          "title": "Bevestig wachtwoord",
-          "body": "Voer uw huidige wachtwoord in voordat u {provider} koppelt.",
-          "action": "Ga door"
+          "title": "{provider} koppelen?",
+          "body": "Na het koppelen kun je met {provider} inloggen bij Chatto. Voer je huidige Chatto-wachtwoord in om door te gaan.",
+          "password": "Chatto-wachtwoord"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Bevestig wachtwoord",
@@ -499,6 +591,8 @@
       "subtitle": "Maak API-accounts en beheer precies wat ze kunnen doen",
       "singular": "bot",
       "list_title": "Bot-accounts",
+      "deactivated": "Gedeactiveerd",
+      "deactivated_notice": "Deze bot is gedeactiveerd. De server weigert zijn API-sleutels en inkomende webhooks tot een beheerder hem opnieuw activeert.",
       "loading": "Bots laden...",
       "empty_title": "Nog geen bots",
       "empty_body": "Maak een bot wanneer een integratie een eigen identiteit en rechten nodig heeft.",

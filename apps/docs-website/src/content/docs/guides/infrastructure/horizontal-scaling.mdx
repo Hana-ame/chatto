@@ -20,6 +20,39 @@ JetStream, so any replica can serve any request.
 
 <ArchDiagram />
 
+## Memory and startup
+
+Each Chatto replica keeps its own complete read models in memory. More replicas
+increase request capacity; they do not split that memory requirement. Server
+history increases memory use and startup work. Projection snapshots reduce the
+events that a replica must read at startup. Monitor startup duration, readiness,
+and memory use when you size replicas.
+
+### Reduce memory use
+
+To use less memory in each replica, set the Go garbage collector target:
+
+```yaml
+env:
+  - name: GOGC
+    value: '50'
+```
+
+By default (`GOGC=100`), the Go heap target is approximately two times the live
+heap. With `GOGC=50`, the target is approximately 1.5 times the live heap. Go
+collects garbage approximately two times as frequently and uses more CPU for
+it. Measure memory use, CPU use, and response times with your workload. Before
+you use a value below `50`, make sure that the additional memory decrease
+justifies the additional CPU cost.
+
+A container memory limit alone does not decrease memory use when the replica
+is far below the limit. At startup, Chatto sets the Go memory limit to 90% of
+the container memory limit, unless you set `GOMEMLIMIT`. The Go memory limit
+is a soft limit. Near the limit, Go collects
+garbage more frequently. If the live data is almost at the limit, the server
+process can become slow, and the kernel can stop it. Set the container limit
+sufficiently above the peak memory use that you monitor.
+
 ## Requirements
 
 - An external NATS deployment with JetStream. Use a cluster of 3 or more nodes
@@ -70,7 +103,7 @@ different node. For other authentication methods, see
   All server processes must use the same `webserver.cookie_signing_secret`,
   `webserver.cookie_encryption_secret` (when you set it), `core.secret_key`,
   and `core.assets.signing_secret`. If the values are different, cookies,
-  sessions, invite links, and asset URLs from one replica fail on a different
+  sessions, invitation codes, and asset URLs from one replica fail on a different
   replica.
 </Aside>
 
@@ -83,7 +116,7 @@ different node. For other authentication methods, see
 | `webserver.url` | Yes | Absolute links |
 | `webserver.cookie_signing_secret` | Yes | Browser-flow cookies and CSRF proofs |
 | `webserver.cookie_encryption_secret` | Yes, when set | Browser-flow cookie encryption |
-| `core.secret_key` | Yes | Sessions, tokens, OAuth codes, account flows, and invite links |
+| `core.secret_key` | Yes | Sessions, tokens, OAuth codes, account flows, and invitation codes |
 | `core.assets.signing_secret` | Yes | Asset URLs |
 | `livekit.server_id` | Yes, in one Chatto server | LiveKit room names |
 
@@ -231,9 +264,13 @@ startupProbe:
   httpGet:
     path: /readyz
     port: 4000
-  failureThreshold: 15
+  failureThreshold: 300
   periodSeconds: 2
 ```
+
+Allow enough startup time for JetStream recovery and event replay. These
+probes allow ten minutes. Chatto retries transient storage provisioning errors
+with bounded backoff. It does not become ready until initialization completes.
 
 ## Voice and Video Calls with Multiple Server Processes
 

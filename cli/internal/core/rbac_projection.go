@@ -1,22 +1,29 @@
 package core
 
 import (
+	"slices"
 	"sort"
+
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // RBACProjection derives deployment-wide roles, role assignments, and
 // explicit permission decisions from durable evt.rbac.> events.
 type RBACProjection struct {
 	events.MemoryProjection
-	roles       map[string]*evtv1.Role
-	assignments map[string]map[string]struct{} // userID -> roleName set
+	roles map[string]*readmodel.Role
+	// assignments maps userID -> roleName -> owner. The owner is the identity
+	// issuer of the auth provider whose group_roles mapping created the
+	// assignment, or empty for an admin or configuration assignment. Only the
+	// owning provider revokes an assignment (FDR-050).
+	assignments map[string]map[string]string
 	decisions   map[rbacDecisionKey]DecisionKind
 	replayGuard projectionReplayGuard
 }
@@ -41,8 +48,8 @@ type ScopedRolePermissionDecision struct {
 
 func NewRBACProjection() *RBACProjection {
 	return &RBACProjection{
-		roles:       make(map[string]*evtv1.Role),
-		assignments: make(map[string]map[string]struct{}),
+		roles:       make(map[string]*readmodel.Role),
+		assignments: make(map[string]map[string]string),
 		decisions:   make(map[rbacDecisionKey]DecisionKind),
 		replayGuard: newProjectionReplayGuard(),
 	}
@@ -69,6 +76,13 @@ func (p *RBACProjection) Apply(event *evtv1.Event, seq uint64) error {
 		p.applyRoleDisplayNameChanged(e.RbacRoleDisplayNameChanged.GetRoleName(), e.RbacRoleDisplayNameChanged.GetDisplayName())
 	case *evtv1.Event_RbacRoleDescriptionChanged:
 		p.applyRoleDescriptionChanged(e.RbacRoleDescriptionChanged.GetRoleName(), e.RbacRoleDescriptionChanged.GetDescription())
+	case *evtv1.Event_RbacRoleProtectionChanged:
+		change := e.RbacRoleProtectionChanged
+		if role := p.roles[change.GetRoleName()]; role != nil && role.Name != RoleOwner && role.Name != RoleEveryone {
+			updated := role.Clone()
+			updated.RequiresShieldMode = change.GetRequiresShieldMode()
+			p.roles[role.Name] = updated
+		}
 	case *evtv1.Event_RbacRolePingableChanged:
 		p.applyRolePingableChanged(e.RbacRolePingableChanged.GetRoleName(), e.RbacRolePingableChanged.GetPingable())
 	case *evtv1.Event_RbacRoleDeleted:
@@ -76,7 +90,7 @@ func (p *RBACProjection) Apply(event *evtv1.Event, seq uint64) error {
 	case *evtv1.Event_RbacRolesReordered:
 		p.applyRolesReordered(e.RbacRolesReordered.GetRoleNames())
 	case *evtv1.Event_RbacRoleAssigned:
-		p.applyRoleAssigned(e.RbacRoleAssigned.GetUserId(), e.RbacRoleAssigned.GetRoleName())
+		p.applyRoleAssigned(e.RbacRoleAssigned.GetUserId(), e.RbacRoleAssigned.GetRoleName(), e.RbacRoleAssigned.GetReason().GetProviderGroups().GetIssuer())
 	case *evtv1.Event_RbacRoleRevoked:
 		p.applyRoleRevoked(e.RbacRoleRevoked.GetUserId(), e.RbacRoleRevoked.GetRoleName())
 	case *evtv1.Event_RbacPermissionGranted:
@@ -112,24 +126,34 @@ func (p *RBACProjection) CompleteStartupReplay() {
 	p.replayGuard.completeReplay()
 }
 
-func rbacRoleFromCreated(event *evtv1.RbacRoleCreatedEvent) *evtv1.Role {
+func rbacRoleFromCreated(event *evtv1.RbacRoleCreatedEvent) *readmodel.Role {
 	if event == nil {
 		return nil
 	}
-	return &evtv1.Role{
-		Name:        event.GetRoleName(),
-		DisplayName: event.GetDisplayName(),
-		Description: event.GetDescription(),
-		Position:    event.GetRank(),
-		Pingable:    event.GetPingable(),
+	// Built-in roles predate the stored setting. Replay their creation with
+	// the built-in defaults, then apply any later protection changes.
+	protected := event.RequiresShieldMode
+	switch event.RoleName {
+	case RoleOwner, RoleAdmin, RoleModerator:
+		protected = true
+	case RoleEveryone:
+		protected = false
+	}
+	return &readmodel.Role{
+		Name:               event.GetRoleName(),
+		DisplayName:        event.GetDisplayName(),
+		Description:        event.GetDescription(),
+		Position:           event.GetRank(),
+		Pingable:           event.GetPingable(),
+		RequiresShieldMode: protected,
 	}
 }
 
-func (p *RBACProjection) applyRoleUpsert(role *evtv1.Role) {
+func (p *RBACProjection) applyRoleUpsert(role *readmodel.Role) {
 	if role == nil || role.GetName() == "" {
 		return
 	}
-	p.roles[role.GetName()] = proto.Clone(role).(*evtv1.Role)
+	p.roles[role.GetName()] = role.Clone()
 }
 
 func (p *RBACProjection) applyRoleDisplayNameChanged(roleName, displayName string) {
@@ -140,7 +164,7 @@ func (p *RBACProjection) applyRoleDisplayNameChanged(roleName, displayName strin
 	if role == nil {
 		return
 	}
-	updated := proto.Clone(role).(*evtv1.Role)
+	updated := role.Clone()
 	updated.DisplayName = displayName
 	p.roles[roleName] = updated
 }
@@ -153,7 +177,7 @@ func (p *RBACProjection) applyRoleDescriptionChanged(roleName, description strin
 	if role == nil {
 		return
 	}
-	updated := proto.Clone(role).(*evtv1.Role)
+	updated := role.Clone()
 	updated.Description = description
 	p.roles[roleName] = updated
 }
@@ -166,7 +190,7 @@ func (p *RBACProjection) applyRolePingableChanged(roleName string, pingable bool
 	if role == nil {
 		return
 	}
-	updated := proto.Clone(role).(*evtv1.Role)
+	updated := role.Clone()
 	updated.Pingable = pingable
 	p.roles[roleName] = updated
 }
@@ -181,7 +205,7 @@ func (p *RBACProjection) applyRolesReordered(roleNames []string) {
 		for isSystemPosition(position) {
 			position++
 		}
-		updated := proto.Clone(role).(*evtv1.Role)
+		updated := role.Clone()
 		updated.Position = position
 		p.roles[roleName] = updated
 		position++
@@ -206,14 +230,19 @@ func (p *RBACProjection) applyRoleDeleted(roleName string) {
 	}
 }
 
-func (p *RBACProjection) applyRoleAssigned(userID, roleName string) {
+// applyRoleAssigned records an assignment and its owner. A repeated
+// assignment keeps the owner of the assignment that already exists.
+func (p *RBACProjection) applyRoleAssigned(userID, roleName, ownerIssuer string) {
 	if userID == "" || roleName == "" {
 		return
 	}
 	if p.assignments[userID] == nil {
-		p.assignments[userID] = make(map[string]struct{})
+		p.assignments[userID] = make(map[string]string)
 	}
-	p.assignments[userID][roleName] = struct{}{}
+	if _, assigned := p.assignments[userID][roleName]; assigned {
+		return
+	}
+	p.assignments[userID][roleName] = ownerIssuer
 }
 
 func (p *RBACProjection) applyRoleRevoked(userID, roleName string) {
@@ -376,14 +405,22 @@ func rbacDecisionKeyFor(scope PermissionScope, scopeID, subject string, perm Per
 	}
 }
 
-func (p *RBACProjection) GetRole(name string) (*evtv1.Role, bool) {
+func (p *RBACProjection) GetRole(name string) (*readmodel.Role, bool) {
 	p.RLock()
 	defer p.RUnlock()
 	role := p.roles[name]
 	if role == nil {
 		return nil, false
 	}
-	return proto.Clone(role).(*evtv1.Role), true
+	return role.Clone(), true
+}
+
+// RoleRequiresShieldMode reports whether the role's grants require selection.
+func (p *RBACProjection) RoleRequiresShieldMode(name string) bool {
+	p.RLock()
+	defer p.RUnlock()
+	role := p.roles[name]
+	return role != nil && role.RequiresShieldMode
 }
 
 func (p *RBACProjection) RoleExists(name string) bool {
@@ -392,12 +429,12 @@ func (p *RBACProjection) RoleExists(name string) bool {
 	return p.roles[name] != nil
 }
 
-func (p *RBACProjection) ListRoles() []*evtv1.Role {
+func (p *RBACProjection) ListRoles() []*readmodel.Role {
 	p.RLock()
 	defer p.RUnlock()
-	roles := make([]*evtv1.Role, 0, len(p.roles))
+	roles := make([]*readmodel.Role, 0, len(p.roles))
 	for _, role := range p.roles {
-		roles = append(roles, proto.Clone(role).(*evtv1.Role))
+		roles = append(roles, role.Clone())
 	}
 	sort.SliceStable(roles, func(i, j int) bool {
 		if roles[i].GetPosition() != roles[j].GetPosition() {
@@ -424,6 +461,36 @@ func (p *RBACProjection) HasRole(userID, roleName string) bool {
 	defer p.RUnlock()
 	_, ok := p.assignments[userID][roleName]
 	return ok
+}
+
+// ProviderAssignments returns the sorted role names of the user's assignments
+// that the auth provider with identity issuer owns. An empty issuer matches
+// nothing, because admin assignments have no owner.
+func (p *RBACProjection) ProviderAssignments(userID, issuer string) []string {
+	if issuer == "" {
+		return nil
+	}
+	p.RLock()
+	defer p.RUnlock()
+	var roleNames []string
+	for roleName, owner := range p.assignments[userID] {
+		if owner == issuer {
+			roleNames = append(roleNames, roleName)
+		}
+	}
+	sort.Strings(roleNames)
+	return roleNames
+}
+
+// AssignmentOwner returns the identity issuer of the auth provider that owns
+// the user's assignment of roleName. It is empty for an admin or
+// configuration assignment. assigned is false when the user does not have the
+// role.
+func (p *RBACProjection) AssignmentOwner(userID, roleName string) (ownerIssuer string, assigned bool) {
+	p.RLock()
+	defer p.RUnlock()
+	ownerIssuer, assigned = p.assignments[userID][roleName]
+	return ownerIssuer, assigned
 }
 
 func (p *RBACProjection) GetRoleUsers(roleName string) []string {
@@ -549,35 +616,18 @@ func (p *RBACProjection) DecisionsForRoleServer(roleName string) (grants []Permi
 	return p.DecisionsFor(ScopeServer, "", roleName)
 }
 
-// HasAnyPrivilegedModeAllow reports whether the user, everyone, or one of the
-// user's assigned roles has an explicit allow for an elevation-required
-// permission at any scope. Effective authorization still resolves denies and
-// scope precedence when the user performs an action.
-func (p *RBACProjection) HasAnyPrivilegedModeAllow(userID string) bool {
+// ProtectedRoles returns the user's assigned protected roles in name order.
+func (p *RBACProjection) ProtectedRoles(userID string) []string {
 	p.RLock()
 	defer p.RUnlock()
-	roles := p.assignments[userID]
-	for key, decision := range p.decisions {
-		if decision != DecisionAllow {
-			continue
-		}
-		metadata, known := GetPermissionMetadata(key.permission)
-		if !known || !metadata.RequiresPrivilegedMode {
-			continue
-		}
-		if key.subjectKind == evtv1.RbacPermissionSubjectKind_RBAC_PERMISSION_SUBJECT_KIND_USER && key.subject == userID {
-			return true
-		}
-		if key.subjectKind == evtv1.RbacPermissionSubjectKind_RBAC_PERMISSION_SUBJECT_KIND_ROLE && (key.subject == RoleEveryone) {
-			return true
-		}
-		if key.subjectKind == evtv1.RbacPermissionSubjectKind_RBAC_PERMISSION_SUBJECT_KIND_ROLE {
-			if _, assigned := roles[key.subject]; assigned {
-				return true
-			}
+	var names []string
+	for name := range p.assignments[userID] {
+		if role := p.roles[name]; role != nil && role.RequiresShieldMode {
+			names = append(names, name)
 		}
 	}
-	return false
+	slices.Sort(names)
+	return names
 }
 
 func (p *RBACProjection) NextAvailablePosition() int32 {
@@ -600,5 +650,54 @@ func (p *RBACProjection) NextAvailablePosition() int32 {
 }
 
 func sortPermissions(perms []Permission) {
-	sort.Slice(perms, func(i, j int) bool { return perms[i] < perms[j] })
+	slices.Sort(perms)
+}
+
+// RoleCounts describes current human membership and explicit permission rows.
+// Grants and denials count each scope separately; inherited and virtual
+// permission outcomes do not add rows.
+type RoleCounts struct {
+	MemberCount           uint64
+	PermissionGrantCount  uint64
+	PermissionDenialCount uint64
+}
+
+// RoleCounts returns detached totals in one pass over active humans and
+// permission decisions. The caller supplies active human IDs without profiles.
+func (p *RBACProjection) RoleCounts(activeHumanIDs []string) map[string]RoleCounts {
+	p.RLock()
+	defer p.RUnlock()
+	counts := make(map[string]RoleCounts, len(p.roles))
+	for name := range p.roles {
+		counts[name] = RoleCounts{}
+	}
+	for _, userID := range activeHumanIDs {
+		for roleName := range p.assignments[userID] {
+			if roleName == RoleEveryone || p.roles[roleName] == nil {
+				continue
+			}
+			entry := counts[roleName]
+			entry.MemberCount++
+			counts[roleName] = entry
+		}
+	}
+	if _, exists := counts[RoleEveryone]; exists {
+		entry := counts[RoleEveryone]
+		entry.MemberCount = uint64(len(activeHumanIDs))
+		counts[RoleEveryone] = entry
+	}
+	for key, decision := range p.decisions {
+		if key.subjectKind != evtv1.RbacPermissionSubjectKind_RBAC_PERMISSION_SUBJECT_KIND_ROLE || p.roles[key.subject] == nil {
+			continue
+		}
+		entry := counts[key.subject]
+		switch decision {
+		case DecisionAllow:
+			entry.PermissionGrantCount++
+		case DecisionDeny:
+			entry.PermissionDenialCount++
+		}
+		counts[key.subject] = entry
+	}
+	return counts
 }

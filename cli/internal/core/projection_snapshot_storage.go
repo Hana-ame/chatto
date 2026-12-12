@@ -11,20 +11,27 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/jetstreamutil"
-	"hmans.de/chatto/internal/projectionsnapshot"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/projectionsnapshot"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
+// projectionSnapshotSource loads a single-payload projection snapshot from the
+// repository's single-generation storage and presents it as the one component
+// that the framework requests.
 type projectionSnapshotSource struct {
 	repository *projectionsnapshot.Repository
+	outcome    *snapshotRestoreObservation
 }
 
+// projectionSnapshotCohortSource loads a componentized projection snapshot
+// from the repository's cohort storage.
 type projectionSnapshotCohortSource struct {
 	repository *projectionsnapshot.Repository
+	outcome    *snapshotRestoreObservation
 }
 
-func (s projectionSnapshotCohortSource) LoadProjectionSnapshotCohort(ctx context.Context, request events.ProjectionSnapshotCohortLoadRequest) (events.ProjectionSnapshotCohort, error) {
+func (s projectionSnapshotCohortSource) LoadProjectionSnapshot(ctx context.Context, request events.ProjectionSnapshotLoadRequest) (events.ProjectionSnapshot, error) {
 	contracts := make([]projectionsnapshot.CohortComponentContract, 0, len(request.Components))
 	for _, component := range request.Components {
 		contracts = append(contracts, projectionsnapshot.CohortComponentContract{
@@ -35,8 +42,9 @@ func (s projectionSnapshotCohortSource) LoadProjectionSnapshotCohort(ctx context
 		ctx, request.ProjectionKey, request.ContractID, request.StreamName,
 		request.StreamIdentity, request.MaxCutoff, contracts,
 	)
+	s.outcome.record(loaded.RestoreSource, loaded.RestoreReason, err)
 	if err != nil {
-		return events.ProjectionSnapshotCohort{}, err
+		return events.ProjectionSnapshot{}, err
 	}
 	components := make([]events.ProjectionSnapshotComponent, 0, len(loaded.Components))
 	for _, component := range loaded.Components {
@@ -48,7 +56,7 @@ func (s projectionSnapshotCohortSource) LoadProjectionSnapshotCohort(ctx context
 			Key: component.Key, ContractID: component.ContractID, Parts: parts,
 		})
 	}
-	return events.ProjectionSnapshotCohort{
+	return events.ProjectionSnapshot{
 		GenerationID: loaded.GenerationID, ContractID: request.ContractID,
 		StreamName: request.StreamName, CutoffSequence: loaded.CutoffSequence,
 		StreamIdentity: loaded.StreamIdentity, CreatedAt: loaded.CreatedAt,
@@ -63,7 +71,7 @@ type natsSnapshotPointerStore struct {
 func (n natsSnapshotPointerStore) GetPointer(ctx context.Context, key string) ([]byte, uint64, error) {
 	entry, err := n.kv.Get(ctx, key)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, 0, projectionsnapshot.ErrPointerNotFound
 		}
 		return nil, 0, fmt.Errorf("get projection snapshot pointer: %w", err)
@@ -85,7 +93,7 @@ func (n natsSnapshotPointerStore) CreatePointer(ctx context.Context, key string,
 func (n natsSnapshotPointerStore) UpdatePointer(ctx context.Context, key string, value []byte, expected uint64) (uint64, error) {
 	revision, err := n.kv.Update(ctx, key, value, expected)
 	if err != nil {
-		if jetstreamutil.IsSequenceConflict(err) || errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if jetstreamutil.IsSequenceConflict(err) || errors.Is(err, jetstream.ErrKeyNotFound) {
 			return 0, projectionsnapshot.ErrPointerConflict
 		}
 		return 0, fmt.Errorf("update projection snapshot pointer: %w", err)
@@ -94,10 +102,15 @@ func (n natsSnapshotPointerStore) UpdatePointer(ctx context.Context, key string,
 }
 
 func (s projectionSnapshotSource) LoadProjectionSnapshot(ctx context.Context, request events.ProjectionSnapshotLoadRequest) (events.ProjectionSnapshot, error) {
+	if len(request.Components) != 1 {
+		return events.ProjectionSnapshot{}, fmt.Errorf("single-payload snapshot request has %d components, want 1", len(request.Components))
+	}
 	loaded, err := s.repository.Load(ctx, request.ProjectionKey, request.ContractID, request.StreamName, request.StreamIdentity, request.MaxCutoff)
+	s.outcome.record(loaded.RestoreSource, loaded.RestoreReason, err)
 	if err != nil {
 		return events.ProjectionSnapshot{}, err
 	}
+	component := request.Components[0]
 	return events.ProjectionSnapshot{
 		GenerationID:   loaded.GenerationID,
 		ContractID:     request.ContractID,
@@ -105,7 +118,11 @@ func (s projectionSnapshotSource) LoadProjectionSnapshot(ctx context.Context, re
 		CutoffSequence: loaded.CutoffSequence,
 		StreamIdentity: loaded.StreamIdentity,
 		CreatedAt:      loaded.CreatedAt,
-		Payload:        loaded.Payload,
+		Components: []events.ProjectionSnapshotComponent{{
+			Key:        component.Key,
+			ContractID: component.ContractID,
+			Parts:      []events.ProjectionSnapshotPart{{Key: events.SnapshotStatePartKey, Payload: loaded.Payload}},
+		}},
 	}, nil
 }
 
@@ -223,7 +240,7 @@ func (s s3SnapshotBlobStore) Get(ctx context.Context, key string, maxBytes int64
 	}
 	defer reader.Close()
 	if info.Size > maxBytes {
-		return nil, fmt.Errorf("S3 snapshot object exceeds %d bytes", maxBytes)
+		return nil, fmt.Errorf("%w: S3 snapshot object exceeds %d bytes", projectionsnapshot.ErrInvalidEnvelope, maxBytes)
 	}
 	return readSnapshotBlob(reader, maxBytes)
 }
@@ -262,7 +279,7 @@ func readSnapshotBlob(reader io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("read snapshot object: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("snapshot object exceeds %d bytes", maxBytes)
+		return nil, fmt.Errorf("%w: snapshot object exceeds %d bytes", projectionsnapshot.ErrInvalidEnvelope, maxBytes)
 	}
 	return data, nil
 }

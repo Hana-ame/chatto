@@ -36,6 +36,11 @@ message AdminMember {
   // Selected primary verified email visible to the caller. Absence can mean
   // that no primary email exists or that the field is not visible.
   optional string primary_verified_email = 13;
+  // Deactivated accounts retain their data but cannot use the server.
+  bool deactivated = 14;
+  // Whether the caller may deactivate or reactivate this account.
+  // Absent on servers that do not support account deactivation.
+  optional bool viewer_can_change_deactivation = 15;
 }
 
 // Request server-admin member IDs.
@@ -120,6 +125,36 @@ message BatchGetMembersResponse {
   repeated chatto.api.v1.Role roles = 2;
 }
 
+// Explicit role assignments and current assignment limits for one human user.
+// This resource contains no account details. The implicit everyone role is
+// omitted from all lists. List order is not significant. Limits are advisory:
+// commands check current authority again. Read this resource again after an
+// assignment, revocation, or permission change.
+message UserRoleAssignments {
+  // Target stable user ID.
+  string user_id = 1;
+  // Roles explicitly assigned to the target.
+  repeated string role_names = 2;
+  // Roles within the caller's current grant authority.
+  repeated string assignable_role_names = 3;
+  // Roles within the caller's current revoke authority for this target,
+  // including self-protection and configured-owner restrictions. A listed role
+  // need not currently be assigned.
+  repeated string revocable_role_names = 4;
+}
+
+// Request role assignments without administrative account details.
+message GetUserRoleAssignmentsRequest {
+  // Required stable ID of a human user.
+  string user_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// Current role assignments and limits for the requested user.
+message GetUserRoleAssignmentsResponse {
+  // Requested assignment state. Resolve role metadata with RoleService.
+  UserRoleAssignments assignments = 1;
+}
+
 // Request to assign a role to a user.
 message AssignRoleRequest {
   // Target user ID.
@@ -199,6 +234,17 @@ message DeleteUserResponse {
   reserved "deleted";
 }
 
+// Set account access without deleting user data.
+message SetUserDeactivatedRequest {
+  string user_id = 1 [(buf.validate.field).string.min_len = 1];
+  bool deactivated = 2;
+}
+
+message SetUserDeactivatedResponse {
+  // Updated administrative member record.
+  AdminMember member = 1;
+}
+
 // Server-admin user management commands and member-detail reads.
 service AdminUserService {
   // Lists server members for the admin members screen. Requires
@@ -209,6 +255,11 @@ service AdminUserService {
   rpc GetMember(GetMemberRequest) returns (GetMemberResponse);
   // Gets server member rows for multiple users. Requires admin.view-users.
   rpc BatchGetMembers(BatchGetMembersRequest) returns (BatchGetMembersResponse);
+  // Gets explicit roles and current assignment limits for one human user.
+  // Requires effective role.assign;
+  // admin.view-users is not required. Returns NOT_FOUND for an unknown or
+  // deleted user, and FAILED_PRECONDITION for a bot account.
+  rpc GetUserRoleAssignments(GetUserRoleAssignmentsRequest) returns (GetUserRoleAssignmentsResponse);
   // Assigns a role to a user. Requires role.assign, and non-owner callers may
   // only assign roles whose granted authority they already possess.
   rpc AssignRole(AssignRoleRequest) returns (AssignRoleResponse);
@@ -225,4 +276,14 @@ service AdminUserService {
   // Deletes a user account as an admin action. Requires user.delete-any for
   // other users or user.delete-self for the caller.
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
+  // Deactivates or reactivates a human or bot account. Requires
+  // user.manage-accounts. The caller cannot target their own account or an
+  // owner account.
+  // Deactivation invalidates existing sessions within one minute in the worst
+  // case and prevents sign-in. For a bot, it also rejects its API keys and
+  // incoming webhooks.
+  // Reactivation permits new sign-ins; old sessions remain invalid. A
+  // reactivated bot can use its retained API keys and webhooks again.
+  // Repeating the current state succeeds without changing it.
+  rpc SetUserDeactivated(SetUserDeactivatedRequest) returns (SetUserDeactivatedResponse);
 }

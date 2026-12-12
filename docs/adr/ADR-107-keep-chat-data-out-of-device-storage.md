@@ -1,7 +1,7 @@
 # ADR-107: Keep Chat Data Out of Device Storage
 
 **Date:** 2026-09-26
-**Status:** Accepted
+**Status:** Accepted. Amended by [ADR-130](ADR-130-sync-the-user-directory-by-changes.md) for the public user directory.
 
 ## Context
 
@@ -39,6 +39,11 @@ Device storage keeps the server catalogue, authentication records, and UI
 preferences such as the last room and pane widths. It keeps no messages,
 member lists, profiles, or notification content.
 
+Amendment of 2026-12-01: a host can keep a copy of the public user directory
+of each server on the device, with the sync cursor that belongs to it.
+[ADR-130](ADR-130-sync-the-user-directory-by-changes.md) gives the rules that
+answer the costs listed above. All other statements of this decision stay.
+
 Registry start begins discovery for each registered server and the viewer
 check for each remote server. The root route load waits for origin discovery
 and the origin viewer. A remote server route load waits for that server's
@@ -49,13 +54,22 @@ A reconnect without a page load resumes from the in-memory cursor and keeps
 the mounted view. [ADR-091](ADR-091-semantic-realtime-events-with-bounded-resume.md)
 defines that behavior.
 
-The service worker keeps its complete, versioned application shell as an
-offline fallback. The shell contains no private data. App navigations load
-the document from the network first. The worker serves the cached shell
-document only when the network request fails or the server returns a server
-error. Without a saved view, a cached document shows no content sooner. Its
-only effect would be that a reload after a deploy loads the previous frontend
-version.
+The frontend requires a server connection and does not keep an offline
+application shell. Service workers handle push notifications and notification
+clicks only. They do not intercept requests or preload the frontend build.
+Normal browser HTTP caching still applies to compiled frontend assets.
+
+The frontend deletes retired shell and badge caches on each launch. Worker
+activation also deletes them. Fresh installations do not register a root
+worker. Existing Chatto root registrations without a push subscription are
+removed. A root registration with a legacy push subscription is updated to
+the push-only worker and retained until the subscription has migrated to its
+server-specific scope. A later launch removes the empty root registration.
+Unrelated caches and worker registrations are not removed.
+
+This shell policy was amended on 2026-10-09. The complete cache consumed
+about 11.85 MB and downloaded optional features that a user might never open.
+Without saved chat data, the offline shell could not show rooms or messages.
 
 The `chatto-private-cache` cross-tab channel is removed. Its main purpose was
 to delete saved chat views in other tabs. FDR-023 describes how other tabs
@@ -71,7 +85,7 @@ This decision supersedes ADR-103 and ADR-104.
 ## Consequences
 
 - A reload or cold launch shows loading states until the server responds. An
-  offline launch shows no chat content.
+  offline launch has no application-shell fallback.
 - The first reload after a deploy loads the new frontend version. An online
   launch waits for the server's document before the shell starts.
 - Privacy boundaries clear memory only. Disk purges, invalidation cutoffs, and

@@ -19,8 +19,8 @@ import (
 
 	smtpmock "github.com/mocktools/go-smtp-mock/v2"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/email"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/email"
 )
 
 // selfSignedCertificate returns a certificate for 127.0.0.1 that no system
@@ -64,17 +64,13 @@ func startTLSProxy(t *testing.T, backend *smtpmock.Server, implicit bool) int {
 		wg.Wait()
 	})
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer conn.Close()
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 				if implicit {
@@ -86,9 +82,9 @@ func startTLSProxy(t *testing.T, backend *smtpmock.Server, implicit bool) int {
 					return
 				}
 				serveSTARTTLS(conn, tlsConfig, backend)
-			}()
+			})
 		}
-	}()
+	})
 
 	return listener.Addr().(*net.TCPAddr).Port
 }

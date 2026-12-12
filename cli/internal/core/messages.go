@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,10 +10,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	notificationv1 "hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
@@ -28,6 +27,7 @@ type postMessageOptions struct {
 	createThread            bool
 	commitAuthorize         func(context.Context, string) error
 	messageAttemptPrepared  func(context.Context) error
+	claim                   *messagePostClaim
 }
 
 func withAttachmentDescriptions(descriptions map[string]string) PostMessageOption {
@@ -89,16 +89,6 @@ func withPostMessageCommitAuthorization(authorize func(context.Context, string) 
 	}
 }
 
-// withPostMessageAttemptPrepared installs a package-private test hook after
-// source-time mention resolution but before the guarded append. It lets
-// concurrency tests deterministically force an OCC retry at that exact
-// boundary without exposing another production API.
-func withPostMessageAttemptPrepared(hook func(context.Context) error) PostMessageOption {
-	return func(options *postMessageOptions) {
-		options.messageAttemptPrepared = hook
-	}
-}
-
 // WithMessageChannelEcho reconciles whether a thread reply should have a
 // visible echo in the channel timeline after the edit is saved.
 func WithMessageChannelEcho(enabled bool) EditMessageOption {
@@ -122,22 +112,6 @@ func withPreservedMessageBody() EditMessageOption {
 func withEditMessageAuthorization() EditMessageOption {
 	return func(options *editMessageOptions) {
 		options.authorize = true
-	}
-}
-
-// withEditMessageCommitAuthorization adds an operation-level check inside
-// every OCC attempt. The built-in message policy still runs first; this hook is
-// package-private so tests can deterministically place a concurrent authority
-// change between that decision and the append.
-func withEditMessageCommitAuthorization(authorize func(context.Context) error) EditMessageOption {
-	return func(options *editMessageOptions) {
-		options.commitAuthorize = authorize
-	}
-}
-
-func withEditMessageClock(now func() time.Time) EditMessageOption {
-	return func(options *editMessageOptions) {
-		options.now = now
 	}
 }
 
@@ -184,8 +158,6 @@ func (options postMessageOptions) shouldScheduleVideoProcessingForID(assetID str
 	_, ok := options.videoProcessingAssetIDs[assetID]
 	return ok
 }
-
-const maxThreadCreateAppendAttempts = 5
 
 func (c *ChattoCore) waitForMessageBodyAssets(ctx context.Context, subject string, seq uint64) error {
 	if c.assetModel == nil || c.assetModel.assets.Projector() == nil {
@@ -254,11 +226,9 @@ func (c *ChattoCore) prepareMessageAssetBatchEntries(
 			return nil, err
 		}
 		entries = append(entries, evtstream.BatchEntry{
-			Subject:       agg.SubjectFor(attachedEvent),
-			Event:         attachedEvent,
-			ExpectedSeq:   tail.Seq,
-			FilterSubject: filter,
-			HasOCC:        true,
+			Subject: agg.SubjectFor(attachedEvent),
+			Event:   attachedEvent,
+			Expect:  events.ExpectFilterSeq(filter, tail.Seq),
 		})
 		if processingEvent := processingByAssetID[assetID]; processingEvent != nil {
 			if c.assetModel.shouldAppendAssetProcessingEvent(assetID, processingEvent) {
@@ -310,7 +280,7 @@ func (c *ChattoCore) prepareMessageAppendAttempt(
 	}
 
 	if attempt.roomSeq > 0 {
-		if err := c.roomModel.waitForDirectoryAndTimeline(ctx, events.SubjectPosition(attempt.roomFilter, attempt.roomSeq)); err != nil {
+		if err := c.roomModel.waitForPostingState(ctx, events.SubjectPosition(attempt.roomFilter, attempt.roomSeq)); err != nil {
 			return messageAppendAttempt{}, fmt.Errorf("wait for room mutation projections: %w", err)
 		}
 	}
@@ -363,72 +333,67 @@ func (c *ChattoCore) prepareMessageRetractionAttempt(
 	return roomFilter, roomSeq, nil
 }
 
-func (c *ChattoCore) appendRootMessageWithThread(ctx context.Context, agg evtstream.Aggregate, bodyEvent, messageEvent, threadCreatedEvent, threadFollowedEvent *evtv1.Event, assetAttachedEvents, processingEvents []*evtv1.Event, authorize func(context.Context) error, prepareMessageAttempt func(context.Context) error) (uint64, error) {
+func (c *ChattoCore) appendRootMessageWithThread(ctx context.Context, agg evtstream.Aggregate, bodyEvent, messageEvent, threadCreatedEvent, threadFollowedEvent *evtv1.Event, assetAttachedEvents, processingEvents []*evtv1.Event, authorize func(context.Context) error, prepareMessageAttempt func(context.Context) error, claim *messagePostClaim) (uint64, error) {
 	messageSubject := agg.SubjectFor(messageEvent)
 	bodySubject := agg.SubjectFor(bodyEvent)
-	var lastErr error
 
-	for attempt := 1; attempt <= maxThreadCreateAppendAttempts; attempt++ {
+	return retryOnConflict(ctx, "append root thread message", nil, func(int) (uint64, error) {
 		guard, err := c.prepareMessageAppendAttempt(ctx, agg, authorize)
 		if err != nil {
-			return 0, err
+			return 0, stopRetry(err)
+		}
+		if claim != nil && claim.committed != nil {
+			return claim.committed.Sequence, nil
 		}
 		if prepareMessageAttempt != nil {
 			if err := prepareMessageAttempt(ctx); err != nil {
-				return 0, err
+				return 0, stopRetry(err)
 			}
 		}
 
 		entries := []evtstream.BatchEntry{
 			{
-				Subject:       bodySubject,
-				Event:         bodyEvent,
-				ExpectedSeq:   guard.roomSeq,
-				FilterSubject: guard.roomFilter,
-				HasOCC:        true,
+				Subject: bodySubject,
+				Event:   bodyEvent,
+				Expect:  events.ExpectFilterSeq(guard.roomFilter, guard.roomSeq),
 			},
 			{
 				Subject: messageSubject,
 				Event:   messageEvent,
 			},
-			{Subject: agg.SubjectFor(threadFollowedEvent), Event: threadFollowedEvent},
-			{Subject: agg.SubjectFor(threadCreatedEvent), Event: threadCreatedEvent},
 		}
+		// Historical roots establish a thread without following it.
+		if threadFollowedEvent != nil {
+			entries = append(entries, evtstream.BatchEntry{Subject: agg.SubjectFor(threadFollowedEvent), Event: threadFollowedEvent})
+		}
+		threadIndex := len(entries)
+		entries = append(entries, evtstream.BatchEntry{Subject: agg.SubjectFor(threadCreatedEvent), Event: threadCreatedEvent})
 		baseEntries := len(entries)
 		entries, err = c.prepareMessageAssetBatchEntries(ctx, entries, assetAttachedEvents, processingEvents)
 		if err != nil {
 			return 0, err
 		}
+		entries = appendOperatorReceipt(entries, claim)
 		seqs, err := c.EventPublisher.AppendBatch(ctx, entries)
-		if err == nil {
-			messageSeq := seqs[1]
-			position := events.SubjectPosition(agg.SubjectFor(threadCreatedEvent), seqs[3])
-			if err := c.roomModel.waitForTimeline(ctx, position); err != nil {
-				return messageSeq, err
-			}
-			if err := c.roomModel.waitForThreads(ctx, position); err != nil {
-				return messageSeq, err
-			}
-			if err := c.waitForMessageBodyAssets(ctx, bodySubject, seqs[0]); err != nil {
-				return messageSeq, err
-			}
-			if err := c.waitForMessageAssetBatch(ctx, entries, seqs, baseEntries); err != nil {
-				return messageSeq, err
-			}
-			return messageSeq, nil
-		}
-		if !errors.Is(err, events.ErrConflict) {
+		if err != nil {
 			return 0, err
 		}
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
+		messageSeq := seqs[1]
+		position := events.SubjectPosition(agg.SubjectFor(threadCreatedEvent), seqs[threadIndex])
+		if err := c.roomModel.waitForTimeline(ctx, position); err != nil {
+			return messageSeq, err
 		}
-	}
-
-	return 0, fmt.Errorf("append root thread message after %d attempts: %w", maxThreadCreateAppendAttempts, lastErr)
+		if err := c.roomModel.waitForThreads(ctx, position); err != nil {
+			return messageSeq, err
+		}
+		if err := c.waitForMessageBodyAssets(ctx, bodySubject, seqs[0]); err != nil {
+			return messageSeq, err
+		}
+		if err := c.waitForMessageAssetBatch(ctx, entries, seqs, baseEntries); err != nil {
+			return messageSeq, err
+		}
+		return messageSeq, nil
+	})
 }
 
 // buildThreadReplyEchoEvent records only the timeline placement and original
@@ -472,20 +437,23 @@ func (c *ChattoCore) appendMessageWithOptionalThreadCreated(
 	processingEvents []*evtv1.Event,
 	authorize func(context.Context) error,
 	prepareMessageAttempt func(context.Context) error,
+	claim *messagePostClaim,
 ) (uint64, error) {
 	bodySubject := agg.SubjectFor(bodyEvent)
 	messageSubject := agg.SubjectFor(messageEvent)
 	echoID := NewEventID()
-	var lastErr error
 
-	for attempt := 1; attempt <= maxThreadCreateAppendAttempts; attempt++ {
+	return retryOnConflict(ctx, "append message batch", nil, func(int) (uint64, error) {
 		guard, err := c.prepareMessageAppendAttempt(ctx, agg, authorize)
 		if err != nil {
-			return 0, err
+			return 0, stopRetry(err)
+		}
+		if claim != nil && claim.committed != nil {
+			return claim.committed.Sequence, nil
 		}
 		if prepareMessageAttempt != nil {
 			if err := prepareMessageAttempt(ctx); err != nil {
-				return 0, err
+				return 0, stopRetry(err)
 			}
 		}
 		var entries []evtstream.BatchEntry
@@ -501,9 +469,7 @@ func (c *ChattoCore) appendMessageWithOptionalThreadCreated(
 		}
 		bodyIndex := len(entries)
 		entries = append(entries, evtstream.BatchEntry{Subject: bodySubject, Event: bodyEvent})
-		entries[0].HasOCC = true
-		entries[0].ExpectedSeq = guard.roomSeq
-		entries[0].FilterSubject = guard.roomFilter
+		entries[0].Expect = events.ExpectFilterSeq(guard.roomFilter, guard.roomSeq)
 		messageIndex := len(entries)
 		entries = append(entries, evtstream.BatchEntry{Subject: messageSubject, Event: messageEvent})
 		if alsoSendToChannel {
@@ -519,36 +485,28 @@ func (c *ChattoCore) appendMessageWithOptionalThreadCreated(
 		if err != nil {
 			return 0, err
 		}
+		entries = appendOperatorReceipt(entries, claim)
 		seqs, err := c.EventPublisher.AppendBatch(ctx, entries)
-		if err == nil {
-			messageSeq := seqs[messageIndex]
-			if err := c.roomModel.waitForTimeline(ctx, events.SubjectPosition(messageSubject, seqs[lastRoomIndex])); err != nil {
-				return messageSeq, err
-			}
-			if threadRootEventID != "" {
-				if err := c.roomModel.waitForThreads(ctx, events.SubjectPosition(messageSubject, seqs[lastRoomIndex])); err != nil {
-					return messageSeq, err
-				}
-			}
-			if err := c.waitForMessageBodyAssets(ctx, bodySubject, seqs[bodyIndex]); err != nil {
-				return messageSeq, err
-			}
-			if err := c.waitForMessageAssetBatch(ctx, entries, seqs, baseEntries); err != nil {
-				return messageSeq, err
-			}
-			return messageSeq, nil
-		}
-		if !errors.Is(err, events.ErrConflict) {
+		if err != nil {
 			return 0, err
 		}
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
+		messageSeq := seqs[messageIndex]
+		if err := c.roomModel.waitForTimeline(ctx, events.SubjectPosition(messageSubject, seqs[lastRoomIndex])); err != nil {
+			return messageSeq, err
 		}
-	}
-	return 0, fmt.Errorf("append message batch after %d attempts: %w", maxThreadCreateAppendAttempts, lastErr)
+		if threadRootEventID != "" {
+			if err := c.roomModel.waitForThreads(ctx, events.SubjectPosition(messageSubject, seqs[lastRoomIndex])); err != nil {
+				return messageSeq, err
+			}
+		}
+		if err := c.waitForMessageBodyAssets(ctx, bodySubject, seqs[bodyIndex]); err != nil {
+			return messageSeq, err
+		}
+		if err := c.waitForMessageAssetBatch(ctx, entries, seqs, baseEntries); err != nil {
+			return messageSeq, err
+		}
+		return messageSeq, nil
+	})
 }
 
 // PostMessage posts a message to a room. Publishes a
@@ -692,8 +650,16 @@ func (c *ChattoCore) PostMessage(ctx context.Context, kind RoomKind, room_id, us
 		}
 	}
 	var commitAuthorize func(context.Context) error
-	if options.commitAuthorize != nil || (alsoSendToChannel && inThread != "" && kind == KindChannel) {
+	if options.claim != nil || options.commitAuthorize != nil || (alsoSendToChannel && inThread != "" && kind == KindChannel) {
 		commitAuthorize = func(ctx context.Context) error {
+			if options.claim != nil {
+				if err := c.lookupClaimedMessage(ctx, user_id, room_id, options.claim); err != nil {
+					return err
+				}
+				if options.claim.committed != nil {
+					return nil
+				}
+			}
 			// The low-level helper also protects requested echoes from a policy
 			// change between preparation and commit. Public callers additionally
 			// repeat the complete permission and posting-policy decision below.
@@ -742,6 +708,9 @@ func (c *ChattoCore) PostMessage(ctx context.Context, kind RoomKind, room_id, us
 	}
 
 	eventID := NewEventID()
+	if options.claim != nil {
+		eventID = options.claim.messageID
+	}
 	bodyEventID := NewEventID()
 	messageBody := &evtv1.MessageBody{
 		CreatedAt:   timestamppb.New(now),
@@ -882,34 +851,19 @@ func (c *ChattoCore) PostMessage(ctx context.Context, kind RoomKind, room_id, us
 	}
 	var sequenceID uint64
 	if options.createThread {
-		sequenceID, err = c.appendRootMessageWithThread(ctx, agg, bodyEventEvent, event, threadCreatedEvent, rootThreadFollowedEvent, assetAttachedEvents, processingEvents, commitAuthorize, prepareMessageAttempt)
+		sequenceID, err = c.appendRootMessageWithThread(ctx, agg, bodyEventEvent, event, threadCreatedEvent, rootThreadFollowedEvent, assetAttachedEvents, processingEvents, commitAuthorize, prepareMessageAttempt, options.claim)
 	} else {
-		sequenceID, err = c.appendMessageWithOptionalThreadCreated(ctx, agg, bodyEventEvent, event, threadCreatedEvent, inThread, inThread != "" && alsoSendToChannel, assetAttachedEvents, processingEvents, commitAuthorize, prepareMessageAttempt)
+		sequenceID, err = c.appendMessageWithOptionalThreadCreated(ctx, agg, bodyEventEvent, event, threadCreatedEvent, inThread, inThread != "" && alsoSendToChannel, assetAttachedEvents, processingEvents, commitAuthorize, prepareMessageAttempt, options.claim)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to publish message event: %w", err)
 	}
+	if options.claim != nil && options.claim.committed != nil {
+		// Replays return before post-commit subscription and notification hints.
+		return options.claim.committed.Event, nil
+	}
 
 	c.logger.Debug("Message posted", "kind", kind, "room_id", room_id, "event_id", event.Id, "sequence_id", sequenceID, "user_id", user_id)
-
-	// Mark the room as read for the poster. For root posts, the just-
-	// published event is the new last root. For thread replies, we look up
-	// the room's current last root so the Message Read Cursor tracks a real
-	// root event ID for the New messages separator.
-	var posterReadEventID string
-	if inThread == "" {
-		posterReadEventID = event.Id
-	} else if lastRootID, _, exists, err := c.GetRoomLastEvent(ctx, kind, room_id); err == nil && exists {
-		posterReadEventID = lastRootID
-	}
-	if posterReadEventID != "" {
-		if _, err := c.AdvanceLastReadEventID(ctx, kind, user_id, room_id, posterReadEventID); err != nil {
-			c.logger.Warn("Failed to set last read event for poster", "error", err)
-		}
-		if _, err := c.notificationOccurrences.MarkCoveredRead(ctx, user_id, room_id, "", posterReadEventID); err != nil {
-			c.logger.Warn("Failed to cover notifications for poster", "error", err)
-		}
-	}
 
 	// Update thread metadata if this is a thread reply.
 	// Reply count / participants / lastReplyAt are derived live from
@@ -928,13 +882,6 @@ func (c *ChattoCore) PostMessage(ctx context.Context, kind RoomKind, room_id, us
 			rootAuthorID = messageAuthorID(rootEvent)
 		}
 
-		// Update the poster's thread read marker to the reply they just wrote.
-		// This ensures that on page reload, their own message won't show as "unread".
-		if _, err := c.SetThreadLastReadEventID(ctx, kind, user_id, room_id, inThread, event.Id); err != nil {
-			c.logger.Warn("Failed to update thread last opened for poster", "error", err, "thread_root_event_id", inThread)
-			// Continue anyway - this is best-effort
-		}
-
 		// Auto-follow the thread for the poster (best-effort).
 		// Always follows, even if previously unfollowed — posting implies interest.
 		if err := c.FollowThreadWithSource(ctx, kind, user_id, room_id, inThread, evtv1.ThreadFollowSource_THREAD_FOLLOW_SOURCE_POSTED_REPLY); err != nil {
@@ -945,10 +892,7 @@ func (c *ChattoCore) PostMessage(ctx context.Context, kind RoomKind, room_id, us
 		// We check the reply count (already updated above): if 1, this is the first reply.
 		// On subsequent replies, we don't re-add the root author — they can unfollow freely.
 		if rootAuthorID != "" && rootAuthorID != user_id {
-			threadMeta, err := c.GetThreadMetadata(ctx, kind, room_id, inThread)
-			if err != nil {
-				c.logger.Warn("Failed to get thread metadata for root author auto-follow", "error", err, "thread_root_event_id", inThread)
-			} else if threadMeta.ReplyCount == 1 {
+			if c.GetThreadMetadata(inThread).ReplyCount == 1 {
 				if _, err := c.FollowThreadIfNeverSet(ctx, kind, rootAuthorID, room_id, inThread, evtv1.ThreadFollowSource_THREAD_FOLLOW_SOURCE_ROOT_AUTHOR); err != nil {
 					c.logger.Warn("Failed to auto-follow thread for root author", "error", err, "thread_root_event_id", inThread)
 				}
@@ -979,10 +923,10 @@ func (c *ChattoCore) PostMessage(ctx context.Context, kind RoomKind, room_id, us
 	// source message. The materializer owns completion and retry; posting must
 	// not make message delivery latency grow with the room's member count.
 
-	// The durable message fact can reach realtime subscribers before the
-	// poster's read boundary and Slow Mode state above are current. Publish one
-	// transient, user-scoped reconciliation only after those post-commit updates
-	// run. Recipient Badge decisions publish their own invalidations.
+	// Keep the post-commit hint for the poster's Slow Mode deadline and thread
+	// follow changes. Posting does not advance read boundaries; clients report
+	// reads separately when the message is visible. Recipient Badge decisions
+	// publish their own invalidations.
 	c.NotifyNotificationUnreadStateChanged(ctx, user_id, user_id, room_id, "")
 
 	return event, nil
@@ -1200,13 +1144,10 @@ func (c *ChattoCore) DeleteMessage(ctx context.Context, actorID string, kind Roo
 	if !published {
 		return nil
 	}
-	c.secureDeleteAllMessageBodyEvents(ctx, eventID)
+	c.eventReader.Forget(c.retractedMessageBodySeqs(eventID)...)
 	if isEcho {
 		c.logger.Debug("Message echo hidden", "kind", kind, "room_id", roomID, "event_id", eventID, "actor_id", actorID, "envelope_seq", originalEntry.StreamSeq)
 		return nil
-	}
-	for _, linkedID := range c.roomModel.linkedEventIDs(eventID) {
-		c.secureDeleteAllMessageBodyEvents(ctx, linkedID)
 	}
 
 	// Attachments are referenced by the (now-tombstoned) message but
@@ -1375,7 +1316,7 @@ func (c *ChattoCore) EditMessage(ctx context.Context, actorID string, kind RoomK
 	if err != nil {
 		return err
 	}
-	c.secureDeleteObsoleteMessageBodyEvents(ctx, eventID)
+	c.eventReader.Forget(c.roomModel.obsoleteBodyEventSeqs(eventID)...)
 
 	c.logger.Debug("Message edited", "kind", kind, "room_id", roomID, "event_id", eventID, "actor_id", actorID)
 	if options.channelEcho != nil && *options.channelEcho && !channelEchoExistedBefore && createdChannelEchoID != "" {
@@ -1404,19 +1345,22 @@ func (c *ChattoCore) publishMessageRetract(
 		},
 	})
 	retractSubject := agg.SubjectFor(event)
-	var lastErr error
-	for attempt := 1; attempt <= maxThreadCreateAppendAttempts; attempt++ {
+	type retraction struct {
+		body      *evtv1.MessageBody
+		retracted bool
+	}
+	result, err := retryOnConflict(ctx, "publish MessageRetractedEvent", nil, func(int) (retraction, error) {
 		roomFilter, roomSeq, err := c.prepareMessageRetractionAttempt(ctx, agg, authorize)
 		if err != nil {
-			return nil, false, err
+			return retraction{}, stopRetry(err)
 		}
 		entry, ok := c.roomModel.timelineEntry(eventID)
 		if !ok || !entry.IsMessagePost() || entry.RoomID != roomID {
-			return nil, false, ErrMessageNotFound
+			return retraction{}, ErrMessageNotFound
 		}
 		_, retracted, _ := c.roomModel.latestBodyReference(eventID)
 		if retracted {
-			return nil, false, nil
+			return retraction{}, nil
 		}
 		// Original messages need a detached body for attachment cleanup. Load
 		// it under the room OCC cursor so a concurrent edit forces a retry.
@@ -1426,56 +1370,39 @@ func (c *ChattoCore) publishMessageRetract(
 		if entry.EchoOfEventID == "" {
 			body, err = c.currentMessageBody(ctx, eventID)
 			if err != nil {
-				return nil, false, err
+				return retraction{}, err
 			}
 		}
 
 		entries := []evtstream.BatchEntry{{
-			Subject:       retractSubject,
-			Event:         event,
-			FilterSubject: roomFilter,
-			ExpectedSeq:   roomSeq,
-			HasOCC:        true,
+			Subject: retractSubject,
+			Event:   event,
+			Expect:  events.ExpectFilterSeq(roomFilter, roomSeq),
 		}}
 		seqs, err := c.EventPublisher.AppendBatch(ctx, entries)
-		if err == nil {
-			lastIndex := len(entries) - 1
-			if err := c.roomModel.waitForTimeline(ctx, events.SubjectPosition(entries[lastIndex].Subject, seqs[lastIndex])); err != nil {
-				return nil, false, err
-			}
-			if err := c.notificationMaterializer.WaitThrough(ctx, seqs[lastIndex]); err != nil {
-				c.logger.Warn("Notification cleanup did not reach the message retraction before the request completed",
-					"room_id", roomID, "event_id", eventID, "error", err)
-			}
-			return body, true, nil
+		if err != nil {
+			return retraction{}, fmt.Errorf("publish MessageRetractedEvent: %w", err)
 		}
-		if !errors.Is(err, events.ErrConflict) {
-			return nil, false, fmt.Errorf("publish MessageRetractedEvent: %w", err)
+		lastIndex := len(entries) - 1
+		if err := c.roomModel.waitForTimeline(ctx, events.SubjectPosition(entries[lastIndex].Subject, seqs[lastIndex])); err != nil {
+			return retraction{}, err
 		}
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
+		if err := c.notificationMaterializer.WaitThrough(ctx, seqs[lastIndex]); err != nil {
+			c.logger.Warn("Notification cleanup did not reach the message retraction before the request completed",
+				"room_id", roomID, "event_id", eventID, "error", err)
 		}
+		return retraction{body: body, retracted: true}, nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
-	return nil, false, fmt.Errorf("publish MessageRetractedEvent after %d attempts: %w", maxThreadCreateAppendAttempts, lastErr)
+	return result.body, result.retracted, nil
 }
 
-// publishMessageEdit emits a MessageEditedEvent on EVT. StreamMyEvents
-// receives the canonical live.evt.> republish directly. Factored out so
-// EditMessage / editEmbeddedBody can fan the same payload to linked messages.
+// messageEditMutation changes one message body inside a message edit attempt.
+// publishMessageEditWithAuthorization calls it once for each OCC attempt, so
+// EditMessage and editEmbeddedBody can fan the same payload to linked messages.
 type messageEditMutation func(context.Context, *evtv1.MessageBody, map[string]string) (plaintext string, err error)
-
-func (c *ChattoCore) publishMessageEdit(
-	ctx context.Context,
-	actorID string,
-	agg evtstream.Aggregate,
-	roomID, eventID string,
-	mutate messageEditMutation,
-) (string, error) {
-	return c.publishMessageEditWithAuthorization(ctx, actorID, agg, roomID, eventID, nil, nil, "", "", nil, mutate)
-}
 
 func (c *ChattoCore) publishAuthorizedMessageEdit(
 	ctx context.Context,
@@ -1518,19 +1445,18 @@ func (c *ChattoCore) publishMessageEditWithAuthorization(
 	editEventID := NewEventID()
 	echoEventID := NewEventID()
 	echoRetractionEventID := NewEventID()
-	committedPlaintext := ""
 	committedEntries := []evtstream.BatchEntry(nil)
 	committedSequences := []uint64(nil)
 	committedCreatedEchoID := ""
 	mutationAttempts := 0
 	mutationConflicts := 0
-	var lastErr error
 
-	for attempt := 1; attempt <= maxThreadCreateAppendAttempts; attempt++ {
-		mutationAttempts = attempt
+	committedPlaintext, err := retryOnConflict(ctx, "publish MessageEditedEvent", nil, func(conflicts int) (string, error) {
+		mutationAttempts = conflicts + 1
+		mutationConflicts = conflicts
 		guard, err := c.prepareMessageAppendAttempt(ctx, agg, authorize)
 		if err != nil {
-			return "", err
+			return "", stopRetry(err)
 		}
 
 		entry, ok := c.roomModel.timelineEntry(eventID)
@@ -1551,11 +1477,11 @@ func (c *ChattoCore) publishMessageEditWithAuthorization(
 		}
 		plaintext, err := mutate(ctx, updated, descriptions)
 		if err != nil {
-			return "", err
+			return "", stopRetry(err)
 		}
 		updated.UpdatedAt = timestamppb.Now()
 		if err := c.encryptMessageContent(ctx, updated, roomID, eventID, c.attachmentDescriptionCanonicalEventID(eventID), bodyEventID, plaintext, descriptions); err != nil {
-			return "", err
+			return "", stopRetry(err)
 		}
 		bodyEvent := newEvent(actorID, &evtv1.Event{
 			Id: bodyEventID,
@@ -1582,11 +1508,9 @@ func (c *ChattoCore) publishMessageEditWithAuthorization(
 		// command and does not cancel it.
 		entries := []evtstream.BatchEntry{
 			{
-				Subject:       bodySubject,
-				Event:         bodyEvent,
-				FilterSubject: guard.roomFilter,
-				ExpectedSeq:   guard.roomSeq,
-				HasOCC:        true,
+				Subject: bodySubject,
+				Event:   bodyEvent,
+				Expect:  events.ExpectFilterSeq(guard.roomFilter, guard.roomSeq),
 			},
 			{
 				Subject: editSubject,
@@ -1639,31 +1563,21 @@ func (c *ChattoCore) publishMessageEditWithAuthorization(
 		}
 		if validateCommit != nil {
 			if err := validateCommit(); err != nil {
-				return "", err
+				return "", stopRetry(err)
 			}
 		}
 
 		sequences, err := c.EventPublisher.AppendBatch(ctx, entries)
-		if err == nil {
-			committedPlaintext = plaintext
-			committedEntries = entries
-			committedSequences = sequences
-			committedCreatedEchoID = attemptCreatedEchoID
-			break
-		}
-		if !errors.Is(err, events.ErrConflict) {
+		if err != nil {
 			return "", err
 		}
-		mutationConflicts++
-		lastErr = err
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
-		}
-	}
-	if len(committedEntries) == 0 {
-		return "", fmt.Errorf("publish MessageEditedEvent after %d attempts: %w", maxThreadCreateAppendAttempts, lastErr)
+		committedEntries = entries
+		committedSequences = sequences
+		committedCreatedEchoID = attemptCreatedEchoID
+		return plaintext, nil
+	})
+	if err != nil {
+		return "", err
 	}
 	if len(committedSequences) != len(committedEntries) {
 		return "", fmt.Errorf("publish MessageEditedEvent: committed %d sequences for %d events", len(committedSequences), len(committedEntries))
@@ -1723,6 +1637,17 @@ func validateLinkPreview(linkPreview *evtv1.LinkPreview) error {
 	}
 	if socialPost := linkPreview.GetSocialPost(); socialPost != nil {
 		if err := validateSocialPostPreview(socialPost, 0); err != nil {
+			return err
+		}
+	}
+	if media := linkPreview.GetMedia(); media != nil {
+		if media.GetOriginal() == nil {
+			return invalidArgument("link preview media is missing its original asset")
+		}
+		if err := validateLinkPreviewAsset("link preview media", media.GetOriginal()); err != nil {
+			return err
+		}
+		if err := validateLinkPreviewAsset("link preview media video", media.GetVideo()); err != nil {
 			return err
 		}
 	}
@@ -1880,7 +1805,7 @@ func (c *ChattoCore) editEmbeddedBody(
 	if err != nil {
 		return err
 	}
-	c.secureDeleteObsoleteMessageBodyEvents(ctx, eventID)
+	c.eventReader.Forget(c.roomModel.obsoleteBodyEventSeqs(eventID)...)
 
 	return nil
 }

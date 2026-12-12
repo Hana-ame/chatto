@@ -7,38 +7,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/core/subjects"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/core/subjects"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
-
-func TestRoomKindFromLegacySpaceID(t *testing.T) {
-	tests := []struct {
-		spaceID string
-		want    RoomKind
-	}{
-		{LegacyDMRoomSpaceID, KindDM},
-		{"DM", KindDM},
-		{"some-other-space", KindChannel},
-		{"", KindChannel},
-		{"dm", KindChannel},
-		{"__dm__", KindChannel},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.spaceID, func(t *testing.T) {
-			got := RoomKindFromLegacySpaceID(tt.spaceID)
-			if got != tt.want {
-				t.Errorf("RoomKindFromLegacySpaceID(%q) = %v, want %v", tt.spaceID, got, tt.want)
-			}
-		})
-	}
-}
 
 func TestDMRoomID(t *testing.T) {
 	t.Run("two participants - order independent", func(t *testing.T) {
@@ -123,7 +102,8 @@ func TestDMRoomID(t *testing.T) {
 
 func TestDMScopeAppliesOnlyToMessageAndCallPermissions(t *testing.T) {
 	for _, metadata := range AllPermissions() {
-		want := metadata.Category == CategoryMessage || metadata.Category == CategoryCall
+		// Pins are channel-only; the other message and call permissions support DMs.
+		want := (metadata.Category == CategoryMessage && metadata.Permission != PermMessagePin) || metadata.Category == CategoryCall
 		if got := PermissionAppliesAtScope(metadata.Permission, ScopeDM); got != want {
 			t.Errorf("PermissionAppliesAtScope(%s, DM) = %v, want %v", metadata.Permission, got, want)
 		}
@@ -137,7 +117,7 @@ func TestDMRoomPermissionDefaults(t *testing.T) {
 	userID := "test-user"
 
 	t.Run("CanJoinRoom returns true for DM rooms", func(t *testing.T) {
-		can, err := core.CanJoinRoom(ctx, userID, KindDM)
+		can, err := core.authorization.CanJoinRoom(ctx, userID, KindDM)
 		if err != nil {
 			t.Fatalf("CanJoinRoom error: %v", err)
 		}
@@ -340,21 +320,15 @@ func TestFindOrCreateDM(t *testing.T) {
 		}
 	})
 
-	t.Run("creates group DM with three users", func(t *testing.T) {
+	t.Run("rejects new groups but opens stored groups", func(t *testing.T) {
+		_, _, err := core.FindOrCreateDM(ctx, user1, []string{user2, user3})
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("new group error = %v, want invalid argument", err)
+		}
+		legacy := createLegacyDMForTest(t, core, ctx, []string{user1, user2, user3})
 		room, created, err := core.FindOrCreateDM(ctx, user1, []string{user2, user3})
-		if err != nil {
-			t.Fatalf("FindOrCreateDM error: %v", err)
-		}
-		if !created {
-			t.Error("Expected group DM to be newly created")
-		}
-
-		// Verify all three users are members
-		for _, userID := range []string{user1, user2, user3} {
-			isMember, _ := core.RoomMembershipExists(ctx, KindDM, userID, room.Id)
-			if !isMember {
-				t.Errorf("%s should be a member of the group DM", userID)
-			}
+		if err != nil || created || room.GetId() != legacy.GetId() {
+			t.Fatalf("stored group = %v, created = %v, error = %v", room, created, err)
 		}
 	})
 
@@ -396,7 +370,7 @@ func TestFindOrCreateDM(t *testing.T) {
 	t.Run("rejects more than MaxDMParticipants", func(t *testing.T) {
 		// Create a list of 11 participants (including creator = 11 total, exceeds limit of 10)
 		participants := make([]string, MaxDMParticipants)
-		for i := 0; i < MaxDMParticipants; i++ {
+		for i := range MaxDMParticipants {
 			participants[i] = fmt.Sprintf("participant%d", i)
 		}
 		// user1 + 10 participants = 11 total
@@ -406,24 +380,21 @@ func TestFindOrCreateDM(t *testing.T) {
 		}
 	})
 
-	t.Run("allows exactly MaxDMParticipants", func(t *testing.T) {
+	t.Run("rejects new groups at the legacy lookup limit", func(t *testing.T) {
 		// Create a list of 9 participants (including creator = 10 total, at limit)
 		participants := make([]string, MaxDMParticipants-1)
-		for i := 0; i < MaxDMParticipants-1; i++ {
+		for i := range MaxDMParticipants - 1 {
 			participants[i] = fmt.Sprintf("max-participant%d", i)
 		}
 		// user1 + 9 participants = 10 total
-		room, _, err := core.FindOrCreateDM(ctx, user1, participants)
-		if err != nil {
-			t.Errorf("Expected success for %d participants, got error: %v", MaxDMParticipants, err)
-		}
-		if room == nil {
-			t.Error("Expected room to be non-nil")
+		_, _, err := core.FindOrCreateDM(ctx, user1, participants)
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("new group error = %v, want invalid argument", err)
 		}
 	})
 }
 
-func listActiveDMRoomsForTest(t *testing.T, core *ChattoCore, ctx context.Context, userID string) []*evtv1.Room {
+func listActiveDMRoomsForTest(t *testing.T, core *ChattoCore, ctx context.Context, userID string) []*readmodel.Room {
 	t.Helper()
 	rooms, err := core.ListMemberRooms(ctx, KindDM, userID, MemberRoomListOptions{
 		RequireLastMessage:    true,
@@ -599,7 +570,7 @@ func TestDMRoomParticipants(t *testing.T) {
 	user3 := "user3"
 
 	t.Run("returns all participants", func(t *testing.T) {
-		room, _, _ := core.FindOrCreateDM(ctx, user1, []string{user2, user3})
+		room := createLegacyDMForTest(t, core, ctx, []string{user1, user2, user3})
 
 		members, err := core.GetRoomMembersList(ctx, KindDM, room.Id)
 		if err != nil {
@@ -755,10 +726,10 @@ func TestDMRoomMembersCannotBeBannedAtCoreLayer(t *testing.T) {
 		t.Fatalf("FindOrCreateDM: %v", err)
 	}
 
-	if _, err := core.BanMember(ctx, user1.Id, KindDM, room.Id, user2.Id, "not allowed", nil); !errors.Is(err, ErrCannotRemoveDMRoomMember) {
+	if _, err := core.roomMemberships.BanMember(ctx, user1.Id, KindDM, room.Id, user2.Id, "not allowed", nil); !errors.Is(err, ErrCannotRemoveDMRoomMember) {
 		t.Fatalf("expected ErrCannotRemoveDMRoomMember from BanMember, got %v", err)
 	}
-	if err := core.UnbanMember(ctx, user1.Id, KindDM, room.Id, user2.Id, "not allowed"); !errors.Is(err, ErrCannotRemoveDMRoomMember) {
+	if err := core.roomMemberships.UnbanMember(ctx, user1.Id, KindDM, room.Id, user2.Id, "not allowed"); !errors.Is(err, ErrCannotRemoveDMRoomMember) {
 		t.Fatalf("expected ErrCannotRemoveDMRoomMember from UnbanMember, got %v", err)
 	}
 
@@ -1022,8 +993,8 @@ func TestDMThreads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostMessage DM thread creation: %v", err)
 	}
-	if metadata, err := core.GetThreadMetadata(ctx, KindDM, room.Id, createdRoot.Event.Id); err != nil || !metadata.Exists {
-		t.Fatalf("created DM thread metadata = %#v, %v", metadata, err)
+	if metadata := core.GetThreadMetadata(createdRoot.Event.Id); !metadata.Exists {
+		t.Fatalf("created DM thread metadata = %#v", metadata)
 	}
 	if _, err := core.Messages().PreflightPost(ctx, MessagePostInput{
 		ActorID:               owner.Id,

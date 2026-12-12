@@ -15,22 +15,23 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/email"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/email"
-	"hmans.de/chatto/internal/evtstream"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	"hmans.de/chatto/internal/testutil"
 )
 
 func TestEnsureAutocertCacheDir(t *testing.T) {
@@ -192,6 +193,10 @@ func TestIsImageContentType(t *testing.T) {
 		{"gif", "image/gif", true},
 		{"webp", "image/webp", true},
 		{"avif", "image/avif", true}, // 【本地改动 32e1f566】AVIF 附件必须能走图片处理路径(渲染/下载)
+		// 【本地改动 2026-12-13 合并上游】保留上游新增的 HEIC/HEIF 断言：HEIC 在 fork
+		// 侧同样按图片处理（原样存储 + bypass），HEIF 随上游一并认作图片。
+		{"heic", "image/heic", true},
+		{"heif", "image/heif", true},
 		{"text plain", "text/plain", false},
 		{"application json", "application/json", false},
 		{"video mp4", "video/mp4", false},
@@ -368,6 +373,14 @@ func setupTestHTTPServer(t *testing.T) (*httptest.Server, *http.Client, *core.Ch
 
 func setupTestHTTPServerWithHook(t *testing.T, configure func(*HTTPServer)) (*httptest.Server, *http.Client, *core.ChattoCore) {
 	t.Helper()
+	ts, client, c, _ := setupTestHTTPServerWithLifecycle(t, configure)
+	return ts, client, c
+}
+
+// setupTestHTTPServerWithLifecycle also exposes an idempotent stop function for
+// fault tests that must stop core workers before closing their dependencies.
+func setupTestHTTPServerWithLifecycle(t *testing.T, configure func(*HTTPServer)) (*httptest.Server, *http.Client, *core.ChattoCore, func()) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	_, nc := testutil.StartSharedNATS(t)
@@ -380,7 +393,7 @@ func setupTestHTTPServerWithHook(t *testing.T, configure func(*HTTPServer)) (*ht
 	if err != nil {
 		t.Fatalf("Failed to create ChattoCore: %v", err)
 	}
-	startCoreServices(t, chattoCore)
+	stop := testutil.StartService(t, "ChattoCore", chattoCore.Run, chattoCore.WaitForBoot)
 
 	// Create router with session middleware
 	router := gin.New()
@@ -431,7 +444,7 @@ func setupTestHTTPServerWithHook(t *testing.T, configure func(*HTTPServer)) (*ht
 		},
 	}
 
-	return ts, client, chattoCore
+	return ts, client, chattoCore, stop
 }
 
 func postBrowserAuthentication(client *http.Client, endpoint string, body []byte) (*http.Response, error) {
@@ -493,6 +506,7 @@ func setupTestHTTPServerWithMailerAuthConfig(t *testing.T, authConfig config.Aut
 
 	// Create MockSender for email capture
 	mockMailer := email.NewMockSender(true)
+	mockMailer.Branding = emailBranding(chattoCore, "http://localhost:4000")
 
 	// Create HTTPServer with mailer enabled
 	s := &HTTPServer{
@@ -541,9 +555,8 @@ func setTestServerName(t *testing.T, ctx context.Context, chattoCore *core.Chatt
 // ============================================================================
 
 func TestAuthRoutes_InviteOnlyRegistration(t *testing.T) {
-	ts, client, chattoCore, mockMailer := setupTestHTTPServerWithMailerAuthConfig(t, config.AuthConfig{
-		AccountCreationPolicy: config.AccountCreationPolicyInviteOnly,
-	})
+	ts, client, chattoCore, mockMailer := setupTestHTTPServerWithMailerAuthConfig(t, config.AuthConfig{})
+	setTestRegistrationAdmission(t, chattoCore, true)
 	ctx := testContext(t)
 	admin, err := chattoCore.CreateUser(ctx, core.SystemActorID, "http-invite-admin", "HTTP Invite Admin", "password123")
 	if err != nil {
@@ -552,17 +565,17 @@ func TestAuthRoutes_InviteOnlyRegistration(t *testing.T) {
 	if err := chattoCore.AssignAdminRole(ctx, admin.Id); err != nil {
 		t.Fatalf("AssignAdminRole: %v", err)
 	}
-	maxUses := uint32(1)
-	invitation, err := chattoCore.CreateInvitation(ctx, admin.Id, &maxUses, nil)
+	invitation, err := chattoCore.CreateInvitationCode(ctx, admin.Id, "")
 	if err != nil {
 		t.Fatalf("CreateInvitation: %v", err)
 	}
-	invitePath := chattoCore.InvitationLinkPath(invitation.ID)
+	admissionID := ""
 
 	postRegistration := func() (int, string) {
 		t.Helper()
 		body, _ := json.Marshal(map[string]string{
-			"email": "invited@example.test",
+			"email":       "invited@example.test",
+			"admissionId": admissionID,
 		})
 		resp, err := client.Post(ts.URL+"/auth/register", "application/json", bytes.NewReader(body))
 		if err != nil {
@@ -575,44 +588,16 @@ func TestAuthRoutes_InviteOnlyRegistration(t *testing.T) {
 
 	missingStatus, _ := postRegistration()
 	if missingStatus != http.StatusBadRequest {
-		t.Fatalf("registration without invite link status = %d, want %d", missingStatus, http.StatusBadRequest)
+		t.Fatalf("registration without invitation code status = %d, want %d", missingStatus, http.StatusBadRequest)
 	}
 
-	invalidResp, err := client.Get(ts.URL + "/invite/not-a-valid-token")
-	if err != nil {
-		t.Fatalf("GET invalid invite link: %v", err)
-	}
-	invalidResp.Body.Close()
-	if invalidResp.StatusCode != http.StatusSeeOther || invalidResp.Header.Get("Location") != "/register?error=invalid_invitation" {
-		t.Fatalf("invalid invite link = %d %q", invalidResp.StatusCode, invalidResp.Header.Get("Location"))
-	}
-
-	tamperedPath := invitePath[:len(invitePath)-1] + "A"
-	if invitePath[len(invitePath)-1] == 'A' {
-		tamperedPath = invitePath[:len(invitePath)-1] + "B"
-	}
-	tamperedResp, err := client.Get(ts.URL + tamperedPath)
-	if err != nil {
-		t.Fatalf("GET tampered invite link: %v", err)
-	}
-	tamperedResp.Body.Close()
-	if tamperedResp.StatusCode != http.StatusSeeOther || tamperedResp.Header.Get("Location") != "/register?error=invalid_invitation" {
-		t.Fatalf("tampered invite link = %d %q", tamperedResp.StatusCode, tamperedResp.Header.Get("Location"))
-	}
-
-	inviteResp, err := client.Get(ts.URL + invitePath)
-	if err != nil {
-		t.Fatalf("GET valid invite link: %v", err)
-	}
-	inviteResp.Body.Close()
-	if inviteResp.StatusCode != http.StatusSeeOther || inviteResp.Header.Get("Location") != "/register?invited=1" {
-		t.Fatalf("valid invite link = %d %q", inviteResp.StatusCode, inviteResp.Header.Get("Location"))
-	}
-	if inviteResp.Header.Get("Cache-Control") != "no-store" || inviteResp.Header.Get("Referrer-Policy") != "no-referrer" || inviteResp.Header.Get("X-Robots-Tag") != "noindex, nofollow" {
-		t.Fatalf("valid invite-link privacy headers = %v", inviteResp.Header)
-	}
+	admissionID = acceptTestInvitation(t, client, ts.URL, chattoCore.InvitationCode(invitation.ID), "")["admissionId"]
 	if status, body := postRegistration(); status != http.StatusOK {
 		t.Fatalf("valid invitation registration status = %d: %s", status, body)
+	}
+	// A resend must keep the same admission until the account is committed.
+	if status, body := postRegistration(); status != http.StatusOK {
+		t.Fatalf("invited resend status = %d: %s", status, body)
 	}
 
 	message := mockMailer.LastMessage()
@@ -649,23 +634,15 @@ func TestAuthRoutes_InviteOnlyRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetInvitation: %v", err)
 	}
-	if state.UseCount != 1 {
-		t.Fatalf("invitation use count = %d, want 1", state.UseCount)
+	if !state.Used {
+		t.Fatalf("invitation used = %t, want true", state.Used)
 	}
 }
 
-func TestAuthRoutes_OpenRegistrationIgnoresInviteLinks(t *testing.T) {
+func TestAuthRoutes_OpenRegistrationWithoutInvitation(t *testing.T) {
 	ts, client, _, mockMailer := setupTestHTTPServerWithMailer(t)
-	inviteResp, err := client.Get(ts.URL + "/invite/not-a-valid-token")
-	if err != nil {
-		t.Fatalf("GET invite link: %v", err)
-	}
-	inviteResp.Body.Close()
-	if inviteResp.StatusCode != http.StatusSeeOther || inviteResp.Header.Get("Location") != "/register" {
-		t.Fatalf("open-mode invite link = %d %q", inviteResp.StatusCode, inviteResp.Header.Get("Location"))
-	}
 	body, _ := json.Marshal(map[string]string{
-		"email": "open-with-link@example.test",
+		"email": "open-registration@example.test",
 	})
 	resp, err := client.Post(ts.URL+"/auth/register", "application/json", bytes.NewReader(body))
 	if err != nil {
@@ -707,7 +684,7 @@ func TestAuthRoutes_Login_Success(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -716,7 +693,7 @@ func TestAuthRoutes_Login_Success(t *testing.T) {
 		t.Error("Expected success: true in response")
 	}
 
-	user, ok := result["user"].(map[string]interface{})
+	user, ok := result["user"].(map[string]any)
 	if !ok {
 		t.Fatal("Expected user object in response")
 	}
@@ -1044,13 +1021,13 @@ func TestAuthRoutes_BrowserSessionRenewalKeepsHandleAndExtendsWindow(t *testing.
 	}
 }
 
-func TestAuthRoutes_MigratesPreviousBrowserCookieOnce(t *testing.T) {
+func TestAuthRoutes_RejectsPreviousBrowserCookie(t *testing.T) {
 	var legacySessionID string
 	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(server *HTTPServer) {
 		server.router.Use(server.csrfMiddleware())
 		server.router.GET("/test/set-legacy-browser-cookie", func(c *gin.Context) {
 			session := sessions.Default(c)
-			session.Set(sessionKeyRuntimeCredentialID, legacySessionID)
+			session.Set("runtime_credential_id", legacySessionID)
 			if err := session.Save(); err != nil {
 				c.Status(http.StatusInternalServerError)
 				return
@@ -1068,13 +1045,6 @@ func TestAuthRoutes_MigratesPreviousBrowserCookieOnce(t *testing.T) {
 				return
 			}
 			c.JSON(http.StatusOK, gin.H{"userId": credential.auth.UserID})
-		})
-		server.router.GET("/test/legacy-browser-cookie", func(c *gin.Context) {
-			if _, ok := legacyCookieSessionID(sessions.Default(c)); ok {
-				c.Status(http.StatusOK)
-				return
-			}
-			c.Status(http.StatusNoContent)
 		})
 	})
 	ctx := testContext(t)
@@ -1095,19 +1065,6 @@ func TestAuthRoutes_MigratesPreviousBrowserCookieOnce(t *testing.T) {
 	if seedResponse.StatusCode != http.StatusNoContent {
 		t.Fatalf("set legacy browser cookie status = %d, want 204", seedResponse.StatusCode)
 	}
-	requestURL, err := url.Parse(ts.URL + "/auth/browser/session/migrate")
-	if err != nil {
-		t.Fatalf("Parse migration URL: %v", err)
-	}
-	staleCookieName, err := newBrowserSessionCookieName()
-	if err != nil {
-		t.Fatalf("newBrowserSessionCookieName: %v", err)
-	}
-	client.Jar.SetCookies(requestURL, []*http.Cookie{{
-		Name:  staleCookieName,
-		Value: "revoked-handle",
-		Path:  "/",
-	}})
 	beforeResponse, err := client.Get(ts.URL + "/test/browser-user")
 	if err != nil {
 		t.Fatalf("check legacy browser cookie: %v", err)
@@ -1117,89 +1074,19 @@ func TestAuthRoutes_MigratesPreviousBrowserCookieOnce(t *testing.T) {
 		t.Fatalf("ordinary authentication accepted legacy cookie with status %d", beforeResponse.StatusCode)
 	}
 
-	migrateResponse, err := postBrowserAuthentication(client, ts.URL+"/auth/browser/session/migrate", []byte("{}"))
+	response, err := postBrowserAuthentication(client, ts.URL+"/auth/browser/session/migrate", []byte("{}"))
 	if err != nil {
-		t.Fatalf("migrate legacy browser cookie: %v", err)
+		t.Fatalf("request removed migration route: %v", err)
 	}
-	migrateResponse.Body.Close()
-	if migrateResponse.StatusCode != http.StatusNoContent {
-		t.Fatalf("migrate legacy browser cookie status = %d, want 204", migrateResponse.StatusCode)
-	}
-	if cacheControl := migrateResponse.Header.Get("Cache-Control"); !strings.Contains(cacheControl, "no-store") {
-		t.Fatalf("migration Cache-Control = %q, want no-store", cacheControl)
-	}
-
-	var migratedHandle, csrfToken string
-	authCookieCount := 0
-	for _, cookie := range client.Jar.Cookies(migrateResponse.Request.URL) {
-		switch {
-		case isBrowserSessionCookieName(cookie.Name):
-			authCookieCount++
-			migratedHandle = cookie.Value
-		case cookie.Name == csrfCookieName:
-			csrfToken = cookie.Value
-		}
-	}
-	if authCookieCount != 1 || migratedHandle != legacySessionID || csrfToken == "" {
-		t.Fatalf("migrated browser cookies: count=%d handle=%q csrf=%t", authCookieCount, migratedHandle, csrfToken != "")
-	}
-
-	afterResponse, err := client.Get(ts.URL + "/test/browser-user")
-	if err != nil {
-		t.Fatalf("check migrated browser cookie: %v", err)
-	}
-	defer afterResponse.Body.Close()
-	if afterResponse.StatusCode != http.StatusOK {
-		t.Fatalf("migrated browser authentication status = %d, want 200", afterResponse.StatusCode)
-	}
-	var afterBody struct {
-		UserID string `json:"userId"`
-	}
-	if err := json.NewDecoder(afterResponse.Body).Decode(&afterBody); err != nil {
-		t.Fatalf("decode migrated browser user: %v", err)
-	}
-	if afterBody.UserID != user.GetId() {
-		t.Fatalf("migrated browser user = %q, want %q", afterBody.UserID, user.GetId())
-	}
-
-	legacyResponse, err := client.Get(ts.URL + "/test/legacy-browser-cookie")
-	if err != nil {
-		t.Fatalf("check retired legacy cookie field: %v", err)
-	}
-	legacyResponse.Body.Close()
-	if legacyResponse.StatusCode != http.StatusNoContent {
-		t.Fatalf("legacy authentication field remains after migration: status %d", legacyResponse.StatusCode)
-	}
-
-	retryResponse, err := postBrowserAuthentication(client, ts.URL+"/auth/browser/session/migrate", []byte("{}"))
-	if err != nil {
-		t.Fatalf("retry legacy browser migration: %v", err)
-	}
-	retryResponse.Body.Close()
-	if retryResponse.StatusCode != http.StatusNoContent {
-		t.Fatalf("retry legacy browser migration status = %d, want 204", retryResponse.StatusCode)
-	}
-}
-
-func TestAuthRoutes_BrowserSessionMigrationRequiresSameOriginProof(t *testing.T) {
-	ts, client, _ := setupTestHTTPServer(t)
-	req, err := http.NewRequest(http.MethodPost, ts.URL+"/auth/browser/session/migrate", strings.NewReader("{}"))
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(connectapi.BrowserAuthenticationModeHeader, connectapi.BrowserAuthenticationModeCookie)
-	req.Header.Set("Origin", "https://attacker.example")
-	response, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("cross-origin migration: %v", err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("cross-origin migration status = %d, want 403", response.StatusCode)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("removed migration route status = %d, want 404", response.StatusCode)
 	}
 	if cookies := response.Header.Values("Set-Cookie"); len(cookies) != 0 {
-		t.Fatalf("cross-origin migration Set-Cookie = %v, want none", cookies)
+		t.Fatalf("removed migration route Set-Cookie = %v, want none", cookies)
+	}
+	if isCSRFExemptUnsafePath("/auth/browser/session/migrate") {
+		t.Fatal("removed migration route is exempt from CSRF protection")
 	}
 }
 
@@ -1394,8 +1281,8 @@ func TestAuthRoutes_ConcurrentRenewalSlotsConverge(t *testing.T) {
 		}
 		delayedCookies = append(delayedCookies, response.Cookies())
 	}
-	for index := len(delayedCookies) - 1; index >= 0; index-- {
-		client.Jar.SetCookies(requestURL, delayedCookies[index])
+	for _, responseCookies := range slices.Backward(delayedCookies) {
+		client.Jar.SetCookies(requestURL, responseCookies)
 	}
 	authCookies := 0
 	for _, cookie := range client.Jar.Cookies(requestURL) {
@@ -1536,19 +1423,21 @@ func TestAuthenticatedPublicDiscoveryDoesNotSetCookies(t *testing.T) {
 		t.Fatalf("browser login status = %d, want 200", loginResponse.StatusCode)
 	}
 
-	discoveryResponse, err := client.Get(ts.URL + serverDiscoveryConnectPath + "?connect=v1&encoding=json&message=%7B%7D")
-	if err != nil {
-		t.Fatalf("authenticated discovery GET: %v", err)
-	}
-	defer discoveryResponse.Body.Close()
-	if discoveryResponse.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated discovery status = %d, want 200", discoveryResponse.StatusCode)
-	}
-	if got := discoveryResponse.Header.Get("Cache-Control"); got != "public, no-cache" {
-		t.Fatalf("authenticated discovery Cache-Control = %q, want public, no-cache", got)
-	}
-	if cookies := discoveryResponse.Header.Values("Set-Cookie"); len(cookies) != 0 {
-		t.Fatalf("authenticated discovery Set-Cookie = %v, want none", cookies)
+	for _, path := range []string{serverDiscoveryConnectPath + "?connect=v1&encoding=json", serverFeaturesConnectPath + "?connect=v1&encoding=json", serverDiscoveryWellKnownPath} {
+		discoveryResponse, err := client.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("authenticated discovery GET: %v", err)
+		}
+		defer discoveryResponse.Body.Close()
+		if discoveryResponse.StatusCode != http.StatusOK {
+			t.Fatalf("authenticated discovery status = %d, want 200", discoveryResponse.StatusCode)
+		}
+		if got := discoveryResponse.Header.Get("Cache-Control"); got != "public, no-cache" {
+			t.Fatalf("authenticated discovery Cache-Control = %q, want public, no-cache", got)
+		}
+		if cookies := discoveryResponse.Header.Values("Set-Cookie"); len(cookies) != 0 {
+			t.Fatalf("authenticated discovery Set-Cookie = %v, want none", cookies)
+		}
 	}
 }
 
@@ -1683,7 +1572,7 @@ func TestAuthRoutes_Login_WithIdentifier(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -1692,7 +1581,7 @@ func TestAuthRoutes_Login_WithIdentifier(t *testing.T) {
 		t.Error("Expected success: true in response")
 	}
 
-	user, ok := result["user"].(map[string]interface{})
+	user, ok := result["user"].(map[string]any)
 	if !ok {
 		t.Fatal("Expected user object in response")
 	}
@@ -1851,7 +1740,7 @@ func TestAuthRoutes_Logout(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", logoutResp.StatusCode)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(logoutResp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -1871,7 +1760,7 @@ func TestAuthRoutes_Logout(t *testing.T) {
 
 func TestAuthRoutes_LogoutReportsAuthoritativeRevocationFailure(t *testing.T) {
 	var server *HTTPServer
-	ts, client, chattoCore := setupTestHTTPServerWithHook(t, func(configured *HTTPServer) {
+	ts, client, chattoCore, stop := setupTestHTTPServerWithLifecycle(t, func(configured *HTTPServer) {
 		server = configured
 	})
 	ctx := testContext(t)
@@ -1889,6 +1778,9 @@ func TestAuthRoutes_LogoutReportsAuthoritativeRevocationFailure(t *testing.T) {
 		t.Fatalf("login status = %d, want 200", loginResponse.StatusCode)
 	}
 
+	// The request must observe unavailable storage without racing core workers
+	// that also depend on this connection.
+	stop()
 	server.nc.Close()
 	logoutResponse, err := postBrowserAuthentication(client, ts.URL+"/auth/browser/logout", []byte("{}"))
 	if err != nil {
@@ -2152,7 +2044,7 @@ func TestAuthRoutes_Register_SendsRegistrationEmail(t *testing.T) {
 		t.Errorf("Expected status 200, got %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -2171,19 +2063,22 @@ func TestAuthRoutes_Register_SendsRegistrationEmail(t *testing.T) {
 	if email.To != "newuser@example.com" {
 		t.Errorf("Expected email to newuser@example.com, got %s", email.To)
 	}
-	if email.Subject != "Complete your registration for Engineering" {
-		t.Errorf("Expected subject 'Complete your registration for Engineering', got %s", email.Subject)
+	if !regexp.MustCompile(`^\d{6} is your code for Engineering$`).MatchString(email.Subject) {
+		t.Errorf("Expected subject '<code> is your code for Engineering', got %s", email.Subject)
 	}
-	if !strings.Contains(email.Body, "Welcome to Engineering!") {
+	if !strings.Contains(email.Body, "Welcome to Engineering") {
 		t.Errorf("Expected email body to include server name welcome, got: %s", email.Body)
 	}
-	if !strings.Contains(email.Body, "finish creating your account on Engineering") {
-		t.Errorf("Expected email body to describe account creation on server, got: %s", email.Body)
+	if !strings.Contains(email.Body, "finish creating your account") {
+		t.Errorf("Expected email body to describe account creation, got: %s", email.Body)
+	}
+	if !strings.Contains(email.HTMLBody, "Welcome to Engineering") {
+		t.Errorf("Expected an HTML alternative, got: %s", email.HTMLBody)
 	}
 	if regexp.MustCompile(`\b\d{6}\b`).FindString(email.Body) == "" {
 		t.Errorf("Expected email body to contain six-digit registration code, got: %s", email.Body)
 	}
-	if !strings.Contains(email.Body, "This code will expire in 30 minutes.") {
+	if !strings.Contains(email.Body, "This code expires in 30 minutes.") {
 		t.Errorf("Expected email body to mention 30-minute expiration, got: %s", email.Body)
 	}
 	if strings.Contains(email.Body, "/register/complete") {
@@ -2210,11 +2105,60 @@ func TestAuthRoutes_Register_EmailUsesConfiguredOTPExpiration(t *testing.T) {
 	if msg == nil {
 		t.Fatal("Expected registration email to be sent")
 	}
-	if !strings.Contains(msg.Body, "This code will expire in 45 minutes.") {
+	if !strings.Contains(msg.Body, "This code expires in 45 minutes.") {
 		t.Fatalf("Expected email body to mention configured 45-minute expiration, got: %s", msg.Body)
 	}
 	if strings.Contains(msg.Body, "30 minutes") {
 		t.Fatalf("Expected email body not to mention default expiration, got: %s", msg.Body)
+	}
+}
+
+// The email uses the language of the request's Accept-Language header,
+// which the bundled frontend sets to the language chosen in the app.
+func TestAuthRoutes_EmailsFollowAcceptLanguage(t *testing.T) {
+	ts, client, chattoCore, mockMailer := setupTestHTTPServerWithMailer(t)
+	post := func(path, address, acceptLanguage string) *email.Message {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"email": address})
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if acceptLanguage != "" {
+			req.Header.Set("Accept-Language", acceptLanguage)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d", path, resp.StatusCode)
+		}
+		return mockMailer.LastMessage()
+	}
+
+	if msg := post("/auth/register", "deutsch@example.com", "de-DE,de;q=0.9,en;q=0.5"); msg == nil || !strings.Contains(msg.Subject, "ist dein Code für") {
+		t.Errorf("German registration email = %+v", msg)
+	}
+	if msg := post("/auth/register", "arabic@example.com", "ar"); msg == nil || !strings.Contains(msg.HTMLBody, `dir="rtl"`) {
+		t.Errorf("Arabic registration email is not right to left")
+	}
+	if msg := post("/auth/register", "default@example.com", ""); msg == nil || !strings.Contains(msg.Subject, "is your code for") {
+		t.Errorf("registration email without Accept-Language = %+v", msg)
+	}
+	// The password reset route needs a registered, verified address.
+	ctx := testContext(t)
+	user, err := chattoCore.CreateUser(ctx, "system", "resetfr", "Reset FR", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chattoCore.AddVerifiedEmailDirect(ctx, user.Id, "reset-fr@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if msg := post("/auth/forgot-password", "reset-fr@example.com", "fr-FR"); msg == nil || !strings.Contains(msg.Subject, "Réinitialisez votre mot de passe") {
+		t.Errorf("French password reset email = %+v", msg)
 	}
 }
 
@@ -2240,7 +2184,7 @@ func TestAuthRoutes_Register_SendFailureDoesNotConsumeThrottle(t *testing.T) {
 	mockMailer.SendError = errors.New("smtp unavailable")
 
 	body, _ := json.Marshal(map[string]string{"email": "delivery-debug@example.com"})
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		resp, err := client.Post(ts.URL+"/auth/register", "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatalf("Failed to send register request %d: %v", i+1, err)
@@ -2275,7 +2219,10 @@ func TestAuthRoutes_Register_EmailEnumeration(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create a user with verified email
-	user, _ := chattoCore.CreateUser(ctx, "system", "existing", "Existing", "password123")
+	user, err := chattoCore.CreateUser(ctx, "system", "existing", "Existing", "password123")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 	chattoCore.AddVerifiedEmailDirect(ctx, user.Id, "taken@example.com")
 
 	// Request registration for taken email — should return 200 (same as available email)
@@ -2356,7 +2303,7 @@ func TestAuthRoutes_RegisterVerifyCode_ExhaustedAttempts(t *testing.T) {
 	}
 
 	verifyBody, _ := json.Marshal(map[string]string{"email": "bruteforce@example.com", "code": wrongCode})
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		verifyResp, err := client.Post(ts.URL+"/auth/register/verify-code", "application/json", bytes.NewReader(verifyBody))
 		if err != nil {
 			t.Fatalf("Failed to verify registration code attempt %d: %v", i+1, err)
@@ -2409,7 +2356,7 @@ func TestAuthRoutes_RegisterComplete_Success(t *testing.T) {
 		t.Fatalf("Expected status 200, got %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -2423,7 +2370,7 @@ func TestAuthRoutes_RegisterComplete_Success(t *testing.T) {
 		}
 	}
 
-	user, ok := result["user"].(map[string]interface{})
+	user, ok := result["user"].(map[string]any)
 	if !ok {
 		t.Fatal("Expected user object in response")
 	}
@@ -2496,7 +2443,7 @@ func TestAuthRoutes_RegisterComplete_InvalidLogin(t *testing.T) {
 	ts, client, chattoCore, _ := setupTestHTTPServerWithMailer(t)
 	ctx := testContext(t)
 
-	for i, login := range []string{"a", "alice."} {
+	for i, login := range []string{"a", "alice.", strings.Repeat("a", 65)} {
 		t.Run(login, func(t *testing.T) {
 			token, err := chattoCore.CreateRegistrationToken(ctx, fmt.Sprintf("invalid-%d@example.com", i))
 			if err != nil {
@@ -2592,7 +2539,10 @@ func TestAuthRoutes_RegisterComplete_DuplicateEmail(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create a user and verify their email
-	user, _ := chattoCore.CreateUser(ctx, "system", "existinguser", "Existing User", "password123")
+	user, err := chattoCore.CreateUser(ctx, "system", "existinguser", "Existing User", "password123")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 	chattoCore.AddVerifiedEmailDirect(ctx, user.Id, "taken@example.com")
 
 	// Create a registration completion token for the same email
@@ -2740,6 +2690,7 @@ func setupTestHTTPServerWithRegistrationDisabled(t *testing.T) (*httptest.Server
 	router.Use(sessions.Sessions("chatto_session", sessionStore))
 
 	mockMailer := email.NewMockSender(true)
+	mockMailer.Branding = emailBranding(chattoCore, "http://localhost:4000")
 	directRegistrationDisabled := false
 
 	s := &HTTPServer{
@@ -2870,11 +2821,11 @@ func TestAuthRoutes_EmailVerification_Success(t *testing.T) {
 	if msg == nil {
 		t.Fatal("Expected verification email to be sent")
 	}
-	if msg.Subject != "Verify your email for Engineering" {
-		t.Errorf("Expected subject 'Verify your email for Engineering', got %s", msg.Subject)
+	if !regexp.MustCompile(`^\d{6} is your code for Engineering$`).MatchString(msg.Subject) {
+		t.Errorf("Expected subject '<code> is your code for Engineering', got %s", msg.Subject)
 	}
-	if !strings.Contains(msg.Body, "add this email address to your Engineering account") {
-		t.Errorf("Expected email body to mention Engineering account, got: %s", msg.Body)
+	if !strings.Contains(msg.Body, "add this address to your Engineering account") {
+		t.Errorf("Expected email body to describe the verification, got: %s", msg.Body)
 	}
 	if !strings.Contains(msg.Body, "30 minutes") {
 		t.Errorf("Expected email body to mention 30-minute expiration, got: %s", msg.Body)
@@ -2953,7 +2904,7 @@ func TestAuthRoutes_EmailVerification_EmailUsesConfiguredOTPExpiration(t *testin
 	if msg == nil {
 		t.Fatal("Expected verification email to be sent")
 	}
-	if !strings.Contains(msg.Body, "This code will expire in 2 hours.") {
+	if !strings.Contains(msg.Body, "This code expires in 2 hours.") {
 		t.Fatalf("Expected email body to mention configured 2-hour expiration, got: %s", msg.Body)
 	}
 	if strings.Contains(msg.Body, "30 minutes") {
@@ -2981,7 +2932,7 @@ func TestAuthRoutes_EmailVerification_RequestCodeLimit(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(map[string]string{"email": "limit@example.com"})
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		resp, err := client.Post(ts.URL+"/auth/verify-email/request-code", "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatalf("Failed to request verification code %d: %v", i+1, err)
@@ -3030,7 +2981,7 @@ func TestAuthRoutes_EmailVerification_SendFailureDoesNotConsumeThrottle(t *testi
 
 	mockMailer.SendError = errors.New("smtp unavailable")
 	body, _ := json.Marshal(map[string]string{"email": "verify-delivery-debug@example.com"})
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		resp, err := client.Post(ts.URL+"/auth/verify-email/request-code", "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatalf("Failed to request verification code %d: %v", i+1, err)
@@ -3120,11 +3071,13 @@ func TestAuthRoutes_RegisterComplete_ThenLogin(t *testing.T) {
 	ts, client, chattoCore, _ := setupTestHTTPServerWithMailer(t)
 	ctx := testContext(t)
 
+	login := strings.Repeat("a", 64)
+
 	// Register via two-step flow
 	token, _ := chattoCore.CreateRegistrationToken(ctx, "logintest@example.com")
 	reqBody := map[string]string{
 		"token":                token,
-		"login":                "logintest",
+		"login":                login,
 		"password":             "password123",
 		"passwordConfirmation": "password123",
 	}
@@ -3149,7 +3102,7 @@ func TestAuthRoutes_RegisterComplete_ThenLogin(t *testing.T) {
 
 	// Log in with the same credentials
 	loginBody := map[string]string{
-		"login":    "logintest",
+		"login":    login,
 		"password": "password123",
 	}
 	body, _ = json.Marshal(loginBody)
@@ -3165,7 +3118,7 @@ func TestAuthRoutes_RegisterComplete_ThenLogin(t *testing.T) {
 		t.Fatalf("Login failed with status %d: %s", loginResp.StatusCode, string(respBody))
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(loginResp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -3174,12 +3127,12 @@ func TestAuthRoutes_RegisterComplete_ThenLogin(t *testing.T) {
 		t.Error("Expected success: true")
 	}
 
-	user, ok := result["user"].(map[string]interface{})
+	user, ok := result["user"].(map[string]any)
 	if !ok {
 		t.Fatal("Expected user object")
 	}
-	if user["login"] != "logintest" {
-		t.Errorf("Expected login logintest, got %v", user["login"])
+	if user["login"] != login {
+		t.Error("Sign-in did not return the full login")
 	}
 }
 
@@ -3213,7 +3166,7 @@ func TestAuthRoutes_Login_WithIdentifierField(t *testing.T) {
 		t.Fatalf("Login with identifier field failed with status %d: %s", loginResp.StatusCode, string(respBody))
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(loginResp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -3222,7 +3175,7 @@ func TestAuthRoutes_Login_WithIdentifierField(t *testing.T) {
 		t.Error("Expected success: true")
 	}
 
-	user, ok := result["user"].(map[string]interface{})
+	user, ok := result["user"].(map[string]any)
 	if !ok {
 		t.Fatal("Expected user object")
 	}
@@ -3428,7 +3381,7 @@ func TestAuthRoutes_Register_EmailContainsValidCode(t *testing.T) {
 	}
 
 	// Verify email content
-	if !strings.Contains(msg.Body, "Welcome to Chatto!") {
+	if !strings.Contains(msg.Body, "Welcome to Chatto") {
 		t.Error("Expected welcome message in email body")
 	}
 	if !strings.Contains(msg.Body, "30 minutes") {
@@ -3473,7 +3426,7 @@ func TestAuthRoutes_ForgotPassword_SendsEmail(t *testing.T) {
 		t.Fatalf("Expected status 200, got %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -3522,7 +3475,7 @@ func TestAuthRoutes_ForgotPassword_ThrottlesRepeatedDelivery(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(map[string]string{"email": "forgot-throttle@example.com"})
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		resp, err := client.Post(ts.URL+"/auth/forgot-password", "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatalf("forgot-password request %d: %v", i+1, err)
@@ -3596,7 +3549,7 @@ func TestAuthRoutes_ForgotPassword_NoEnumeration(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -3684,7 +3637,7 @@ func TestAuthRoutes_ResetPassword_Success(t *testing.T) {
 		t.Fatalf("Expected status 200, got %d: %s", resetResp.StatusCode, string(respBody))
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resetResp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -3725,7 +3678,7 @@ func TestAuthRoutes_ResetPassword_InvalidToken(t *testing.T) {
 		t.Errorf("Expected status 400, got %d", resp.StatusCode)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		t.Fatalf("Failed to decode response: %v", err)
 	}
@@ -3806,7 +3759,10 @@ func TestAuthRoutes_CompletePasswordResetFlow(t *testing.T) {
 	ctx := testContext(t)
 
 	// 1. Create user with verified email
-	user, _ := chattoCore.CreateUser(ctx, "system", "flowuser", "Flow User", "originalpass")
+	user, err := chattoCore.CreateUser(ctx, "system", "flowuser", "Flow User", "originalpass")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 	chattoCore.AddVerifiedEmailDirect(ctx, user.Id, "flow@example.com")
 
 	// 2. Login with original password works
@@ -4158,5 +4114,166 @@ func TestAuthRoutes_RegisterComplete_ReturnsToken(t *testing.T) {
 		if isBrowserSessionCookieName(cookie.Name) || cookie.Name == csrfCookieName {
 			t.Fatalf("programmatic registration set browser cookie %q", cookie.Name)
 		}
+	}
+}
+
+func TestAuthRoutes_PasswordByteLimits(t *testing.T) {
+	for _, path := range []string{"/auth/register/complete", "/auth/browser/register/complete", "/auth/reset-password"} {
+		t.Run(path, func(t *testing.T) {
+			ts, client, c, _ := setupTestHTTPServerWithMailer(t)
+			ctx := testContext(t)
+			for i, password := range []string{strings.Repeat("a", 72), strings.Repeat("a", 73), strings.Repeat("a", 128), strings.Repeat("😀", 18), strings.Repeat("😀", 18) + "a", strings.Repeat("😀", 32), "😀😀"} {
+				t.Run(fmt.Sprint(i), func(t *testing.T) {
+					login := fmt.Sprintf("boundary%d", i)
+					email := login + "@example.com"
+					var token string
+					var err error
+					if path == "/auth/reset-password" {
+						_, err = c.CreateVerifiedUser(ctx, core.SystemActorID, login, login, "oldpassword", email)
+						if err != nil {
+							t.Fatal(err)
+						}
+						token, err = c.CreatePasswordResetToken(ctx, email)
+					} else {
+						token, err = c.CreateRegistrationToken(ctx, email)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					submit := func(value string) int {
+						t.Helper()
+						body, err := json.Marshal(map[string]string{"token": token, "login": login, "password": value, "passwordConfirmation": value})
+						if err != nil {
+							t.Fatal(err)
+						}
+						var response *http.Response
+						if strings.Contains(path, "/browser/") {
+							response, err = postBrowserAuthentication(client, ts.URL+path, body)
+						} else {
+							response, err = client.Post(ts.URL+path, "application/json", bytes.NewReader(body))
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer response.Body.Close()
+						if len(value) > 72 {
+							var result struct {
+								Error string `json:"error"`
+							}
+							if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+								t.Fatal(err)
+							}
+							if result.Error != core.ErrPasswordTooLong.Error() {
+								t.Fatalf("error = %q", result.Error)
+							}
+						}
+						return response.StatusCode
+					}
+					if len(password) > 72 {
+						if status := submit(password); status != http.StatusBadRequest {
+							t.Fatalf("status = %d", status)
+						}
+						// A rejected password must not consume the completion/reset token.
+						password = strings.Repeat("a", 72)
+					}
+					if status := submit(password); status != http.StatusOK {
+						t.Fatalf("status = %d", status)
+					}
+					if _, err := c.VerifyPassword(ctx, login, password); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			// Invalid tokens must not turn unsupported password lengths into a 500.
+			body, err := json.Marshal(map[string]string{"token": "invalid", "login": "another", "password": strings.Repeat("a", 73), "passwordConfirmation": strings.Repeat("a", 73)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := client.Post(ts.URL+"/auth/reset-password", "application/json", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusBadRequest {
+				t.Fatalf("invalid token status = %d", response.StatusCode)
+			}
+		})
+	}
+}
+
+func TestAuthRoutes_BrowserLogoutScope(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		t.Run(fmt.Sprint(all), func(t *testing.T) {
+			ts, client, c := setupTestHTTPServer(t)
+			ctx := testContext(t)
+			user, err := c.CreateUser(ctx, core.SystemActorID, "browser-scope", "Browser Scope", "password123")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := postBrowserAuthentication(client, ts.URL+"/auth/browser/login", []byte(`{"login":"browser-scope","password":"password123"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatal(resp.StatusCode)
+			}
+			other, _, err := c.CreateCookieSession(ctx, user.Id, "password_login")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := []byte(fmt.Sprintf(`{"allSessions":%t}`, all))
+			resp, err = postBrowserAuthentication(client, ts.URL+"/auth/browser/logout", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatal(resp.StatusCode)
+			}
+			waitForAuthProjection(t, ctx, c, user.Id)
+			_, err = c.ValidateCookieCredential(ctx, other)
+			if all && !errors.Is(err, core.ErrCookieSessionNotFound) {
+				t.Fatalf("global logout: %v", err)
+			}
+			if !all && err != nil {
+				t.Fatalf("plain logout ended another session: %v", err)
+			}
+		})
+	}
+}
+
+// An absent cookie must not make global logout appear successful. Plain logout
+// can still discard local browser state, including on a repeated request.
+func TestAuthRoutes_BrowserLogoutWithoutSession(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		t.Run(fmt.Sprint(all), func(t *testing.T) {
+			ts, client, c := setupTestHTTPServer(t)
+			ctx := testContext(t)
+			user, err := c.CreateUser(ctx, core.SystemActorID, "missing-session", "Missing Session", "password123")
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, _, err := c.CreateCookieSession(ctx, user.Id, "password_login")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := postBrowserAuthentication(client, ts.URL+"/auth/browser/logout", []byte(fmt.Sprintf(`{"allSessions":%t}`, all)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			want := http.StatusOK
+			if all {
+				want = http.StatusUnauthorized
+			}
+			if resp.StatusCode != want {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, want)
+			}
+			waitForAuthProjection(t, ctx, c, user.Id)
+			if _, err := c.ValidateCookieCredential(ctx, other); err != nil {
+				t.Fatalf("unauthenticated logout ended another session: %v", err)
+			}
+		})
 	}
 }

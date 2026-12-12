@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Palīdzība",
     "toggle_sidebar": "Pārslēgt sānjoslu",
     "notifications": "Paziņojumi",
     "open_quick_switcher": "Atveriet ātro pārslēdzēju",
-    "quick_switcher_shortcut": "Ātrais pārslēdzējs (Cmd+K)",
     "realtime_paused": "Reāllaika atjauninājumi ir apturēti. Notiek savienojuma atjaunošana...",
     "update_available": "Ir pieejama jauna versija",
     "reload": "Pārlādēt",
-    "sign_out": "Izrakstīties",
     "close": "Aizvērt",
     "auth_status": {
       "origin_title": "Sesija beidzās",
@@ -65,12 +64,14 @@
       "loading": "Notiek ielāde..."
     },
     "image_modal": {
+      "open_larger": "Atvērt lielāku",
       "previous": "Iepriekšējais attēls",
       "next": "Nākamais attēls",
       "fallback_alt": "Attēls",
       "zoom_in": "Tuvināt",
       "zoom_out": "Tālināt",
       "fit": "Ietilpināt",
+      "pause_animation": "Apturēt animāciju",
       "details": "Informācija",
       "file_type": "Faila tips"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Notiek ielāde...",
       "empty": "Nav nevienas spēles",
-      "clear": "Skaidrs"
+      "clear": "Skaidrs",
+      "remove": "Noņemt {label}"
     },
     "expiry": {
       "24h": "24 stundas",
@@ -93,8 +95,7 @@
       "error_future": "Derīguma termiņam jābūt nākotnē."
     },
     "form": {
-      "required": "Obligāti",
-      "max_bytes": "Maksimums {max} baiti; dažas rakstzīmes izmanto vairāk nekā vienu baitu."
+      "required": "Obligāti"
     },
     "dates": {
       "today": "Šodien",

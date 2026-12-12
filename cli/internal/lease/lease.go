@@ -19,7 +19,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/jetstreamutil"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 const (
@@ -44,10 +44,10 @@ var (
 )
 
 type Logger interface {
-	Debug(msg interface{}, keyvals ...interface{})
-	Info(msg interface{}, keyvals ...interface{})
-	Warn(msg interface{}, keyvals ...interface{})
-	Error(msg interface{}, keyvals ...interface{})
+	Debug(msg any, keyvals ...any)
+	Info(msg any, keyvals ...any)
+	Warn(msg any, keyvals ...any)
+	Error(msg any, keyvals ...any)
 }
 
 type Options struct {
@@ -56,11 +56,6 @@ type Options struct {
 	// OwnerID identifies one process/worker across renewals. A random owner is
 	// generated when empty; tests may set it explicitly to make ownership stable.
 	OwnerID string
-
-	// Bucket is the KV bucket that stores the lease record. MEMORY_CACHE is the
-	// default because leases are ephemeral and should not survive a full NATS
-	// restart or backup/restore.
-	Bucket string
 
 	// TTL is the per-key expiry for the current lease record. RenewEvery must be
 	// shorter than TTL so the owner has time to refresh before expiry.
@@ -83,12 +78,10 @@ type Record struct {
 }
 
 type Lease struct {
-	js         jetstream.JetStream
-	kv         jetstream.KeyValue
+	kv         *jetstreamutil.KeyValue
 	name       string
 	key        string
 	ownerID    string
-	bucket     string
 	ttl        time.Duration
 	renewEvery time.Duration
 	retryEvery time.Duration
@@ -96,11 +89,10 @@ type Lease struct {
 }
 
 // New validates the lease configuration. It does not contact NATS; acquisition
-// happens lazily in TryAcquire/Run.
-func New(js jetstream.JetStream, kv jetstream.KeyValue, opts Options) (*Lease, error) {
-	if js == nil {
-		return nil, fmt.Errorf("lease JetStream handle is nil")
-	}
+// happens lazily in TryAcquire/Run. kv is the bucket that stores the lease
+// record. Use an ephemeral bucket such as MEMORY_CACHE: a lease must not
+// survive a full NATS restart or a backup and restore.
+func New(kv *jetstreamutil.KeyValue, opts Options) (*Lease, error) {
 	if kv == nil {
 		return nil, fmt.Errorf("lease KV bucket is nil")
 	}
@@ -115,10 +107,6 @@ func New(js jetstream.JetStream, kv jetstream.KeyValue, opts Options) (*Lease, e
 		if err != nil {
 			return nil, err
 		}
-	}
-	bucket := strings.TrimSpace(opts.Bucket)
-	if bucket == "" {
-		bucket = "MEMORY_CACHE"
 	}
 	ttl := opts.TTL
 	if ttl <= 0 {
@@ -136,12 +124,10 @@ func New(js jetstream.JetStream, kv jetstream.KeyValue, opts Options) (*Lease, e
 		return nil, fmt.Errorf("lease renew interval must be shorter than lease TTL")
 	}
 	return &Lease{
-		js:         js,
 		kv:         kv,
 		name:       name,
 		key:        "lease." + name,
 		ownerID:    ownerID,
-		bucket:     bucket,
 		ttl:        ttl,
 		renewEvery: renewEvery,
 		retryEvery: retryEvery,
@@ -182,7 +168,7 @@ func (l *Lease) TryAcquire(ctx context.Context) (bool, error) {
 
 	entry, err := l.kv.Get(ctx, l.key)
 	if err != nil {
-		if isMissingKey(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return false, nil
 		}
 		return false, fmt.Errorf("read lease %s: %w", l.name, err)
@@ -232,7 +218,7 @@ func (l *Lease) Release(ctx context.Context) error {
 		return err
 	}
 	if err := l.kv.Delete(ctx, l.key, jetstream.LastRevision(entry.Revision())); err != nil {
-		if isMissingKey(err) || jetstreamutil.IsSequenceConflict(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) || jetstreamutil.IsSequenceConflict(err) {
 			return nil
 		}
 		return fmt.Errorf("release lease %s: %w", l.name, err)
@@ -358,20 +344,11 @@ func (l *Lease) renewAtRevision(ctx context.Context, revision uint64, acquiredAt
 	if err != nil {
 		return err
 	}
-	// NATS KV supports per-key TTL on Create, but not on the high-level
-	// revision-based Update call. Publish directly to the KV stream subject so
-	// renewal remains both TTL-refreshing and conditional on the current subject
-	// sequence. This intentionally relies on JetStream/KV internals; tests cover
-	// the behavior because lease safety depends on it.
-	_, err = l.js.Publish(
-		ctx,
-		"$KV."+l.bucket+"."+l.key,
-		data,
-		jetstream.WithExpectLastSequencePerSubject(revision),
-		jetstream.WithMsgTTL(l.ttl),
-	)
+	// Renewal must refresh the TTL and stay conditional on the current
+	// revision; lease safety depends on both. UpdateWithTTL does both.
+	_, err = l.kv.UpdateWithTTL(ctx, l.key, data, revision, l.ttl)
 	if err != nil {
-		if jetstreamutil.IsSequenceConflict(err) || isMissingKey(err) {
+		if jetstreamutil.IsSequenceConflict(err) || errors.Is(err, jetstream.ErrKeyNotFound) {
 			return ErrLost
 		}
 		return fmt.Errorf("renew lease %s: %w", l.name, err)
@@ -382,7 +359,7 @@ func (l *Lease) renewAtRevision(ctx context.Context, revision uint64, acquiredAt
 func (l *Lease) currentOwnedEntry(ctx context.Context) (jetstream.KeyValueEntry, Record, error) {
 	entry, err := l.kv.Get(ctx, l.key)
 	if err != nil {
-		if isMissingKey(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, Record{}, ErrLost
 		}
 		return nil, Record{}, fmt.Errorf("read lease %s: %w", l.name, err)
@@ -444,10 +421,6 @@ func (l *Lease) releaseBestEffort() {
 	}
 }
 
-func isMissingKey(err error) bool {
-	return errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted)
-}
-
 func sleepContext(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -459,14 +432,14 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (l *Lease) logDebug(msg interface{}, keyvals ...interface{}) {
+func (l *Lease) logDebug(msg any, keyvals ...any) {
 	if l.logger != nil {
-		l.logger.Debug(msg, append([]interface{}{"lease", l.name, "owner_id", l.ownerID}, keyvals...)...)
+		l.logger.Debug(msg, append([]any{"lease", l.name, "owner_id", l.ownerID}, keyvals...)...)
 	}
 }
 
-func (l *Lease) logWarn(msg interface{}, keyvals ...interface{}) {
+func (l *Lease) logWarn(msg any, keyvals ...any) {
 	if l.logger != nil {
-		l.logger.Warn(msg, append([]interface{}{"lease", l.name, "owner_id", l.ownerID}, keyvals...)...)
+		l.logger.Warn(msg, append([]any{"lease", l.name, "owner_id", l.ownerID}, keyvals...)...)
 	}
 }

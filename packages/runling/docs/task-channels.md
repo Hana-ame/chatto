@@ -207,19 +207,19 @@ See the [task channel example](../examples/channel-demo.md).
 Update task definitions and callers together. These are TypeScript API changes;
 existing journal records, HTTP payloads, and stored workflow state do not change.
 
-| Previous API | Current API |
-| --- | --- |
-| Task `output` (final return schema) | `result` |
-| Task `receives` | `steering` |
-| Task `emits` | `output` (stream schema) |
-| `ctx.inbox` | `ctx.steering` |
-| `child.send(message)` | `child.steer(message)` |
-| `child.updates` | `child.output` |
-| `child.closeInput()` | `child.closeSteering()` |
-| `TaskOutput<T>` (final return type) | `TaskResult<T>` |
-| `TaskReceives<T>` | `TaskSteering<T>` |
-| `TaskEmits<T>` | `TaskOutput<T>` (stream item type) |
-| Classifier option `output` | `result` |
+| Previous API                        | Current API                        |
+| ----------------------------------- | ---------------------------------- |
+| Task `output` (final return schema) | `result`                           |
+| Task `receives`                     | `steering`                         |
+| Task `emits`                        | `output` (stream schema)           |
+| `ctx.inbox`                         | `ctx.steering`                     |
+| `child.send(message)`               | `child.steer(message)`             |
+| `child.updates`                     | `child.output`                     |
+| `child.closeInput()`                | `child.closeSteering()`            |
+| `TaskOutput<T>` (final return type) | `TaskResult<T>`                    |
+| `TaskReceives<T>`                   | `TaskSteering<T>`                  |
+| `TaskEmits<T>`                      | `TaskOutput<T>` (stream item type) |
+| Classifier option `output`          | `result`                           |
 
 Run handles use `steer` and `closeSteering` too. The raw `Channel.send` API and
 the session API's `output: 'text'` or `output: 'report'` option do not change.

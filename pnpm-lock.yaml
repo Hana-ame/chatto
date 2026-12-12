@@ -133,9 +133,6 @@ importers:
       katex:
         specifier: ^0.16.21
         version: 0.16.47
-      linkify-it:
-        specifier: ^5.0.2
-        version: 5.0.2
       livekit-client:
         specifier: ^2.23.0
         version: 2.23.0(@types/dom-mediacapture-record@1.0.22)

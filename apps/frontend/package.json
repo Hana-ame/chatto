@@ -116,7 +116,6 @@
     "hls.js": "^1.7.3",
     "js-sha256": "^1.0.0",
     "katex": "^0.16.21",
-    "linkify-it": "^5.0.2",
     "livekit-client": "^2.23.0",
     "mediabunny": "1.65.2",
     "pele": "^1.10.0",

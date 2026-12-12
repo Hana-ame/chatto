@@ -260,7 +260,7 @@ is connected to, plus the add-server button pinned to the bottom. See the
               alt={link.name}
               loading="lazy"
               referrerpolicy="no-referrer"
-              class="h-11 w-11 rounded-xl object-cover shrink-0"
+              class="h-11 w-11 shrink-0 rounded-xl object-cover"
             />
           </a>
         {/each}

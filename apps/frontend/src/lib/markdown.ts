@@ -236,13 +236,15 @@ let codeHighlighting: CodeHighlightingModule | null = null;
 // 安全：只用 katex 默认渲染（未启用 mhchem / html 插件，输出不含 <script>）；
 // throwOnError=false 防恶意/畸形输入导致崩溃（恶意输入渲染为 TeX 错误框）；
 // 行内 $...$ 要求内容含字母或 LaTeX 运算符才触发，避免聊天中 $10 等金额被误识别。
-const MATH_PLACEHOLDER_RE = /<span class="math" data-latex="([^"]*)" data-math-type="(\w+)"><\/span>/g;
+const MATH_PLACEHOLDER_RE =
+  /<span class="math" data-latex="([^"]*)" data-math-type="(\w+)"><\/span>/g;
 // 【本地改动 2026-10-19】标记单行内联渲染模式（renderInlineMarkdown，用于顶栏 MOTD 等
 // 单行同步预览）：在该模式下跳过异步 KaTeX 占位符与块级 <img> 展开，避免产出空 <span>
 // 吞掉文字或把单行顶栏撑破。
 const INLINE_ONLY_ENV_KEY = 'inlineOnly';
 
-let katexRenderer: ((latex: string, opts: { throwOnError: boolean; displayMode: boolean }) => string) | null = null;
+let katexRenderer:
+  ((latex: string, opts: { throwOnError: boolean; displayMode: boolean }) => string) | null = null;
 let katexLoading = false;
 
 function hasMathyContent(latex: string): boolean {
@@ -320,10 +322,7 @@ function mathInline(state: StateInline, silent: boolean): boolean {
   // hasMathyContent，导致 `$10 to $` 被误识别为公式并吞掉美元符号。
   const nextAfterClose = close + 1 < state.src.length ? state.src[close + 1]! : '';
   const validDollarBoundaries =
-    latex.length > 0 &&
-    !/^\s/.test(latex) &&
-    !/\s$/.test(latex) &&
-    !/^[0-9]/.test(nextAfterClose);
+    latex.length > 0 && !/^\s/.test(latex) && !/\s$/.test(latex) && !/^[0-9]/.test(nextAfterClose);
   if (silent) {
     if (!validDollarBoundaries || !hasMathyContent(latex)) return false;
     state.pos = close + 1;

@@ -846,7 +846,9 @@ describe('renderMarkdown', () => {
     // 图片统一走 IMAGE_PROXY_BASE 代理（隐藏观看者 IP/Referer）。
     describe('inline images', () => {
       it('rewrites an http(s) image through the proxy, preserving path and original query', async () => {
-        const html = await renderMarkdown('![cat](https://images.example.com/photos/cat.png?token=abc)');
+        const html = await renderMarkdown(
+          '![cat](https://images.example.com/photos/cat.png?token=abc)'
+        );
         expect(html).toContain('<img src="https://proxy.moonchan.xyz/photos/cat.png?token=abc');
         expect(html).toContain('proxy_host=images.example.com');
         expect(html).toContain('proxy_scheme=https');
@@ -855,7 +857,9 @@ describe('renderMarkdown', () => {
 
       it('adds proxy_host and proxy_scheme when there is no original query', async () => {
         const html = await renderMarkdown('![cat](https://images.example.com/cat.png)');
-        expect(html).toContain('<img src="https://proxy.moonchan.xyz/cat.png?proxy_host=images.example.com');
+        expect(html).toContain(
+          '<img src="https://proxy.moonchan.xyz/cat.png?proxy_host=images.example.com'
+        );
         expect(html).toContain('proxy_scheme=https');
       });
 

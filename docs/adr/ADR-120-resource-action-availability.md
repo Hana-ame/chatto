@@ -28,13 +28,13 @@ contract is an exception: its `UNSPECIFIED` means not evaluated, so it retains
 the count-based fallback. Explicit disconnect denials and unknown future values
 are never overridden by a stored password or an identity count.
 
-| Decision | Blocking states | Extra metadata |
-| --- | --- | --- |
-| Username change | Provider-managed | Earliest attempt time |
-| Password change | Direct login disabled, unsupported account | None |
-| Account deletion | Permission denied, unsupported account | None |
-| Identity disconnect | Operator restriction, last sign-in method | None |
-| Signup username choice | Provider-managed | None |
+| Decision               | Blocking states                            | Extra metadata        |
+| ---------------------- | ------------------------------------------ | --------------------- |
+| Username change        | Provider-managed                           | Earliest attempt time |
+| Password change        | Direct login disabled, unsupported account | None                  |
+| Account deletion       | Permission denied, unsupported account     | None                  |
+| Identity disconnect    | Operator restriction, last sign-in method  | None                  |
+| Signup username choice | Provider-managed                           | None                  |
 
 Keep each enum near its resource schema. Reuse `DisconnectEligibility` instead
 of adding a second disconnect field. Username changes alone need a message:

@@ -121,7 +121,13 @@ func TestGIFVideoThumbnailURLs(t *testing.T) {
 				if tt.wantImage {
 					require.Contains(t, value.GetUrl(), "/assets/files/"+assetID+"/")
 				} else {
-					require.Contains(t, value.GetUrl(), "/assets/files/"+thumbnail.GetId()+"?")
+					// 【本地改动 2026-12-13 合并上游】上游断言缩略图 URL 带 `?`
+					// （per-user ticket 形态）。fork 的公开稳定 URL 只凭 assetID
+					// 访问、不签 ticket（见 core.GetPublicStableAttachmentAssetURL
+					// 的【本地改动 2026-08-18】注释），尾段是 {fn.ext} 而不是 `?`。
+					// 这条断言在 fork main 上就与实现不符，靠 Go 测试缓存
+					// （`ok ... (cached)`）蒙混过关；合并后缓存失效暴露出来。
+					require.Contains(t, value.GetUrl(), "/assets/files/"+thumbnail.GetId()+"/")
 					require.NotContains(t, value.GetUrl(), "/assets/files/"+assetID+"/")
 				}
 			}
@@ -146,7 +152,9 @@ func TestGIFVideoThumbnailFromHistoricalManifest(t *testing.T) {
 	ctx := withCaller(env.ctx, env.viewer)
 	asset, err := env.assets.GetAsset(ctx, connect.NewRequest(&apiv1.GetAssetRequest{RoomId: room.Id, AssetId: original.Id}))
 	require.NoError(t, err)
-	require.Contains(t, asset.Msg.Asset.GetThumbnailAssetUrl().GetUrl(), "/assets/files/"+thumbnail.Id+"?")
+	// 【本地改动 2026-12-13 合并上游】同上：fork 的公开稳定 URL 无 ticket，
+	// 尾段是 {fn.ext} 而不是 `?`。
+	require.Contains(t, asset.Msg.Asset.GetThumbnailAssetUrl().GetUrl(), "/assets/files/"+thumbnail.Id+"/")
 }
 
 // newGIFThumbnailTestEnv sets video admission before starting core workers.

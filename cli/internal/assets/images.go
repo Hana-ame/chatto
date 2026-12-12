@@ -364,13 +364,18 @@ func ProcessAvatarImage(input io.Reader) (io.Reader, error) {
 	return ProcessAvatarImageWithConfig(input, DefaultConfig())
 }
 
-// ProcessAvatarImageWithConfig 从输入 reader 读图,缩放到 MaxAvatarDim 范围内
+// ProcessAvatarImageWithConfig 从输入 reader 读图,缩放到 MaxAvatarStoreDim 范围内
 // 并保持宽高比,编码为 WebP。输入超过 cfg.MaxUploadSize 时报错。
 // 【本地改动 32e1f566 + 2026-09-02 + 2026-09-13】此路径刻意与 room 附件的
 // AVIF 管线分开(附件原尺寸存储,服务端资产缩放到上限后存储),但同属
 // 「上传期编码一次」这条策略:头像在上传时就压缩好,请求期不再缩放重编码。
+// 【本地改动 2026-12-13 合并上游 · 修正】上游新增 MaxAvatarStoreDim = 512 作为
+// 存储头像上限，MaxAvatarDim = 256 只用于远程 provider 头像预览 preset。合并时
+// 误用 MaxAvatarDim，导致 TestProcessAvatarImage_PreservesAspectRatio 期望
+// 512x256 实得 256x128。改用 MaxAvatarStoreDim（编码管线仍走 fork 的
+// processServerAssetImage）。
 func ProcessAvatarImageWithConfig(input io.Reader, cfg Config) (io.Reader, error) {
-	return processServerAssetImage(input, MaxAvatarDim, MaxAvatarDim, cfg)
+	return processServerAssetImage(input, MaxAvatarStoreDim, MaxAvatarStoreDim, cfg)
 }
 
 // ProcessAvatarImageToDim works like ProcessAvatarImageWithConfig, but fits the

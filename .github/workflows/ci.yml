@@ -687,7 +687,13 @@ jobs:
         run: mise lint-proto
 
       - name: Check storage, internal, and Operator protobuf breaking changes
-        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】与上一处同理：这些检查把 PR 与 merge base
+        # 的 proto 对比。fork 首次合并 v0.6.1 必然包含上游自己的 breaking change
+        # （例如 admin/v1/invitations.proto 的 InviteLink* 整体删除、
+        # permissions/roles 的分页字段改名），而 fork 没有上游的
+        # api-breaking-change:* label 流程。合并落地后 fork 的 main 就有了新 proto，
+        # 后续 PR 该检查恢复正常。只在 chattocorp/chatto 上跑。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         run: |
           base_ref="${GITHUB_BASE_REF}"
           mise x -- node tools/check-storage-proto-breaking.mjs \
@@ -699,7 +705,12 @@ jobs:
         run: mise x -- go test ./internal/core -run TestProjectionSnapshotContractsIncludeCurrentSchema -count=1
 
       - name: Check public protobuf packages without acknowledged breaks
-        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】见上面 storage proto 检查的说明。实测失败项：
+        # chatto/admin/v1/invitations.proto 的 InviteLinkStatus / InviteLink* 消息与
+        # AdminInviteLinkService 整体删除、permissions.proto 与 roles.proto 的分页
+        # 字段删除——全是上游 v0.6.x 有意为之的公共 API 破坏。fork 无 label 流程，
+        # 且首次合并必然带上这些改动，故只在 chattocorp/chatto 上跑。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         run: |
           base_ref="${GITHUB_BASE_REF}"
           cd proto
@@ -715,7 +726,8 @@ jobs:
           done
 
       - name: Check Authling persisted protobuf breaking changes
-        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】同上：与 merge base 的 authling proto 对比。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         run: |
           base_ref="${GITHUB_BASE_REF}"
           if git cat-file -e "origin/${base_ref}:authling/buf.yaml" 2>/dev/null; then

@@ -860,10 +860,7 @@ test('image lightbox supports keyboard navigation with multiple images', async (
   //
   // 正则锚定 fork 的实际形状：原图路径且**不带** transform 尾段。上游 ticket
   // 形态与 transform 形态都匹配不上，断言不是被删掉而是被改写。
-  await expect(dialog.locator('img')).toHaveAttribute(
-    'src',
-    /^\/assets\/files\/[^/?]+\/[^/?]+$/
-  );
+  await expect(dialog.locator('img')).toHaveAttribute('src', /^\/assets\/files\/[^/?]+\/[^/?]+$/);
   // 注意 Download href 的锚点：fork 的尾段是文件名，:866 之后还会跟
   // `?download=1`，所以路径部分用 (?=\?|$) 而不是 $ 来收尾，否则与下一条
   // `[?&]download=1` 断言自相矛盾。

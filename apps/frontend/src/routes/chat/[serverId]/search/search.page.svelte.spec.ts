@@ -51,7 +51,7 @@ vi.mock('$app/paths', () => ({
     Object.entries(params ?? {}).reduce(
       (resolved, [key, value]) => resolved.replace(`[${key}]`, value),
       path
-    ),
+    )
   // 【本地改动 2026-09-01】SvelteKit 2.70.3 的 $app/paths 仍导出已废弃的
   // `assets` 与 `base` 符号（public.d.ts: export let assets; export let base）。
   // 本测试的传递依赖链（SearchPageTestHarness → SearchPage → MessageView → …）

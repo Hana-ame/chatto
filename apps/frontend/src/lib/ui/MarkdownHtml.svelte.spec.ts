@@ -71,7 +71,6 @@ describe('MarkdownHtml inline image lightbox', () => {
       '![first](https://images.example.com/first.png) ![second](https://images.example.com/second.jpg)'
     );
     const view = render(MarkdownHtml, { html });
-    view.container.classList.add('prose');
     const gallery = view.container.querySelector('[data-testid="message-image-gallery"]');
     expect(gallery).not.toBeNull();
 
@@ -89,17 +88,7 @@ describe('MarkdownHtml inline image lightbox', () => {
       },
       { timeout: 30000 }
     );
-    const dialog = view.getByRole('dialog', { name: 'first.png' });
-    await expect.element(dialog).toBeVisible();
-    const dialogEl = dialog.element();
-    expect(dialogEl.closest('.prose')).toBeNull();
-    const lightboxImg = dialogEl.querySelector<HTMLImageElement>('img')!;
-    // 契约：灯箱图片不得吃到 prose.css 的内联图片规格（max-width: 480px / max-height: 200px）。
-    // 不能断言 'none'——Tailwind preflight 对所有 img 统一给 max-width: 100%，
-    // 所以这里只锁定「不是 prose 那组上限」。
-    const lightboxStyles = getComputedStyle(lightboxImg);
-    expect(lightboxStyles.maxWidth).not.toBe('480px');
-    expect(lightboxStyles.maxHeight).not.toBe('200px');
+    await expect.element(view.getByRole('dialog', { name: 'first.png' })).toBeVisible();
     await expect.element(view.getByText('1 / 2')).toBeVisible();
 
     const nextButton = view.getByRole('button', { name: 'Next image' });

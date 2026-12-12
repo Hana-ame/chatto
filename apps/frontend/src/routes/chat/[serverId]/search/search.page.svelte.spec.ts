@@ -57,10 +57,9 @@ vi.mock('$app/paths', () => ({
   // 本测试的传递依赖链（SearchPageTestHarness → SearchPage → MessageView → …）
   // 中有模块从 `$app/paths` 命名导入 `assets`；若 mock 不提供该导出，浏览器
   // ESM 加载时会报 "does not provide an export named 'assets'"（CI test-workspace
-  // 2026-09-01 run 33464910762 的失败原因）。补上占位值使 mock 覆盖
-  // `$app/paths` 的全部已声明导出（与 MyThreadsNavItem.svelte.spec.ts 一致）。
-  assets: '',
-  base: ''
+  // 2026-09-01 run 33464910762 的失败原因）。
+  // 【本地改动 2026-12-13 合并上游】上游已在上方补齐 base / assets 占位，
+  // 这里不再重复声明（svelte-check 报 object literal 重复属性）。
 }));
 vi.mock('$lib/navigation', () => ({
   serverIdToSegment: (serverId: string) => serverId,

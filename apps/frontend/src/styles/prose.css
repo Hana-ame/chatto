@@ -352,8 +352,14 @@
      【本地改动 2026-12-13 合并上游】上游把通用 img 规则升级为 `preview-frame` 卡片框
      （含 p-1 内边距）；fork 的内联图片尺寸由本规则 + 渲染器内联 style 决定（单图
      200px/480px、画廊 180px 等高），因此把 `.markdown-image-link img` 加入上游规则的
-     :not() 排除列表，避免再叠一层带内边距的卡片框改变既有尺寸契约。 */
-  & .markdown-html img {
+     :not() 排除列表，避免再叠一层带内边距的卡片框改变既有尺寸契约。
+     【本地改动 2026-12-13 合并上游 · 回归修复】上游新增的 Mermaid/SVG/ANSI 预览走
+     RenderedImage.svelte，其 <img> 带 `data-canvas-image`（由 RenderedImage 的 preview
+     attach 写入），也在 `.markdown-html` 下。若不排除，本规则的 200px/480px 上限与
+     0.375rem 圆角会压住预览图，导致 MarkdownHtml.svelte.spec.ts 的 9 个预览用例失败
+     （宽度差 42~810px、borderRadius 期望 0px 实得 6px）。预览图有自己的
+     `rendered-image-size` / previewWidth 契约，故一并排除。 */
+  & .markdown-html img:not([data-canvas-image]) {
     width: auto;
     height: auto;
     max-width: 480px;

@@ -658,7 +658,13 @@ jobs:
         uses: ./.github/actions/setup
 
       - name: Check server compatibility threshold labels
-        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】该步骤比较 PR head 与 merge base 的
+        # MINIMUM_CONNECTABLE_SERVER_VERSION / MINIMUM_SUPPORTED_SERVER_VERSION。
+        # fork 的 main 在本次合并前还没有这两个常量（它们由上游 2026-10 后引入），
+        # readThresholds 对 base 侧 parse 失败会直接 throw 整个 job，加 PR label 也
+        # 绕不过（异常在比对之前抛出）。合并落地后 main 就有了这两个常量，后续 PR
+        # 该步骤恢复正常；fork 也没有上游的 server-compatibility:* label 流程。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

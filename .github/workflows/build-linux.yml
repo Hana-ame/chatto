@@ -208,8 +208,27 @@ jobs:
           echo "=== after prepare (compressed) ==="
           lsd cli/internal/http_server/.client
           find cli/internal/http_server/.client -maxdepth 1 -name '200.html*' -printf '%8s  %f\n' | head -20
-          if ! find cli/internal/http_server/.client -name "*.gz" -exec gzip -dc {} \; 2>/dev/null | grep -q "proxy.moonchan.xyz"; then
-            echo "missing proxy in .client (gz) after prepare"
+          # 【本地改动 2026-12-16】检查目标从 .gz 改为 .br。
+          # 上游 4ba749a10「generate gzip assets on demand from embedded Brotli」
+          # 之后，prepare-embedded-frontend.sh 在 .br 存在时删掉 raw 与 .gz，只保留
+          # Brotli（gzip 由服务器按需生成）。本步骤原来找 .gz，因此 v0.6.1 合并后
+          # 必然报 "missing proxy in .client (gz)"，挡掉整条发布链路
+          # （run 49813050711 红在此处）。
+          # 这里改为解 Brotli 再匹配，与 prepare 的实际产出形态一致。
+          # 用 node 的 zlib.brotliDecompressSync 而不是 brotli 命令：runner 上没装
+          # brotli CLI，但 node 是前端构建的既有依赖，内置 brotli 解压。
+          if ! node -e '
+            const fs = require("fs"), z = require("zlib");
+            const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+              const p = d + "/" + e.name;
+              return e.isDirectory() ? walk(p) : [p];
+            });
+            const hit = walk("cli/internal/http_server/.client")
+              .filter((p) => p.endsWith(".br"))
+              .some((p) => z.brotliDecompressSync(fs.readFileSync(p)).includes("proxy.moonchan.xyz"));
+            process.exit(hit ? 0 : 1);
+          '; then
+            echo "missing proxy in .client (br) after prepare"
             exit 1
           fi
           echo "frontend proxy verified after prepare"

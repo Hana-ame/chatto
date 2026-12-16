@@ -455,13 +455,13 @@ jobs:
             os: ubuntu-24.04-arm
             artifact-path: apps/desktop/dist/chatto-desktop
           - platform: macos
-            os: macos-14
+            os: macos-15
             artifact-path: apps/desktop/dist/Chatto.app
           - platform: macos-intel
             os: macos-15-intel
             artifact-path: apps/desktop/dist/Chatto.app
           - platform: macos-universal
-            os: macos-14
+            os: macos-15
             artifact-path: apps/desktop/dist/Chatto.app
           - platform: windows
             os: windows-latest
@@ -617,8 +617,8 @@ jobs:
     # Only the helper sources, its test script and its cache can change the
     # result. Shared build configuration selects it through `common`.
     if: ${{ needs.changes.outputs.desktop-capture == 'true' }}
-    runs-on: macos-14
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v6

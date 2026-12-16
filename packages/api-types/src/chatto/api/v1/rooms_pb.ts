@@ -46,6 +46,40 @@ proto3.util.setEnumType(RoomKind, "chatto.api.v1.RoomKind", [
 ]);
 
 /**
+ * How a channel room presents its conversation and calls.
+ *
+ * @generated from enum chatto.api.v1.RoomFormat
+ */
+export enum RoomFormat {
+  /**
+   * A direct-message room or a server that does not report room formats.
+   *
+   * @generated from enum value: ROOM_FORMAT_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Opens the conversation by default.
+   *
+   * @generated from enum value: ROOM_FORMAT_CHAT = 1;
+   */
+  CHAT = 1,
+
+  /**
+   * Opens the call view by default.
+   *
+   * @generated from enum value: ROOM_FORMAT_CALL = 2;
+   */
+  CALL = 2,
+}
+// Retrieve enum metadata with: proto3.getEnumType(RoomFormat)
+proto3.util.setEnumType(RoomFormat, "chatto.api.v1.RoomFormat", [
+  { no: 0, name: "ROOM_FORMAT_UNSPECIFIED" },
+  { no: 1, name: "ROOM_FORMAT_CHAT" },
+  { no: 2, name: "ROOM_FORMAT_CALL" },
+]);
+
+/**
  * Public room metadata returned by room commands.
  *
  * @generated from message chatto.api.v1.Room
@@ -102,7 +136,7 @@ export class Room extends Message<Room> {
   universal = false;
 
   /**
-   * Minimum number of seconds a non-exempt member must wait between message
+   * Minimum number of seconds a non-exempt member must wait between root message
    * posts. Channel rooms only; zero means slow mode is disabled.
    *
    * @generated from field: uint32 slow_mode_seconds = 8;
@@ -110,12 +144,50 @@ export class Room extends Message<Room> {
   slowModeSeconds = 0;
 
   /**
-   * Threading policy for this channel room. Direct-message rooms report
-   * UNSPECIFIED because they do not support threads.
+   * Effective threading policy for this room. Direct-message rooms always
+   * report ENABLED.
    *
    * @generated from field: chatto.api.v1.RoomThreadingMode threading_mode = 9;
    */
   threadingMode = RoomThreadingMode.UNSPECIFIED;
+
+  /**
+   * Per-user interval within each thread, including its root. Zero disables
+   * the interval. Absent on servers without independent thread slow mode.
+   *
+   * @generated from field: optional uint32 thread_slow_mode_seconds = 10;
+   */
+  threadSlowModeSeconds?: number;
+
+  /**
+   * When the room was created. Absent when unavailable on an older server.
+   *
+   * @generated from field: google.protobuf.Timestamp created_at = 11;
+   */
+  createdAt?: Timestamp;
+
+  /**
+   * Whether clients show room join/leave activity. Absence on older servers
+   * means true. Membership state and event delivery are not affected.
+   *
+   * @generated from field: optional bool show_membership_events = 12;
+   */
+  showMembershipEvents?: boolean;
+
+  /**
+   * True when a channel requires an invitation or a manager add for access.
+   * This value is fixed at creation.
+   *
+   * @generated from field: bool private = 13;
+   */
+  private = false;
+
+  /**
+   * Format of this channel. Direct-message rooms report UNSPECIFIED.
+   *
+   * @generated from field: chatto.api.v1.RoomFormat format = 14;
+   */
+  format = RoomFormat.UNSPECIFIED;
 
   constructor(data?: PartialMessage<Room>) {
     super();
@@ -134,6 +206,11 @@ export class Room extends Message<Room> {
     { no: 7, name: "universal", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 8, name: "slow_mode_seconds", kind: "scalar", T: 13 /* ScalarType.UINT32 */ },
     { no: 9, name: "threading_mode", kind: "enum", T: proto3.getEnumType(RoomThreadingMode) },
+    { no: 10, name: "thread_slow_mode_seconds", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true },
+    { no: 11, name: "created_at", kind: "message", T: Timestamp },
+    { no: 12, name: "show_membership_events", kind: "scalar", T: 8 /* ScalarType.BOOL */, opt: true },
+    { no: 13, name: "private", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 14, name: "format", kind: "enum", T: proto3.getEnumType(RoomFormat) },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Room {
@@ -150,6 +227,329 @@ export class Room extends Message<Room> {
 
   static equals(a: Room | PlainMessage<Room> | undefined, b: Room | PlainMessage<Room> | undefined): boolean {
     return proto3.util.equals(Room, a, b);
+  }
+}
+
+/**
+ * Current member-only notice in a channel room.
+ *
+ * @generated from message chatto.api.v1.RoomNotice
+ */
+export class RoomNotice extends Message<RoomNotice> {
+  /**
+   * Markdown source. Empty means the notice has been cleared.
+   *
+   * @generated from field: string body = 1;
+   */
+  body = "";
+
+  /**
+   * Opaque write version. Send it with every mutation. Empty before first publish.
+   *
+   * @generated from field: string version = 2;
+   */
+  version = "";
+
+  /**
+   * Opaque dismissal revision. Corrections preserve it; publish and republish
+   * replace it. Empty when there is no published notice.
+   *
+   * @generated from field: string publication_id = 3;
+   */
+  publicationId = "";
+
+  /**
+   * Time of publication or explicit republishing. Corrections preserve it.
+   * Absent when cleared or unavailable on an older server.
+   *
+   * @generated from field: google.protobuf.Timestamp published_at = 4;
+   */
+  publishedAt?: Timestamp;
+
+  constructor(data?: PartialMessage<RoomNotice>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.RoomNotice";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "body", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "version", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "publication_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "published_at", kind: "message", T: Timestamp },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RoomNotice {
+    return new RoomNotice().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RoomNotice {
+    return new RoomNotice().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RoomNotice {
+    return new RoomNotice().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RoomNotice | PlainMessage<RoomNotice> | undefined, b: RoomNotice | PlainMessage<RoomNotice> | undefined): boolean {
+    return proto3.util.equals(RoomNotice, a, b);
+  }
+}
+
+/**
+ * Reads the current channel notice, including its version when cleared.
+ *
+ * @generated from message chatto.api.v1.GetNoticeRequest
+ */
+export class GetNoticeRequest extends Message<GetNoticeRequest> {
+  /**
+   * @generated from field: string room_id = 1;
+   */
+  roomId = "";
+
+  constructor(data?: PartialMessage<GetNoticeRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.GetNoticeRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "room_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetNoticeRequest {
+    return new GetNoticeRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetNoticeRequest {
+    return new GetNoticeRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetNoticeRequest {
+    return new GetNoticeRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetNoticeRequest | PlainMessage<GetNoticeRequest> | undefined, b: GetNoticeRequest | PlainMessage<GetNoticeRequest> | undefined): boolean {
+    return proto3.util.equals(GetNoticeRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message chatto.api.v1.GetNoticeResponse
+ */
+export class GetNoticeResponse extends Message<GetNoticeResponse> {
+  /**
+   * @generated from field: chatto.api.v1.RoomNotice notice = 1;
+   */
+  notice?: RoomNotice;
+
+  constructor(data?: PartialMessage<GetNoticeResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.GetNoticeResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "notice", kind: "message", T: RoomNotice },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetNoticeResponse {
+    return new GetNoticeResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): GetNoticeResponse {
+    return new GetNoticeResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GetNoticeResponse {
+    return new GetNoticeResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: GetNoticeResponse | PlainMessage<GetNoticeResponse> | undefined, b: GetNoticeResponse | PlainMessage<GetNoticeResponse> | undefined): boolean {
+    return proto3.util.equals(GetNoticeResponse, a, b);
+  }
+}
+
+/**
+ * Publishes or replaces a notice. Replacements preserve dismissals unless
+ * republish is true. A new publication always has a fresh dismissal revision.
+ *
+ * @generated from message chatto.api.v1.PublishNoticeRequest
+ */
+export class PublishNoticeRequest extends Message<PublishNoticeRequest> {
+  /**
+   * @generated from field: string room_id = 1;
+   */
+  roomId = "";
+
+  /**
+   * @generated from field: string body = 2;
+   */
+  body = "";
+
+  /**
+   * @generated from field: string expected_version = 3;
+   */
+  expectedVersion = "";
+
+  /**
+   * True announces the replacement to members who dismissed the previous notice.
+   * False preserves dismissals. A first publication always announces the notice.
+   *
+   * @generated from field: bool republish = 4;
+   */
+  republish = false;
+
+  constructor(data?: PartialMessage<PublishNoticeRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.PublishNoticeRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "room_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "body", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "expected_version", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "republish", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PublishNoticeRequest {
+    return new PublishNoticeRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PublishNoticeRequest {
+    return new PublishNoticeRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PublishNoticeRequest {
+    return new PublishNoticeRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: PublishNoticeRequest | PlainMessage<PublishNoticeRequest> | undefined, b: PublishNoticeRequest | PlainMessage<PublishNoticeRequest> | undefined): boolean {
+    return proto3.util.equals(PublishNoticeRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message chatto.api.v1.PublishNoticeResponse
+ */
+export class PublishNoticeResponse extends Message<PublishNoticeResponse> {
+  /**
+   * @generated from field: chatto.api.v1.RoomNotice notice = 1;
+   */
+  notice?: RoomNotice;
+
+  constructor(data?: PartialMessage<PublishNoticeResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.PublishNoticeResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "notice", kind: "message", T: RoomNotice },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PublishNoticeResponse {
+    return new PublishNoticeResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PublishNoticeResponse {
+    return new PublishNoticeResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PublishNoticeResponse {
+    return new PublishNoticeResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: PublishNoticeResponse | PlainMessage<PublishNoticeResponse> | undefined, b: PublishNoticeResponse | PlainMessage<PublishNoticeResponse> | undefined): boolean {
+    return proto3.util.equals(PublishNoticeResponse, a, b);
+  }
+}
+
+/**
+ * Clears the current notice without removing its concurrency version.
+ *
+ * @generated from message chatto.api.v1.ClearNoticeRequest
+ */
+export class ClearNoticeRequest extends Message<ClearNoticeRequest> {
+  /**
+   * @generated from field: string room_id = 1;
+   */
+  roomId = "";
+
+  /**
+   * @generated from field: string expected_version = 2;
+   */
+  expectedVersion = "";
+
+  constructor(data?: PartialMessage<ClearNoticeRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.ClearNoticeRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "room_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "expected_version", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ClearNoticeRequest {
+    return new ClearNoticeRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ClearNoticeRequest {
+    return new ClearNoticeRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ClearNoticeRequest {
+    return new ClearNoticeRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ClearNoticeRequest | PlainMessage<ClearNoticeRequest> | undefined, b: ClearNoticeRequest | PlainMessage<ClearNoticeRequest> | undefined): boolean {
+    return proto3.util.equals(ClearNoticeRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message chatto.api.v1.ClearNoticeResponse
+ */
+export class ClearNoticeResponse extends Message<ClearNoticeResponse> {
+  /**
+   * @generated from field: chatto.api.v1.RoomNotice notice = 1;
+   */
+  notice?: RoomNotice;
+
+  constructor(data?: PartialMessage<ClearNoticeResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.ClearNoticeResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "notice", kind: "message", T: RoomNotice },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ClearNoticeResponse {
+    return new ClearNoticeResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ClearNoticeResponse {
+    return new ClearNoticeResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ClearNoticeResponse {
+    return new ClearNoticeResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ClearNoticeResponse | PlainMessage<ClearNoticeResponse> | undefined, b: ClearNoticeResponse | PlainMessage<ClearNoticeResponse> | undefined): boolean {
+    return proto3.util.equals(ClearNoticeResponse, a, b);
   }
 }
 
@@ -255,6 +655,22 @@ export class CreateRoomRequest extends Message<CreateRoomRequest> {
    */
   threadingMode = RoomThreadingMode.UNSPECIFIED;
 
+  /**
+   * Create a private channel and add the caller as its first member.
+   * Requires Chatto 0.7.0-beta.0 or later. A private room stays private
+   * for its lifetime and cannot be universal.
+   *
+   * @generated from field: bool private = 6;
+   */
+  private = false;
+
+  /**
+   * Format of the new channel. UNSPECIFIED selects CHAT.
+   *
+   * @generated from field: chatto.api.v1.RoomFormat format = 7;
+   */
+  format = RoomFormat.UNSPECIFIED;
+
   constructor(data?: PartialMessage<CreateRoomRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -268,6 +684,8 @@ export class CreateRoomRequest extends Message<CreateRoomRequest> {
     { no: 3, name: "group_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 4, name: "universal", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 5, name: "threading_mode", kind: "enum", T: proto3.getEnumType(RoomThreadingMode) },
+    { no: 6, name: "private", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 7, name: "format", kind: "enum", T: proto3.getEnumType(RoomFormat) },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CreateRoomRequest {
@@ -368,7 +786,7 @@ export class UpdateRoomRequest extends Message<UpdateRoomRequest> {
   universal?: boolean;
 
   /**
-   * New per-user posting interval in seconds. Zero disables slow mode. The
+   * New per-user root posting interval in seconds. Zero disables slow mode. The
    * maximum supported interval is six hours. Direct-message rooms cannot use
    * slow mode.
    *
@@ -385,14 +803,38 @@ export class UpdateRoomRequest extends Message<UpdateRoomRequest> {
   threadingMode?: RoomThreadingMode;
 
   /**
-   * Editable fields to apply or reset: name, description, universal, slow_mode_seconds, threading_mode.
+   * Editable fields to apply or reset: name, description, universal, slow_mode_seconds, threading_mode, thread_slow_mode_seconds, show_membership_events, format.
    * Omit to infer populated fields; * selects all editable fields. An explicit
    * empty mask is invalid. Unselected values are ignored. Selected absent values
-   * reset the field to its default, subject to field validation.
+   * reset the field to its default, subject to field validation. A wildcard
+   * preserves format when the request omits its value.
    *
    * @generated from field: google.protobuf.FieldMask update_mask = 7;
    */
   updateMask?: FieldMask;
+
+  /**
+   * Per-user interval within each thread. The root starts its author's timer.
+   * Zero disables it. Updating this field does not change the root interval.
+   *
+   * @generated from field: optional uint32 thread_slow_mode_seconds = 8;
+   */
+  threadSlowModeSeconds?: number;
+
+  /**
+   * Whether clients show join/leave activity in this channel's history and live
+   * timeline. Requires room.manage. Selecting an absent value resets to true.
+   *
+   * @generated from field: optional bool show_membership_events = 9;
+   */
+  showMembershipEvents?: boolean;
+
+  /**
+   * New channel format. Selecting an absent value resets to CHAT.
+   *
+   * @generated from field: optional chatto.api.v1.RoomFormat format = 10;
+   */
+  format?: RoomFormat;
 
   constructor(data?: PartialMessage<UpdateRoomRequest>) {
     super();
@@ -409,6 +851,9 @@ export class UpdateRoomRequest extends Message<UpdateRoomRequest> {
     { no: 5, name: "slow_mode_seconds", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true },
     { no: 6, name: "threading_mode", kind: "enum", T: proto3.getEnumType(RoomThreadingMode), opt: true },
     { no: 7, name: "update_mask", kind: "message", T: FieldMask },
+    { no: 8, name: "thread_slow_mode_seconds", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true },
+    { no: 9, name: "show_membership_events", kind: "scalar", T: 8 /* ScalarType.BOOL */, opt: true },
+    { no: 10, name: "format", kind: "enum", T: proto3.getEnumType(RoomFormat), opt: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): UpdateRoomRequest {
@@ -798,10 +1243,12 @@ export class JoinRoomGroupResponse extends Message<JoinRoomGroupResponse> {
 }
 
 /**
- * Request to start a direct-message room for a human caller, or fetch an
- * existing one. A human caller can fetch an existing DM without message.post.
- * A valid request from a bot receives PERMISSION_DENIED, including when the
- * room already exists.
+ * Request to start a direct-message room, or fetch an existing one.
+ * Human and bot callers need message.post at DM scope to create a room.
+ * Participants can fetch an existing DM without message.post.
+ * New DMs have at most two distinct participants, including the caller.
+ * Larger new participant sets receive INVALID_ARGUMENT. Use a channel room
+ * for new group conversations. Existing group DMs remain accessible.
  *
  * @generated from message chatto.api.v1.StartDMRequest
  */
@@ -978,6 +1425,16 @@ export class AddMemberRequest extends Message<AddMemberRequest> {
    */
   userId = "";
 
+  /**
+   * In a private room, share conversations from before the member joins.
+   * By default, the member can read only conversations started after joining.
+   * Requires the caller to be a member who can read the full history.
+   * Has no effect in other rooms.
+   *
+   * @generated from field: bool include_history = 3;
+   */
+  includeHistory = false;
+
   constructor(data?: PartialMessage<AddMemberRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -988,6 +1445,7 @@ export class AddMemberRequest extends Message<AddMemberRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "room_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 2, name: "user_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "include_history", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AddMemberRequest {

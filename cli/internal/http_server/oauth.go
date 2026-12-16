@@ -14,12 +14,12 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/idna"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 // The signed browser session carries only an opaque handle. Validated request
@@ -189,8 +189,14 @@ func (s *HTTPServer) setupOAuthRoutes() {
 		// lets a client with an existing IdP session skip the redundant server
 		// login screen without letting the client supply an issuer or endpoint.
 		if providerID != "" && s.hasPublicAuthProvider(providerID) {
-			providerPath := "/auth/providers/" + url.PathEscape(providerID)
-			c.Redirect(http.StatusTemporaryRedirect, providerPath+"?redirect="+url.QueryEscape("/oauth/authorize"))
+			query := url.Values{"redirect": {"/oauth/authorize"}}
+			// An AT Protocol client that knows the user's identity sends it
+			// as login_hint, so the provider can skip the handle prompt
+			// (FDR-058). Other providers ignore it.
+			if hint := strings.TrimSpace(c.Query("login_hint")); hint != "" && len(hint) <= atprotoMaxIdentifierLength {
+				query.Set("login_hint", hint)
+			}
+			c.Redirect(http.StatusTemporaryRedirect, "/auth/providers/"+url.PathEscape(providerID)+"?"+query.Encode())
 			return
 		}
 
@@ -204,7 +210,13 @@ func (s *HTTPServer) setupOAuthRoutes() {
 		if c.Request.URL.RawQuery != "" {
 			redirectTarget += "?" + c.Request.URL.RawQuery
 		}
-		c.Redirect(http.StatusTemporaryRedirect, "/login?redirect="+url.QueryEscape(redirectTarget))
+		// This display hint changes only the entry screen. Registration still
+		// enforces the server's account-creation and invitation policies.
+		entryPath := "/login"
+		if c.Query("screen_hint") == "signup" {
+			entryPath = "/register"
+		}
+		c.Redirect(http.StatusTemporaryRedirect, entryPath+"?redirect="+url.QueryEscape(redirectTarget))
 	})
 
 	// POST /oauth/token — OAuth 2.0 Token endpoint.
@@ -450,13 +462,17 @@ type oauthTokenRequest struct {
 }
 
 func oauthBearerSessionResponse(credentials core.BearerSessionCredentials) gin.H {
-	return gin.H{
+	response := gin.H{
 		"access_token":             credentials.AccessToken,
 		"token_type":               "Bearer",
 		"expires_in":               bearerSessionLifetimeSeconds(credentials.AccessTokenExpiresAt),
 		"refresh_token":            credentials.RefreshToken,
 		"refresh_token_expires_in": bearerSessionLifetimeSeconds(credentials.SessionExpiresAt),
 	}
+	if len(credentials.Scopes) > 0 {
+		response["scope"] = strings.Join(credentials.Scopes, " ")
+	}
+	return response
 }
 
 func writeOAuthCodeExchangeError(c *gin.Context, err error, clientID string) {
@@ -736,7 +752,7 @@ func normalizeOAuthScopes(raw string) ([]string, error) {
 }
 
 func (s *HTTPServer) validOAuthGrant(resource string, scopes []string) bool {
-	return s.config.MCP.Enabled && slices.Contains(s.config.MCPResourceURLs(), resource) && slices.Equal(scopes, config.MCPOAuthScopes())
+	return s.config.MCP.Enabled && slices.Contains(s.config.MCPResourceURLs(), resource) && config.ValidMCPOAuthScopes(scopes)
 }
 
 // hasPendingOAuthAuthorize checks if the session has a pending OAuth authorize flow.

@@ -7,6 +7,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
 **Props:**
 - `placeholder` - Placeholder text shown when editor is empty
 - `editable` - Whether the editor accepts input
+- `readOnly` - Rejects user edits but keeps focus and the on-screen keyboard
 - `autofocus` - Focus editor on mount
 - `testid` - data-testid attribute for E2E testing
 - `onUpdate` - Called with markdown content on each change
@@ -15,11 +16,16 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
 - `onReady` - Called with editor API when editor is initialized
 -->
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { parseArtifactFence, formatArtifactFence } from '$lib/artifactFence';
+  import { openRenderedLink } from '$lib/navigation/renderedLink';
+  import { isAllowedMarkdownLink } from '$lib/markdownLinks';
+  import { getAllContexts, tick, untrack } from 'svelte';
   import { Editor } from '@tiptap/core';
   import { Slice } from '@tiptap/pm/model';
+  import { Plugin, PluginKey } from '@tiptap/pm/state';
   import { CODE_LANGUAGE_OPTIONS, ensureCodeLanguagesLoaded } from '$lib/codeHighlighting';
   import { m } from '$lib/i18n/messages';
+  import { ScrollFader } from '$lib/ui';
   import type {
     ComposerEditorApi,
     ComposerEditorProps,
@@ -29,6 +35,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   } from './editorTypes';
   import { emptyComposerIndentState } from './editorTypes';
   import { createComposerExtensions } from './extensions';
+  import { insertVisualFootnote } from './footnotes';
   import {
     applyDestinationMarks,
     buildQuoteContent,
@@ -43,6 +50,8 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   const emptyFormattingState: ComposerFormattingState = {
     bold: false,
     italic: false,
+    underline: false,
+    strikethrough: false,
     inlineCode: false,
     heading: false,
     bulletList: false,
@@ -50,10 +59,12 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
     blockquote: false,
     codeBlock: false
   };
+  const context = getAllContexts();
 
   let {
     placeholder = m('composer.placeholder'),
     editable = true,
+    readOnly = false,
     autofocus = false,
     testid,
     onUpdate,
@@ -66,26 +77,31 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   }: ComposerEditorProps = $props();
 
   let editorElement = $state<HTMLDivElement>();
+  let editorViewport = $state<HTMLDivElement>();
   let editorFrameElement = $state<HTMLDivElement>();
   let editor = $state<Editor | null>(null);
   let activeCodeBlockLanguage = $state<string | null>(null);
-  let activeCodeBlockSelectorPosition = $state<{ right: number; bottom: number } | null>(null);
+  let activeCodeBlockSelectorPosition = $state<{ right: number; top: number } | null>(null);
   let activeLinkHref = $state<string | null>(null);
   let activeLinkRange = $state<{ from: number; to: number } | null>(null);
   let linkHrefDraft = $state('');
   let linkDraftInitializedFor = $state<string | null>(null);
   let codeLanguageLoadToken = 0;
   let replayingEnter = false;
+  /** True while `setContent` runs, including plugin transactions appended to its change. */
+  let settingContent = false;
 
   let hasLinkControls = $derived(activeLinkHref !== null);
+  const activeArtifactHint = $derived(parseArtifactFence(activeCodeBlockLanguage));
+  const activeCodeLanguage = $derived(activeArtifactHint?.language ?? activeCodeBlockLanguage);
   let activeCodeBlockLanguageLabel = $derived(
-    CODE_LANGUAGE_OPTIONS.find((language) => language.value === activeCodeBlockLanguage)?.label ??
+    CODE_LANGUAGE_OPTIONS.find((language) => language.value === activeCodeLanguage)?.label ??
       activeCodeBlockLanguage?.toUpperCase() ??
       'TEXT'
   );
   let codeLanguageSelectStyle = $derived(
     activeCodeBlockSelectorPosition
-      ? `right: ${activeCodeBlockSelectorPosition.right}px; bottom: ${activeCodeBlockSelectorPosition.bottom}px;`
+      ? `right: ${activeCodeBlockSelectorPosition.right}px; top: ${activeCodeBlockSelectorPosition.top}px;`
       : ''
   );
 
@@ -111,7 +127,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   }
 
   function updateActiveCodeBlockSelectorPosition(e: Editor) {
-    if (!editorFrameElement || !e.isActive('codeBlock')) {
+    if (!editorFrameElement || !editorViewport || !e.isActive('codeBlock')) {
       activeCodeBlockSelectorPosition = null;
       return;
     }
@@ -145,9 +161,14 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
 
     const frameRect = editorFrameElement.getBoundingClientRect();
     const preRect = preElement.getBoundingClientRect();
+    const viewport = editorViewport.getBoundingClientRect();
+    if (preRect.bottom < viewport.top + 24 || preRect.top >= viewport.bottom) {
+      activeCodeBlockSelectorPosition = null;
+      return;
+    }
     activeCodeBlockSelectorPosition = {
-      right: frameRect.right - preRect.right,
-      bottom: frameRect.bottom - preRect.bottom
+      right: frameRect.right - preRect.right + 5,
+      top: Math.max(preRect.top + 5, viewport.top) - frameRect.top
     };
   }
 
@@ -156,6 +177,8 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
     return {
       bold: e.isActive('bold'),
       italic: e.isActive('italic'),
+      underline: e.isActive('underline'),
+      strikethrough: e.isActive('strike'),
       inlineCode: e.isActive('code'),
       heading: e.isActive('heading', { level: 2 }),
       bulletList: e.isActive('bulletList'),
@@ -204,11 +227,12 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
 
   function setCodeBlockLanguage(language: string) {
     if (!editor) return;
+    const hint = formatArtifactFence(language, activeArtifactHint?.presentation === 'visual');
 
     editor
       .chain()
       .focus()
-      .updateAttributes('codeBlock', { language: language || null })
+      .updateAttributes('codeBlock', { language: hint || null })
       .run();
     updateActiveControls(editor);
     ensureEditorCodeLanguages(editor);
@@ -267,7 +291,9 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   function normalizeHref(href: string) {
     const trimmed = href.trim();
     if (!trimmed) return '';
-    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (isAllowedMarkdownLink(trimmed)) return trimmed;
+    // Never turn an unsupported protocol into a misleading HTTPS destination.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return '';
     return `https://${trimmed}`;
   }
 
@@ -285,7 +311,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
       const tr = editor.state.tr.addMark(
         activeLinkRange.from,
         activeLinkRange.to,
-        linkType.create({ href })
+        linkType.create({ href, explicitLabel: true })
       );
       editor.view.dispatch(tr);
       editor.commands.focus();
@@ -313,8 +339,17 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
     const href = normalizeHref(activeLinkHref ?? '');
     if (!href) return;
 
-    window.open(href, '_blank', 'noopener,noreferrer');
+    openRenderedLink(href);
   }
+
+  // ProseMirror's own read-only mode removes focus, so this filter rejects
+  // edits instead. `setContent` passes: the composer clears a sent draft
+  // while it is still read-only. Other API edits can run inside a caller's
+  // effect, and that effect must not depend on `readOnly`.
+  const readOnlyFilter = new Plugin({
+    key: new PluginKey('composerReadOnly'),
+    filterTransaction: (tr) => !tr.docChanged || settingContent || !untrack(() => readOnly)
+  });
 
   function buildApi(e: Editor): ComposerEditorApi {
     const syncControls = () => {
@@ -329,10 +364,15 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
         if (e.isDestroyed) return;
         const parser = e.markdown;
         if (!parser) return;
-        e.commands.setContent(
-          parseMarkdownForEditor(markdown, (source) => parser.parse(source)),
-          { emitUpdate: false }
-        );
+        settingContent = true;
+        try {
+          e.commands.setContent(
+            parseMarkdownForEditor(markdown, (source) => parser.parse(source)),
+            { emitUpdate: false }
+          );
+        } finally {
+          settingContent = false;
+        }
         ensureEditorCodeLanguages(e);
         tick().then(syncControls);
       },
@@ -390,6 +430,12 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
           case 'italic':
             chain.toggleItalic().run();
             break;
+          case 'underline':
+            chain.toggleUnderline().run();
+            break;
+          case 'strikethrough':
+            chain.toggleStrike().run();
+            break;
           case 'inlineCode':
             chain.toggleCode().run();
             break;
@@ -408,6 +454,9 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
           case 'codeBlock':
             chain.toggleCodeBlock().run();
             ensureEditorCodeLanguages(e);
+            break;
+          case 'footnote':
+            chain.command(({ tr }) => insertVisualFootnote(tr)).run();
             break;
         }
         tick().then(syncControls);
@@ -455,7 +504,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
       () =>
         new Editor({
           element: editorElement,
-          extensions: createComposerExtensions(placeholder),
+          extensions: createComposerExtensions(placeholder, context),
           content: '',
           contentType: 'markdown',
           editable,
@@ -470,6 +519,12 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
               ...(testid ? { 'data-testid': testid } : {})
             },
             handleKeyDown: (_view, event) => {
+              // A focused note marker handles activation before the send shortcut.
+              if (
+                event.target instanceof HTMLElement &&
+                event.target.matches('.composer-footnote-ref')
+              )
+                return false;
               if (replayingEnter && event.key === 'Enter') return false;
               return onKeyDown?.(event) ?? false;
             },
@@ -527,6 +582,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
         })
     );
 
+    e.registerPlugin(readOnlyFilter);
     editor = e;
 
     const api = buildApi(e);
@@ -547,12 +603,13 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
     };
   });
 
-  // React to editable prop changes
+  // React to editable and read-only prop changes
   $effect(() => {
-    if (editor && editor.isEditable !== editable) {
-      // Editability changes do not change the document or the parent draft.
-      editor.setEditable(editable, false);
-    }
+    if (!editor) return;
+    // Editability changes do not change the document or the parent draft.
+    if (editor.isEditable !== editable) editor.setEditable(editable, false);
+    if (readOnly) editor.view.dom.setAttribute('aria-readonly', 'true');
+    else editor.view.dom.removeAttribute('aria-readonly');
   });
 
   // React to placeholder prop changes (e.g., switching between normal and edit mode)
@@ -585,7 +642,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
           aria-label={m('composer.link_url')}
           title={m('composer.link_url')}
           value={linkHrefDraft}
-          disabled={!editable}
+          disabled={!editable || readOnly}
           oninput={(event) => (linkHrefDraft = event.currentTarget.value)}
           onkeydown={(event) => {
             if (event.key === 'Enter') {
@@ -610,7 +667,7 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
           type="button"
           aria-label={m('composer.remove_link')}
           title={m('composer.remove_link')}
-          disabled={!editable}
+          disabled={!editable || readOnly}
           onclick={removeLink}
           class="icon-action"
         >
@@ -620,19 +677,32 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
     </div>
   {/if}
 
-  <div
-    bind:this={editorElement}
+  <ScrollFader
+    top
+    bottom
+    mask
+    maskSize="1rem"
+    keyboardFocusable={false}
+    bind:scrollEl={editorViewport}
+    scrollClass="composer-scroll-viewport max-h-50 min-h-8 py-1"
     onscroll={() => editor && updateActiveControls(editor)}
-    class={[
-      'composer-code-palette tiptap-editor max-h-50 min-h-8 min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-transparent py-1 text-text select-text',
-      !editable && 'cursor-not-allowed'
-    ]}
-  ></div>
+  >
+    <div
+      bind:this={editorElement}
+      class={[
+        'composer-code-palette tiptap-editor min-w-0 bg-transparent text-text select-text',
+        !editable && 'cursor-not-allowed'
+      ]}
+    ></div>
+  </ScrollFader>
 
   {#if activeCodeBlockLanguage !== null && activeCodeBlockSelectorPosition}
-    <div class="absolute z-10" style={codeLanguageSelectStyle}>
+    <div
+      class="absolute z-10 code-frame-header rounded-tr-md bg-surface"
+      style={codeLanguageSelectStyle}
+    >
       <div
-        class="group relative inline-flex h-6 items-center gap-1 rounded-tl-md rounded-br-md bg-surface-emphasized pr-1.5 pl-2 font-mono text-xs tracking-wide text-muted uppercase focus-within:bg-surface-strong focus-within:text-text focus-within:ring-1 focus-within:ring-action hover:bg-surface-strong hover:text-text"
+        class="group relative inline-flex h-5 items-center gap-1 font-mono text-xs tracking-wide text-muted uppercase focus-within:text-text focus-within:outline-2 focus-within:outline-action hover:text-text"
       >
         <span>{activeCodeBlockLanguageLabel}</span>
         <span aria-hidden="true" class="iconify icon-[uil--angle-down] size-3"></span>
@@ -640,8 +710,8 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
           name="composer-code-language"
           aria-label={m('composer.code_language')}
           title={m('composer.code_language')}
-          value={activeCodeBlockLanguage}
-          disabled={!editable}
+          value={activeCodeLanguage}
+          disabled={!editable || readOnly}
           onchange={(event) => setCodeBlockLanguage(event.currentTarget.value)}
           class="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
         >
@@ -707,15 +777,32 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
     margin: 0;
   }
 
-  :global(.tiptap-editor .ProseMirror strong) {
-    font-weight: 600;
+  :global(.tiptap-editor .ProseMirror .composer-footnote-ref) {
+    cursor: pointer;
+    color: var(--color-muted);
+    text-decoration: none;
   }
 
-  :global(.tiptap-editor .ProseMirror a) {
-    color: var(--color-link);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    overflow-wrap: break-word;
+  :global(.tiptap-editor .ProseMirror .composer-footnote-ref:hover) {
+    color: var(--color-link-hover);
+  }
+
+  :global(.tiptap-editor .ProseMirror .composer-footnote) {
+    position: relative;
+    font-size: 0.875em;
+    color: var(--color-muted);
+    padding-inline-start: 1.5em;
+    margin-block: 0.75em;
+  }
+
+  :global(.tiptap-editor .ProseMirror .composer-footnote::before) {
+    content: attr(data-footnote-number) '.';
+    position: absolute;
+    inset-inline-start: 0;
+  }
+
+  :global(.tiptap-editor .ProseMirror .composer-footnote > * + *) {
+    margin-top: 0.5em;
   }
 
   :global(.tiptap-editor .ProseMirror ul),
@@ -753,14 +840,15 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   }
 
   :global(.tiptap-editor .ProseMirror blockquote) {
-    --composer-quote-border: color-mix(in srgb, var(--color-muted), var(--color-action) 42%);
-    --composer-quote-text: color-mix(in srgb, var(--color-text), var(--color-muted) 48%);
-
     border-inline-start: 3px solid var(--composer-quote-border);
     padding-block: 0.35em;
     padding-inline-start: 0.9em;
-    color: var(--composer-quote-text);
-    font-style: italic;
+  }
+
+  /* Code blocks stay upright inside quotes. */
+  :global(.tiptap-editor .ProseMirror blockquote code),
+  :global(.tiptap-editor .ProseMirror blockquote pre) {
+    font-style: normal;
   }
 
   :global(.tiptap-editor .ProseMirror blockquote > *) {
@@ -769,32 +857,6 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
 
   :global(.tiptap-editor .ProseMirror blockquote > * + *) {
     margin-top: 0.45em;
-  }
-
-  :global(.tiptap-editor .ProseMirror code:not(pre code)) {
-    border-radius: 0.25rem;
-    background: var(--color-surface-emphasized);
-    padding: 0.125rem 0.375rem;
-    font-family: var(--font-mono);
-    font-size: 0.9em;
-    direction: ltr;
-    unicode-bidi: isolate;
-  }
-
-  :global(.tiptap-editor .ProseMirror pre) {
-    overflow: hidden;
-    position: relative;
-    width: 100%;
-    border-radius: 0.375rem;
-    border: 1px solid var(--color-surface-emphasized);
-    background: transparent;
-    padding: 0.5rem 0.75rem;
-    font-family: var(--font-mono);
-    font-size: 0.875rem;
-    line-height: 1.5;
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
-    direction: ltr;
-    unicode-bidi: isolate;
   }
 
   :global(.tiptap-editor .ProseMirror p),
@@ -819,34 +881,6 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
 
   :global(.tiptap-editor .ProseMirror > pre:last-child) {
     margin-bottom: 0;
-  }
-
-  :global(.tiptap-editor .ProseMirror pre[data-language]::after) {
-    content: attr(data-language);
-    position: absolute;
-    right: 0;
-    bottom: 0;
-    border-top-left-radius: 0.375rem;
-    background: var(--color-surface-emphasized);
-    padding: 0.125rem 0.5rem;
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    line-height: 1rem;
-    letter-spacing: 0.025em;
-    color: var(--color-muted);
-    text-transform: uppercase;
-    pointer-events: none;
-  }
-
-  :global(.tiptap-editor .ProseMirror pre code) {
-    display: block;
-    overflow-x: auto;
-    background: transparent;
-    padding: 0 3.5rem 0 0;
-    font-size: inherit;
-    line-height: inherit;
-    color: var(--composer-code-text);
-    white-space: pre;
   }
 
   :global(.tiptap-editor .ProseMirror .hljs-comment),
@@ -888,17 +922,6 @@ and exposes a typed API for text manipulation (mentions, emoji, drafts).
   :global(.tiptap-editor .ProseMirror .hljs-variable),
   :global(.tiptap-editor .ProseMirror .hljs-template-variable) {
     color: var(--composer-code-attribute);
-  }
-
-  :global(.tiptap-editor .ProseMirror h1),
-  :global(.tiptap-editor .ProseMirror h2),
-  :global(.tiptap-editor .ProseMirror h3),
-  :global(.tiptap-editor .ProseMirror h4),
-  :global(.tiptap-editor .ProseMirror h5),
-  :global(.tiptap-editor .ProseMirror h6) {
-    font-size: inherit;
-    font-weight: 600;
-    text-decoration: underline;
   }
 
   /* Placeholder styling via the Placeholder extension */

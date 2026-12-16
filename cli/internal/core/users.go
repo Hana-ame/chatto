@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // ============================================================================
@@ -21,8 +24,8 @@ import (
 
 const DeletedUserDisplayName = "Deleted User"
 
-func DeletedUserReference(userID string) *evtv1.User {
-	return &evtv1.User{
+func DeletedUserReference(userID string) *readmodel.User {
+	return &readmodel.User{
 		Id:          userID,
 		DisplayName: DeletedUserDisplayName,
 		Deleted:     true,
@@ -33,7 +36,7 @@ func DeletedUserReference(userID string) *evtv1.User {
 // Uses the mentionables projection plus stream-wide OCC to prevent user/role
 // handle collisions across replicas.
 // Password is optional - pass empty string for OAuth-only users.
-func (c *ChattoCore) CreateUser(ctx context.Context, actorID string, login, displayName, password string) (*evtv1.User, error) {
+func (c *ChattoCore) CreateUser(ctx context.Context, actorID string, login, displayName, password string) (*readmodel.User, error) {
 	return c.createUserWithOptions(ctx, actorID, login, displayName, password, userCreationOptions{})
 }
 
@@ -42,14 +45,26 @@ type userCreationOptions struct {
 	verifiedEmail string
 	external      *PendingExternalIdentityFlow
 	invitationID  string
+	selfService   bool // Admission is checked under account creation's EVT OCC.
 	isBot         bool
 	botOwnerID    string
 	botAPIKeyOut  *string
 	botAPIKeyName string
-	authorize     func() error
+	// Historical bots have no initial API key. Normal bot creation still issues one.
+	credentialFreeBot bool
+	// initialDeactivated commits the initial status with account creation.
+	initialDeactivated bool
+	authorize          func() error
+	// importReceipt commits identity mapping with account creation. Retain keys
+	// after an ambiguous acknowledgement so a resumed import can hydrate it.
+	importReceipt func(string) evtstream.BatchEntry
+	importContext *evtv1.ImportContext
+	// importEmails are operator-trusted email claims, committed with the new
+	// account and its receipt. They use the normal encrypted email ownership index.
+	importEmails []string
 }
 
-func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, login, displayName, password string, options userCreationOptions) (*evtv1.User, error) {
+func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, login, displayName, password string, options userCreationOptions) (*readmodel.User, error) {
 	if options.setup == nil && (options.verifiedEmail != "" || options.external != nil) {
 		required, err := c.SetupRequired(ctx)
 		if err != nil {
@@ -62,11 +77,11 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 	// Trim and validate login (preserve original casing)
 	login = strings.TrimSpace(login)
 	isBot := options.isBot
-	if err := ValidateLogin(login); err != nil {
+	if err := ValidateLogin(login, c.LoginLengthLimit()); err != nil {
 		return nil, err
 	}
 	if isBot {
-		if strings.TrimSpace(options.botOwnerID) == "" || password != "" || options.verifiedEmail != "" || options.external != nil || options.invitationID != "" {
+		if strings.TrimSpace(options.botOwnerID) == "" || password != "" || options.verifiedEmail != "" || len(options.importEmails) != 0 || options.external != nil || options.invitationID != "" {
 			return nil, ErrInvalidArgument
 		}
 	}
@@ -98,7 +113,7 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 	// Enforce server-wide user limit at signup as a UX gate so people don't sign up
 	// only to be blocked when adding their first verified sign-in factor. The
 	// factor-add checks remain the race-safe hard gate.
-	if max := c.config.Limits.MaxUsersOrDefault(); max >= 0 {
+	if max := c.config.Accounts.MaxUsersOrDefault(); max >= 0 {
 		count, err := c.CountUserLimitAccounts(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to count verified accounts: %w", err)
@@ -116,17 +131,18 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 	}
 
 	now := timestamppb.Now()
-	user := &evtv1.User{
+	user := &readmodel.User{
 		Id:             userID,
 		Login:          login,
 		DisplayName:    displayName,
 		CreatedAt:      now,
 		IsBot:          isBot,
 		BotOwnerUserId: options.botOwnerID,
+		Deactivated:    options.initialDeactivated,
 	}
 	var botAPIKey string
 	var botAPIKeyVerifier []byte
-	if isBot {
+	if isBot && !options.credentialFreeBot {
 		options.botAPIKeyName = normalizedBotAPIKeyName(options.botAPIKeyName)
 		var err error
 		botAPIKey, err = NewBotAPIKey(userID)
@@ -205,7 +221,14 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 		Subject: agg.Subject(evtstream.EventUserAccountCreated),
 		Event:   accountCreated,
 	}}
-	if isBot {
+	if options.initialDeactivated {
+		deactivation := newEvent(eventActorID, &evtv1.Event{Event: &evtv1.Event_UserAccountDeactivationChanged{
+			UserAccountDeactivationChanged: &evtv1.UserAccountDeactivationChangedEvent{UserId: userID, Deactivated: true},
+		}})
+		deactivation.CreatedAt = now
+		entries = append(entries, evtstream.BatchEntry{Subject: agg.Subject(evtstream.EventUserAccountDeactivationChanged), Event: deactivation})
+	}
+	if isBot && !options.credentialFreeBot {
 		keyCreated := newEvent(eventActorID, &evtv1.Event{Event: &evtv1.Event_BotApiKeyCreated{
 			BotApiKeyCreated: &evtv1.BotApiKeyCreatedEvent{
 				UserId: userID, Verifier: botAPIKeyVerifier,
@@ -236,19 +259,24 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 		})
 	}
 
+	var invitationEntry *evtstream.BatchEntry
 	if options.invitationID != "" {
 		invitationEvent := newEvent(eventActorID, &evtv1.Event{Event: &evtv1.Event_InvitationRedeemed{
 			InvitationRedeemed: &evtv1.InvitationRedeemedEvent{InvitationId: options.invitationID, UserId: userID},
 		}})
 		invitationEvent.CreatedAt = now
-		entries = append(entries, evtstream.BatchEntry{
+		invitationEntry = &evtstream.BatchEntry{
 			Subject: evtstream.InvitationAggregate(options.invitationID).SubjectFor(invitationEvent),
 			Event:   invitationEvent,
-		})
+		}
 	}
 
+	creationEmails := options.importEmails
 	if options.verifiedEmail != "" {
-		email := strings.ToLower(strings.TrimSpace(options.verifiedEmail))
+		creationEmails = []string{options.verifiedEmail}
+	}
+	for _, sourceEmail := range creationEmails {
+		email := strings.ToLower(strings.TrimSpace(sourceEmail))
 		verifiedEmailEvent := newEvent(eventActorID, &evtv1.Event{Event: &evtv1.Event_UserVerifiedEmailAdded{
 			UserVerifiedEmailAdded: &evtv1.UserVerifiedEmailAddedEvent{UserId: userID},
 		}})
@@ -290,7 +318,14 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 		// destroy the only owner's credentials and profile after successful setup.
 		cleanupEncryptionKey = false
 	}
-	_, err = c.appendUserBatchWithMentionableCheck(ctx, userID, entries, func() error {
+	if options.importReceipt != nil {
+		for _, entry := range entries {
+			entry.Event.ImportContext = options.importContext
+		}
+		entries = append(entries, options.importReceipt(userID))
+		cleanupEncryptionKey = false
+	}
+	check := func() error {
 		if options.setup != nil {
 			if err := c.requireSetupAvailable(ctx); err != nil {
 				return err
@@ -312,17 +347,17 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 		if err := c.requireLoginMentionHandleAvailable(login); err != nil {
 			return err
 		}
-		if isBot && c.config.Limits.MaxUsersOrDefault() >= 0 {
+		if isBot && c.config.Accounts.MaxUsersOrDefault() >= 0 {
 			count, err := c.CountUserLimitAccounts(ctx)
 			if err != nil {
 				return err
 			}
-			if count >= c.config.Limits.MaxUsersOrDefault() {
+			if count >= c.config.Accounts.MaxUsersOrDefault() {
 				return ErrLimitExceeded
 			}
 		}
-		if options.verifiedEmail != "" {
-			if _, claimed := c.userModel.emailOwnerID(options.verifiedEmail); claimed {
+		for _, email := range creationEmails {
+			if _, claimed := c.userModel.emailOwnerID(email); claimed {
 				return ErrEmailAlreadyVerified
 			}
 		}
@@ -331,17 +366,39 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 				return ErrExternalIdentityAlreadyClaimed
 			}
 		}
-		if (options.verifiedEmail != "" || options.external != nil) && c.config.Limits.MaxUsersOrDefault() >= 0 {
+		if (len(creationEmails) > 0 || options.external != nil) && c.config.Accounts.MaxUsersOrDefault() >= 0 {
 			if err := c.requireVerifiedAccountCapacity(ctx, ""); err != nil {
 				return err
 			}
 		}
-		if options.invitationID != "" {
-			if _, err := c.invitationModel.validateIDAt(options.invitationID, time.Now()); err != nil {
-				return err
+		return nil
+	}
+	_, err = c.appendUserBatchWithMentionableCompose(ctx, userID, maxUserMutationRetries, func() ([]evtstream.BatchEntry, error) {
+		if err := check(); err != nil {
+			return nil, err
+		}
+		if options.selfService {
+			if err := c.WaitForRegistrationPolicy(ctx); err != nil {
+				return nil, err
+			}
+			switch c.ConfigModel().RegistrationAdmission() {
+			case evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_OPEN:
+				return entries, nil
+			case evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY:
+				if invitationEntry == nil {
+					return nil, ErrInvitationInvalid
+				}
+			default:
+				return nil, ErrInvitationInvalid
 			}
 		}
-		return nil
+		if invitationEntry != nil {
+			if _, err := c.invitationModel.validateIDAt(options.invitationID, time.Now()); err != nil {
+				return nil, err
+			}
+			return append(slices.Clone(entries), *invitationEntry), nil
+		}
+		return entries, nil
 	})
 	if err != nil {
 		if options.setup != nil && errors.Is(err, ErrSetupUnavailable) {
@@ -362,9 +419,13 @@ func (c *ChattoCore) createUserWithOptions(ctx context.Context, actorID string, 
 			return nil, err
 		}
 	}
-	if options.verifiedEmail != "" && c.config.Owners.IsServerOwnerEmail(options.verifiedEmail) {
-		if err := c.AssignServerRoleToExistingUser(ctx, SystemActorID, userID, RoleOwner); err != nil {
-			c.logger.Warn("Failed to auto-assign owner role on signup", "user_id", userID, "error", err)
+	configuredOwner, err := c.isConfiguredOwner(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if configuredOwner {
+		if err := c.waitConfiguredOwner(ctx, userID, 0); err != nil {
+			return nil, err
 		}
 	}
 
@@ -383,9 +444,9 @@ func (c *ChattoCore) cleanupCreatedUserEncryptionKey(ctx context.Context, keyRef
 
 // CreateVerifiedUser atomically creates a user with an already-verified email.
 //
-// Used by signup-completion (post email-link click) and trusted account-link
-// flows where the email has already been proven.
-func (c *ChattoCore) CreateVerifiedUser(ctx context.Context, actorID, login, displayName, password, email string) (*evtv1.User, error) {
+// This trusted entry point bypasses registration admission. Self-service email
+// registration must use CreateSelfServiceUser, even when registration is open.
+func (c *ChattoCore) CreateVerifiedUser(ctx context.Context, actorID, login, displayName, password, email string) (*readmodel.User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return nil, ErrInvalidArgument
@@ -393,45 +454,38 @@ func (c *ChattoCore) CreateVerifiedUser(ctx context.Context, actorID, login, dis
 	return c.createUserWithOptions(ctx, actorID, login, displayName, password, userCreationOptions{verifiedEmail: email})
 }
 
-// CreateVerifiedUserWithInvitation atomically creates a verified account and
-// records its invitation redemption.
-func (c *ChattoCore) CreateVerifiedUserWithInvitation(ctx context.Context, actorID, login, displayName, password, email, invitationID string) (*evtv1.User, error) {
+// CreateSelfServiceUser completes self-service email registration with an
+// already-verified address under the current admission policy.
+// An empty invitation is allowed only when registration is open.
+// Invitation redemption and account creation commit atomically when required.
+func (c *ChattoCore) CreateSelfServiceUser(ctx context.Context, actorID, login, displayName, password, email, invitationID string) (*readmodel.User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return nil, ErrInvalidArgument
 	}
 	invitationID = strings.TrimSpace(invitationID)
-	if invitationID == "" {
-		return nil, ErrInvitationInvalid
-	}
 	return c.createUserWithOptions(ctx, actorID, login, displayName, password, userCreationOptions{
 		verifiedEmail: email,
 		invitationID:  invitationID,
+		selfService:   true,
 	})
 }
 
 // rollbackUserCreation undoes the persisted writes performed by CreateUser. Best-effort —
 // failures are logged but not returned, since the caller is already in an error path.
-func (c *ChattoCore) rollbackUserCreation(ctx context.Context, user *evtv1.User) {
+func (c *ChattoCore) rollbackUserCreation(ctx context.Context, user *readmodel.User) {
 	c.logger.Warn("rolling back user creation", "user_id", user.Id)
 	_ = c.DeleteUser(ctx, "system:rollback", user.Id)
 }
 
 // GetUser retrieves a user from the user projection.
-func (c *ChattoCore) GetUser(ctx context.Context, userID string) (*evtv1.User, error) {
-	user, ok, err := c.userModel.user(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		return user, nil
-	}
-	return nil, ErrNotFound
+func (c *ChattoCore) GetUser(ctx context.Context, userID string) (*readmodel.User, error) {
+	return c.userModel.GetUser(ctx, userID)
 }
 
 // GetUserReference retrieves a public user reference. Deleted or crypto-shredded
 // users are returned as tombstones; unknown users still return ErrNotFound.
-func (c *ChattoCore) GetUserReference(ctx context.Context, userID string) (*evtv1.User, error) {
+func (c *ChattoCore) GetUserReference(ctx context.Context, userID string) (*readmodel.User, error) {
 	user, ok, err := c.userModel.userReference(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -444,20 +498,13 @@ func (c *ChattoCore) GetUserReference(ctx context.Context, userID string) (*evtv
 
 // GetUserReferences returns public user references in request order. A deleted
 // account has an explicit tombstone; an unknown or not-yet-projected ID is nil.
-func (c *ChattoCore) GetUserReferences(ctx context.Context, userIDs []string) ([]*evtv1.User, error) {
+func (c *ChattoCore) GetUserReferences(ctx context.Context, userIDs []string) ([]*readmodel.User, error) {
 	return c.userModel.userReferences(ctx, userIDs)
 }
 
 // GetUserByLogin retrieves a user by their login name using the login index.
-func (c *ChattoCore) GetUserByLogin(ctx context.Context, login string) (*evtv1.User, error) {
-	user, ok, err := c.userModel.userByLogin(ctx, login)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		return user, nil
-	}
-	return nil, ErrNotFound
+func (c *ChattoCore) GetUserByLogin(ctx context.Context, login string) (*readmodel.User, error) {
+	return c.userModel.GetUserByLogin(ctx, login)
 }
 
 // ListUsers retrieves all users from the user projection.
@@ -466,7 +513,7 @@ func (c *ChattoCore) CountUsers(ctx context.Context) (int, error) {
 	return c.userModel.userCount(), nil
 }
 
-func (c *ChattoCore) ListUsers(ctx context.Context) ([]*evtv1.User, error) {
+func (c *ChattoCore) ListUsers(ctx context.Context) ([]*readmodel.User, error) {
 	return c.userModel.allUsers(ctx)
 }
 
@@ -485,7 +532,7 @@ var ErrUsernameBlocked = fmt.Errorf("this username is not available")
 // result is advisory; account creation remains the race-safe authority.
 func (c *ChattoCore) IsLoginAvailable(login string) bool {
 	login = strings.TrimSpace(login)
-	return ValidateLogin(login) == nil &&
+	return ValidateLogin(login, c.LoginLengthLimit()) == nil &&
 		!c.configModel.IsUsernameBlocked(login) &&
 		!c.loginConflictsWithMentionHandle(login) &&
 		!c.userModel.loginExists(login)

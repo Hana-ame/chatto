@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { BatchGetUsersRequest, BatchGetUsersResponse, DeleteAvatarRequest, DeleteAvatarResponse, GetUserRequest, GetUserResponse, ListUsersRequest, ListUsersResponse, UpdateUserProfileRequest, UpdateUserProfileResponse, UploadAvatarRequest, UploadAvatarResponse } from "./user_service_pb.js";
+import { BatchGetUsersRequest, BatchGetUsersResponse, DeleteAvatarRequest, DeleteAvatarResponse, GetUserRequest, GetUserResponse, ListPresencesRequest, ListPresencesResponse, ListUsersRequest, ListUsersResponse, SyncUsersRequest, SyncUsersResponse, UpdateUserProfileRequest, UpdateUserProfileResponse, UploadAvatarRequest, UploadAvatarResponse } from "./user_service_pb.js";
 import { MethodIdempotency, MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -51,10 +51,37 @@ export const UserService = {
       kind: MethodKind.Unary,
     },
     /**
+     * Lists the users that changed after a sync cursor, or every user when the
+     * request has no cursor. Use it to keep a copy of the user directory.
+     * Requires authentication only, as ListUsers does. Returns UNAVAILABLE
+     * when the server cannot yet answer for the cursor; try again.
+     *
+     * @generated from rpc chatto.api.v1.UserService.SyncUsers
+     */
+    syncUsers: {
+      name: "SyncUsers",
+      I: SyncUsersRequest,
+      O: SyncUsersResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * Lists the effective public presence of all users who are not offline.
+     * Realtime presence events report later changes. Requires authentication
+     * only.
+     *
+     * @generated from rpc chatto.api.v1.UserService.ListPresences
+     */
+    listPresences: {
+      name: "ListPresences",
+      I: ListPresencesRequest,
+      O: ListPresencesResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
      * Updates the target user's login, display name, and/or bio. Users can
      * update themselves. Updating another human requires user.manage-accounts.
-     * A human who updates a bot needs ownership of the bot,
-     * user.manage-accounts, or bot.manage. A bot cannot target another account.
+     * A caller who updates another bot needs ownership of the bot,
+     * user.manage-accounts, or bot.manage. Bot callers use the same permission checks.
      * A login change returns FAILED_PRECONDITION while the target's
      * username-change cooldown is active. A successful login change starts a
      * new cooldown. This also applies when a bot owner or bot manager changes a
@@ -74,9 +101,9 @@ export const UserService = {
     /**
      * Uploads and sets an avatar for the target user. Users can update
      * themselves. Updating another human requires user.manage-accounts.
-     * A human who updates a bot needs ownership of the bot,
+     * A caller who updates another bot needs ownership of the bot,
      * user.manage-accounts, or bot.manage.
-     * A bot cannot target another account. Unknown or deleted targets return
+     * Bot callers use the same permission checks. Unknown or deleted targets return
      * NOT_FOUND. Invalid IDs or missing images return INVALID_ARGUMENT.
      *
      * @generated from rpc chatto.api.v1.UserService.UploadAvatar

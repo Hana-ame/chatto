@@ -3,29 +3,33 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/cli/internal/testutil/fakes3"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/internal/testutil/fakes3"
-	"hmans.de/chatto/pkg/events"
 )
 
 // createTestPNG creates a simple PNG image for testing
 func createTestPNG(width, height int) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 	// Fill with a solid color
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
+	for y := range height {
+		for x := range width {
 			img.Set(x, y, image.White)
 		}
 	}
@@ -218,7 +222,7 @@ func TestChattoCore_DeleteAttachment(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "test-room", "Test room")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "test-room", "Test room")
 
 	// Upload an attachment
 	attachment, err := core.UploadAttachment(
@@ -510,7 +514,7 @@ func TestGetAttachmentReader_ProbesWhenStorageMissing(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "r", "r")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "r", "r")
 		attachment, err := core.UploadAttachment(ctx, SystemActorID, room.Id, "x.txt", "text/plain", bytes.NewReader([]byte("nats-binary")))
 		if err != nil {
 			t.Fatalf("UploadAttachment: %v", err)
@@ -536,7 +540,7 @@ func TestGetAttachmentReader_ProbesWhenStorageMissing(t *testing.T) {
 		core, _, _ := setupTestCoreWithS3(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "r", "r")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "r", "r")
 		attachment, err := core.UploadAttachment(ctx, SystemActorID, room.Id, "y.txt", "text/plain", bytes.NewReader([]byte("s3-binary")))
 		if err != nil {
 			t.Fatalf("UploadAttachment: %v", err)
@@ -672,7 +676,7 @@ func TestAttachment_FullLifecycle(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "test-room", "Test room")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "test-room", "Test room")
 
 	originalContent := []byte("Integration test attachment content!")
 
@@ -718,18 +722,18 @@ func TestAttachment_FullLifecycle(t *testing.T) {
 	}
 }
 
-func TestAttachment_MultipleInSpace(t *testing.T) {
+func TestAttachment_Multiple(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
 	// Setup
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "test-room", "Test room")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "test-room", "Test room")
 
 	// Upload multiple attachments
 	attachmentCount := 5
 	attachments := make([]string, attachmentCount)
 
-	for i := 0; i < attachmentCount; i++ {
+	for i := range attachmentCount {
 		content := []byte("Attachment content " + string(rune('A'+i)))
 		att, err := core.UploadAttachment(
 			ctx,
@@ -765,7 +769,7 @@ func TestAttachment_ImageDimensions(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "test-room", "Test room")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "test-room", "Test room")
 
 	testCases := []struct {
 		name   string
@@ -830,7 +834,7 @@ func TestImageCacheKey(t *testing.T) {
 
 		// First two parts should be space and attachment IDs
 		if string(parts[0]) != "space123" {
-			t.Errorf("First part should be spaceId: %s", string(parts[0]))
+			t.Errorf("First part should be the cache prefix: %s", string(parts[0]))
 		}
 		if string(parts[1]) != "attach456" {
 			t.Errorf("Second part should be attachmentId: %s", string(parts[1]))
@@ -838,8 +842,8 @@ func TestImageCacheKey(t *testing.T) {
 	})
 
 	t.Run("different dimensions produce different keys", func(t *testing.T) {
-		key1 := ImageCacheKey("space", "attach", 200, 150, "contain")
-		key2 := ImageCacheKey("space", "attach", 400, 300, "contain")
+		key1 := ImageCacheKey("prefix", "attach", 200, 150, "contain")
+		key2 := ImageCacheKey("prefix", "attach", 400, 300, "contain")
 
 		if key1 == key2 {
 			t.Error("Different dimensions should produce different keys")
@@ -847,8 +851,8 @@ func TestImageCacheKey(t *testing.T) {
 	})
 
 	t.Run("different fit modes produce different keys", func(t *testing.T) {
-		key1 := ImageCacheKey("space", "attach", 200, 150, "contain")
-		key2 := ImageCacheKey("space", "attach", 200, 150, "cover")
+		key1 := ImageCacheKey("prefix", "attach", 200, 150, "contain")
+		key2 := ImageCacheKey("prefix", "attach", 200, 150, "cover")
 
 		if key1 == key2 {
 			t.Error("Different fit modes should produce different keys")
@@ -856,7 +860,7 @@ func TestImageCacheKey(t *testing.T) {
 	})
 
 	t.Run("hash is 16 hex characters", func(t *testing.T) {
-		key := ImageCacheKey("space", "attach", 200, 150, "contain")
+		key := ImageCacheKey("prefix", "attach", 200, 150, "contain")
 		parts := bytes.Split([]byte(key), []byte("."))
 
 		// Third part is the hash (8 bytes = 16 hex chars)
@@ -948,10 +952,6 @@ func setupTestCoreWithCache(t *testing.T) (*ChattoCore, *nats.Conn) {
 		SecretKey: "test-core-secret",
 		Assets: config.AssetsConfig{
 			SigningSecret: "test-signing-secret",
-			Cache: config.AssetsCacheConfig{
-				Enabled: true,
-				TTL:     config.Duration(7 * 24 * time.Hour),
-			},
 		},
 	}
 	core, err := NewChattoCore(ctx, nc, cfg)
@@ -968,12 +968,7 @@ func TestChattoCore_DeleteAttachment_CleansUpCache(t *testing.T) {
 	core, _ := setupTestCoreWithCache(t)
 	ctx := testContext(t)
 
-	// Verify caching is enabled
-	if !core.ImageCacheEnabled() {
-		t.Fatal("Image cache should be enabled for this test")
-	}
-
-	// Setup: create space, room, and attachment
+	// Setup: create room and attachment
 
 	room, err := core.CreateRoom(ctx, "test-user", KindChannel, "", "test-room", "Test room")
 	if err != nil {
@@ -1176,7 +1171,7 @@ func TestChattoCore_DeleteMessageOwnedAssetsForUser_CleansUpDerivativeCaches(t *
 		},
 	}
 	inheritedSubject := evtstream.AssetAggregate(inheritedRoomDerivativeID).SubjectFor(inheritedCreated)
-	inheritedSeq, err := core.EventPublisher.Append(ctx, inheritedSubject, inheritedCreated)
+	inheritedSeq, err := core.EventPublisher.AppendEventually(ctx, inheritedSubject, inheritedCreated)
 	if err != nil {
 		t.Fatalf("Failed to append inherited-room derivative: %v", err)
 	}
@@ -1213,18 +1208,62 @@ func TestChattoCore_DeleteMessageOwnedAssetsForUser_CleansUpDerivativeCaches(t *
 	}
 }
 
-func TestChattoCore_DeleteCachedResizesForAttachment_NoCacheEnabled(t *testing.T) {
-	// Use standard setup (no cache)
-	core, _ := setupTestCore(t)
-	ctx := testContext(t)
+// cacheCleanupStore records scans and deletions without background workers.
+type cacheCleanupStore struct {
+	jetstream.ObjectStore
+	objects []*jetstream.ObjectInfo
+	listed  int
+	deleted []string
+	failKey string
+	failure error
+}
 
-	// Should not error when cache is disabled
-	deleted, err := core.mediaModel.DeleteCachedResizesForAttachment(ctx, "attachment")
-	if err != nil {
-		t.Errorf("Should not error when cache is disabled: %v", err)
+func (s *cacheCleanupStore) List(context.Context, ...jetstream.ListObjectsOpt) ([]*jetstream.ObjectInfo, error) {
+	s.listed++
+	return s.objects, nil
+}
+
+func (s *cacheCleanupStore) Delete(_ context.Context, name string) error {
+	s.deleted = append(s.deleted, name)
+	if name == s.failKey {
+		return s.failure
 	}
-	if deleted != 0 {
-		t.Errorf("Should return 0 deleted when cache is disabled, got %d", deleted)
+	return nil
+}
+
+func TestAttachmentCacheCleanupScansOnce(t *testing.T) {
+	for _, failDelete := range []bool{false, true} {
+		t.Run(fmt.Sprint(failDelete), func(t *testing.T) {
+			keys := []string{
+				ImageCacheKey(AttachmentDerivativeCacheResource, "asset", 64, 64, "cover"),
+				ImageCacheKey(AttachmentSignResource, "asset", 64, 64, "cover"),
+				ImageCacheKey(attachmentLegacyStableCacheResource, "asset", 64, 64, "cover"),
+			}
+			store := &cacheCleanupStore{}
+			for _, key := range append(slices.Clone(keys), ImageCacheKey("remote_image", remoteimage.SourceID("https://cdn.example.test/asset.png"), 256, 256, "contain"), ImageCacheKey(AttachmentSignResource, "asset-other", 64, 64, "cover"), ImageCacheKey(ServerAssetSignResource, "asset", 64, 64, "cover")) {
+				store.objects = append(store.objects, &jetstream.ObjectInfo{ObjectMeta: jetstream.ObjectMeta{Name: key}})
+			}
+			wantCount := len(keys)
+			if failDelete {
+				store.failKey, store.failure = keys[0], errors.New("delete failed")
+				wantCount--
+			}
+			model := &MediaModel{ChattoCore: &ChattoCore{storage: &storage{imageCacheStore: store}}}
+			count, err := model.DeleteCachedResizesForAttachment(context.Background(), "asset")
+			if store.listed != 1 {
+				t.Errorf("cache scans = %d, want 1", store.listed)
+			}
+			if count != wantCount || !errors.Is(err, store.failure) {
+				t.Errorf("cleanup = %d, %v; want %d, %v", count, err, wantCount, store.failure)
+			}
+			if !slices.Equal(store.deleted, keys) {
+				t.Errorf("deleted keys = %v, want %v", store.deleted, keys)
+			}
+			store.listed = 0
+			if _, err := model.DeleteCachedResizesForAttachment(context.Background(), ""); err != nil || store.listed != 0 {
+				t.Fatalf("empty asset ID must not scan: scans=%d, err=%v", store.listed, err)
+			}
+		})
 	}
 }
 

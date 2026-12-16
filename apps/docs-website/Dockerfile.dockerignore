@@ -5,11 +5,23 @@
 !package.json
 !pnpm-lock.yaml
 !pnpm-workspace.yaml
+!patches/
+!patches/**
 !.npmrc
 !LICENSES/
 !LICENSES/Apache-2.0.txt
 !NOTICE
+!CHANGELOG.md
+!mise.toml
+!.sweet.yml
+!.sweet.config.yml
+!.sweet/
+!.sweet/*.md
+!tools/
+tools/**
+!tools/changelog.mjs
 !apps/
+apps/**
 !apps/docs-website/
 !apps/docs-website/**
 

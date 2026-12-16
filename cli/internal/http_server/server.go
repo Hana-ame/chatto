@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,19 +15,21 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"github.com/alexedwards/scs/v2"
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/email"
+	"github.com/chattocorp/chatto/cli/internal/search"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/acme/autocert"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/email"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/search"
+	"golang.org/x/sync/errgroup"
 )
 
 // HTTPServerConfig holds configuration for creating an HTTPServer.
@@ -36,6 +39,13 @@ type HTTPServerConfig struct {
 	Core    *core.ChattoCore
 	Addr    string
 	Version string
+	// StartupStartedAt includes core boot in the readiness duration. Zero uses
+	// the time Run starts. Optional runtime units do not gate HTTP readiness.
+	StartupStartedAt time.Time
+	// MetricsCollectors are process-local collectors that the metrics
+	// listener serves in addition to the Chatto metrics, for example the
+	// health metrics of the embedded search provider.
+	MetricsCollectors []prometheus.Collector
 }
 
 // HTTPServer serves the HTTP APIs and static frontend.
@@ -45,14 +55,17 @@ type HTTPServer struct {
 	router              *gin.Engine
 	core                *core.ChattoCore
 	connectAPI          *connectapi.API
-	mailer              email.Sender
+	mailer              email.Queue
+	mailJobs            *core.EmailJobs
 	mockMailer          *email.MockSender // Non-nil when test email endpoint is enabled
 	addr                string
 	version             string
+	startupStartedAt    time.Time
 	logger              *log.Logger
 	metrics             *processMetrics
+	metricsExtra        []prometheus.Collector
 	realtimeCatchUps    *realtimeCatchUpAdmission
-	trustedProxies      trustedProxySet
+	imageTransforms     imageTransforms
 	oauthClientResolver *OAuthClientResolver
 	browserSessions     *scs.SessionManager
 
@@ -70,7 +83,7 @@ type HTTPServer struct {
 
 	// Optional test hook that replaces the user lookup after a runtime
 	// credential validates.
-	credentialUserLookup func(context.Context, string) (*evtv1.User, error)
+	credentialUserLookup func(context.Context, string) (*readmodel.User, error)
 }
 
 const (
@@ -122,7 +135,8 @@ func NewHTTPServer(cfg HTTPServerConfig) (*HTTPServer, error) {
 	logger := log.WithPrefix("server.HTTP")
 
 	// Create the configured email sender (mock if built with -tags test_endpoints).
-	mockMailer, mailer := createMailer(cfg.Config.Email, cfg.Config.SMTP)
+	mockMailer, transport := createMailer(cfg.Config.Email, cfg.Config.SMTP)
+	mailer := cfg.Core.NewEmailJobs(transport, emailBranding(cfg.Core, cfg.Config.Webserver.URL))
 
 	// Warn at startup if test endpoints are enabled (security-bypassing endpoints)
 	if mockMailer != nil {
@@ -144,8 +158,7 @@ func NewHTTPServer(cfg HTTPServerConfig) (*HTTPServer, error) {
 		router.Use(requestLogger(logger))
 	}
 
-	trustedProxies, err := newTrustedProxySet(cfg.Config.Webserver.TrustedProxies)
-	if err != nil {
+	if err := validateTrustedProxies(cfg.Config.Webserver.TrustedProxies); err != nil {
 		return nil, err
 	}
 	s := &HTTPServer{
@@ -153,15 +166,17 @@ func NewHTTPServer(cfg HTTPServerConfig) (*HTTPServer, error) {
 		nc:               cfg.NC,
 		router:           router,
 		core:             cfg.Core,
-		connectAPI:       connectapi.New(cfg.Core, cfg.Config, cfg.Version, connectapi.WithMessageSearchProviderClient(search.NewClient(cfg.NC)), connectapi.WithEmailSender(mailer)),
+		connectAPI:       connectapi.New(cfg.Core, cfg.Config, cfg.Version, connectapi.WithMessageSearchProviderClient(search.NewClient(cfg.NC)), connectapi.WithEmailQueue(mailer)),
 		mailer:           mailer,
+		mailJobs:         mailer,
 		mockMailer:       mockMailer,
 		addr:             cfg.Addr,
 		version:          cfg.Version,
+		startupStartedAt: cfg.StartupStartedAt,
+		metricsExtra:     cfg.MetricsCollectors,
 		logger:           logger,
 		metrics:          newProcessMetrics(),
 		realtimeCatchUps: newRealtimeCatchUpAdmission(),
-		trustedProxies:   trustedProxies,
 	}
 	oauthClientResolver, err := newOAuthClientResolver(cfg.Config.Webserver.URL, nil)
 	if err != nil {
@@ -236,9 +251,6 @@ func requestLogger(logger *log.Logger) gin.HandlerFunc {
 }
 
 func requestLogPath(path string) string {
-	if strings.HasPrefix(path, "/invite/") {
-		return "/invite/:token"
-	}
 	if strings.HasPrefix(path, "/webhooks/incoming/") {
 		return "/webhooks/incoming/:credential"
 	}
@@ -301,9 +313,28 @@ func (s *HTTPServer) setupRoutes() error {
 
 // Run starts the HTTP server(s) and blocks until ctx is cancelled or an error occurs.
 func (s *HTTPServer) Run(ctx context.Context) error {
+	if s.mailJobs == nil {
+		return s.runHTTP(ctx)
+	}
+	g, groupCtx := errgroup.WithContext(ctx)
+	g.Go(func() error { return s.mailJobs.Run(groupCtx) })
+	g.Go(func() error { return s.runHTTP(groupCtx) })
+	err := g.Wait()
+	// Preserve the HTTP runtime contract: requested shutdown is successful.
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return nil
+	}
+	return err
+}
 
+func (s *HTTPServer) runHTTP(ctx context.Context) error {
+	started := s.startupStartedAt
+	if started.IsZero() {
+		started = time.Now()
+	}
 	var servers []*http.Server
 	var tlsServer *http.Server
+	var appServer *http.Server
 	var metricsServer *http.Server
 	var operatorServer *http.Server
 	var operatorListener net.Listener
@@ -327,19 +358,21 @@ func (s *HTTPServer) Run(ctx context.Context) error {
 			Email:      tlsConfig.Email,
 		}
 
-		// HTTPS server (started separately with ListenAndServeTLS)
+		// HTTPS uses the same bind-before-serve lifecycle as the other listeners.
 		tlsServer = newAppHTTPServer(s.addr, s.router)
+		appServer = tlsServer
 		tlsServer.TLSConfig = &tls.Config{
 			GetCertificate: certManager.GetCertificate,
 			MinVersion:     tls.VersionTLS12,
 		}
 
 		// HTTP server for ACME challenges and HTTPS redirect
-		httpAddr := fmt.Sprintf(":%d", tlsConfig.HTTPPortOrDefault())
+		httpAddr := net.JoinHostPort(s.config.Webserver.BindAddress, fmt.Sprint(tlsConfig.HTTPPortOrDefault()))
 		servers = append(servers, newHTTPServer(httpAddr, certManager.HTTPHandler(http.HandlerFunc(s.redirectToHTTPS))))
 	} else {
 		// Plain HTTP server
-		servers = append(servers, newAppHTTPServer(s.addr, s.router))
+		appServer = newAppHTTPServer(s.addr, s.router)
+		servers = append(servers, appServer)
 	}
 
 	if s.config.Metrics.Enabled {
@@ -359,26 +392,56 @@ func (s *HTTPServer) Run(ctx context.Context) error {
 			return err
 		}
 		defer s.cleanupOperatorAPISocket(operatorSocketInfo)
+		defer operatorListener.Close()
 		servers = append(servers, operatorServer)
 	}
 
-	serverErr := make(chan error, len(servers)+1)
+	if tlsServer != nil {
+		servers = append(servers, tlsServer)
+	}
+	// Bind every listener before reporting readiness or serving requests. A
+	// partial bind failure closes all listeners that were already opened.
+	listeners := make(map[*http.Server]net.Listener, len(servers))
+	for _, srv := range servers {
+		listener := operatorListener
+		if srv != operatorServer {
+			var lc net.ListenConfig
+			var err error
+			listener, err = lc.Listen(ctx, "tcp", srv.Addr)
+			if err != nil {
+				return fmt.Errorf("listen on %s: %w", srv.Addr, err)
+			}
+			defer listener.Close()
+		}
+		listeners[srv] = listener
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer func() {
+		for _, srv := range servers {
+			if err := s.shutdownServer(srv); err != nil {
+				s.logger.Error("Server shutdown error", "addr", srv.Addr, "error", err)
+			}
+		}
+	}()
+	serverErr := make(chan error, len(servers))
 
 	// Start HTTP servers
 	for _, srv := range servers {
 		if srv == metricsServer {
-			s.logger.Info("Starting metrics server", "url", metricsServerURL(srv.Addr, s.config.Metrics.PathOrDefault()))
+			s.logger.Debug("Starting metrics server", "url", metricsServerURL(srv.Addr, s.config.Metrics.PathOrDefault()))
 		} else if srv == operatorServer {
-			s.logger.Info("Starting operator API server", "socket", srv.Addr)
-		} else {
-			s.logger.Info("Starting HTTP server", "addr", srv.Addr, "url", s.config.Webserver.URL)
+			s.logger.Debug("Starting operator API server", "socket", srv.Addr)
+		} else if srv == tlsServer {
+			s.logger.Debug("Starting HTTPS server with Let's Encrypt", "addr", tlsServer.Addr, "domain", s.config.Webserver.TLS.Domain)
 		}
 		go func(srv *http.Server) {
 			var err error
-			if srv == operatorServer {
-				err = srv.Serve(operatorListener)
+			if srv == tlsServer {
+				err = srv.ServeTLS(listeners[srv], "", "")
 			} else {
-				err = srv.ListenAndServe()
+				err = srv.Serve(listeners[srv])
 			}
 			if err != nil && err != http.ErrServerClosed {
 				serverErr <- err
@@ -386,32 +449,16 @@ func (s *HTTPServer) Run(ctx context.Context) error {
 		}(srv)
 	}
 
-	// Start HTTPS server if TLS is enabled
-	if tlsServer != nil {
-		s.logger.Info("Starting HTTPS server with Let's Encrypt", "addr", tlsServer.Addr, "domain", s.config.Webserver.TLS.Domain)
-		go func() {
-			if err := tlsServer.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
-				serverErr <- err
-			}
-		}()
-	}
+	// Log readiness only after every enabled listener is bound. Optional
+	// runtime units and automatic TLS certificate issuance do not delay it.
+	s.logger.Info("Server ready", "version", s.version,
+		"duration", time.Since(started).Round(time.Millisecond), "addr", listeners[appServer].Addr().String(), "url", s.config.Webserver.URL)
 
 	// Wait for context cancellation or server error
 	select {
 	case err := <-serverErr:
 		return err
 	case <-ctx.Done():
-		// Shutdown all servers gracefully
-		for _, srv := range servers {
-			if err := s.shutdownServer(srv); err != nil {
-				s.logger.Error("Server shutdown error", "addr", srv.Addr, "error", err)
-			}
-		}
-		if tlsServer != nil {
-			if err := s.shutdownServer(tlsServer); err != nil {
-				s.logger.Error("Server shutdown error", "addr", tlsServer.Addr, "error", err)
-			}
-		}
 		return nil
 	}
 }

@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Helpo",
     "toggle_sidebar": "Baskuligi flankbreton",
     "notifications": "Sciigoj",
     "open_quick_switcher": "Malfermu rapidan ŝaltilon",
-    "quick_switcher_shortcut": "Rapida ŝaltilo (Cmd+K)",
     "realtime_paused": "Realtempaj ĝisdatigoj paŭzis. Rekonektante...",
     "update_available": "Nova versio disponeblas",
     "reload": "Reŝargi",
-    "sign_out": "Eliru",
     "close": "Fermu",
     "auth_status": {
       "origin_title": "Sesio eksvalidiĝis",
@@ -65,12 +64,14 @@
       "loading": "Ŝarĝante..."
     },
     "image_modal": {
+      "open_larger": "Malfermi pli grande",
       "previous": "Antaŭa bildo",
       "next": "Sekva bildo",
       "fallback_alt": "Bildo",
       "zoom_in": "Zomi en",
       "zoom_out": "Zomi el",
       "fit": "Adapti",
+      "pause_animation": "Paŭzigi la animacion",
       "details": "Detaloj",
       "file_type": "Dosiertipo"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Ŝarĝante...",
       "empty": "Neniuj kongruoj",
-      "clear": "Klara"
+      "clear": "Klara",
+      "remove": "Forigi {label}"
     },
     "expiry": {
       "24h": "24 horoj",
@@ -93,8 +95,7 @@
       "error_future": "Eksvalidiĝo devas esti estonte."
     },
     "form": {
-      "required": "Bezonata",
-      "max_bytes": "Maksimume {max} bajtoj; iuj signoj uzas pli ol unu bajton."
+      "required": "Bezonata"
     },
     "dates": {
       "today": "Hodiaŭ",

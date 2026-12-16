@@ -1,13 +1,14 @@
 <!--
 @component
 
-Visibility of a room: whether it is a Universal room. The checkbox saves
-immediately and shows the requested value while the save is in progress.
+Visibility of a room. The checkbox edits a local draft until the form submits.
 -->
 <script lang="ts">
+  import { DraftField } from '$lib/components/settings/DraftField.svelte';
   import type { AdminManagedRoom } from '$lib/api/adminRoomLayout';
   import { Hint, Panel } from '$lib/ui';
   import { Checkbox } from '$lib/ui/form';
+  import RoomSettingsForm from './RoomSettingsForm.svelte';
   import { m } from '$lib/i18n/messages';
   import type { RoomSettingsPatch } from './roomSettings';
 
@@ -20,16 +21,17 @@ immediately and shows the requested value while the save is in progress.
     onSave: (patch: RoomSettingsPatch) => Promise<boolean>;
   } = $props();
 
-  let requested = $state<boolean | null>(null);
+  const universal = new DraftField(() => room.isUniversal);
+  let form = $state<RoomSettingsForm>();
+  const changed = $derived(universal.value !== universal.original);
 
-  async function change(event: Event): Promise<void> {
-    const universal = (event.currentTarget as HTMLInputElement).checked;
-    requested = universal;
-    try {
-      await onSave({ universal });
-    } finally {
-      requested = null;
-    }
+  /** Lets the page guard navigation without copying the section's draft state. */
+  export function hasChanges(): boolean {
+    return form?.hasChanges() ?? changed;
+  }
+
+  function discard(): void {
+    universal.value = room.isUniversal;
   }
 </script>
 
@@ -38,16 +40,26 @@ immediately and shows the requested value while the save is in progress.
   subtitle={m('admin.rooms_admin.settings.visibility_subtitle')}
   icon="iconify icon-[uil--eye]"
 >
-  <div class="flex max-w-2xl flex-col gap-4">
-    <Checkbox
-      id="room-settings-universal"
-      checked={requested ?? room.isUniversal}
-      disabled={requested !== null}
-      loading={requested !== null}
-      label={m('admin.rooms_admin.universal_room')}
-      description={m('admin.rooms_admin.settings.universal_description')}
-      onchange={change}
-    />
-    <Hint>{m('admin.rooms_admin.settings.visibility_help')}</Hint>
-  </div>
+  {#if room.isPrivate}
+    <p class="font-medium">{m('room.create.private_label')}</p>
+    <Hint>{m('room.create.private_permanence')} {m('room.create.private_description')}</Hint>
+  {:else}
+    <RoomSettingsForm
+      bind:this={form}
+      {changed}
+      onSave={() => onSave({ universal: universal.value })}
+      onDiscard={discard}
+    >
+      {#snippet children(saving: boolean)}
+        <Checkbox
+          id="room-settings-universal"
+          bind:checked={universal.value}
+          disabled={saving}
+          label={m('admin.rooms_admin.universal_room')}
+          description={m('admin.rooms_admin.settings.universal_description')}
+        />
+        <Hint>{m('admin.rooms_admin.settings.visibility_help')}</Hint>
+      {/snippet}
+    </RoomSettingsForm>
+  {/if}
 </Panel>

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { flushSync } from 'svelte';
 import { render } from 'vitest-browser-svelte';
 import type { UserSummary } from '@chatto/client/api/users';
@@ -39,6 +40,7 @@ const api = {
   updateUserProfile: vi.fn(),
   clearUsernameCooldown: vi.fn(),
   changeUserPassword: vi.fn(),
+  setUserDeactivated: vi.fn(),
   assignRole: vi.fn(),
   revokeRole: vi.fn(),
   uploadAvatar: vi.fn(),
@@ -76,6 +78,7 @@ vi.mock('$lib/ui/toast', () => ({
 }));
 
 import MemberDetailTestHarness from './MemberDetailTestHarness.svelte';
+import MemberOverviewPanel from './MemberOverviewPanel.svelte';
 
 function member(id: string, overrides: Partial<AdminMember> = {}): AdminMember {
   return {
@@ -102,16 +105,12 @@ function details(value: AdminMember): AdminMemberDetails {
       {
         name: 'everyone',
         displayName: 'Everyone',
-        position: 0,
-        permissions: [],
-        permissionDenials: []
+        position: 0
       },
       {
         name: 'admin',
         displayName: 'Admin',
-        position: 1,
-        permissions: [],
-        permissionDenials: []
+        position: 1
       }
     ],
     availablePermissions: [],
@@ -156,6 +155,7 @@ function buttonByText(root: ParentNode, text: string): HTMLButtonElement {
 }
 
 describe('server member detail queries', () => {
+  afterEach(() => vi.restoreAllMocks());
   beforeEach(async () => {
     queryClient.clear();
     vi.clearAllMocks();
@@ -194,6 +194,35 @@ describe('server member detail queries', () => {
     await loadLocaleMessages('en-GB');
     setReactiveLocale('en-GB');
   });
+
+  it.each([
+    { canViewMemberEmails: true, verifiedEmails: ['member@example.test'] },
+    { canViewMemberEmails: true, verifiedEmails: ['first@example.test', 'second@example.test'] },
+    { canViewMemberEmails: false, verifiedEmails: ['hidden@example.test'] },
+    { canViewMemberEmails: true, verifiedEmails: [] }
+  ])(
+    'offers copying only for visible email addresses: %j',
+    async ({ canViewMemberEmails, verifiedEmails }) => {
+      const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+      const { container } = render(MemberOverviewPanel, {
+        member: member('alice', { verifiedEmails }),
+        roles: [],
+        canViewMemberEmails
+      });
+      const buttons = container.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Copy to clipboard"]'
+      );
+      const canCopyEmail = canViewMemberEmails && verifiedEmails.length > 0;
+      expect(buttons).toHaveLength(canCopyEmail ? 2 : 1);
+      if (canCopyEmail) {
+        await userEvent.click(buttons[1]);
+        expect(writeText).toHaveBeenCalledWith(verifiedEmails.join(', '));
+      } else {
+        expect(writeText).not.toHaveBeenCalled();
+        if (!canViewMemberEmails) expect(container.textContent).not.toContain(verifiedEmails[0]);
+      }
+    }
+  );
 
   it('marks a bot account in the member overview', async () => {
     api.getMember.mockResolvedValueOnce(details(member('helper_bot', { isBot: true })));
@@ -283,7 +312,7 @@ describe('server member detail queries', () => {
 
     expect(api.updateUserProfile).toHaveBeenCalledWith('alice', { login: 'renamed' });
     const cached = queryClient.getQueryData<AdminMemberDetails>(
-      adminQueryKeys.member('server-1', server.scope.connection, 'alice')
+      adminQueryKeys.member(server.scope, 'alice')
     );
     expect(cached?.member?.login).toBe('renamed');
   });
@@ -294,7 +323,7 @@ describe('server member detail queries', () => {
     setInput(rendered.container.querySelector('#member-login') as HTMLInputElement, 'renamed');
     // A realtime admin refresh delivers the member's own display-name change.
     queryClient.setQueryData(
-      adminQueryKeys.member('server-1', server.scope.connection, 'alice'),
+      adminQueryKeys.member(server.scope, 'alice'),
       details(member('alice', { displayName: 'Changed Elsewhere' }))
     );
     flushSync();
@@ -318,7 +347,7 @@ describe('server member detail queries', () => {
     await vi.waitFor(() => expect(api.uploadAvatar).toHaveBeenCalledWith('alice', file));
     await settle();
     const cached = queryClient.getQueryData<AdminMemberDetails>(
-      adminQueryKeys.member('server-1', server.scope.connection, 'alice')
+      adminQueryKeys.member(server.scope, 'alice')
     );
     expect(cached?.member?.avatarUrl).toBe('/avatar.webp');
   });
@@ -349,11 +378,7 @@ describe('server member detail queries', () => {
   });
 
   it('updates roles and invalidates the related permission snapshots', async () => {
-    const userPermissionsKey = adminQueryKeys.userPermissions(
-      'server-1',
-      server.scope.connection,
-      'alice'
-    );
+    const userPermissionsKey = adminQueryKeys.userPermissions(server.scope, 'alice');
     queryClient.setQueryData(userPermissionsKey, { marker: true });
     const rendered = renderSection('roles');
     await settle();
@@ -387,7 +412,7 @@ describe('server member detail queries', () => {
     await vi.waitFor(() => expect(api.assignRole).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => {
       const bob = queryClient.getQueryData<AdminMemberDetails>(
-        adminQueryKeys.member('server-1', server.scope.connection, 'bob')
+        adminQueryKeys.member(server.scope, 'bob')
       );
       expect(bob?.member?.roles).toContain('admin');
     });
@@ -424,7 +449,7 @@ describe('server member detail queries', () => {
     await settle();
 
     const bob = queryClient.getQueryData<AdminMemberDetails>(
-      adminQueryKeys.member('server-1', server.scope.connection, 'bob')
+      adminQueryKeys.member(server.scope, 'bob')
     );
     expect(bob?.member?.login).toBe('bob');
     expect(rendered.container.textContent).toContain('BOB');
@@ -436,6 +461,37 @@ describe('server member detail queries', () => {
       current: link.getAttribute('aria-current')
     }));
   }
+
+  it('confirms deactivation and offers reactivation without deletion permission', async () => {
+    api.getMember.mockResolvedValue(
+      details(member('alice', { viewerCanDeleteAccount: false, viewerCanChangeDeactivation: true }))
+    );
+    api.setUserDeactivated.mockResolvedValue(
+      member('alice', {
+        viewerCanDeleteAccount: false,
+        viewerCanChangeDeactivation: true,
+        deactivated: true
+      })
+    );
+    const rendered = renderSection('account');
+    await settle();
+    await rendered.getByRole('button', { name: 'Deactivate Account', exact: true }).click();
+    expect(api.setUserDeactivated).not.toHaveBeenCalled();
+    const dialog = rendered.getByRole('dialog');
+    await expect.element(dialog).toHaveTextContent('Their data will remain intact.');
+    await dialog.getByRole('button', { name: 'Deactivate Account', exact: true }).click();
+    await settle();
+    expect(api.setUserDeactivated).toHaveBeenCalledWith('alice', true);
+    await expect
+      .element(rendered.getByRole('button', { name: 'Reactivate Account', exact: true }))
+      .toBeVisible();
+  });
+
+  it('hides deactivation when the server does not authorize it', async () => {
+    const rendered = renderSection('account');
+    await settle();
+    expect(rendered.container.textContent).not.toContain('Deactivate Account');
+  });
 
   it('offers every section to an account manager and marks the current one', async () => {
     const rendered = renderSection('roles');

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"slices"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // MessageSearchReads returns the operation-level model that resolves a
@@ -18,7 +20,28 @@ func (c *ChattoCore) MessageSearchReads() *MessageSearchReadModel {
 // MessageSearchReadModel keeps the full-text provider outside Chatto's
 // authorization boundary. Provider hits are candidates, never readable facts.
 type MessageSearchReadModel struct {
-	core *ChattoCore
+	rooms         *RoomModel
+	users         *UserModel
+	memberships   *RoomMembershipModel
+	authorization *AuthorizationModel
+	timeline      *RoomTimelineReadModel
+	follows       *ThreadFollowModel
+}
+
+// newMessageSearchReadModel returns a MessageSearchReadModel with all
+// collaborators.
+func newMessageSearchReadModel(
+	rooms *RoomModel,
+	users *UserModel,
+	memberships *RoomMembershipModel,
+	authorization *AuthorizationModel,
+	timeline *RoomTimelineReadModel,
+	follows *ThreadFollowModel,
+) *MessageSearchReadModel {
+	return &MessageSearchReadModel{
+		rooms: rooms, users: users, memberships: memberships,
+		authorization: authorization, timeline: timeline, follows: follows,
+	}
 }
 
 // MessageSearchScopeInput combines explicit public request filters with
@@ -37,7 +60,7 @@ type MessageSearchScope struct {
 	RoomIDs   []string
 	AuthorIDs []string
 	NoMatches bool
-	rooms     map[string]*evtv1.Room
+	rooms     map[string]*readmodel.Room
 }
 
 // MessageSearchHit is one untrusted provider candidate.
@@ -62,9 +85,9 @@ func (s *MessageSearchReadModel) ResolveScope(ctx context.Context, input Message
 	if err := requireAuthenticatedActor(input.ActorID); err != nil {
 		return nil, err
 	}
-	rooms := make(map[string]*evtv1.Room)
+	rooms := make(map[string]*readmodel.Room)
 	for _, kind := range []RoomKind{KindChannel, KindDM} {
-		memberRooms, err := s.core.ListMemberRooms(ctx, kind, input.ActorID, MemberRoomListOptions{})
+		memberRooms, err := s.memberships.ListMemberRooms(ctx, kind, input.ActorID, MemberRoomListOptions{})
 		if err != nil {
 			return nil, err
 		}
@@ -72,7 +95,7 @@ func (s *MessageSearchReadModel) ResolveScope(ctx context.Context, input Message
 			if room == nil {
 				continue
 			}
-			allowed, err := s.core.CanAccessRoomMessages(ctx, input.ActorID, KindOfRoom(room), room.GetId())
+			allowed, err := s.authorization.CanAccessRoomMessages(ctx, input.ActorID, KindOfRoom(room), room.GetId())
 			if err != nil {
 				return nil, err
 			}
@@ -134,7 +157,7 @@ func (s *MessageSearchReadModel) HydrateHits(ctx context.Context, actorID string
 	}
 	current := make(map[string]hydrated)
 	for roomID, messageIDs := range byRoom {
-		read, err := s.core.RoomTimelineReads().BatchGetMessages(ctx, actorID, roomID, messageIDs)
+		read, err := s.timeline.BatchGetMessages(ctx, actorID, roomID, messageIDs)
 		if err != nil {
 			if errors.Is(err, ErrNotRoomMember) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrPermissionDenied) {
 				continue
@@ -159,7 +182,7 @@ func (s *MessageSearchReadModel) HydrateHits(ctx context.Context, actorID string
 		if !ok {
 			continue
 		}
-		body, retracted, bodyKnown := s.core.roomModel.latestBodyReference(hit.MessageID)
+		body, retracted, bodyKnown := s.rooms.latestBodyReference(hit.MessageID)
 		if !bodyKnown || retracted || body.StreamSeq == 0 || body.BodyEventID != hit.BodyEventID {
 			continue
 		}
@@ -172,9 +195,9 @@ func (s *MessageSearchReadModel) HydrateHits(ctx context.Context, actorID string
 func (s *MessageSearchReadModel) resolveAuthorSelectors(ctx context.Context, selectors []string) ([]string, error) {
 	ids := make([]string, 0, len(selectors))
 	for _, selector := range selectors {
-		user, err := s.core.GetUser(ctx, selector)
+		user, err := s.users.GetUser(ctx, selector)
 		if err != nil && errors.Is(err, ErrNotFound) {
-			user, err = s.core.GetUserByLogin(ctx, selector)
+			user, err = s.users.GetUserByLogin(ctx, selector)
 		}
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -189,22 +212,22 @@ func (s *MessageSearchReadModel) resolveAuthorSelectors(ctx context.Context, sel
 	return uniqueSortedStrings(ids), nil
 }
 
-func filterSearchRoomByID(rooms map[string]*evtv1.Room, requested string) map[string]*evtv1.Room {
+func filterSearchRoomByID(rooms map[string]*readmodel.Room, requested string) map[string]*readmodel.Room {
 	if requested == "" {
 		return rooms
 	}
-	result := make(map[string]*evtv1.Room)
+	result := make(map[string]*readmodel.Room)
 	if room := rooms[requested]; room != nil {
 		result[requested] = room
 	}
 	return result
 }
 
-func filterSearchRoomsBySelectors(rooms map[string]*evtv1.Room, selectors []string) map[string]*evtv1.Room {
+func filterSearchRoomsBySelectors(rooms map[string]*readmodel.Room, selectors []string) map[string]*readmodel.Room {
 	if len(selectors) == 0 {
 		return rooms
 	}
-	result := make(map[string]*evtv1.Room)
+	result := make(map[string]*readmodel.Room)
 	for _, selector := range selectors {
 		for roomID, room := range rooms {
 			if roomID == selector || (room.GetName() != "" && canonicalRoomName(room.GetName()) == canonicalRoomName(selector)) {

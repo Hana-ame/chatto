@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -11,10 +12,13 @@ import (
 	"unicode/utf8"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	authv1 "hmans.de/chatto/internal/pb/chatto/auth/v1"
+	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	authv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1"
 )
 
 type externalIdentityAuthService struct {
@@ -27,25 +31,54 @@ func (s *externalIdentityAuthService) GetPendingExternalIdentity(ctx context.Con
 		return nil, err
 	}
 	if flow.Kind == core.ExternalIdentityFlowKindCreate {
-		flow.LoginHint = availableExternalIdentityLogin(s.api.core, req.Msg.GetToken(), flow.LoginHint)
+		if s.api.core.ProviderUsernameManaged(flow.ProviderID) {
+			flow.LoginHint, err = s.api.core.SuggestProviderUsername(flow.ProviderUsername)
+			if err != nil {
+				return nil, core.ErrProviderUsernameUnavailable
+			}
+		} else {
+			flow.LoginHint = availableExternalIdentityLogin(s.api.core, req.Msg.GetToken(), flow.LoginHint)
+		}
 	}
-	return connect.NewResponse(&authv1.GetPendingExternalIdentityResponse{
-		Pending: apiPendingExternalIdentity(flow),
-	}), nil
+	pending := apiPendingExternalIdentity(flow)
+	if flow.AvatarURL != "" {
+		pending.AvatarUrl = s.api.core.RemoteImagePath(remoteimage.PresetAvatar, flow.AvatarURL)
+	}
+	pending.ChooseUsername = authv1.UsernameChoiceAvailability_USERNAME_CHOICE_AVAILABILITY_ALLOWED.Enum()
+	if s.api.core.ProviderUsernameManaged(flow.ProviderID) {
+		pending.ChooseUsername = authv1.UsernameChoiceAvailability_USERNAME_CHOICE_AVAILABILITY_PROVIDER_MANAGED.Enum()
+	}
+	if err := s.api.core.WaitForRegistrationPolicy(ctx); err != nil {
+		return nil, err
+	}
+	if flow.Kind == core.ExternalIdentityFlowKindCreate && s.api.core.InvitationRequired() {
+		err := s.api.core.ValidateInvitationAdmission(ctx, flow.InvitationID)
+		if err != nil && !errors.Is(err, core.ErrInvitationInvalid) {
+			return nil, err
+		}
+		pending.InvitationRequired = err != nil
+	}
+	response := connect.NewResponse(&authv1.GetPendingExternalIdentityResponse{Pending: pending})
+	response.Header().Set("Cache-Control", "no-store")
+	return response, nil
 }
 
 func availableExternalIdentityLogin(chattoCore *core.ChattoCore, token, hint string) string {
 	hint = strings.TrimSpace(hint)
+	hint = strings.TrimRight(hint[:min(len(hint), chattoCore.LoginLengthLimit())], ".")
 	if chattoCore.IsLoginAvailable(hint) {
 		return hint
 	}
-	if core.ValidateLogin(hint) != nil {
+	if core.ValidateLogin(hint, chattoCore.LoginLengthLimit()) != nil {
 		return hint
 	}
 	digest := sha256.Sum256([]byte(token))
 	seed := binary.BigEndian.Uint32(digest[:4]) % 10000
 	const suffixLength = 5 // hyphen plus four digits
-	base := strings.TrimRight(hint[:min(len(hint), core.MaxLoginLength-suffixLength)], ".")
+	if chattoCore.LoginLengthLimit() <= suffixLength {
+		return hint
+	}
+	base := strings.TrimRight(hint[:min(len(hint), chattoCore.LoginLengthLimit()-suffixLength)], ".")
 	for offset := range uint32(100) {
 		candidate := fmt.Sprintf("%s-%04d", base, (seed+offset)%10000)
 		if chattoCore.IsLoginAvailable(candidate) {
@@ -60,19 +93,42 @@ func (s *externalIdentityAuthService) CreateExternalIdentityAccount(ctx context.
 	if err != nil {
 		return nil, err
 	}
-	if s.api.config.Auth.InvitationRequired() {
+	if err := s.api.core.WaitForRegistrationPolicy(ctx); err != nil {
+		return nil, err
+	}
+	if s.api.core.InvitationRequired() {
+		// An explicit code replaces the captured invitation for this attempt,
+		// including when the captured invitation is no longer usable.
+		if req.Msg.GetInvitationCode() != "" {
+			flow.InvitationID, err = s.api.core.ValidateInvitationCode(ctx, req.Msg.GetInvitationCode())
+			if err != nil {
+				return nil, err
+			}
+		}
 		if strings.TrimSpace(flow.InvitationID) == "" {
 			return nil, core.ErrInvitationInvalid
 		}
-	} else {
-		// Pending flows survive configuration rollouts. Re-evaluate admission
-		// now, and never redeem an invitation while the server is open.
-		flow.InvitationID = ""
 	}
-	displayName := externalIdentityCreateDisplayName(req.Msg.GetLogin(), req.Msg.GetDisplayName(), flow.DisplayNameHint)
-	user, err := s.api.core.CreateUserForExternalIdentity(ctx, req.Msg.GetLogin(), displayName, flow)
+	// A provider-managed username never comes from the client. Drop the
+	// requested login here; core also assigns the name from the verified
+	// provider claim, including any collision suffix. An empty login also
+	// leaves the display-name fallback to that assigned username.
+	requestedLogin := req.Msg.GetLogin()
+	if s.api.core.ProviderUsernameManaged(flow.ProviderID) {
+		requestedLogin = ""
+	}
+	displayName := externalIdentityCreateDisplayName(requestedLogin, req.Msg.GetDisplayName(), flow.DisplayNameHint)
+	user, err := s.api.core.CreateUserForExternalIdentity(ctx, requestedLogin, displayName, flow)
 	if err != nil {
 		return nil, err
+	}
+	// The account is committed. A failed sync is repeated at the next sign-in.
+	completeRegistrationAdmission(ctx, flow.InvitationID)
+	if provider, ok := s.api.authProvider(flow.ProviderID); ok {
+		groups := core.ProviderGroups{Groups: flow.Groups, Known: flow.GroupsKnown}
+		if err := s.api.core.SyncProviderGroupRoles(ctx, user.GetId(), core.ProviderRoleSource{ProviderID: provider.ID, Issuer: flow.Issuer, Subject: flow.Subject}, provider.GroupRoleMappings(), groups); err != nil {
+			log.Warn("Provider group role sync failed after account creation", "provider_id", provider.ID, "user_id", user.GetId(), "error", err)
+		}
 	}
 	cookieOnly := strings.EqualFold(
 		strings.TrimSpace(req.Header().Get(BrowserAuthenticationModeHeader)),
@@ -134,7 +190,7 @@ func externalIdentityCreateDisplayName(login, requested, hint string) string {
 	if displayName == "" ||
 		utf8.RuneCountInString(displayName) > core.MaxDisplayNameLength ||
 		core.ValidateDisplayName(displayName) != nil {
-		return strings.TrimSpace(login)
+		return core.LoginDisplayName(login)
 	}
 	return displayName
 }
@@ -172,9 +228,24 @@ func (s *accountService) ListExternalIdentities(ctx context.Context, _ *connect.
 	if err != nil {
 		return nil, err
 	}
+	hasPassword, err := s.api.core.HasPassword(ctx, caller.UserID)
+	if err != nil {
+		return nil, err
+	}
+	linked := apiLinkedExternalIdentities(identities, s.api.providerLabels())
+	// Handle lookups are best effort: a slow directory must not block the list.
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for index, identity := range linked {
+		identity.DisconnectEligibility = disconnectAvailability(s.api, identities[index], identities, hasPassword)
+		identity.AccountLabel = s.api.atprotoHandle(lookupCtx, identities[index])
+	}
+	// Only a cookie session can re-verify: the provider callback must run in
+	// the browser that holds it.
+	credential, _ := authctx.CredentialForContext(ctx)
 	return connect.NewResponse(&apiv1.ListExternalIdentitiesResponse{
-		Providers:        apiExternalIdentityProviders(s.api.config.Auth.PublicProviders(), identities),
-		LinkedIdentities: apiLinkedExternalIdentities(identities, s.api.providerLabels()),
+		Providers:        apiExternalIdentityProviders(s.api.config.Auth.PublicProviders(), identities, credential.Kind == authctx.RuntimeCredentialKindCookieSession),
+		LinkedIdentities: linked,
 	}), nil
 }
 
@@ -211,7 +282,7 @@ func (s *accountService) DisconnectExternalIdentity(ctx context.Context, req *co
 	if err := s.api.requireFreshCredentialOrPassword(ctx, caller, req.Msg.GetCurrentPassword()); err != nil {
 		return nil, err
 	}
-	if err := s.api.core.DisconnectExternalIdentity(ctx, caller.UserID, req.Msg.GetSubjectHash()); err != nil {
+	if err := s.api.core.DisconnectExternalIdentityAs(ctx, caller.UserID, caller.UserID, req.Msg.GetSubjectHash(), s.api.externalIdentitySignInPolicy()); err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&apiv1.DisconnectExternalIdentityResponse{}), nil
@@ -241,16 +312,19 @@ func apiPendingExternalIdentity(flow *core.PendingExternalIdentityFlow) *authv1.
 	}
 }
 
-func apiExternalIdentityProviders(providers []config.AuthProviderConfig, identities []core.ExternalIdentity) []*apiv1.ExternalIdentityProvider {
+// apiExternalIdentityProviders lists providers for the settings UI.
+// cookieSession reports whether the caller's credential can re-verify.
+func apiExternalIdentityProviders(providers []config.AuthProviderConfig, identities []core.ExternalIdentity, cookieSession bool) []*apiv1.ExternalIdentityProvider {
 	result := make([]*apiv1.ExternalIdentityProvider, 0, len(providers))
 	for _, provider := range providers {
 		escapedID := url.PathEscape(provider.ID)
-		linkedIdentity, linked := providerLinkedIdentity(provider, identities)
+		linkedIdentity, linked := core.LinkedIdentityForProvider(provider, identities)
 		result = append(result, &apiv1.ExternalIdentityProvider{
 			LinkUrl:                   "/auth/providers/" + escapedID + "?intent=link",
 			Linked:                    linked,
 			LinkedIdentitySubjectHash: linkedIdentity.SubjectHash,
 			Provider:                  apiProviderMetadata(provider),
+			ReverificationAvailable:   cookieSession && core.ProviderCanReverify(provider, identities),
 		})
 	}
 	return result
@@ -304,20 +378,6 @@ func (a *API) externalIdentityLinkStartURL(ctx context.Context, providerID, toke
 	values.Set("intent", "link")
 	values.Set("link_start", token)
 	return baseURL + path + "?" + values.Encode()
-}
-
-func providerLinkedIdentity(provider config.AuthProviderConfig, identities []core.ExternalIdentity) (core.ExternalIdentity, bool) {
-	for _, identity := range identities {
-		if identity.ProviderID == provider.ID {
-			return identity, true
-		}
-		if provider.Type == config.AuthProviderTypeOpenIDConnect &&
-			identity.ProviderType == config.AuthProviderTypeOpenIDConnect &&
-			identity.Issuer == provider.IssuerURL {
-			return identity, true
-		}
-	}
-	return core.ExternalIdentity{}, false
 }
 
 func isValidInternalRedirectPath(redirect string) bool {

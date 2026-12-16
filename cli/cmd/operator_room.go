@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1/operatorv1connect"
 	"github.com/spf13/cobra"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
-	"hmans.de/chatto/internal/pb/chatto/operator/v1/operatorv1connect"
 )
 
 var operatorRoomCmd = &cobra.Command{
@@ -75,13 +75,7 @@ func operatorRoomListCmd() *cobra.Command {
 			if offset < 0 {
 				return errors.New("--offset must be greater than or equal to 0")
 			}
-			requestLimit := limit
-			if requestLimit < 0 {
-				requestLimit = 0
-			}
-			if requestLimit > 100 {
-				requestLimit = 100
-			}
+			requestLimit := min(max(limit, 0), 100)
 			client, err := newOperatorRoomClient()
 			if err != nil {
 				return err

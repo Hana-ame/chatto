@@ -6,13 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
 )
 
 func TestOAuthClientAccessDeniedWatchersAreClientTargetedAndRaceFree(t *testing.T) {
@@ -173,7 +172,7 @@ func TestOAuthClientAuthorizationCodeFailureDoesNotRecordClient(t *testing.T) {
 
 	publisher := c.EventPublisher
 	c.EventPublisher = nil // Fail the durable auth-code issuance audit append.
-	if code, err := c.CreateOAuthClientAuthorizationCode(ctx, request, "https://code-failure.example/callback", GenerateCodeChallenge("verifier"), "S256", mustCurrentAuthGeneration(t, c, member.Id)); err == nil || code != "" {
+	if code, err := c.CreateOAuthClientAuthorizationCode(ctx, request, "https://code-failure.example/callback", testutil.GenerateCodeChallenge("verifier"), "S256", mustCurrentAuthGeneration(t, c, member.Id)); err == nil || code != "" {
 		t.Fatalf("CreateOAuthClientAuthorizationCode = %q, %v; want failed issuance", code, err)
 	}
 	c.EventPublisher = publisher
@@ -208,7 +207,7 @@ func TestOAuthClientAuthorizationRecordFailureDiscardsCode(t *testing.T) {
 		Source:         evtv1.OAuthClientSource_OAUTH_CLIENT_SOURCE_UNSPECIFIED,
 	}
 
-	if code, err := c.CreateOAuthClientAuthorizationCode(ctx, request, "https://record-failure.example/callback", GenerateCodeChallenge("verifier"), "S256", mustCurrentAuthGeneration(t, c, member.Id)); !errors.Is(err, ErrInvalidArgument) || code != "" {
+	if code, err := c.CreateOAuthClientAuthorizationCode(ctx, request, "https://record-failure.example/callback", testutil.GenerateCodeChallenge("verifier"), "S256", mustCurrentAuthGeneration(t, c, member.Id)); !errors.Is(err, ErrInvalidArgument) || code != "" {
 		t.Fatalf("CreateOAuthClientAuthorizationCode = %q, %v; want invalid record", code, err)
 	}
 	if clients, err := c.ListOAuthClients(ctx, admin); err != nil || len(clients) != 0 {
@@ -242,7 +241,7 @@ func TestOAuthClientAuthorizationPostCommitWaitFailureKeepsCode(t *testing.T) {
 	}
 	waitErr := errors.New("forced post-commit projection wait failure")
 
-	code, err := c.createOAuthClientAuthorizationCode(ctx, request, "", nil, "https://wait-failure.example/callback", GenerateCodeChallenge("verifier"), "S256", mustCurrentAuthGeneration(t, c, member.Id), func(context.Context, events.StreamPosition) error {
+	code, err := c.createOAuthClientAuthorizationCode(ctx, request, "", nil, "https://wait-failure.example/callback", testutil.GenerateCodeChallenge("verifier"), "S256", mustCurrentAuthGeneration(t, c, member.Id), func(context.Context, events.StreamPosition) error {
 		return waitErr
 	})
 	if err != nil || code == "" {
@@ -274,28 +273,14 @@ func TestOAuthClientPolicyRejectsUnknownClientAndInvalidPolicy(t *testing.T) {
 }
 
 func TestOAuthClientBlockEventInvalidatesTokenOnAnotherReplicaBeforeCleanup(t *testing.T) {
-	ns, firstNC := testutil.StartNATS(t)
-	secondNC, err := nats.Connect(nats.DefaultURL, nats.InProcessServer(ns))
-	if err != nil {
-		t.Fatalf("connect second replica to NATS: %v", err)
-	}
-	t.Cleanup(secondNC.Close)
-
+	ns, _ := testutil.StartNATS(t)
 	ctx := testContext(t)
 	cfg := config.CoreConfig{
 		SecretKey: "oauth-client-replica-secret",
 		Assets:    config.AssetsConfig{SigningSecret: "oauth-client-replica-signing-secret"},
 	}
-	first, err := NewChattoCore(ctx, firstNC, cfg)
-	if err != nil {
-		t.Fatalf("create first replica: %v", err)
-	}
-	startCoreServices(t, first)
-	second, err := NewChattoCore(ctx, secondNC, cfg)
-	if err != nil {
-		t.Fatalf("create second replica: %v", err)
-	}
-	startCoreServices(t, second)
+	first := startReplica(t, ns, cfg)
+	second := startReplica(t, ns, cfg)
 
 	admin := invitationAdmin(t, first)
 	member, err := first.CreateUser(ctx, SystemActorID, "oauth-client-replica-member", "OAuth Client Replica Member", "password123")
@@ -332,7 +317,7 @@ func TestOAuthClientBlockEventInvalidatesTokenOnAnotherReplicaBeforeCleanup(t *t
 			Policy:   evtv1.OAuthClientPolicy_OAUTH_CLIENT_POLICY_BLOCKED,
 		},
 	}})
-	if _, err := first.EventPublisher.AppendAtFilter(ctx, aggregate.SubjectFor(event), event, aggregate.AllEventsFilter(), sequence); err != nil {
+	if _, err := first.EventPublisher.AppendAt(ctx, aggregate.SubjectFor(event), event, events.ExpectFilterSeq(aggregate.AllEventsFilter(), sequence)); err != nil {
 		t.Fatalf("publish block event: %v", err)
 	}
 	if _, err := first.storage.runtimeStateKV.Get(ctx, first.authTokenKey(token)); err != nil {

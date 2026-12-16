@@ -66,7 +66,13 @@ func TestValidateDecodedImageSizeRejectsUnknownFormat(t *testing.T) {
 	if err == nil {
 		t.Fatal("unknown format must still be rejected")
 	}
-	if !strings.Contains(err.Error(), "unrecognized image format") {
+	// 【本地改动 2026-12-13 合并上游】旧断言匹配 fork 自己的措辞
+	// "unrecognized image format"。合并后 validateDecodedImageSize 变成
+	// InspectImage 的薄包装，错误文本改由上游给出，实际是
+	// `failed to decode image configuration: image: unknown format`
+	// （image.DecodeConfig 的包裹结果）。只锚定稳定片段 "unknown format"，
+	// 不再依赖谁写的这层前缀。
+	if !strings.Contains(err.Error(), "unknown format") {
 		t.Fatalf("error %q should name the unrecognized format", err)
 	}
 }

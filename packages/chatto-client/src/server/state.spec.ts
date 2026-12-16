@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as serverApi from '../api/server.js';
 import type { PublicServerInfo } from '../api/server.js';
 import { ServerRuntimeConfig } from '@chatto/api-types/api/v1/server_state_pb';
 import type { ProjectedServerState } from './projection.js';
@@ -7,7 +8,7 @@ import { ServerInfoState, serverDisplayName } from './state.js';
 function publicServerInfo(overrides: Partial<PublicServerInfo> = {}): PublicServerInfo {
   return {
     name: 'Acme',
-    version: '0.5.0',
+    version: '0.6.0',
     authorizeUrl: '/oauth/authorize',
     directRegistrationEnabled: false,
     directLoginEnabled: false,
@@ -26,11 +27,144 @@ describe('ServerInfoState.init()', () => {
 
   beforeEach(() => {
     consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(serverApi, 'listServerFeatures').mockResolvedValue([]);
   });
 
   afterEach(() => {
     consoleError.mockRestore();
+    vi.restoreAllMocks();
   });
+
+  it.each(['0.5.0', '0.6.0'])('hides global logout without a capability on %s', async (version) => {
+    const state = new ServerInfoState(
+      'https://acme.test',
+      async () => publicServerInfo({ version }),
+      () => null,
+      false,
+      true
+    );
+    await state.init();
+    expect(state.supportsAllSessionsSignOut).toBe(false);
+  });
+
+  it.each([
+    ['0.6.1', true, false],
+    ['0.7.0-alpha.12', true, false],
+    ['0.7.0-beta.0', false, true],
+    ['0.7.0', false, true],
+    ['unknown', true, false],
+    ['0.6.0-dev', false, false],
+    ['0.6.0-dev', true, true]
+  ])('gates private rooms for %s with advertisement %s', async (version, advertised, supported) => {
+    if (advertised) {
+      vi.mocked(serverApi.listServerFeatures).mockResolvedValue([
+        {
+          id: 'privateRooms',
+          name: 'Private rooms',
+          description: 'Create a private room.',
+          introducedVersion: '0.7.0-beta.0'
+        }
+      ]);
+    }
+    const state = new ServerInfoState(
+      'https://acme.test',
+      async () => publicServerInfo({ version }),
+      undefined,
+      false,
+      true
+    );
+    await state.init();
+    expect(state.supportsPrivateRooms).toBe(supported);
+  });
+
+  it('uses the advertised capability, including for the origin server', async () => {
+    vi.mocked(serverApi.listServerFeatures).mockResolvedValue([
+      {
+        id: 'allSessionsSignOut',
+        name: 'Sign out',
+        description: 'All sessions',
+        introducedVersion: '0.7.0-beta.0'
+      }
+    ]);
+    const state = new ServerInfoState(
+      'https://acme.test',
+      async () => publicServerInfo(),
+      () => null,
+      true,
+      true
+    );
+    await state.init();
+    await vi.waitFor(() => expect(state.supportsAllSessionsSignOut).toBe(true));
+    vi.mocked(serverApi.listServerFeatures).mockRejectedValue(new Error('offline'));
+    await state.refreshProfile();
+    expect(state.supportsAllSessionsSignOut).toBe(false);
+  });
+
+  it('does not read the catalog unless the host opts in', async () => {
+    const state = new ServerInfoState('https://bot.test', async () => publicServerInfo());
+    await state.init();
+    await state.refreshProfile();
+    expect(serverApi.listServerFeatures).not.toHaveBeenCalled();
+    expect(state.supportsAllSessionsSignOut).toBe(false);
+  });
+
+  it('reads capabilities when the registry supplies a profile after sign-in', async () => {
+    vi.mocked(serverApi.listServerFeatures).mockResolvedValue([
+      {
+        id: 'allSessionsSignOut',
+        name: 'Sign out',
+        description: 'All sessions',
+        introducedVersion: '0.7.0-beta.0'
+      }
+    ]);
+    const state = new ServerInfoState('https://acme.test', undefined, undefined, false, true);
+    state.applyDiscovery(publicServerInfo());
+    expect(state.supportsAllSessionsSignOut).toBe(false);
+    await vi.waitFor(() => expect(state.supportsAllSessionsSignOut).toBe(true));
+    expect(serverApi.listServerFeatures).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['resolve', 'reject'] as const)(
+    'ignores a stale catalog %s after a newer discovery',
+    async (outcome) => {
+      type Features = Awaited<ReturnType<typeof serverApi.listServerFeatures>>;
+      let resolve!: (features: Features) => void;
+      let reject!: (error: Error) => void;
+      const pending = new Promise<Features>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      });
+      vi.mocked(serverApi.listServerFeatures).mockReturnValueOnce(pending);
+      const state = new ServerInfoState(
+        'https://acme.test',
+        async () => publicServerInfo(),
+        undefined,
+        false,
+        true
+      );
+      await state.init();
+      expect(state.supportsAllSessionsSignOut).toBe(false);
+      await state.refreshProfile();
+      expect(state.supportsAllSessionsSignOut).toBe(false);
+      if (outcome === 'resolve') {
+        resolve([
+          {
+            id: 'allSessionsSignOut',
+            name: 'Sign out',
+            description: 'All sessions',
+            introducedVersion: '0.7.0-beta.0'
+          }
+        ]);
+      } else {
+        reject(new Error('stale failure'));
+      }
+      await pending.catch(() => {});
+      // Flush the catalog catch/then chain before checking its rejected generation.
+      await Promise.resolve();
+      expect(state.supportsAllSessionsSignOut).toBe(false);
+      expect(serverApi.listServerFeatures).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it('populates fields and clears loading on success', async () => {
     const loader = vi.fn<() => Promise<PublicServerInfo>>().mockResolvedValue(publicServerInfo());
@@ -42,7 +176,7 @@ describe('ServerInfoState.init()', () => {
     expect(state.loading).toBe(false);
     expect(state.error).toBeNull();
     expect(state.name).toBe('Acme');
-    expect(state.version).toBe('0.5.0');
+    expect(state.version).toBe('0.6.0');
     expect(state.isSupportedVersion).toBe(true);
     expect(state.lastDiscoveredAt).not.toBeNull();
     expect(state.compatibility.status).toBe('supported');
@@ -53,6 +187,41 @@ describe('ServerInfoState.init()', () => {
     expect(state.videoProcessingEnabled).toBe(false);
     expect(state.messageEditWindowSeconds).toBe(3 * 60 * 60);
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the configured providers with discovery', async () => {
+    const info = publicServerInfo({
+      authProviders: [
+        {
+          id: 'company',
+          type: 'oidc',
+          label: 'Company SSO',
+          loginUrl: '/auth/company',
+          issuerUrl: null,
+          autoProvision: true
+        }
+      ]
+    });
+    const state = new ServerInfoState('https://acme.test', async () => info);
+    await state.init();
+    expect(state.authProviders).toEqual(info.authProviders);
+
+    info.authProviders = [];
+    await state.refreshProfile();
+    expect(state.authProviders).toEqual([]);
+  });
+
+  it('keeps the admission hint unknown until discovery and refreshes it', async () => {
+    const loader = vi
+      .fn<() => Promise<PublicServerInfo>>()
+      .mockResolvedValue(publicServerInfo({ accountCreationPolicy: 'open' }));
+    const state = new ServerInfoState('https://acme.test', loader);
+    expect(state.accountCreationPolicy).toBeNull();
+    await state.init();
+    expect(state.accountCreationPolicy).toBe('open');
+    loader.mockResolvedValue(publicServerInfo({ accountCreationPolicy: 'invite_only' }));
+    await state.refreshProfile();
+    expect(state.accountCreationPolicy).toBe('invite_only');
   });
 
   it('coalesces concurrent discovery requests', async () => {
@@ -69,11 +238,50 @@ describe('ServerInfoState.init()', () => {
     const second = state.init();
     expect(loader).toHaveBeenCalledTimes(1);
 
-    resolve(publicServerInfo());
+    const info = publicServerInfo({ setupRequired: true });
+    resolve(info);
     await Promise.all([first, second]);
+    expect(state.discovery).toEqual(info);
 
     expect(state.name).toBe('Acme');
     expect(state.loading).toBe(false);
+  });
+
+  it('shares failure and permits a fresh discovery retry', async () => {
+    const info = publicServerInfo();
+    const loader = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(info);
+    const state = new ServerInfoState('https://acme.test', loader);
+
+    await Promise.all([state.init(), state.init()]);
+    expect(state.discovery).toBeNull();
+    expect(loader).toHaveBeenCalledOnce();
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeInstanceOf(Error);
+    await state.init();
+    expect(state.discovery).toEqual(info);
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(state.error).toBeNull();
+  });
+
+  it('loads and replaces configured providers from public discovery', async () => {
+    const provider = {
+      id: 'chatto-id',
+      type: 'oidc',
+      label: 'Chatto ID',
+      loginUrl: '/auth/providers/chatto-id',
+      issuerUrl: 'https://chatto.id',
+      autoProvision: true
+    };
+    const loader = vi
+      .fn<() => Promise<PublicServerInfo>>()
+      .mockResolvedValue(publicServerInfo({ authProviders: [provider] }));
+    const state = new ServerInfoState('https://acme.test', loader);
+    expect(state.authProviders).toEqual([]);
+    await state.init();
+    expect(state.authProviders).toEqual([provider]);
+    loader.mockResolvedValue(publicServerInfo());
+    await state.refreshProfile();
+    expect(state.authProviders).toEqual([]);
   });
 
   it('refreshes profile fields without toggling initial loading state', async () => {
@@ -202,7 +410,7 @@ describe('ServerInfoState.init()', () => {
     expect(state.livekitUrl).toBe('wss://livekit.acme.test');
     expect(state.videoProcessingEnabled).toBe(true);
     expect(state.maxUploadSize).toBe(1024);
-    expect(state.maxVideoUploadSize).toBe(2048);
+    expect(state.maxVideoUploadSize).toBe(1024);
     expect(state.messageEditWindowSeconds).toBe(60);
 
     // A projection reset clears the settings again.
@@ -214,6 +422,72 @@ describe('ServerInfoState.init()', () => {
 });
 
 describe('ServerInfoState.compatibilityProblem', () => {
+  it('refreshes feature limitations after an upgrade', async () => {
+    let version = '0.5.0-beta.11';
+    const state = new ServerInfoState(
+      'https://acme.test',
+      async () => publicServerInfo({ version }),
+      () => null,
+      false,
+      true
+    );
+    expect(state.limitedFeatures).toEqual([]);
+    await state.init();
+    expect(state.limitedFeatures).toEqual([
+      'threadViews',
+      'independentSlowMode',
+      'backgroundJobs',
+      'shieldRoleSelection'
+    ]);
+    version = '0.5.0-beta.16';
+    await state.init();
+    expect(state.limitedFeatures).toEqual([
+      'independentSlowMode',
+      'backgroundJobs',
+      'shieldRoleSelection'
+    ]);
+    version = '0.5.0-beta.18';
+    await state.init();
+    expect(state.limitedFeatures).toEqual(['backgroundJobs', 'shieldRoleSelection']);
+    version = '0.6.0';
+    await state.init();
+    expect(state.limitedFeatures).toEqual([]);
+  });
+
+  it.each([
+    ['0.5.0-beta.8', false, 'server-too-old'],
+    ['0.5.0-beta.9', true, null],
+    ['0.5.0-beta.15-custom', true, null],
+    ['0.5.0-beta.16', true, null],
+    ['dev', true, null]
+  ] as const)('uses the connection floor for %s', async (version, connectable, problem) => {
+    const state = new ServerInfoState(
+      'https://acme.test',
+      async () => publicServerInfo({ version }),
+      () => null,
+      false,
+      true
+    );
+    expect(state.canConnect).toBe(false);
+    await state.init();
+    expect(state.canConnect).toBe(connectable);
+    expect(state.blockingCompatibilityProblem).toBe(problem);
+  });
+
+  it.each(['0.4.0', 'dev', ''])('bypasses version checks for origin %s', async (version) => {
+    const state = new ServerInfoState(
+      'https://origin.test',
+      async () => publicServerInfo({ version }),
+      undefined,
+      true
+    );
+    expect(state.canConnect).toBe(true);
+    await state.init();
+    expect(state.compatibility.status).toBe('supported');
+    expect(state.compatibilityProblem).toBeNull();
+    expect(state.blockingCompatibilityProblem).toBeNull();
+    expect(state.limitedFeatures).toEqual([]);
+  });
   beforeEach(() => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });

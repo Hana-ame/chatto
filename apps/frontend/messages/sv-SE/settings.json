@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Experiment",
+      "title": "Experimentella funktioner",
+      "new_message_header": "Ny meddelanderubrik"
+    },
+    "desktop": {
+      "title": "Uppdateringar",
+      "subtitle": "Uppdateringar för den här installationen",
+      "updates": "Appuppdateringar",
+      "unavailable": "Automatiska uppdateringar är inte tillgängliga i den här installationen.",
+      "version": "Installerad version: {version}",
+      "ready_link": "Uppdatering klar",
+      "restart_warning": "Omstart avslutar aktiva samtal och skärmdelning.",
+      "restart": "Starta om för att uppdatera",
+      "check": "Sök efter uppdateringar",
+      "preferences": "Uppdateringsinställningar",
+      "automatic": "Sök och hämta automatiskt",
+      "channel": "Utgivningskanal",
+      "stable": "Stabil",
+      "beta": "Beta",
+      "channel_help": "Automatiska stabila uppdateringar fördelas över 36 timmar. Manuella kontroller och Beta hoppar över fördröjningen. Byte till Stabil installerar aldrig en äldre version.",
+      "privacy": "Uppdateringar kontaktar GitHub, som får din IP-adress och uppdateringsförfrågningar. Chatto skickar ingen konto- eller ansluten serverinformation.",
+      "status": {
+        "idle": "Redo att söka efter uppdateringar.",
+        "checking": "Söker efter uppdateringar…",
+        "downloading": "Hämtar uppdatering…",
+        "ready": "Redo att starta om.",
+        "current": "Ingen nyare uppdatering finns på den här kanalen.",
+        "error": "Uppdateringsåtgärden misslyckades. Försök igen.",
+        "changed": "Den tillgängliga versionen har ändrats. Sök igen.",
+        "installing": "Förbereder omstart…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Hantera ditt lösenord, dina e-postadresser och inloggningsmetoder.",
+        "profile": "Uppdatera ditt namn, din avatar och dina profiluppgifter.",
+        "time": "Välj hur den här servern visar datum och tider för dig",
+        "notifications": "Konfigurera hur du tar emot aviseringar",
+        "language": "Välj språk och regional formulering för den här webbläsaren.",
+        "bots": "Skapa API-konton och kontrollera exakt vad de kan göra",
+        "general": "Serveridentitet, varumärke och meddelanden",
+        "neighbors": "Marknadsför vänliga Chatto-servrar i din offentliga katalog",
+        "members": "Visa och hantera servermedlemmar och deras roller",
+        "registration": "Bestäm hur nya konton går med på den här servern.",
+        "invitations": "Skapa och hantera inbjudningskoder.",
+        "rooms": "Skapa, redigera, organisera och arkivera rum",
+        "moderation": "Granska aktiva avstängningar från rum",
+        "roles": "Hantera roller och deras medlemmar.",
+        "permissions": "Hantera standardinställningar för serveromfattande roller",
+        "security": "Registreringsbegränsningar och kontoskydd",
+        "appearance": "Anpassa appen med färger, teman och visningsalternativ.",
+        "composer": "Välj meddelanderedigerare och hur du skickar meddelanden.",
+        "voice": "Ställ in mikrofon, högtalare och samtalsinställningar.",
+        "system": "Kontrollera serverstatus, lagring och bakgrundsuppgifter.",
+        "event_log": "Utforska serverhändelser och undersök ändringar.",
+        "jobs": "Visa bakgrundsjobb och försök igen med misslyckade jobb."
+      },
+      "title": "Översikt",
+      "shield_active": "Privilegierat läge aktivt",
+      "shield_notice": "Aktivera privilegierat läge med sköldknappen bredvid ditt namn för att använda dina extra behörigheter på den här servern."
+    },
     "nav": {
       "title": "Inställningar",
       "back_to_server": "Tillbaka till servern",
@@ -31,7 +93,7 @@
         "drop_title": "Släpp bilden",
         "drop_subtitle": "Ladda upp som din avatar",
         "alt": "Din avatar",
-        "description": "Ladda upp en avatar. Bilderna kommer att ändras till 256x256 pixlar.",
+        "description": "Ladda upp en avatar. Bilderna kommer att ändras till 512x512 pixlar.",
         "uploading": "Laddar upp...",
         "upload": "Ladda upp avatar",
         "change": "Byt avatar",
@@ -118,10 +180,10 @@
       "conflict": "Den här profilen ändrades medan du redigerade den. Läs in sidan igen och spara sedan dina ändringar på nytt.",
       "save_button": "Spara ändringar",
       "bio": {
-        "label": "Bio",
+        "label": "Om",
         "description": "Upp till {max} tecken, syns i din profil.",
         "placeholder": "Berätta lite om dig själv",
-        "too_long": "Biografin får vara högst {max} tecken."
+        "too_long": "Texten får vara högst {max} tecken."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Mörkt",
           "description": "Använd det mörka gränssnittet i den här webbläsaren"
+        }
+      },
+      "animations": {
+        "title": "Animationer",
+        "automatic": {
+          "label": "Automatiskt",
+          "description": "Följ systemets inställning för minskad rörelse"
+        },
+        "enabled": {
+          "label": "Aktiverat",
+          "description": "Visa alltid animationer"
+        },
+        "disabled": {
+          "label": "Inaktiverat",
+          "description": "Visa ändringar utan animationer"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Push-meddelanden",
         "not_supported": "Push-meddelanden stöds inte i den här webbläsaren.",
+        "server_unconfigured": "Push-meddelanden är inte tillgängliga på den här servern. Serveradministratören har inte konfigurerat dem.",
         "ios_home_screen_title": "Lägg till Chatto på din startskärm",
         "ios_home_screen_description": "På versioner av iOS/iPadOS som stöds lägger du till Chatto på startskärmen och öppnar den från appikonen för att aktivera push-meddelanden.",
         "blocked_title": "Push-meddelanden blockerade",
@@ -283,13 +361,6 @@
         "label": "Push-meddelanden på den här enheten",
         "description": "{device} · Gäller alla servrar på den här enheten.",
         "setup_failed": "Push-meddelanden kunde inte konfigureras: {reason}"
-      },
-      "push_prompt": {
-        "title": "Aktivera push-meddelanden",
-        "message": "Få meddelanden om direktmeddelanden, omnämnanden och svar även när Chatto är stängt.",
-        "enable": "Aktivera",
-        "enabled": "Push-meddelanden har aktiverats",
-        "not_now": "Inte nu"
       },
       "sound": {
         "title": "Aviseringsljud",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Ärv",
           "off": "Av",
-          "badge": "Markering",
+          "badge": "Prick för oläst innehåll",
           "badge_hint": "Lägger bara till en neutral prick för oläst innehåll. Skapar ingen avisering, spelar inget ljud och skickar ingen pushavisering.",
-          "notification": "Avisering",
+          "notification": "Avisering i appen",
           "push_notification": "Pushavisering"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Följda trådar",
           "reaction": "Reaktioner på dina meddelanden",
           "activity": "Aktivitet",
+          "direct_call": "Direktsamtal",
+          "room_call": "Rumssamtal",
           "room_invitation": "Inbjudningar till rum"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Meddelanden som använder @here när din närvaro inte är offline.",
           "all": "Meddelanden som använder @all i ett rum som du är medlem i.",
           "followed_thread": "Nya svar i trådar som du följer.",
-          "reaction": "Reaktioner som andra medlemmar lägger till i dina meddelanden."
+          "reaction": "Reaktioner som andra medlemmar lägger till i dina meddelanden.",
+          "direct_call": "Samtal som startas i en direktkonversation.",
+          "room_call": "Samtal som startas i ett kanalrum.",
+          "room_invitation": "Inbjudningar att gå med i rum."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Lösenord",
         "add_description": "Lägg till ett lösenord så att du kan logga in direkt och koppla bort din senaste SSO-leverantör.",
         "change_description": "Ändra lösenordet som används för direkt inloggning.",
+        "sso_managed": "Du kan inte lägga till eller ändra ett lösenord eftersom den här servern använder enkel inloggning (SSO). Hantera dina inloggningsuppgifter hos din identitetsleverantör.",
         "current_label": "Aktuellt lösenord",
         "current_required": "Ange ditt nuvarande lösenord.",
         "add_button": "Lägg till lösenord",
@@ -442,6 +519,9 @@
         "already_set": "Detta konto har redan ett lösenord."
       },
       "sso": {
+        "username_unavailable": "Användarnamnet från din inloggningsleverantör kan inte tilldelas. Kontakta serveroperatören.",
+        "username_managed": "Ditt användarnamn hanteras av din inloggningsleverantör och kan inte ändras här.",
+        "unlink_disabled": "Serveroperatören tillåter inte att den här leverantören kopplas bort.",
         "popup_blocked": "Tillåt popupfönster för denna webbplats och försök länka igen.",
         "account_mismatch": "Logga in på rätt konto på denna server och starta sedan länkningen igen från det ursprungliga fönstret.",
         "provider_unavailable": "Denna inloggningsleverantör är inte längre tillgänglig.",
@@ -453,7 +533,19 @@
         "not_linked": "Ej länkad",
         "link_button": "Länk",
         "link_failed": "Det gick inte att länka inloggningsleverantören",
+        "linked_close": "{provider} är nu kopplat. Du kan stänga det här fönstret.",
+        "link_confirm_body": "När det är kopplat kan du använda {provider} för att logga in på Chatto.",
+        "close_window": "Stäng fönstret",
         "fresh_auth_required": "Logga in igen innan du länkar en annan leverantör.",
+        "sso_fresh_auth_required": "Av säkerhetsskäl behöver du logga in igen innan du ändrar dina inloggningsmetoder. Logga ut, logga in via din inloggningsleverantör och försök sedan igen.",
+        "reverification_failed": "Chatto kunde inte bekräfta din inloggning. Försök igen.",
+        "reverification_mismatch": "Du loggade in med en identitet som tillhör ett annat konto. Använd en identitet som är kopplad till det här kontot.",
+        "reverify_modal": {
+          "title": "Bekräfta att det är du",
+          "link_body": "För att koppla {provider} måste Chatto först bekräfta att det är du. Logga in igen med en leverantör som redan är kopplad till det här kontot. Sedan fortsätter Chatto med {provider}.",
+          "disconnect_body": "För att koppla från {provider} måste Chatto först bekräfta att det är du. Logga in igen med en leverantör som redan är kopplad till det här kontot. Sedan kan du bekräfta frånkopplingen.",
+          "action": "Logga in igen med {provider}"
+        },
         "provider_unconfigured": "Leverantören är inte längre konfigurerad",
         "disconnect_button": "Koppla bort",
         "disconnecting": "Kopplar bort...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Leverantören kan inte kopplas bort",
-          "body": "{provider} är din enda inloggningsmetod. Lägg till ett lösenord eller länka till en annan leverantör först."
+          "body": "Konfigurera en annan inloggningsmetod som den här servern stöder innan du kopplar bort {provider}."
         },
         "fresh_auth_modal": {
-          "title": "Bekräfta lösenord",
-          "body": "Ange ditt nuvarande lösenord innan du länkar {provider}.",
-          "action": "Fortsätt"
+          "title": "Länka {provider}?",
+          "body": "När du har länkat {provider} kan du använda tjänsten för att logga in på Chatto. Ange ditt nuvarande Chatto-lösenord för att fortsätta.",
+          "password": "Chatto-lösenord"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Bekräfta lösenord",
@@ -499,6 +591,8 @@
       "subtitle": "Skapa API-konton och kontrollera exakt vad de kan göra",
       "singular": "bot",
       "list_title": "Botkonton",
+      "deactivated": "Inaktiverad",
+      "deactivated_notice": "Den här boten är inaktiverad. Servern avvisar dess API-nycklar och inkommande webhooks tills en administratör återaktiverar den.",
       "loading": "Ladder bots...",
       "empty_title": "Inga bots ännu",
       "empty_body": "Skapa en bot när en integration behöver sin egen identitet och behörigheter.",

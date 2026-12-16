@@ -1,7 +1,7 @@
 # FDR-001: Roles & Permissions (RBAC)
 
 **Status:** Active
-**Last reviewed:** 2026-09-28
+**Last reviewed:** 2026-11-05
 
 ## Overview
 
@@ -36,7 +36,7 @@ its `room.join` permission. This lets a room manager invite a user who cannot
 join independently. These permissions also authorize removal after join
 permission is lost. Archived channels have no column in this matrix.
 
-Bot owners and human bot managers can manage their bots without `room.manage`.
+Bot owners and callers with `bot.manage` can manage bots without `room.manage`.
 Without an account or room management override, adding a bot requires its
 effective `room.join`, including its owner's ceiling. Suspensions and archived rooms
 prevent adding. Universal membership remains automatic; DMs are excluded.
@@ -53,29 +53,71 @@ shows:
 
 - the short description and a longer explanation of the permission;
 - the category and the scopes where the permission can be set;
-- whether the permission needs privileged mode;
 - the permissions that it includes, and the permissions that include it.
 
 A related permission is a button that shows the help for that permission. The
 **Joined** row has its own dialog that explains membership. A permission from a
 newer server shows only its identifier and category.
 
-The frontend copies scopes, inclusions, and privileged-mode requirements from
+The frontend copies scopes and inclusions from
 the backend permission catalog. Update both catalogs together.
 
 ## Behavior
 
-- Role and account permission reads use bounded scope pages or an exact scope
-  filter. Each scope includes its applicable decisions, with inheritance from
-  broader scopes even when those scopes are outside the page. The editors load
-  more columns at the horizontal scroll edge. This bounds each calculation
-  while allowing large servers to expose their full configuration.
+- Role and account permission matrices return all matching scopes in one
+  response. An exact scope filter can select one scope, with inheritance from
+  broader scopes. Scrolling and filtering do not load columns. Group and
+  channel columns follow the sidebar order. Realtime layout updates refresh
+  the complete matrix without a full UI reload. The separate permission
+  decision lists use bounded scope pages.
+
+- Account permission matrices fill the available page height. Permission rows
+  scroll inside the matrix, while the filter and column headings stay visible.
+
+- Server settings lists Roles directly above Permissions. Roles opens a
+  searchable catalog with display names, role handles, descriptions, and system
+  role labels. Each role uses one row with its active human member count and
+  its explicit grant and denial counts across all scopes. The implicit
+  `everyone` membership includes all active human accounts. Counts exclude
+  virtual owner access. Zero grants and denials show blank cells. Older servers
+  that omit counts show a dash.
+  Role managers can create roles and use row buttons to open metadata or
+  permissions. Role assigners can browse the list and open each role's roster.
+  Permissions opens the server-wide permission matrix and requires `role.manage`.
+- Role pages use `/manage/server/roles`. Earlier role URLs under
+  `/manage/server/permissions` redirect to the same role or section. Back and
+  successful deletion return to the Roles list.
+
+- The Edit Role page has Role, Members, and Permissions tabs. Each tab has
+  its own URL and supports browser history and direct links. Role contains
+  metadata, ping settings, and deletion. Members contains the assigned users;
+  for `everyone`, it explains automatic membership. Permissions contains the
+  role's permission matrix. Tabs require the same authority as their content.
+  Role assigners without `role.manage` open the roster. Leaving a changed role
+  form requires confirmation before the draft is discarded.
+
+- Administrative role responses contain metadata and optional aggregate counts.
+  Permission decisions belong to `AdminPermissionService`. The former
+  `AdminRole.permissions` and `AdminRole.permission_denials` fields are removed;
+  clients must use role matrix or decision reads, which require `role.manage`.
+  Role metadata and assignment-read access requirements stay the same.
 
 - Role details and assigned members are separate reads. Member lists load in
   bounded pages so large roles do not require every user profile at once.
   Roster access requires `role.assign`, not access to the full administrative
   user directory. Only explicit assignments appear; `everyone` has no roster.
   Pages reflect current assignments, so concurrent changes can shift offsets.
+  In the bundled frontend, `role.assign` also gives access to the Roles list
+  and each role's roster. Without `role.manage`, the list is read-only and
+  shows no role editor or role creation action. Roster
+  rows link to member management only when the viewer has `admin.view-users`.
+
+- Role assigners can read one human user's explicit assignments and the roles
+  they may assign or revoke without access to administrative account details.
+  The read excludes verified emails and other private account fields. Limits
+  include scoped authority, configured-owner restrictions, and self-protection.
+  They are current hints: each command checks authority again. Tools read the
+  state again after assignment, revocation, or permission changes.
 
 - Every authenticated human user belongs to the implicit `everyone` role and may additionally hold one or more named roles. Bots inherit neither `everyone` nor named-role permissions.
 - The system roles are `owner`, `admin`, `moderator`, `everyone`. Role position controls ordering/display and legacy event compatibility; it is not an authorization rank.
@@ -92,16 +134,16 @@ the backend permission catalog. Update both catalogs together.
   read authority and includes `message.read-interactions`, which
   supplies authority for related threads only. The same read rules apply in
   DMs after the membership check. `message.post` separately
-  gates root-message posting and permits human users to start DMs. Bot accounts
-  cannot start DMs regardless of their permissions.
+  gates root-message posting and permits humans and bots to start DMs.
 - Server admins can drag-and-drop to reorder custom roles. System role positions are fixed for ordering consistency.
 - Custom role display names are limited to 80 bytes; descriptions are limited to 500 bytes.
-- Owners are always entitled to all permissions. The owner override becomes effective only while the human session has privileged mode active. Without it, an owner resolves through direct grants, other roles, and `everyone` like any other user. An effective owner has the durable `owner` role; verified users listed in `owners.emails` in `chatto.toml` are materialized into that role at boot or through retryable durable work after verification.
+- Owners are always entitled to all permissions. The owner override becomes effective only while the human session has selected `owner` in Shield Mode. Without it, an owner resolves through direct grants, other roles, and `everyone` like any other user. An effective owner has the durable `owner` role; verified users listed in `owners.emails` in `chatto.toml` are materialized into that role at boot or through retryable durable work after verification.
 - `admin` and every other non-owner role confer only their explicit permission decisions; they have no role-name-based authority.
 - Owner permissions are virtual rather than persisted defaults: fresh servers do not seed editable owner permission rows, and the admin UI shows owner permissions as read-only green checks.
 - RBAC editor and inspection APIs are exposed through ConnectRPC admin services. Admin entry is authenticated, and individual operations keep narrower gates such as `role.manage`, `role.assign`, `user.manage-accounts`, `user.manage-permissions`, or `room.manage`.
 - Delegated role assignment is bounded by the assigner's own authority. A non-owner may assign a role only when they effectively possess every permission that role explicitly allows at the same scope, and may revoke it only when they have authority over all of its explicit allow and deny decisions. Only an effective owner may assign or revoke the `owner` role.
-- Default permissions are creation-time state: fresh server defaults are seeded only into an empty RBAC stream, and channel-room defaults are committed atomically with room creation. Startup does not backfill missing or cleared decisions.
+- Default permissions are creation-time state: fresh server defaults are seeded only into an empty RBAC stream, and channel-room defaults are committed atomically with room creation. Startup does not backfill missing or cleared decisions, except for the one-time upgrade grants in Design Decision 9.
+- Role assignment and revocation events can record a reason: an auth provider's `group_roles` mapping, or `owners.emails`. An event without a reason is an admin change or an event from an older version. Chatto remembers which provider created each current assignment. Chatto revokes a provider-owned assignment automatically only for that provider ([FDR-050](FDR-050-provider-group-roles.md)); admins can revoke every assignment.
 - Roles have a `pingable` setting that controls whether `@role` pings notify assigned room members. Fresh servers seed `moderator` as pingable and leave `owner`, `admin`, and `everyone` unpingable.
 - User-initiated RBAC writes carry the authenticated user's ID as the event actor. Synthetic `system` actors are reserved for bootstrap, seeding, migrations, and other non-user maintenance.
 - Losing effective room visibility through membership, room-group layout, or
@@ -150,7 +192,7 @@ ADR-052, and ADR-091.
 notification visibility, and recovery behavior consistent. A transient role
 append failure remains pending for redelivery instead of creating a live-only
 owner that notification cleanup cannot recognize.
-**Tradeoff:** A transient materialization failure can delay completion of email verification. Removing an email from `owners.emails` does not automatically revoke an already materialized owner role, because the server cannot distinguish config-created assignments from manual ones; operators may revoke it after updating configuration.
+**Tradeoff:** A transient materialization failure can delay completion of email verification. Removing an email from `owners.emails` does not automatically revoke an already materialized owner role; operators may revoke it after updating configuration. New owner assignments record the configuration as their reason, so they can be told apart from manual ones. Assignments from older versions have no reason.
 
 ### 6. Target-user mutations are permission-gated and role assignment is bounded
 
@@ -174,13 +216,27 @@ User-triggered RBAC events are audit facts as well as state facts, so their even
 
 ### 9. Defaults are one-time initialization, not startup policy
 
-**Decision:** Apply the current server default set only when the durable RBAC stream is empty. New groups and ordinary rooms store no default decisions. Commit a channel room and any exceptional default decisions in one atomic EVT batch: fresh announcements rooms deny `message.post` to `everyone` and allow it for `admin`. Do not reset existing permission state during startup. The introduction of
-call permissions has one explicit upgrade exception: initialize each missing
-server-level `everyone` call permission once. Any historical grant, deny, or
-clear prevents that initialization. This preserves the existing human call
-feature without undoing an operator's later decision.
+**Decision:** Apply the current server default set only when the durable RBAC stream is empty. New groups and ordinary rooms store no default decisions. Commit a channel room and any exceptional default decisions in one atomic EVT batch: fresh announcements rooms deny `message.post` to `everyone` and allow it for `admin` and `owner`. Owners can post there when they select `owner` in Shield Mode or have an independent active grant. Do not reset existing permission state during startup. A new permission that
+gates an existing capability gets a one-time upgrade grant (ADR-113):
+
+- Initialize each missing server-level `everyone` call permission once. Any
+  historical grant, deny, or clear of that decision prevents it.
+- Upgrade a 0.4 log once as a set. Allow `message.read` for `everyone`, and
+  copy each current `room.ban-member` decision to `room.remove-member`. Any
+  historical decision for a permission introduced in 0.5 prevents the whole
+  set. Capabilities that are new in 0.5, such as bots and invite links, get
+  no upgrade grant.
+
+These grants preserve existing capabilities without undoing an operator's
+later decision.
+
+The invitation permission split also copies current server-scope `user.invite`
+allows and denies to `user.manage-invites` once. A historical decision for the
+new permission, including a clear, prevents another copy. The original decisions
+remain as non-privileged issuance grants or denials. Fresh admins receive both;
+everyone receives neither. See [FDR-036](FDR-036-invite-links.md).
 **Why:** Absence is a meaningful RBAC state. Reapplying code defaults on every startup makes an operator's explicit clear indistinguishable from incomplete bootstrap state.
-**Tradeoff:** Apart from the explicit call-permission upgrade above, adding a new code default does not grant it to existing servers or rooms automatically. Older replicas in a rolling deployment still use their historical non-atomic room-creation path until they are replaced.
+**Tradeoff:** Apart from the explicit upgrade grants above, adding a new code default does not grant it to existing servers or rooms automatically. Changes of meaning, such as `room.manage` for room-group managers, remain manual review items. Older replicas in a rolling deployment still use their historical non-atomic room-creation path until they are replaced.
 
 ### 10. The permission catalog defines inclusion
 
@@ -216,27 +272,30 @@ The full permission catalog is in `cli/internal/core/permission.go`. Key permiss
 - `admin.view-users`, `admin.view-audit` — gate specific admin UI sub-views; admin UI entry is derived from concrete capabilities rather than a standalone `admin.access` permission. System diagnostics are owner-only and exposed through a viewer capability, not through grantable RBAC.
 - `message.read` — read message content and message-specific metadata in
   channel rooms and DMs. Fresh servers grant this to `everyone` at server scope.
-  Existing servers are not backfilled or reconciled, so operators must add any
-  wanted grants during upgrade.
+  Upgraded 0.4 servers receive the same grant once. Startup does not reconcile
+  it after that.
 - `message.read-interactions` — read only threads that the account
   started or where another account directly mentioned it. A relationship gives
   access to the complete thread. An effective `message.read` allow includes
-  this permission. Fresh servers store only the `message.read` grant for
-  `everyone`. Existing servers are not backfilled or reconciled.
-- `message.post` — post root messages and thread replies, and let human users start DMs.
+  this permission. Fresh and upgraded servers store only the `message.read`
+  grant for `everyone`.
+- `message.post` — post root messages and thread replies, and let humans and bots start DMs.
   Includes `message.post-in-thread` and `message.post-in-interactions`. A narrow
   deny cannot restrict an effective broad allow.
-  Bot accounts cannot start DMs. Fresh servers grant this permission to
-  `everyone` at server scope. Fresh announcement rooms replace that baseline
+  Bots need an explicit grant within their owner's authority. Fresh servers
+  grant this permission to `everyone` at server scope. Fresh announcement rooms replace that baseline
   with a room-level `everyone` deny and a room-level `admin` allow. Moderators
   and other named roles need their own room-level posting grant.
 - `message.post-in-thread` — reply in any readable thread where room policy permits it.
 - `message.post-in-interactions` — reply only in readable threads with an interaction relationship.
 - `message.attach` — attach files to new messages. Fresh servers grant this to `everyone` at server scope; existing servers are not automatically backfilled after upgrade, so operators may need to grant it manually if uploads should remain enabled.
+- `room.invite` — invite human server members to a channel room where the sender
+  is a member. Fresh servers grant it to admins only. Existing servers need an
+  explicit grant. See FDR-051.
 - `room.manage` — edit/configure/delete channel rooms.
-- `room.remove-member` — remove current channel-room members with an optional suspension. DM membership is not managed through this permission.
+- `room.remove-member` — remove current channel-room members with an optional suspension. DM membership is not managed through this permission. Upgraded 0.4 servers copy each `room.ban-member` decision to this permission once.
 
 ## Related
 
-- **ADRs:** ADR-027 (instance/space consolidation), ADR-030 (space tier retirement), ADR-031 (room-group-centric ACL), ADR-033 (event-sourced state), ADR-035 (per-aggregate migration), ADR-037 (DM access via membership), ADR-040 (permission-only RBAC with owner override and explicit catalog inclusion), ADR-042 (protobuf-first public API), ADR-044 (ConnectRPC service conventions), ADR-052 (subject-specific RBAC with an everyone baseline), ADR-076 (notification occurrences), ADR-077 (persistent notification list), ADR-080 (explicit message-read permissions), ADR-082 (derived thread interactions), ADR-087 (request-time authorization with aggregate OCC), ADR-096 (session-scoped privileged mode), ADR-105 (privileged mode gates the owner override)
+- **ADRs:** ADR-027 (instance/space consolidation), ADR-030 (space tier retirement), ADR-031 (room-group-centric ACL), ADR-033 (event-sourced state), ADR-035 (per-aggregate migration), ADR-037 (DM access via membership), ADR-040 (permission-only RBAC with owner override and explicit catalog inclusion), ADR-042 (protobuf-first public API), ADR-044 (ConnectRPC service conventions), ADR-052 (subject-specific RBAC with an everyone baseline), ADR-076 (notification occurrences), ADR-077 (persistent notification list), ADR-080 (explicit message-read permissions), ADR-082 (derived thread interactions), ADR-087 (request-time authorization with aggregate OCC), ADR-096 (session-scoped privileged mode), ADR-105 (privileged mode gates the owner override), ADR-113 (one-time upgrade grants for new permissions)
 - **FDRs:** Every FDR that mentions a permission depends on this one; see also FDR-012 (Notifications), FDR-038 (Bot Accounts), FDR-039 (Message Access & Interactions), and FDR-046 (Privileged Mode).

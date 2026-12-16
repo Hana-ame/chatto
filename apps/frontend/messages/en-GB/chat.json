@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Open a draft in…",
+      "title": "Share to Chatto",
+      "unavailable": "This share is unavailable. Share it again from the other app.",
+      "no_rooms": "No available rooms. Sign in to a server with a room you can post in."
+    },
     "privileged_mode": {
       "enable": "Enable privileged mode",
       "disable": "Disable privileged mode",
+      "select_roles": "Choose the roles to activate for 15 minutes.",
       "confirmation": "For 15 minutes, this enables the additional permissions assigned to you on this server."
     },
     "notifications": {
+      "all_notifications": "All notifications",
+      "all_types": "All types",
+      "filter_status": "Status",
+      "filter_type": "Type",
+      "reactions": "Reactions",
+      "replies": "Replies",
+      "mentions": "Mentions",
+      "next_unread_source": "Go to next unread source",
+      "no_unread": "No unread notifications",
       "title": "Notifications",
       "subtitle": "Here's what's new",
-      "list_title": "Recent activity",
       "clear_read": "Dismiss read",
       "empty_title": "No notifications",
       "empty_body": "You're all caught up!",
@@ -19,24 +34,43 @@
       "unread": "Unread",
       "activity": "New activity",
       "summary": {
-        "direct_message": "{actor} has sent you a direct message.",
-        "reaction": "{actor} reacted with '{emoji}' to your message in {channel}.",
-        "reaction_group": "{actor} and others reacted with '{emoji}' to your message in {channel}.",
-        "reply": "{actor} replied to your message.",
-        "mention": "{actor} mentioned you.",
-        "followed_thread": "{actor} replied in a thread you follow.",
-        "new_message": "{actor} posted a new message.",
-        "activity": "{actor} sent you a notification."
+        "direct_message": "{actor} sent you a DM",
+        "reaction": "{actor} reacted with {emoji}",
+        "reaction_group": "{actor} and others reacted with {emoji}",
+        "reply": "{actor} replied to you",
+        "mention": "{actor} mentioned you",
+        "followed_thread": "{actor} replied in a thread you follow",
+        "new_message": "{actor} posted a new message",
+        "activity": "{actor} sent you a notification",
+        "incoming_call": "{actor} started a call",
+        "room_invitation": "{actor} invited you to a room"
       }
     },
-    "sign_out": {
-      "title": "Sign Out",
-      "current_server": "Current Server",
-      "all_servers": "All Servers",
-      "description": "Sign out of only the selected server, or disconnect every server from this client."
-    },
     "overview": {
-      "title": "Overview"
+      "title": "Overview",
+      "welcome_title": "Welcome",
+      "happening_now": "Happening now",
+      "call_participants_count": {
+        "one": "{count} person in the call",
+        "other": "{count} people in the call"
+      },
+      "catch_up": "Catch up",
+      "catch_up_unread": "Unread messages",
+      "neighbors": "Neighbors",
+      "open_neighbor": "Open {server}",
+      "view_neighbor": "Find {server} in the Server Directory",
+      "setup": {
+        "title": "Finish setting up your server",
+        "missing": "Still missing: {items}.",
+        "edit_profile": "Edit server profile",
+        "hide": "Hide setup reminder",
+        "items": {
+          "logo": "logo",
+          "banner": "banner",
+          "description": "description",
+          "welcome_message": "welcome message"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Back to Server",
@@ -44,22 +78,50 @@
       "administration": "Server administration"
     },
     "user_menu": {
+      "edit_profile": "Edit profile",
       "profile": "User profile",
-      "send_message": "Send Message",
+      "send_message": "Open conversation",
       "view_profile": "View profile",
       "profile_requires_direct_message": "A direct message is required to view this profile.",
       "manage_bot": "Manage bot",
       "view_in_admin": "View in Server Admin",
-      "copy_user_id": "Copy User ID"
+      "copy_user_id": "Copy user ID"
+    },
+    "server_info": {
+      "title": "Server information",
+      "details": "Server details"
+    },
+    "compatibility": {
+      "older_frontend": "Your app does not support all features on this server",
+      "frontend_upgrade": "You are using app version {version}. Update your app, or ask the administrator of the server that provides your app to update it. Feature access also depends on server settings and your permissions.",
+      "frontend_requires": "Requires app version {version} or newer",
+      "title": "Compatibility",
+      "view": "View compatibility",
+      "limited": "Older server version",
+      "supported": "No known compatibility issues",
+      "affected": "Affected features",
+      "requires": "Requires {version} or newer",
+      "thread_views_title": "Thread views have limited support",
+      "thread_views_description": "Followed threads and threads you started may not be listed separately on this server.",
+      "independent_slow_mode_title": "Independent Slow Mode is unavailable",
+      "independent_slow_mode_description": "This server uses one shared cooldown for channel messages and thread replies.",
+      "upgrade": "For full support, ask the server administrator to upgrade to {version} or newer.",
+      "background_jobs_title": "Background jobs are unavailable",
+      "background_jobs_description": "This server cannot show or retry background jobs in server settings.",
+      "shield_role_selection_title": "Shield Mode role selection",
+      "shield_role_selection_description": "This server activates all eligible privileges together."
     },
     "server_gutter": {
+      "move_up": "Move up",
+      "move_down": "Move down",
       "add_server": "Add Server",
-      "log_in": "Log in to this server",
-      "sign_out": "Sign out of this server",
+      "log_in": "Log in to server",
+      "sign_out": "Sign out of server",
       "version": "Version {version}",
       "unreachable": "Server unreachable",
       "connection_unavailable": "Connection unavailable",
-      "compatibility_server_too_old": "This server must be upgraded to Chatto 0.5 or newer before this app can connect.",
+      "protocol_unsupported": "This server does not support the realtime protocol used by this app.",
+      "compatibility_server_too_old": "This server must be upgraded to Chatto {version} or newer before this app can connect.",
       "compatibility_unknown": "This app cannot determine compatibility from the server version.",
       "go_to_notifications_count": {
         "one": "Go to {count} notification",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} notification",
         "other": "{count} notifications"
-      }
+      },
+      "sign_out_this_device": "This device",
+      "sign_out_all_devices": "All devices and apps",
+      "sign_out_this_prompt": "Only this session will end. Your other devices and apps will stay signed in.",
+      "sign_out_failed": "Could not sign out of this server. Try again.",
+      "sign_out_all_auth_required": "Sign in again to sign out other devices and apps.",
+      "sign_out_all_prompt": "This device and all other devices and apps will be signed out of this server."
     },
     "server_unavailable": {
       "too_old_title": "Server upgrade required",
@@ -88,9 +156,16 @@
       "body": "Log in to read and send messages on this server."
     },
     "threads": {
-      "title": "My Threads",
-      "subtitle": "Threads you're following",
-      "list_title": "Followed threads",
+      "sort_label": "Sort threads",
+      "sort_activity": "Activity",
+      "sort_created": "Age",
+      "tab_started": "Mine",
+      "tab_followed": "Followed",
+      "tab_label": "Thread view",
+      "empty_mine_title": "No threads started by you",
+      "empty_mine_body": "Threads you start and follow will appear here.",
+      "title": "Threads",
+      "subtitle": "New activity in your threads",
       "filter_label": "Filter threads",
       "filter_all": "All",
       "filter_unread": "Unread",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Verified identities",
       "title": "Profile",
       "fallback_title": "Profile",
       "not_found": "User not found",
       "bot": "Bot",
-      "local_time": "{time} local time ({zone})",
+      "local_time": "{time} local time",
       "permissions": {
         "title": "What it can do",
         "empty": "No active permissions are visible to you.",
@@ -138,7 +214,40 @@
         "manage_messages": "Manage messages"
       },
       "owned_by": "Owned by",
-      "open_card": "Open profile card of {name}"
+      "time_offset": {
+        "ahead": "{offset} ahead of you",
+        "behind": "{offset} behind you",
+        "same": "Same time as you"
+      },
+      "member_since": "Member since {date}",
+      "roles": "Roles",
+      "details": "Details",
+      "actions": "Actions"
+    },
+    "management_nav": {
+      "general": "General",
+      "neighbors": "Neighbors",
+      "members": "Members",
+      "rooms": "Rooms",
+      "moderation": "Moderation",
+      "roles": "Roles",
+      "permissions": "Permissions",
+      "security": "Security",
+      "event_log": "Event Log",
+      "system": "System",
+      "back_to_server": "Return to Server",
+      "invites": "Invites",
+      "registration": "Registration",
+      "jobs": "Jobs"
+    },
+    "owner_welcome": {
+      "title": "Your server is ready",
+      "intro": "You are the owner of this server. To protect your account, your owner permissions stay off during ordinary use.",
+      "shield_active": "Shield Mode is on for the next 15 minutes, so you can set up your server now. To turn it on again later, use the shield button beside your name.",
+      "shield_inactive": "To set up your server, activate Shield Mode with the shield button beside your name. It stays on for 15 minutes.",
+      "shield_failed": "Shield Mode could not be activated.",
+      "next_steps": "Next steps",
+      "continue_setup": "Continue setup"
     }
   }
 }

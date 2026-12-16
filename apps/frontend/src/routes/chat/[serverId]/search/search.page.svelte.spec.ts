@@ -30,6 +30,8 @@ vi.mock(
 vi.mock('$lib/client', async () => ({
   ...(await import('$lib/test-utils/clientMock')).clientMockDefaults,
   serverRegistry: {
+    servers: [],
+    getServer: () => undefined,
     getStore: (serverId: string) => mocks.serverStores[serverId],
     tryGetStore: (serverId: string) => mocks.serverStores[serverId]
   }
@@ -43,20 +45,21 @@ vi.mock('$app/navigation', () => ({
   replaceState: vi.fn()
 }));
 vi.mock('$app/paths', () => ({
+  base: '',
+  assets: '',
   resolve: (path: string, params?: Record<string, string>) =>
     Object.entries(params ?? {}).reduce(
       (resolved, [key, value]) => resolved.replace(`[${key}]`, value),
       path
-    ),
+    )
   // 【本地改动 2026-09-01】SvelteKit 2.70.3 的 $app/paths 仍导出已废弃的
   // `assets` 与 `base` 符号（public.d.ts: export let assets; export let base）。
   // 本测试的传递依赖链（SearchPageTestHarness → SearchPage → MessageView → …）
   // 中有模块从 `$app/paths` 命名导入 `assets`；若 mock 不提供该导出，浏览器
   // ESM 加载时会报 "does not provide an export named 'assets'"（CI test-workspace
-  // 2026-09-01 run 33464910762 的失败原因）。补上占位值使 mock 覆盖
-  // `$app/paths` 的全部已声明导出（与 MyThreadsNavItem.svelte.spec.ts 一致）。
-  assets: '',
-  base: ''
+  // 2026-09-01 run 33464910762 的失败原因）。
+  // 【本地改动 2026-12-13 合并上游】上游已在上方补齐 base / assets 占位，
+  // 这里不再重复声明（svelte-check 报 object literal 重复属性）。
 }));
 vi.mock('$lib/navigation', () => ({
   serverIdToSegment: (serverId: string) => serverId,
@@ -64,6 +67,7 @@ vi.mock('$lib/navigation', () => ({
 }));
 vi.mock('$lib/state/activeServer.svelte', () => ({ getActiveServer: mocks.activeServer }));
 vi.mock('$lib/state/server/scope.svelte', () => ({
+  hasServerScope: () => true,
   useServerScope: () => ({
     get serverId() {
       return activeServerId;
@@ -88,11 +92,15 @@ function serverStore(
   } = {}
 ) {
   const messageSearch = $state({
-    status: { state: MessageSearchState.READY, retryAfterMs: null },
-    statusLoading: false,
-    statusLoaded: true,
-    statusError: false,
-    available: true,
+    availability: {
+      status: { state: MessageSearchState.READY, retryAfterMs: null },
+      statusLoading: false,
+      statusLoaded: true,
+      statusError: false,
+      available: true,
+      ensureStatus: mocks.ensureStatus,
+      refreshStatus: vi.fn()
+    },
     query,
     order,
     results: options.results ?? [],
@@ -101,14 +109,14 @@ function serverStore(
     loadingMore: false,
     error: false,
     hasSearched: options.hasSearched ?? false,
-    ensureStatus: mocks.ensureStatus,
-    refreshStatus: vi.fn(),
     search: mocks.search,
     clearResults: mocks.clearResults,
     prepareQueryChange: mocks.prepareQueryChange,
     loadMore: mocks.loadMore
   });
   return {
+    accountId: 'viewer',
+    projection: { rooms: new Map() },
     currentUser: { user: { settings: null } },
     messageSearch
   };
@@ -142,7 +150,7 @@ describe('message search page', () => {
     [MessageSearchState.INDEXING, 'Search is getting ready', 'Check again']
   ] as const)('shows search availability for state %s', async (state, title, action) => {
     const store = serverStore();
-    store.messageSearch.status.state = state;
+    store.messageSearch.availability.status.state = state;
     mocks.serverStores.origin = store;
     const rendered = render(SearchPageTestHarness);
 
@@ -150,31 +158,31 @@ describe('message search page', () => {
     await expect.element(rendered.getByRole('textbox')).not.toBeInTheDocument();
     if (action) {
       await userEvent.click(rendered.getByRole('button', { name: action }));
-      expect(store.messageSearch.refreshStatus).toHaveBeenCalledOnce();
+      expect(store.messageSearch.availability.refreshStatus).toHaveBeenCalledOnce();
     } else {
-      expect(store.messageSearch.refreshStatus).not.toHaveBeenCalled();
+      expect(store.messageSearch.availability.refreshStatus).not.toHaveBeenCalled();
     }
   });
 
   it('shows search checking before errors and returns to the form after recovery', async () => {
     const store = serverStore();
-    store.messageSearch.statusLoading = true;
-    store.messageSearch.statusLoaded = false;
-    store.messageSearch.statusError = true;
+    store.messageSearch.availability.statusLoading = true;
+    store.messageSearch.availability.statusLoaded = false;
+    store.messageSearch.availability.statusError = true;
     mocks.serverStores.origin = store;
     const rendered = render(SearchPageTestHarness);
 
     await expect
       .element(rendered.getByRole('status', { name: 'Checking search availability...' }))
       .toBeInTheDocument();
-    store.messageSearch.statusLoading = false;
+    store.messageSearch.availability.statusLoading = false;
     await tick();
     await expect
       .element(rendered.getByText('Search is unavailable', { exact: true }))
       .toBeVisible();
-    store.messageSearch.statusError = false;
-    store.messageSearch.statusLoaded = true;
-    store.messageSearch.status.state = MessageSearchState.DEGRADED;
+    store.messageSearch.availability.statusError = false;
+    store.messageSearch.availability.statusLoaded = true;
+    store.messageSearch.availability.status.state = MessageSearchState.DEGRADED;
     await tick();
     await expect.element(rendered.getByRole('textbox')).toBeVisible();
     await expect
@@ -183,7 +191,7 @@ describe('message search page', () => {
 
     // A background status read must not unmount an already available search form.
     const input = rendered.container.querySelector('input');
-    store.messageSearch.statusLoading = true;
+    store.messageSearch.availability.statusLoading = true;
     await tick();
     expect(rendered.container.querySelector('input')).toBe(input);
   });
@@ -206,7 +214,7 @@ describe('message search page', () => {
         (button) => button.textContent?.trim() === 'Search'
       )
     ).toBe(false);
-    expect(mocks.ensureStatus).toHaveBeenCalledOnce();
+    expect(mocks.ensureStatus).not.toHaveBeenCalled();
     expect(mocks.search).toHaveBeenCalledWith(
       {
         query: 'motherfucking search',

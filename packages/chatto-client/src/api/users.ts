@@ -8,12 +8,28 @@ import {
 import { getUserStore } from '../server/users.js';
 import { UserService } from '@chatto/api-types/api/v1/user_service_connect';
 import { DirectoryMember as APIDirectoryMember } from '@chatto/api-types/api/v1/member_directory_pb';
-import type { User } from '@chatto/api-types/api/v1/users_pb';
+import type {
+  User,
+  VerifiedIdentity as APIVerifiedIdentity
+} from '@chatto/api-types/api/v1/users_pb';
 
 const REALTIME_RESOURCE_TIMEOUT_MS = 10_000;
 
 export { mapUserSummary, mapOptionalUserSummary, type UserSummary } from './userSummary.js';
 import { mapUserSummary, type UserSummary } from './userSummary.js';
+
+/** Public profile identity as reported by the server. Method keys are extensible. */
+export type VerifiedIdentity = Pick<APIVerifiedIdentity, 'method' | 'methodLabel' | 'value'>;
+
+/** Public profile facts that the shared user summary does not carry. */
+export type UserProfileDetails = {
+  /** Explicit role names, without the virtual `everyone` role. Empty for bots. */
+  roles: string[];
+  /** Account creation time as an ISO 8601 string, when known. */
+  createdAt: string | null;
+  /** Public identities that this server has verified for the user. */
+  verifiedIdentities: VerifiedIdentity[];
+};
 
 /** Profile fields to change. Omitted fields stay unchanged; an empty bio clears it. */
 export type UpdateUserProfileInput = {
@@ -39,6 +55,26 @@ export function createUserAPI(config: ConnectAPIConfig) {
   };
 
   return {
+    /** Read the public verified identities for a member profile. */
+    async getVerifiedIdentities(userId: string, signal?: AbortSignal): Promise<VerifiedIdentity[]> {
+      return (await this.getProfileDetails(userId, signal)).verifiedIdentities;
+    },
+    /** Read the roles, account age, and verified identities for a member profile. */
+    async getProfileDetails(userId: string, signal?: AbortSignal): Promise<UserProfileDetails> {
+      const response = await client.getUser(
+        { target: { case: 'userId', value: userId }, includeVerifiedIdentities: true },
+        { signal }
+      );
+      return {
+        roles: (response.user?.roles ?? []).filter((role) => role !== 'everyone'),
+        createdAt: response.user?.createdAt?.toDate().toISOString() ?? null,
+        verifiedIdentities: response.verifiedIdentities.map(({ method, methodLabel, value }) => ({
+          method,
+          methodLabel,
+          value
+        }))
+      };
+    },
     async batchGetUsers(userIds: string[], minimumCursor?: string): Promise<UserSummary[]> {
       const read = async (ids: string[]) =>
         (

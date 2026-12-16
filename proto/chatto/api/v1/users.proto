@@ -12,6 +12,18 @@ message BotInfo {
   string owner_user_id = 1;
 }
 
+// A public identity that the server associates with a user through a verification method.
+// The server operator vouches for the association, including links the operator establishes.
+// Each (method, value) pair occurs once per profile. Clients can display unfamiliar methods.
+message VerifiedIdentity {
+  // Stable, extensible verification method key, for example "atproto".
+  string method = 1;
+  // Human-readable name of the method, for example "AT Protocol".
+  string method_label = 2;
+  // Public identity text for display, for example an AT Protocol handle without @.
+  string value = 3;
+}
+
 // Public user fields.
 message User {
   // Stable user ID.
@@ -22,7 +34,7 @@ message User {
   string display_name = 3;
   // True when the user account has been deleted.
   bool deleted = 4;
-  // Avatar image URL, when available.
+  // Avatar image URL for list and message sizes, when available.
   optional string avatar_url = 5;
   // Current live presence status.
   PresenceStatus presence_status = 6;
@@ -38,4 +50,9 @@ message User {
   optional string timezone = 10;
   // Present for a bot identity; absent for humans and deleted-account references.
   BotInfo bot = 11;
+  // True while the account cannot use this server. Data is retained and access can be restored.
+  bool deactivated = 12;
+  // Larger avatar image URL for profile views, up to 512 px square. Set
+  // with avatar_url; older servers omit it, so fall back to avatar_url.
+  optional string avatar_url_large = 13;
 }

@@ -6,14 +6,14 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	"github.com/stretchr/testify/require"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 )
 
 func TestRoomDirectoryPagination(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	ctx := withCaller(env.ctx, env.viewer)
-	for i := 0; i < 103; i++ {
+	for i := range 103 {
 		env.createJoinedRoom(fmt.Sprintf("paged-room-%03d", i))
 	}
 	request := func(limit, offset int32) *apiv1.ListRoomsResponse {

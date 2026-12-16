@@ -4,23 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
 	// The durable name and its filter set form one schema-capability
 	// generation. Adding a source event that older binaries cannot decode must
 	// use a new consumer name so those binaries cannot acknowledge its work.
+	configuredDIDConsumerName      = "chatto-configured-did-owners-v1"
+	roleProtectionConsumerName     = "chatto-role-protection-notifications-v1"
 	notificationWorkerConsumerName = "chatto-notification-materializer-v1"
 	notificationWorkerAckWait      = time.Minute
 	notificationWorkerHeartbeat    = 15 * time.Second
@@ -46,6 +49,14 @@ type NotificationMaterializer struct {
 	ready                     chan struct{}
 	consumer                  jetstream.Consumer
 	consumerInfoMu            sync.Mutex
+	identityConsumer          jetstream.Consumer
+	identityConsumerInfoMu    sync.Mutex
+	protectionConsumer        jetstream.Consumer
+	protectionConsumerInfoMu  sync.Mutex
+	callConsumer              jetstream.Consumer
+	callConsumerInfoMu        sync.Mutex
+	invitationConsumer        jetstream.Consumer
+	invitationConsumerInfoMu  sync.Mutex
 }
 
 func NewNotificationMaterializer(core *ChattoCore, decisions events.ProjectionHandle[*NotificationDecisionProjection]) *NotificationMaterializer {
@@ -53,7 +64,7 @@ func NewNotificationMaterializer(core *ChattoCore, decisions events.ProjectionHa
 		core:      core,
 		decisions: decisions,
 		assignConfiguredOwnerRole: func(ctx context.Context, userID string) error {
-			return core.AssignServerRoleToExistingUser(ctx, SystemActorID, userID, RoleOwner)
+			return core.AssignConfiguredOwnerRole(ctx, userID)
 		},
 		ready: make(chan struct{}),
 	}
@@ -69,6 +80,33 @@ func (m *NotificationMaterializer) Initialize(ctx context.Context) error {
 		return err
 	}
 	m.consumer = consumer
+	m.callConsumer, err = evtstream.CreateEffectConsumer(ctx, m.core.storage.serverEvtStream, evtstream.EffectConsumerConfig{
+		Name: callNotificationConsumerName, Description: "Incoming call notifications", FilterSubjects: callNotificationSubjects(),
+		AckWait: notificationWorkerAckWait, MaxAckPending: 1, DeliverPolicy: jetstream.DeliverNewPolicy,
+	})
+	if err != nil {
+		return err
+	}
+	invitationConsumer, err := m.createInvitationConsumer(ctx)
+	if err != nil {
+		return err
+	}
+	m.invitationConsumer = invitationConsumer
+	// Keep the existing materializer filter contract and its pending messages.
+	m.protectionConsumer, err = evtstream.CreateEffectConsumer(ctx, m.core.storage.serverEvtStream, evtstream.EffectConsumerConfig{
+		Name: roleProtectionConsumerName, Description: "Reconcile notification visibility after role protection changes",
+		FilterSubjects: []string{roleProtectionSubject()}, AckWait: notificationWorkerAckWait, MaxAckPending: 1, DeliverPolicy: jetstream.DeliverNewPolicy,
+	})
+	if err != nil {
+		return err
+	}
+	m.identityConsumer, err = evtstream.CreateEffectConsumer(ctx, m.core.storage.serverEvtStream, evtstream.EffectConsumerConfig{
+		Name: configuredDIDConsumerName, Description: "Materialize configured DID owner roles",
+		FilterSubjects: []string{evtstream.UserEventTypeFilter(evtstream.EventUserExternalIdentityLinked)}, AckWait: notificationWorkerAckWait, MaxAckPending: 1, DeliverPolicy: jetstream.DeliverNewPolicy,
+	})
+	if err != nil {
+		return err
+	}
 	close(m.ready)
 	return nil
 }
@@ -92,7 +130,39 @@ func (m *NotificationMaterializer) Run(ctx context.Context) error {
 		return fmt.Errorf("configure notification worker: %w", err)
 	}
 
-	err = worker.Run(ctx)
+	callWorker, err := evtstream.NewEffectWorker(m.callConsumer, m.processCallDelivery, evtstream.EffectWorkerOptions{
+		MaxConcurrent: 1, RetryDelay: notificationWorkerRetryDelay, AckTimeout: notificationWorkerAckTimeout,
+		HeartbeatInterval: notificationWorkerHeartbeat, Logger: m.core.logger.WithPrefix("CallNotificationWorker"),
+	})
+	if err != nil {
+		return err
+	}
+	invitationWorker, err := evtstream.NewEffectWorker(m.invitationConsumer, m.processInvitationDelivery, evtstream.EffectWorkerOptions{
+		MaxConcurrent: 1, RetryDelay: notificationWorkerRetryDelay, AckTimeout: notificationWorkerAckTimeout,
+		HeartbeatInterval: notificationWorkerHeartbeat, Logger: m.core.logger.WithPrefix("InvitationNotificationWorker"),
+	})
+	if err != nil {
+		return err
+	}
+	protectionWorker, err := evtstream.NewEffectWorker(m.protectionConsumer, m.processProtectionDelivery, evtstream.EffectWorkerOptions{
+		MaxConcurrent: 1, RetryDelay: notificationWorkerRetryDelay, AckTimeout: notificationWorkerAckTimeout, HeartbeatInterval: notificationWorkerHeartbeat, Logger: m.core.logger.WithPrefix("RoleProtectionNotificationWorker"),
+	})
+	if err != nil {
+		return err
+	}
+	identityWorker, err := evtstream.NewEffectWorker(m.identityConsumer, m.processDelivery, evtstream.EffectWorkerOptions{
+		MaxConcurrent: 1, RetryDelay: notificationWorkerRetryDelay, AckTimeout: notificationWorkerAckTimeout, HeartbeatInterval: notificationWorkerHeartbeat, Logger: m.core.logger.WithPrefix("ConfiguredDIDOwnerWorker"),
+	})
+	if err != nil {
+		return err
+	}
+	group, workerCtx := errgroup.WithContext(ctx)
+	group.Go(func() error { return callWorker.Run(workerCtx) })
+	group.Go(func() error { return identityWorker.Run(workerCtx) })
+	group.Go(func() error { return protectionWorker.Run(workerCtx) })
+	group.Go(func() error { return worker.Run(workerCtx) })
+	group.Go(func() error { return invitationWorker.Run(workerCtx) })
+	err = group.Wait()
 	if err == nil && ctx.Err() == nil {
 		return errors.New("notification worker stopped unexpectedly")
 	}
@@ -162,6 +232,73 @@ func (m *NotificationMaterializer) WaitCurrent(ctx context.Context) error {
 	if err := m.WaitReady(ctx); err != nil {
 		return err
 	}
+	if err := m.waitEffectCurrent(ctx, []string{evtstream.UserEventTypeFilter(evtstream.EventUserExternalIdentityLinked)}, m.identityConsumer, &m.identityConsumerInfoMu); err != nil {
+		return err
+	}
+	if err := m.waitMessageCurrent(ctx); err != nil {
+		return err
+	}
+	if err := m.waitEffectCurrent(ctx, []string{roleProtectionSubject()}, m.protectionConsumer, &m.protectionConsumerInfoMu); err != nil {
+		return err
+	}
+	if err := m.waitEffectCurrent(ctx, callNotificationSubjects(), m.callConsumer, &m.callConsumerInfoMu); err != nil {
+		return err
+	}
+	if err := m.waitEffectCurrent(ctx, invitationNotificationSubjects(), m.invitationConsumer, &m.invitationConsumerInfoMu); err != nil {
+		return err
+	}
+	return m.core.notificationOccurrences.projection.Projector().WaitForCurrent(ctx)
+}
+
+func (m *NotificationMaterializer) waitEffectCurrent(ctx context.Context, subjects []string, consumer jetstream.Consumer, mu *sync.Mutex) error {
+	var boundary uint64
+	for _, subject := range subjects {
+		position, err := m.core.EventPublisher.LastSubjectPosition(ctx, subject)
+		if err != nil {
+			return err
+		}
+		boundary = max(boundary, position.Seq)
+	}
+	if boundary == 0 {
+		return nil
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		mu.Lock()
+		info, err := consumer.Info(ctx)
+		mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if info.AckFloor.Stream >= boundary || (info.NumAckPending == 0 && info.Delivered.Stream >= boundary) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func roleProtectionSubject() string {
+	return evtstream.RBACEventTypeFilter(evtstream.EventRBACRoleProtectionChanged)
+}
+
+// An earlier message may still be producing an occurrence on the original
+// consumer. Finish that work before taking the cleanup snapshot.
+func (m *NotificationMaterializer) processProtectionDelivery(ctx context.Context, delivery events.DurableDelivery) error {
+	if err := m.waitMessageCurrent(ctx); err != nil {
+		return err
+	}
+	if err := m.core.notificationOccurrences.projection.Projector().WaitForCurrent(ctx); err != nil {
+		return err
+	}
+	return m.processDelivery(ctx, delivery)
+}
+
+func (m *NotificationMaterializer) waitMessageCurrent(ctx context.Context) error {
 	var boundary uint64
 	for _, filter := range notificationWorkerFilterSubjects() {
 		position, err := m.core.EventPublisher.LastSubjectPosition(ctx, filter)
@@ -172,10 +309,7 @@ func (m *NotificationMaterializer) WaitCurrent(ctx context.Context) error {
 			boundary = position.Seq
 		}
 	}
-	if err := m.WaitThrough(ctx, boundary); err != nil {
-		return err
-	}
-	return m.core.notificationOccurrences.projection.Projector().WaitForCurrent(ctx)
+	return m.WaitThrough(ctx, boundary)
 }
 
 func notificationWorkerFilterSubjects() []string {
@@ -256,11 +390,15 @@ func (m *NotificationMaterializer) processDelivery(ctx context.Context, delivery
 		return fmt.Errorf("wait for notification decision projection: %w", err)
 	}
 	switch event.GetEvent().(type) {
+	case *evtv1.Event_UserExternalIdentityLinked:
+		if err := m.core.userModel.waitForUserAuth(ctx, position); err != nil {
+			return err
+		}
 	case *evtv1.Event_UserAccountDeleted, *evtv1.Event_UserVerifiedEmailAdded:
 		if err := m.core.userModel.waitForUsers(ctx, position); err != nil {
 			return fmt.Errorf("wait for user projection: %w", err)
 		}
-	case *evtv1.Event_RbacRoleDeleted,
+	case *evtv1.Event_RbacRoleProtectionChanged, *evtv1.Event_RbacRoleDeleted,
 		*evtv1.Event_RbacRoleAssigned,
 		*evtv1.Event_RbacRoleRevoked,
 		*evtv1.Event_RbacPermissionGranted,
@@ -285,6 +423,9 @@ func (m *NotificationMaterializer) processDelivery(ctx context.Context, delivery
 }
 
 func (m *NotificationMaterializer) materializeEvent(ctx context.Context, event *evtv1.Event, streamSequence uint64) error {
+	if event.GetImportContext() != nil {
+		return nil
+	}
 	if event == nil {
 		return nil
 	}
@@ -348,13 +489,15 @@ func (m *NotificationMaterializer) materializeEvent(ctx context.Context, event *
 			return err
 		}
 		return m.purgeVisibilityBoundaries(ctx, userID)
+	case *evtv1.Event_UserExternalIdentityLinked:
+		return m.materializeConfiguredOwner(ctx, payload.UserExternalIdentityLinked.GetUserId())
 	case *evtv1.Event_UserVerifiedEmailAdded:
 		return m.materializeConfiguredOwner(ctx, payload.UserVerifiedEmailAdded.GetUserId())
 	case *evtv1.Event_RbacRoleAssigned:
 		return m.reconcileOccurrenceVisibility(ctx, payload.RbacRoleAssigned.GetUserId(), "", streamSequence, visibilityAt)
 	case *evtv1.Event_RbacRoleRevoked:
 		return m.reconcileOccurrenceVisibility(ctx, payload.RbacRoleRevoked.GetUserId(), "", streamSequence, visibilityAt)
-	case *evtv1.Event_RbacRoleDeleted:
+	case *evtv1.Event_RbacRoleProtectionChanged, *evtv1.Event_RbacRoleDeleted:
 		return m.reconcileOccurrenceVisibility(ctx, "", "", streamSequence, visibilityAt)
 	case *evtv1.Event_RbacPermissionGranted:
 		return m.reconcilePermissionVisibility(ctx, payload.RbacPermissionGranted.GetPermission(), payload.RbacPermissionGranted.GetScope(), payload.RbacPermissionGranted.GetSubject(), streamSequence, visibilityAt)
@@ -366,28 +509,19 @@ func (m *NotificationMaterializer) materializeEvent(ctx context.Context, event *
 	return nil
 }
 
-// materializeConfiguredOwner keeps owners.emails authorization represented by
+// materializeConfiguredOwner keeps configured-owner authorization represented by
 // the same durable RBAC fact used by current notification visibility. The
-// source email fact remains pending and is redelivered until this converges.
+// source email or identity fact remains pending until this converges.
 func (m *NotificationMaterializer) materializeConfiguredOwner(ctx context.Context, userID string) error {
-	if userID == "" || len(m.core.config.Owners.Emails) == 0 {
+	if userID == "" {
 		return nil
 	}
-	emails, err := m.core.userModel.verifiedEmails(ctx, userID)
+	configured, err := m.core.isConfiguredOwner(ctx, userID)
 	if err != nil {
-		return fmt.Errorf("read configured-owner verified emails: %w", err)
+		return err
 	}
-	for _, verified := range emails {
-		if !m.core.config.Owners.IsServerOwnerEmail(verified.Email) {
-			continue
-		}
-		if m.core.rbacModel.hasRole(userID, RoleOwner) {
-			return nil
-		}
-		if err := m.assignConfiguredOwnerRole(ctx, userID); err != nil {
-			return fmt.Errorf("materialize configured-owner role: %w", err)
-		}
-		return nil
+	if configured && !m.core.rbacModel.hasRole(userID, RoleOwner) {
+		return m.assignConfiguredOwnerRole(ctx, userID)
 	}
 	return nil
 }
@@ -440,11 +574,10 @@ func (m *NotificationMaterializer) reconcileOccurrenceVisibility(ctx context.Con
 		return candidates
 	}
 	for _, occurrence := range entries {
-		message := notificationSignalMessage(occurrence.GetSignal())
-		if message == nil {
+		if notificationSignalMessage(occurrence.GetSignal()) == nil && occurrence.GetSignal().GetIncomingCall() == nil {
 			continue
 		}
-		targetRoomID := message.GetRoomId()
+		targetRoomID := NotificationOccurrenceRoomID(occurrence)
 		if (userID != "" && occurrence.GetRecipientId() != userID) || targetRoomID == "" || (roomID != "" && targetRoomID != roomID) ||
 			(streamSequence != 0 && occurrence.GetSourceStreamSequence() >= streamSequence) {
 			continue
@@ -458,6 +591,7 @@ func (m *NotificationMaterializer) reconcileOccurrenceVisibility(ctx context.Con
 		return nil
 	}
 	type currentVisibility struct {
+		call        bool
 		broad       bool
 		interaction bool
 	}
@@ -465,6 +599,7 @@ func (m *NotificationMaterializer) reconcileOccurrenceVisibility(ctx context.Con
 	if err := m.decisions.Projection().withCurrent(visibilityAt, func(snapshot *notificationDecisionSnapshot) error {
 		for pair := range candidatesByPair {
 			visibilityByPair[pair] = currentVisibility{
+				call:        snapshot.membershipExists(pair.recipientID, pair.roomID) && snapshot.roomPermissionAllowed(pair.recipientID, pair.roomID, snapshot.groups.Groups.GroupForRoom(pair.roomID), PermCallJoin),
 				broad:       snapshot.notificationVisibilityExists(pair.recipientID, pair.roomID),
 				interaction: snapshot.notificationInteractionVisibilityExists(pair.recipientID, pair.roomID),
 			}
@@ -479,12 +614,20 @@ func (m *NotificationMaterializer) reconcileOccurrenceVisibility(ctx context.Con
 		visibility := visibilityByPair[pair]
 		broadVisibility := visibility.broad
 		interactionVisibility := visibility.interaction
-		if !broadVisibility && !interactionVisibility {
+		if !broadVisibility && !interactionVisibility && slices.ContainsFunc(candidates.occurrences, func(o *notificationv1.NotificationOccurrence) bool {
+			return notificationSignalMessage(o.GetSignal()) != nil
+		}) {
 			if err := m.recordVisibilityBoundary(ctx, pair.recipientID, pair.roomID, streamSequence); err != nil {
 				return err
 			}
 		}
 		for _, occurrence := range candidates.occurrences {
+			if occurrence.GetSignal().GetIncomingCall() != nil {
+				if !visibility.call {
+					toRemove = append(toRemove, occurrence)
+				}
+				continue
+			}
 			if broadVisibility || (interactionVisibility && m.notificationTargetHasInteraction(pair.recipientID, pair.roomID, occurrence.GetSignal())) {
 				continue
 			}
@@ -578,7 +721,7 @@ func (m *NotificationMaterializer) removeReaction(ctx context.Context, event *ev
 func (m *NotificationMaterializer) publishBadgeAudienceInvalidations(ctx context.Context, messageEventID, actorID string) {
 	decisions := m.decisions.Projection()
 	var roomID, threadRootEventID string
-	var message uint32
+	var message eventHandle
 	var userIDs []string
 	_ = decisions.withCurrent(time.Now().UTC(), func(snapshot *notificationDecisionSnapshot) error {
 		roomID, threadRootEventID, message, userIDs = snapshot.badgeAudience(messageEventID)
@@ -626,27 +769,17 @@ func (m *NotificationMaterializer) materializeMessage(ctx context.Context, event
 	if err != nil {
 		return fmt.Errorf("resolve notification source room: %w", err)
 	}
-	resolveActor := func(eventID string) (string, error) {
-		if eventID == "" {
-			return "", nil
-		}
-		target, err := m.core.GetRoomEventByEventID(ctx, KindOfRoom(room), room.GetId(), eventID)
+	var parentActorID string
+	if parentEventID := message.GetInReplyTo(); parentEventID != "" {
+		parent, err := m.core.GetRoomEventByEventID(ctx, KindOfRoom(room), room.GetId(), parentEventID)
 		if err != nil {
-			return "", err
+			return fmt.Errorf("resolve notification reply target: %w", err)
 		}
-		return messageAuthorID(target), nil
-	}
-	parentActorID, err := resolveActor(message.GetInReplyTo())
-	if err != nil {
-		return fmt.Errorf("resolve notification reply target: %w", err)
-	}
-	threadRootActorID, err := resolveActor(message.GetInThread())
-	if err != nil {
-		return fmt.Errorf("resolve notification thread root: %w", err)
+		parentActorID = messageAuthorID(parent)
 	}
 	var decisions []notificationRecipientDecision
 	if err := m.decisions.Projection().withCurrent(evaluatedAt, func(snapshot *notificationDecisionSnapshot) error {
-		decisions = buildMessageNotificationDecisions(snapshot, event, parentActorID, threadRootActorID)
+		decisions = buildMessageNotificationDecisions(snapshot, event, parentActorID)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("derive current message notification decisions: %w", err)
@@ -655,6 +788,9 @@ func (m *NotificationMaterializer) materializeMessage(ctx context.Context, event
 }
 
 func (m *NotificationMaterializer) materializeReaction(ctx context.Context, event *evtv1.Event, reaction *evtv1.ReactionAddedEvent, streamSequence uint64, evaluatedAt time.Time) error {
+	if reaction.GetHistoricalImport() {
+		return nil
+	}
 	if createdAt := event.GetCreatedAt(); createdAt != nil && !createdAt.AsTime().UTC().Add(notificationTTL).After(time.Now().UTC()) {
 		return nil
 	}
@@ -688,7 +824,7 @@ func (m *NotificationMaterializer) materializeReaction(ctx context.Context, even
 			reference.ThreadRootEventId = &threadRootEventID
 		}
 		signal := &notificationv1.NotificationSignal{Kind: &notificationv1.NotificationSignal_ReactionReceived{ReactionReceived: &notificationv1.ReactionReceived{Message: reference, Emoji: reaction.GetEmoji()}}}
-		mode := snapshot.effectiveNotificationMode(recipientID, reaction.GetRoomId(), signal)
+		mode := snapshot.effectiveNotificationMode(recipientID, reaction.GetRoomId(), KindOfRoom(room), signal)
 		if notificationModeProducesAttention(mode) {
 			inputs = newNotificationOccurrenceInputs(event, []notificationRecipientDecision{{recipientID: recipientID, signal: signal, mode: mode}})
 		}
@@ -714,6 +850,13 @@ func (m *NotificationMaterializer) materializeInputs(ctx context.Context, inputs
 		message := notificationSignalMessage(input.Signal)
 		if message == nil {
 			continue
+		}
+		cutoff := m.core.roomModel.roomHistoryCutoff(message.GetRoomId(), input.RecipientID)
+		if cutoff != 0 {
+			rootID, ok := m.core.roomModel.threadRootForMessage(message.GetRoomId(), message.GetEventId())
+			if !ok || !m.core.roomModel.threadStartedAfter(message.GetRoomId(), rootID, cutoff) {
+				continue
+			}
 		}
 		afterBoundary, err := m.sourceAfterVisibilityBoundary(ctx, input.RecipientID, message.GetRoomId(), streamSequence)
 		if err != nil {
@@ -792,4 +935,10 @@ func (m *NotificationMaterializer) badgeTransitions(ctx context.Context, inputs 
 		return nil, fmt.Errorf("derive Badge transitions: %w", err)
 	}
 	return invalidations, nil
+}
+
+// waitForDecisions waits before follow changes publish an unread-state hint.
+// The durable decision worker remains the only owner of decision persistence.
+func (m *NotificationMaterializer) waitForDecisions(ctx context.Context) error {
+	return m.decisions.Projector().WaitForCurrent(ctx)
 }

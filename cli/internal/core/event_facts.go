@@ -1,8 +1,10 @@
 package core
 
 import (
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"slices"
+
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // MessageAuthorID returns the displayed author of a message, or the event
@@ -39,6 +41,8 @@ func roomIDOfEvent(event *evtv1.Event) string {
 		return e.RoomCreated.GetRoomId()
 	case *evtv1.Event_RoomUpdated:
 		return e.RoomUpdated.GetRoomId()
+	case *evtv1.Event_RoomNoticeChanged:
+		return e.RoomNoticeChanged.GetRoomId()
 	case *evtv1.Event_RoomDeleted:
 		return e.RoomDeleted.GetRoomId()
 	case *evtv1.Event_RoomArchived:
@@ -51,6 +55,10 @@ func roomIDOfEvent(event *evtv1.Event) string {
 		return e.RoomSlowModeChanged.GetRoomId()
 	case *evtv1.Event_RoomThreadingModeChanged:
 		return e.RoomThreadingModeChanged.GetRoomId()
+	case *evtv1.Event_RoomFormatChanged:
+		return e.RoomFormatChanged.GetRoomId()
+	case *evtv1.Event_RoomMembershipEventsVisibilityChanged:
+		return e.RoomMembershipEventsVisibilityChanged.GetRoomId()
 	case *evtv1.Event_UserJoinedRoom:
 		return e.UserJoinedRoom.GetRoomId()
 	case *evtv1.Event_UserLeftRoom:
@@ -59,6 +67,12 @@ func roomIDOfEvent(event *evtv1.Event) string {
 		return e.RoomMemberBanned.GetRoomId()
 	case *evtv1.Event_RoomMemberUnbanned:
 		return e.RoomMemberUnbanned.GetRoomId()
+	case *evtv1.Event_RoomInvitationCreated:
+		return e.RoomInvitationCreated.GetRoomId()
+	case *evtv1.Event_RoomInvitationAccepted:
+		return e.RoomInvitationAccepted.GetRoomId()
+	case *evtv1.Event_RoomInvitationDeclined:
+		return e.RoomInvitationDeclined.GetRoomId()
 	case *evtv1.Event_RoomMemberAdded:
 		return e.RoomMemberAdded.GetRoomId()
 	case *evtv1.Event_RoomMemberRemoved:
@@ -119,6 +133,8 @@ func userIDOfUserEvent(event *evtv1.Event) string {
 		return payload.UserAvatarCleared.GetUserId()
 	case *evtv1.Event_UserAccountDeleted:
 		return payload.UserAccountDeleted.GetUserId()
+	case *evtv1.Event_UserAccountDeactivationChanged:
+		return payload.UserAccountDeactivationChanged.GetUserId()
 	case *evtv1.Event_UserKeyShreddingRequested:
 		return payload.UserKeyShreddingRequested.GetUserId()
 	case *evtv1.Event_UserKeyShredded:
@@ -356,7 +372,7 @@ func isAssetLifecycleEvent(event *evtv1.Event) bool {
 // unarchived/deleted), Threading Mode changes, memberships (user_joined /
 // user_left), and voice call lifecycle (started / ended).
 func isVisibleRoomTimelineEntry(event *evtv1.Event) bool {
-	if event == nil {
+	if event == nil || event.GetImportContext().GetHiddenTimeline() {
 		return false
 	}
 	switch e := event.GetEvent().(type) {
@@ -378,6 +394,8 @@ func isVisibleRoomTimelineEntry(event *evtv1.Event) bool {
 		*evtv1.Event_ThreadCreated,
 		*evtv1.Event_RoomUniversalChanged,
 		*evtv1.Event_RoomSlowModeChanged,
+		*evtv1.Event_RoomFormatChanged,
+		*evtv1.Event_RoomMembershipEventsVisibilityChanged,
 		*evtv1.Event_RoomMemberBanned, *evtv1.Event_RoomMemberUnbanned,
 		*evtv1.Event_RoomMemberAdded, *evtv1.Event_RoomMemberRemoved,
 		*evtv1.Event_AssetCreated, *evtv1.Event_AssetDeleted, *evtv1.Event_AssetAttached,
@@ -391,14 +409,11 @@ func isVisibleRoomTimelineEntry(event *evtv1.Event) bool {
 	return false
 }
 
-// IsVisibleRoomTimelineEntry reports whether an event should surface in the
-// public room timeline.
-func IsVisibleRoomTimelineEntry(event *evtv1.Event) bool {
-	return isVisibleRoomTimelineEntry(event)
-}
-
 func isDeliverableLiveEVTRoomEvent(event *evtv1.Event) bool {
-	if event.GetMessagePosted().GetHistoricalImport() {
+	if event.GetImportContext() != nil {
+		return false
+	}
+	if event.GetMessagePosted().GetHistoricalImport() || event.GetReactionAdded().GetHistoricalImport() || event.GetThreadCreated().GetHistoricalImport() {
 		return false
 	}
 	return isDeliverableLiveEVTRoomEventType(evtstream.EventTypeOf(event))
@@ -406,7 +421,8 @@ func isDeliverableLiveEVTRoomEvent(event *evtv1.Event) bool {
 
 func isDeliverableLiveEVTRoomEventType(eventType string) bool {
 	switch eventType {
-	case evtstream.EventRoomCreated,
+	case evtstream.EventRoomInvitationCreated, evtstream.EventRoomInvitationAccepted, evtstream.EventRoomInvitationDeclined, evtstream.EventRoomCreated,
+		evtstream.EventRoomNoticeChanged,
 		evtstream.EventRoomUpdated,
 		evtstream.EventRoomDeleted,
 		evtstream.EventRoomArchived,
@@ -414,6 +430,8 @@ func isDeliverableLiveEVTRoomEventType(eventType string) bool {
 		evtstream.EventRoomUniversalChanged,
 		evtstream.EventRoomSlowModeChanged,
 		evtstream.EventRoomThreadingModeChanged,
+		evtstream.EventRoomFormatChanged,
+		evtstream.EventRoomMembershipEventsVisibilityChanged,
 		evtstream.EventUserJoinedRoom,
 		evtstream.EventUserLeftRoom,
 		evtstream.EventRoomMemberUnbanned,
@@ -442,6 +460,9 @@ func isDeliverableLiveEVTRoomEventType(eventType string) bool {
 }
 
 func isDeliverableLiveEVTAssetEvent(event *evtv1.Event) bool {
+	if event.GetImportContext() != nil {
+		return false
+	}
 	return isDeliverableLiveEVTAssetEventType(evtstream.EventTypeOf(event))
 }
 
@@ -473,6 +494,7 @@ func IsRBACEvent(event *evtv1.Event) bool {
 		*evtv1.Event_RbacRoleDisplayNameChanged,
 		*evtv1.Event_RbacRoleDescriptionChanged,
 		*evtv1.Event_RbacRolePingableChanged,
+		*evtv1.Event_RbacRoleProtectionChanged,
 		*evtv1.Event_RbacRoleDeleted,
 		*evtv1.Event_RbacRolesReordered,
 		*evtv1.Event_RbacRoleAssigned,
@@ -486,25 +508,32 @@ func IsRBACEvent(event *evtv1.Event) bool {
 	}
 }
 
+// deliverableLiveEVTUserEventTypes lists the user-aggregate facts that
+// realtime delivery sends to every connected client. The user directory
+// change projection consumes the same list, so a directory sync reports no
+// change that realtime delivery does not also report.
+var deliverableLiveEVTUserEventTypes = []string{
+	evtstream.EventUserAccountCreated,
+	evtstream.EventUserLoginChanged,
+	evtstream.EventUserDisplayNameChanged,
+	evtstream.EventUserBioChanged,
+	evtstream.EventUserAvatarSet,
+	evtstream.EventUserAvatarCleared,
+	evtstream.EventAssetCreated,
+	evtstream.EventUserAccountDeleted,
+	evtstream.EventUserAccountDeactivationChanged,
+	// The request is the privacy boundary of an account deletion. The
+	// public mapper reports it as an account deletion. The later
+	// user_key_shredded fact records only the physical completion and
+	// changes no client state, so it is not delivered.
+	evtstream.EventUserKeyShreddingRequested,
+	evtstream.EventUserCustomStatusSet,
+	evtstream.EventUserCustomStatusCleared,
+	evtstream.EventUserServerPreferencesChanged,
+}
+
 func isDeliverableLiveEVTUserEventType(eventType string) bool {
-	switch eventType {
-	case evtstream.EventUserAccountCreated,
-		evtstream.EventUserLoginChanged,
-		evtstream.EventUserDisplayNameChanged,
-		evtstream.EventUserBioChanged,
-		evtstream.EventUserAvatarSet,
-		evtstream.EventUserAvatarCleared,
-		evtstream.EventAssetCreated,
-		evtstream.EventUserAccountDeleted,
-		evtstream.EventUserKeyShreddingRequested,
-		evtstream.EventUserKeyShredded,
-		evtstream.EventUserCustomStatusSet,
-		evtstream.EventUserCustomStatusCleared,
-		evtstream.EventUserServerPreferencesChanged:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(deliverableLiveEVTUserEventTypes, eventType)
 }
 
 func isDeliverableLiveEVTServerConfigEvent(event *evtv1.Event) bool {
@@ -591,7 +620,8 @@ func eventNeedsThreadProjection(event *evtv1.Event) bool {
 
 func eventNeedsRoomDirectoryProjection(event *evtv1.Event) bool {
 	switch event.GetEvent().(type) {
-	case *evtv1.Event_UserJoinedRoom,
+	case *evtv1.Event_RoomNoticeChanged,
+		*evtv1.Event_UserJoinedRoom,
 		*evtv1.Event_UserLeftRoom,
 		*evtv1.Event_RoomMemberBanned,
 		*evtv1.Event_RoomMemberUnbanned,
@@ -602,7 +632,9 @@ func eventNeedsRoomDirectoryProjection(event *evtv1.Event) bool {
 		*evtv1.Event_RoomUniversalChanged,
 		*evtv1.Event_RoomSlowModeChanged,
 		*evtv1.Event_RoomThreadingModeChanged,
-		*evtv1.Event_RoomDeleted:
+		*evtv1.Event_RoomDeleted,
+		*evtv1.Event_RoomFormatChanged,
+		*evtv1.Event_RoomMembershipEventsVisibilityChanged:
 		return true
 	default:
 		return false

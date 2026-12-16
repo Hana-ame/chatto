@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/evtstream"
+	"github.com/chattocorp/chatto/authling/internal/ids"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
+	"github.com/chattocorp/chatto/pkg/datacrypto"
+	"github.com/chattocorp/chatto/pkg/events"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/authling/internal/evtstream"
-	"hmans.de/authling/internal/ids"
-	corev1 "hmans.de/authling/internal/pb/authling/core/v1"
-	"hmans.de/chatto/pkg/datacrypto"
-	"hmans.de/chatto/pkg/events"
 )
 
 // SetErasureChecker configures the key-free replay barrier before Run starts.
@@ -83,10 +83,13 @@ func (s *Service) RequireActive(ctx context.Context, id string) error {
 	return nil
 }
 
+// ErrAdministratorErasure indicates that the account still has administrator access.
+var ErrAdministratorErasure = errors.New("administrators cannot delete their accounts")
+
 // RequestErasure permanently denies access and releases the email claim. The
 // version must be from a fresh successful password check for this account.
 // Only the durable worker destroys keys, including after unknown commit results.
-func (s *Service) RequestErasure(ctx context.Context, id string, version uint64) error {
+func (s *Service) RequestErasure(ctx context.Context, id string, version uint64, adminEmails []string) error {
 	for range 5 {
 		if err := s.RequireActive(ctx, id); err != nil {
 			return err
@@ -115,6 +118,14 @@ func (s *Service) RequestErasure(ctx context.Context, id string, version uint64)
 		if !ok || current.AuthenticationVersion != version {
 			return ErrCredentialChanged
 		}
+		// Both expected tails protect this decision against a concurrent promotion or email change.
+		access, err := s.handle.Projection().administratorAccess(id, adminEmails)
+		if err != nil {
+			return err
+		}
+		if access.Allowed() {
+			return ErrAdministratorErasure
+		}
 		requestID, err := ids.New("evt")
 		if err != nil {
 			return err
@@ -123,7 +134,13 @@ func (s *Service) RequestErasure(ctx context.Context, id string, version uint64)
 		if err != nil {
 			return err
 		}
-		request := &corev1.Event{Id: requestID, CreatedAt: timestamppb.Now(), Event: &corev1.Event_AccountErasureRequested{AccountErasureRequested: &corev1.AccountErasureRequestedEvent{AccountId: id, PriorCredentialEventId: credential.eventID, UserKeyRef: credential.userKeyRef, CredentialKeyRef: credential.credentialKeyRef}}}
+		payload := &corev1.AccountErasureRequestedEvent{AccountId: id, PriorCredentialEventId: credential.eventID, UserKeyRef: credential.userKeyRef, CredentialKeyRef: credential.credentialKeyRef}
+		// The tail barrier above includes every picture event, so this is the
+		// current picture at the expected tail. A cleanup job deletes it.
+		if picture, ok := s.handle.Projection().currentPicture(id); ok {
+			payload.ProfilePictureId, payload.ProfilePictureLocation = picture.pictureID, picture.location
+		}
+		request := &corev1.Event{Id: requestID, CreatedAt: timestamppb.Now(), Event: &corev1.Event_AccountErasureRequested{AccountErasureRequested: payload}}
 		release := &corev1.Event{Id: releaseID, CreatedAt: timestamppb.Now(), Event: &corev1.Event_EmailReleased{EmailReleased: &corev1.EmailReleasedEvent{AccountId: id, ErasureRequestEventId: requestID}}}
 		position, err := s.publisher.AppendAccountErasure(ctx, request, release, tail, registryTail)
 		if errors.Is(err, events.ErrConflict) {

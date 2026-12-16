@@ -5,11 +5,13 @@ User notification preferences across server, room-group, and room scopes.
 Rows are notification causes. Columns follow the current navigation layout.
 -->
 <script lang="ts">
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
+  import RoomName from '$lib/components/chat/RoomName.svelte';
   import { errorMessage } from '$lib/utils/errorMessage';
   import { serverUi } from '$lib/state/server/serverUi';
   import { onDestroy } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
-  import { Panel, HelpTooltip, Hint } from '$lib/ui';
+  import { Panel, HelpTooltip, Hint, UnreadDot } from '$lib/ui';
   import { MatrixCellButton, MatrixTable } from '$lib/ui/matrix';
   import { ShortcutTextInput } from '$lib/ui/form';
   import { m } from '$lib/i18n/messages';
@@ -67,6 +69,21 @@ Rows are notification causes. Columns follow the current navigation layout.
       hint: m('settings.notifications.policy.reason_hint.direct_message')
     },
     {
+      field: 'directCalls',
+      label: m('settings.notifications.policy.reason.direct_call'),
+      hint: m('settings.notifications.policy.reason_hint.direct_call')
+    },
+    {
+      field: 'roomCalls',
+      label: m('settings.notifications.policy.reason.room_call'),
+      hint: m('settings.notifications.policy.reason_hint.room_call')
+    },
+    {
+      field: 'roomInvitations',
+      label: m('settings.notifications.policy.reason.room_invitation'),
+      hint: m('settings.notifications.policy.reason_hint.room_invitation')
+    },
+    {
       field: 'roomMessages',
       label: m('settings.notifications.policy.reason.room_message'),
       hint: m('settings.notifications.policy.reason_hint.room_message')
@@ -117,13 +134,11 @@ Rows are notification causes. Columns follow the current navigation layout.
     )
   );
   const policiesQuery = createQuery(() => {
-    const serverId = serverScope.serverId;
     const connection = serverScope.connection;
     const scopes = columns.map((column) => column.scope);
     return {
       queryKey: settingsQueryKeys.notificationPolicies(
-        serverId,
-        connection,
+        serverScope,
         scopes.map(notificationPolicyScopeKey)
       ),
       queryFn: async ({ signal }) => {
@@ -139,6 +154,11 @@ Rows are notification causes. Columns follow the current navigation layout.
       gcTime: 0
     };
   });
+  const visibleRows = $derived(
+    policiesQuery.data?.server?.supportsCallPolicy === false
+      ? rows.filter((row) => row.field !== 'directCalls' && row.field !== 'roomCalls')
+      : rows
+  );
   const loadError = $derived(policiesQuery.error ? errorMessage(policiesQuery.error) : null);
 
   function policy(scope: NotificationPolicyScope): ScopedNotificationPolicy | undefined {
@@ -157,10 +177,9 @@ Rows are notification causes. Columns follow the current navigation layout.
   ): Promise<void> {
     const key = cellKey(scope, field);
     if (pendingCells.has(key)) return;
-    const serverId = serverScope.serverId;
     const connection = serverScope.connection;
     const generation = privacyGeneration;
-    const queryRoot = settingsQueryKeys.notificationPoliciesRoot(serverId, connection);
+    const queryRoot = settingsQueryKeys.notificationPoliciesRoot(serverScope);
     const isCurrent = () => generation === privacyGeneration && serverScope.isCurrent();
 
     pendingCells.add(key);
@@ -206,6 +225,7 @@ Rows are notification causes. Columns follow the current navigation layout.
 <Panel
   title={m('settings.notifications.policy.title')}
   subtitle={m('settings.notifications.policy.description')}
+  icon="iconify icon-[uil--table]"
   noPadding
 >
   {#snippet actions()}
@@ -231,10 +251,16 @@ Rows are notification causes. Columns follow the current navigation layout.
     {#each [NotificationDeliveryMode.OFF, NotificationDeliveryMode.UNREAD_BADGE, NotificationDeliveryMode.IN_APP_NOTIFICATION, NotificationDeliveryMode.PUSH_NOTIFICATION] as mode (mode)}
       {@const presentation = notificationDeliveryModePresentation(mode)}
       <span class="inline-flex items-center gap-1.5">
-        <span
-          class={['iconify h-5 w-5 shrink-0', presentation.icon, presentation.legendClass]}
-          aria-hidden="true"
-        ></span>
+        {#if presentation.icon === null}
+          <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden="true">
+            <UnreadDot color="neutral" />
+          </span>
+        {:else}
+          <span
+            class={['iconify h-5 w-5 shrink-0', presentation.icon, presentation.legendClass]}
+            aria-hidden="true"
+          ></span>
+        {/if}
         {notificationDeliveryModeLabel(mode)}
         {#if mode === NotificationDeliveryMode.UNREAD_BADGE}
           <HelpTooltip
@@ -258,7 +284,7 @@ Rows are notification causes. Columns follow the current navigation layout.
   {/if}
 
   <MatrixTable
-    {rows}
+    rows={visibleRows}
     {columns}
     getRowKey={(row) => row.field}
     getColumnKey={(column) => column.key}
@@ -282,15 +308,15 @@ Rows are notification causes. Columns follow the current navigation layout.
       <span
         class={[
           column.kind === 'server' ? 'font-semibold' : '',
-          highlighted
-            ? 'text-action'
-            : column.kind === 'roomGroup'
-              ? 'text-neutral-action'
-              : 'text-muted'
+          highlighted ? 'text-action' : column.kind === 'roomGroup' ? 'text-text' : 'text-muted'
         ]}
         title={column.label}
       >
-        {column.displayLabel}
+        {#if column.roomFormat === RoomFormat.CALL}
+          <RoomName name={column.label} format={column.roomFormat} truncate />
+        {:else}
+          {column.displayLabel}
+        {/if}
       </span>
     {/snippet}
     {#snippet rowHeader(row, highlighted)}

@@ -1,4 +1,4 @@
-go 1.26.0
+go 1.26.4
 
 use (
 	./authling
@@ -6,7 +6,10 @@ use (
 	./pkg/appconfig
 	./pkg/datacrypto
 	./pkg/events
+	./pkg/jetstreamutil
+	./pkg/jobs
 	./pkg/natsruntime
+	./pkg/ratelimit
 )
 
 // protoc-gen-doc still requires pre-split Google root modules. In workspace

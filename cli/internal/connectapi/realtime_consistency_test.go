@@ -6,14 +6,14 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 func TestRealtimeConsistencyInterceptorValidatesViewerBoundCursor(t *testing.T) {
 	env := newConnectAPITestEnv(t)
-	plan, err := env.core.PlanRealtimeReplay(env.ctx, env.viewer.Id, "")
+	plan, err := env.core.PlanRealtimeReplay(env.ctx, env.viewer.Id, "", nil)
 	if err != nil {
 		t.Fatalf("PlanRealtimeReplay: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestRealtimeConsistencyInterceptorValidatesViewerBoundCursor(t *testing.T) 
 
 func TestRealtimeConsistencyInterceptorDoesNotRunHandlerOnLagTimeout(t *testing.T) {
 	env := newConnectAPITestEnv(t)
-	plan, err := env.core.PlanRealtimeReplay(env.ctx, env.viewer.Id, "")
+	plan, err := env.core.PlanRealtimeReplay(env.ctx, env.viewer.Id, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

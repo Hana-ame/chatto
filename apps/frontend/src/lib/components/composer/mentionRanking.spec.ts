@@ -21,6 +21,12 @@ function handles(...args: Parameters<typeof rankMentionCandidates>): string[] {
 describe('rankMentionCandidates', () => {
   const members = [member('cha'), member('chaz6'), member('chatto'), member('chatto_bot')];
 
+  it('lists members before broadcast and role handles for a bare @', () => {
+    expect(
+      handles('', [member('bob'), member('alice')], [{ name: 'staff', pingable: true }])
+    ).toEqual(['alice', 'bob', 'all', 'here', 'staff']);
+  });
+
   it('orders users by fuzzy score and handle without prioritized users', () => {
     expect(handles('cha', members, [])).toEqual(['cha', 'chaz6', 'chatto', 'chatto_bot']);
   });
@@ -32,6 +38,12 @@ describe('rankMentionCandidates', () => {
       'chaz6',
       'chatto'
     ]);
+  });
+
+  it('uses thread priority to break ties between exact display names', () => {
+    expect(
+      handles('cha', [member('alice', 'Cha'), member('bob', 'Cha')], [], new Set(['user_bob']))
+    ).toEqual(['bob', 'alice']);
   });
 
   it('keeps an exact match above prioritized users', () => {
@@ -54,7 +66,14 @@ describe('rankMentionCandidates', () => {
     ]);
   });
 
-  it('keeps users above virtual handles and roles, even when prioritized', () => {
+  it('ranks an exact virtual handle above a thread participant with a partial match', () => {
+    expect(handles('HERE', [member('there')], [], new Set(['user_there']))).toEqual([
+      'here',
+      'there'
+    ]);
+  });
+
+  it('keeps member prefixes above virtual prefixes and roles', () => {
     const roles = [{ name: 'helpers', pingable: true }];
     expect(
       handles('he', [member('heidi'), member('hector')], roles, new Set(['user_heidi']))

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getLocale } from '$lib/i18n/runtime';
   import { errorMessage } from '$lib/utils/errorMessage';
   import { beforeNavigate, goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -80,7 +81,7 @@
     const connection = serverScope.connection;
     const userId = viewerUserId;
     return {
-      queryKey: settingsQueryKeys.verifiedEmails(serverScope.serverId, connection, userId),
+      queryKey: settingsQueryKeys.verifiedEmails(serverScope, userId),
       queryFn: () => connection.getAPI(createAccountAPI).listVerifiedEmails(userId),
       enabled: userId !== '',
       // A different tab can replace the origin cookie while this SPA still
@@ -109,10 +110,7 @@
   );
 
   function setEmails(scope: EmailActionScope, value: VerifiedEmail[]) {
-    queryClient.setQueryData(
-      settingsQueryKeys.verifiedEmails(scope.serverId, scope.connection, scope.userId),
-      value
-    );
+    queryClient.setQueryData(settingsQueryKeys.verifiedEmails(scope, scope.userId), value);
   }
 
   function openAddEmail() {
@@ -148,7 +146,7 @@
     try {
       await scope.connection
         .getAPI(createAccountAPI)
-        .requestEmailVerification(scope.userId, address);
+        .requestEmailVerification(scope.userId, address, { locale: getLocale() });
       if (!isCurrentEmailAction(scope)) return;
       addEmailVisible = false;
       await goto(verificationPath);
@@ -176,13 +174,13 @@
       if (!isCurrentEmailScope(scope)) return;
       setEmails(scope, next);
       const memberLists = {
-        queryKey: adminQueryKeys.membersRoot(scope.serverId, scope.connection)
+        queryKey: adminQueryKeys.membersRoot(scope)
       };
       void queryClient
         .cancelQueries(memberLists)
         .then(() => queryClient.invalidateQueries(memberLists));
       void queryClient.invalidateQueries({
-        queryKey: adminQueryKeys.member(scope.serverId, scope.connection, scope.userId),
+        queryKey: adminQueryKeys.member(scope, scope.userId),
         exact: true
       });
       if (!isCurrentEmailAction(scope)) return;

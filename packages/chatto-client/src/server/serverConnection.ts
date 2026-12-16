@@ -9,9 +9,20 @@ import { debugLog } from '../util/debugLog.js';
 
 export type ConnectionStatus = 'connected' | 'connecting' | 'dormant' | 'disconnected';
 
+/** Context for an immediate reconnect after an authoritative privilege response. */
+export interface RealtimeReconnectOptions {
+  /** Reuse viewer permissions only for this authorization refresh generation. */
+  authorizationRefreshGeneration: number;
+}
+
 const HIDDEN_RECONNECT_AFTER_MS = 30_000;
 const MAX_BROWSER_RENEWAL_TIMER_MS = 24 * 60 * 60 * 1000;
 const BROWSER_RENEWAL_RETRY_MS = 60_000;
+/**
+ * Failed API requests in sequence that make the connection warning urgent.
+ * Reads repeat before they fail, so three failures are a continuous problem.
+ */
+const URGENT_FAILED_REQUESTS = 3;
 let nextQueryScope = 0;
 
 export interface ServerConnectionConfig {
@@ -109,6 +120,17 @@ export class ServerConnection {
   set #connectionFailed(value) {
     this.#connectionFailedSignal.set(value);
   }
+  /**
+   * Number of API requests in sequence that failed on the network. A request
+   * that the server answers, or a forced reconnect, sets it back to zero.
+   */
+  readonly #failedRequestsSignal = signal(0);
+  get #failedRequests() {
+    return this.#failedRequestsSignal.get();
+  }
+  set #failedRequests(value) {
+    this.#failedRequestsSignal.set(value);
+  }
   readonly #realtimeUnsupportedSignal = signal(false);
   /**
    * Whether the server closed realtime because it does not support this
@@ -132,11 +154,13 @@ export class ServerConnection {
   #accessTokenExpiresAt: number | null;
   readonly #renewable: boolean;
   #renewalTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The renewal timer fired while the page was hidden and must run on return. */
+  #renewalDeferredWhileHidden = false;
   #browserRenewal: Promise<boolean> | null = null;
   #browserRenewalTimer: ReturnType<typeof setTimeout> | null = null;
   #browserRenewAfter: number | null = null;
   #serverId: string | undefined;
-  #realtimeReconnect: ((reason: string) => void) | null = null;
+  #realtimeReconnect: ((reason: string, options?: RealtimeReconnectOptions) => void) | null = null;
   #pendingForcedReconnectReason: string | null = null;
   #apis = new WeakMap<object, unknown>();
   readonly #registry: ServerConnectionRegistry;
@@ -158,14 +182,42 @@ export class ServerConnection {
     return this.status === 'connected';
   }
 
-  /** Show the connection warning after a failed attempt until an attempt succeeds. */
-  get showConnectionLostIcon() {
+  /**
+   * Whether the latest completed realtime attempt failed. API requests do not
+   * change it. The realtime transport reads it to keep a reported failure.
+   */
+  get realtimeConnectionFailed(): boolean {
     return this.#connectionFailed;
   }
 
-  /** Show urgent (orange) disconnection indicator after 6 failed reconnection attempts (~30+ seconds) */
+  /**
+   * Show the connection warning after a failed attempt until an attempt
+   * succeeds. A realtime attempt and an API request each count as an attempt,
+   * and each clears only its own failure.
+   */
+  get showConnectionLostIcon() {
+    return this.#connectionFailed || this.#failedRequests > 0;
+  }
+
+  /**
+   * Show the urgent (orange) warning after 6 failed reconnection attempts
+   * (~30+ seconds) or {@link URGENT_FAILED_REQUESTS} failed API requests in
+   * sequence.
+   */
   get showConnectionLostBanner() {
-    return this.#failedAttempts >= 6;
+    return this.#failedAttempts >= 6 || this.#failedRequests >= URGENT_FAILED_REQUESTS;
+  }
+
+  /**
+   * Record the final network outcome of an API request; see
+   * `ConnectAPIConfig.onRequestOutcome`.
+   */
+  recordRequestOutcome(reachable: boolean): void {
+    if (reachable) {
+      if (this.#failedRequests !== 0) this.#failedRequests = 0;
+    } else {
+      this.#failedRequests++;
+    }
   }
 
   get connectBaseUrl(): string {
@@ -197,6 +249,7 @@ export class ServerConnection {
       baseUrl: this.#connectBaseUrl,
       bearerToken: this.#token,
       dataGeneration: () => this.#dataGeneration,
+      onRequestOutcome: (reachable) => this.recordRequestOutcome(reachable),
       renewBearerToken:
         this.#serverId && this.#token && this.#renewable
           ? (force) => this.#registry.renewServerAuthentication(this.#serverId!, force)
@@ -227,9 +280,13 @@ export class ServerConnection {
   }
 
   /** Force-terminate and immediately reconnect the WebSocket. */
-  forceReconnect(reason: string) {
+  forceReconnect(reason: string, options?: RealtimeReconnectOptions) {
     this.#connectionFailed = false;
-    if (this.status === 'connecting') {
+    this.#failedRequests = 0;
+    if (this.status === 'connecting' && (!options || !this.#realtimeReconnect)) {
+      // Coalesce ordinary reconnects. An authoritative privilege response must
+      // instead replace the in-flight transport: its reads use older authority.
+      // The transport drops the narrow-refresh hint when it was not caught up.
       this.#pendingForcedReconnectReason = reason;
       debugLog('[ws:%s] Force reconnect queued — already connecting: %s', this.#host, reason);
       return;
@@ -243,7 +300,8 @@ export class ServerConnection {
         this.status
       );
       this.#failedAttempts = 0;
-      this.#realtimeReconnect(reason);
+      if (options) this.#realtimeReconnect(reason, options);
+      else this.#realtimeReconnect(reason);
       return;
     }
     debugLog(
@@ -258,7 +316,9 @@ export class ServerConnection {
     this.forceReconnect('user-initiated retry');
   }
 
-  registerRealtimeReconnect(handler: (reason: string) => void): () => void {
+  registerRealtimeReconnect(
+    handler: (reason: string, options?: RealtimeReconnectOptions) => void
+  ): () => void {
     this.#realtimeReconnect = handler;
     const pendingReason = this.#pendingForcedReconnectReason;
     if (pendingReason && this.status !== 'connecting') {
@@ -421,6 +481,7 @@ export class ServerConnection {
   }
 
   #scheduleRenewal(retryDelayMs?: number): void {
+    this.#renewalDeferredWhileHidden = false;
     if (this.#renewalTimer !== null) {
       clearTimeout(this.#renewalTimer);
       this.#renewalTimer = null;
@@ -431,6 +492,14 @@ export class ServerConnection {
     const delay = retryDelayMs ?? Math.max(0, remaining - refreshLead);
     this.#renewalTimer = setTimeout(() => {
       this.#renewalTimer = null;
+      // A mobile browser can freeze or end a hidden page while the refresh
+      // request is in flight. The server then commits a rotation that the
+      // client never stores. Renew when the page is visible again instead.
+      // Requests and realtime reconnects still renew on demand.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        this.#renewalDeferredWhileHidden = true;
+        return;
+      }
       void this.#registry.renewServerAuthentication(this.#serverId!, true).catch((error) => {
         console.warn('[auth:%s] background bearer renewal failed', this.#host, error);
         const retryRemaining = this.#accessTokenExpiresAt
@@ -474,6 +543,7 @@ export class ServerConnection {
 
           this.#lastVisibleAt = Date.now();
           this.#maintainBrowserSessionIfDue();
+          if (this.#renewalDeferredWhileHidden) this.#scheduleRenewal();
           if (hiddenDuration >= HIDDEN_RECONNECT_AFTER_MS) {
             this.forceReconnect(`tab visible after ${Math.round(hiddenDuration / 1000)}s hidden`);
           }

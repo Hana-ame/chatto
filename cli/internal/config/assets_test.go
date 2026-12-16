@@ -6,10 +6,23 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pelletier/go-toml/v2"
 )
+
+func TestGeneratedConfigOmitsAssetCache(t *testing.T) {
+	data, err := toml.Marshal(ChattoConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "[core.assets.cache]") {
+		t.Fatal("generated configuration contains removed asset cache settings")
+	}
+}
 
 func TestReadConfig_CoreProjectionSnapshotsFromEnv(t *testing.T) {
 	t.Setenv("CHATTO_WEBSERVER_PORT", "4000")
+	t.Setenv("CHATTO_WEBSERVER_URL", "http://localhost:4000")
 	t.Setenv("CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	t.Setenv("CHATTO_CORE_SECRET_KEY", "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
 	t.Setenv("CHATTO_CORE_ASSETS_SIGNING_SECRET", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
@@ -69,6 +82,7 @@ func TestReadConfig_S3PathPrefixFromTOMLAndEnv(t *testing.T) {
 
 	configContent := `
 [webserver]
+url = "http://localhost:4000"
 port = 5000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -154,6 +168,7 @@ func TestChattoConfig_Validate_S3(t *testing.T) {
 	baseConfig := func() ChattoConfig {
 		return ChattoConfig{
 			Webserver: WebserverConfig{
+				URL:                 "http://localhost:4000",
 				Port:                4000,
 				CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
@@ -374,8 +389,6 @@ func TestS3Config_Defaults(t *testing.T) {
 }
 
 func TestS3Config_UsePathStyleForEndpoint(t *testing.T) {
-	boolPtr := func(v bool) *bool { return &v }
-
 	tests := []struct {
 		name string
 		cfg  S3Config
@@ -408,12 +421,12 @@ func TestS3Config_UsePathStyleForEndpoint(t *testing.T) {
 		},
 		{
 			name: "explicit false overrides custom endpoint default",
-			cfg:  S3Config{Endpoint: "localhost:9000", PathStyle: boolPtr(false)},
+			cfg:  S3Config{Endpoint: "localhost:9000", PathStyle: new(false)},
 			want: false,
 		},
 		{
 			name: "explicit true overrides AWS endpoint default",
-			cfg:  S3Config{Endpoint: "s3.amazonaws.com", PathStyle: boolPtr(true)},
+			cfg:  S3Config{Endpoint: "s3.amazonaws.com", PathStyle: new(true)},
 			want: true,
 		},
 	}
@@ -427,6 +440,43 @@ func TestS3Config_UsePathStyleForEndpoint(t *testing.T) {
 	}
 }
 
+func TestS3Config_EndpointURL(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  S3Config
+		want string
+	}{
+		{
+			name: "adds https by default",
+			cfg:  S3Config{Endpoint: "s3.amazonaws.com"},
+			want: "https://s3.amazonaws.com",
+		},
+		{
+			name: "adds http when SSL is disabled",
+			cfg:  S3Config{Endpoint: "localhost:9000", UseSSL: new(false)},
+			want: "http://localhost:9000",
+		},
+		{
+			name: "keeps an explicit http scheme",
+			cfg:  S3Config{Endpoint: "http://minio:9000"},
+			want: "http://minio:9000",
+		},
+		{
+			name: "keeps an explicit https scheme when SSL is disabled",
+			cfg:  S3Config{Endpoint: "https://minio.example.com", UseSSL: new(false)},
+			want: "https://minio.example.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.EndpointURL(); got != tt.want {
+				t.Errorf("EndpointURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSkipSetupWizardConfiguration(t *testing.T) {
 	t.Setenv("CHATTO_CORE_SECRET_KEY", strings.Repeat("b", 64))
 	t.Setenv("CHATTO_CORE_ASSETS_SIGNING_SECRET", strings.Repeat("c", 64))
@@ -434,6 +484,7 @@ func TestSkipSetupWizardConfiguration(t *testing.T) {
 		t.Fatal("setup must default to enabled")
 	}
 	t.Setenv("CHATTO_WEBSERVER_PORT", "4000")
+	t.Setenv("CHATTO_WEBSERVER_URL", "http://localhost:4000")
 	t.Setenv("CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET", strings.Repeat("a", 64))
 	path := filepath.Join(t.TempDir(), "chatto.toml")
 	if err := os.WriteFile(path, []byte("[core]\nskip_setup_wizard = true\n"), 0600); err != nil {

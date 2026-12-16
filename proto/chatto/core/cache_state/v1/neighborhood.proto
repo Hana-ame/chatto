@@ -4,7 +4,7 @@ package chatto.core.cache_state.v1;
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "hmans.de/chatto/internal/pb/chatto/core/cache_state/v1;cachestatev1";
+option go_package = "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1;cachestatev1";
 
 // NeighborhoodDirectory is the latest Neighborhood discovery result stored
 // under neighborhood.directory in MEMORY_CACHE. Discovery replaces the complete
@@ -44,12 +44,15 @@ message NeighborhoodServerRecord {
   NeighborhoodImage banner = 8;
 }
 
-// NeighborhoodImage identifies one re-encoded public profile image in the
-// NEIGHBORHOOD_IMAGES object store.
+// NeighborhoodImage identifies one public profile image that the remote
+// image cache can serve.
 message NeighborhoodImage {
-  // Remote URL that supplied the image. Discovery reuses the stored copy
-  // while this URL is unchanged.
+  // Absolute remote URL of the image. Discovery resolves a relative URL
+  // against the server origin; records from older versions can still hold
+  // the relative URL, so readers resolve it again.
   string source_url = 1;
-  // Content-addressed object name in NEIGHBORHOOD_IMAGES.
+  // Legacy content hash of a copy under neighborhood_image.{object_name} in
+  // ASSET_CACHE. Current versions leave it empty and do not read it; older
+  // versions in a rolling upgrade still write it.
   string object_name = 2;
 }

@@ -22,6 +22,66 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// State of disconnecting a linked identity. Only ALLOWED enables the action.
+// UNSPECIFIED means not evaluated; older-server fallbacks may use account state.
+// Unknown future states remain disabled.
+// This does not replace fresh authentication or the mutation's eligibility check.
+type DisconnectEligibility int32
+
+const (
+	// Eligibility was not evaluated, including responses from older servers.
+	DisconnectEligibility_DISCONNECT_ELIGIBILITY_UNSPECIFIED DisconnectEligibility = 0
+	// Another enabled sign-in method would remain.
+	DisconnectEligibility_DISCONNECT_ELIGIBILITY_ALLOWED DisconnectEligibility = 1
+	// Disconnecting would leave no enabled sign-in method.
+	DisconnectEligibility_DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD DisconnectEligibility = 2
+	// The operator disabled user-initiated unlinking for this provider.
+	DisconnectEligibility_DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR DisconnectEligibility = 3
+)
+
+// Enum value maps for DisconnectEligibility.
+var (
+	DisconnectEligibility_name = map[int32]string{
+		0: "DISCONNECT_ELIGIBILITY_UNSPECIFIED",
+		1: "DISCONNECT_ELIGIBILITY_ALLOWED",
+		2: "DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD",
+		3: "DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR",
+	}
+	DisconnectEligibility_value = map[string]int32{
+		"DISCONNECT_ELIGIBILITY_UNSPECIFIED":                 0,
+		"DISCONNECT_ELIGIBILITY_ALLOWED":                     1,
+		"DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD": 2,
+		"DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR":        3,
+	}
+)
+
+func (x DisconnectEligibility) Enum() *DisconnectEligibility {
+	p := new(DisconnectEligibility)
+	*p = x
+	return p
+}
+
+func (x DisconnectEligibility) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DisconnectEligibility) Descriptor() protoreflect.EnumDescriptor {
+	return file_chatto_api_v1_external_identities_proto_enumTypes[0].Descriptor()
+}
+
+func (DisconnectEligibility) Type() protoreflect.EnumType {
+	return &file_chatto_api_v1_external_identities_proto_enumTypes[0]
+}
+
+func (x DisconnectEligibility) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DisconnectEligibility.Descriptor instead.
+func (DisconnectEligibility) EnumDescriptor() ([]byte, []int) {
+	return file_chatto_api_v1_external_identities_proto_rawDescGZIP(), []int{0}
+}
+
 // Public metadata for a configured external login provider.
 type ExternalIdentityProvider struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -33,9 +93,17 @@ type ExternalIdentityProvider struct {
 	// Linked identity subject hash for this provider, when linked.
 	LinkedIdentitySubjectHash string `protobuf:"bytes,7,opt,name=linked_identity_subject_hash,json=linkedIdentitySubjectHash,proto3" json:"linked_identity_subject_hash,omitempty"`
 	// Shared provider metadata.
-	Provider      *ProviderMetadata `protobuf:"bytes,8,opt,name=provider,proto3" json:"provider,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Provider *ProviderMetadata `protobuf:"bytes,8,opt,name=provider,proto3" json:"provider,omitempty"`
+	// True when the signed-in browser can confirm a recent sign-in through this
+	// provider by opening `/auth/providers/{id}/reverify` with a `redirect`
+	// path. The provider must be an OpenID Connect provider linked to the user,
+	// and the request must use a browser cookie session. A successful
+	// re-verification marks the current session fresh for 30 minutes and returns
+	// with `reverified=1`; a failure returns with an `error` code. Always false
+	// for bearer credentials.
+	ReverificationAvailable bool `protobuf:"varint,9,opt,name=reverification_available,json=reverificationAvailable,proto3" json:"reverification_available,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *ExternalIdentityProvider) Reset() {
@@ -96,6 +164,13 @@ func (x *ExternalIdentityProvider) GetProvider() *ProviderMetadata {
 	return nil
 }
 
+func (x *ExternalIdentityProvider) GetReverificationAvailable() bool {
+	if x != nil {
+		return x.ReverificationAvailable
+	}
+	return false
+}
+
 // Linked provider identity metadata for the authenticated user's settings UI.
 type LinkedExternalIdentity struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -106,7 +181,13 @@ type LinkedExternalIdentity struct {
 	// Current or fallback provider label.
 	ProviderLabel string `protobuf:"bytes,3,opt,name=provider_label,json=providerLabel,proto3" json:"provider_label,omitempty"`
 	// Stable one-way subject hash, useful only as a UI/list key.
-	SubjectHash   string `protobuf:"bytes,4,opt,name=subject_hash,json=subjectHash,proto3" json:"subject_hash,omitempty"`
+	SubjectHash string `protobuf:"bytes,4,opt,name=subject_hash,json=subjectHash,proto3" json:"subject_hash,omitempty"`
+	// Disconnect eligibility evaluated by ListExternalIdentities.
+	DisconnectEligibility DisconnectEligibility `protobuf:"varint,5,opt,name=disconnect_eligibility,json=disconnectEligibility,proto3,enum=chatto.api.v1.DisconnectEligibility" json:"disconnect_eligibility,omitempty"`
+	// Human-readable name of the linked account at the provider, for example an
+	// AT Protocol handle without @. Empty when the server cannot resolve one,
+	// including for provider types that do not supply a public account name.
+	AccountLabel  string `protobuf:"bytes,6,opt,name=account_label,json=accountLabel,proto3" json:"account_label,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -165,6 +246,20 @@ func (x *LinkedExternalIdentity) GetProviderLabel() string {
 func (x *LinkedExternalIdentity) GetSubjectHash() string {
 	if x != nil {
 		return x.SubjectHash
+	}
+	return ""
+}
+
+func (x *LinkedExternalIdentity) GetDisconnectEligibility() DisconnectEligibility {
+	if x != nil {
+		return x.DisconnectEligibility
+	}
+	return DisconnectEligibility_DISCONNECT_ELIGIBILITY_UNSPECIFIED
+}
+
+func (x *LinkedExternalIdentity) GetAccountLabel() string {
+	if x != nil {
+		return x.AccountLabel
 	}
 	return ""
 }
@@ -469,18 +564,21 @@ var File_chatto_api_v1_external_identities_proto protoreflect.FileDescriptor
 
 const file_chatto_api_v1_external_identities_proto_rawDesc = "" +
 	"\n" +
-	"'chatto/api/v1/external_identities.proto\x12\rchatto.api.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1achatto/api/v1/common.proto\"\xed\x01\n" +
+	"'chatto/api/v1/external_identities.proto\x12\rchatto.api.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1achatto/api/v1/common.proto\"\xa8\x02\n" +
 	"\x18ExternalIdentityProvider\x12\x19\n" +
 	"\blink_url\x18\x05 \x01(\tR\alinkUrl\x12\x16\n" +
 	"\x06linked\x18\x06 \x01(\bR\x06linked\x12?\n" +
 	"\x1clinked_identity_subject_hash\x18\a \x01(\tR\x19linkedIdentitySubjectHash\x12;\n" +
-	"\bprovider\x18\b \x01(\v2\x1f.chatto.api.v1.ProviderMetadataR\bproviderJ\x04\b\x01\x10\x05R\x02idR\x04typeR\x05labelR\tlogin_url\"\xa8\x01\n" +
+	"\bprovider\x18\b \x01(\v2\x1f.chatto.api.v1.ProviderMetadataR\bprovider\x129\n" +
+	"\x18reverification_available\x18\t \x01(\bR\x17reverificationAvailableJ\x04\b\x01\x10\x05R\x02idR\x04typeR\x05labelR\tlogin_url\"\xaa\x02\n" +
 	"\x16LinkedExternalIdentity\x12\x1f\n" +
 	"\vprovider_id\x18\x01 \x01(\tR\n" +
 	"providerId\x12#\n" +
 	"\rprovider_type\x18\x02 \x01(\tR\fproviderType\x12%\n" +
 	"\x0eprovider_label\x18\x03 \x01(\tR\rproviderLabel\x12!\n" +
-	"\fsubject_hash\x18\x04 \x01(\tR\vsubjectHash\"\x1f\n" +
+	"\fsubject_hash\x18\x04 \x01(\tR\vsubjectHash\x12[\n" +
+	"\x16disconnect_eligibility\x18\x05 \x01(\x0e2$.chatto.api.v1.DisconnectEligibilityR\x15disconnectEligibility\x12#\n" +
+	"\raccount_label\x18\x06 \x01(\tR\faccountLabel\"\x1f\n" +
 	"\x1dListExternalIdentitiesRequest\"\xbb\x01\n" +
 	"\x1eListExternalIdentitiesResponse\x12E\n" +
 	"\tproviders\x18\x01 \x03(\v2'.chatto.api.v1.ExternalIdentityProviderR\tproviders\x12R\n" +
@@ -495,8 +593,13 @@ const file_chatto_api_v1_external_identities_proto_rawDesc = "" +
 	"!DisconnectExternalIdentityRequest\x12*\n" +
 	"\fsubject_hash\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x10\x01R\vsubjectHash\x12)\n" +
 	"\x10current_password\x18\x02 \x01(\tR\x0fcurrentPassword\"8\n" +
-	"\"DisconnectExternalIdentityResponseJ\x04\b\x01\x10\x02R\fdisconnectedB\xb3\x01\n" +
-	"\x11com.chatto.api.v1B\x17ExternalIdentitiesProtoP\x01Z/hmans.de/chatto/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
+	"\"DisconnectExternalIdentityResponseJ\x04\b\x01\x10\x02R\fdisconnected*\xcc\x01\n" +
+	"\x15DisconnectEligibility\x12&\n" +
+	"\"DISCONNECT_ELIGIBILITY_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eDISCONNECT_ELIGIBILITY_ALLOWED\x10\x01\x126\n" +
+	"2DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD\x10\x02\x12/\n" +
+	"+DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR\x10\x03B\xc4\x01\n" +
+	"\x11com.chatto.api.v1B\x17ExternalIdentitiesProtoP\x01Z@github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
 
 var (
 	file_chatto_api_v1_external_identities_proto_rawDescOnce sync.Once
@@ -510,27 +613,30 @@ func file_chatto_api_v1_external_identities_proto_rawDescGZIP() []byte {
 	return file_chatto_api_v1_external_identities_proto_rawDescData
 }
 
+var file_chatto_api_v1_external_identities_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_chatto_api_v1_external_identities_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_chatto_api_v1_external_identities_proto_goTypes = []any{
-	(*ExternalIdentityProvider)(nil),           // 0: chatto.api.v1.ExternalIdentityProvider
-	(*LinkedExternalIdentity)(nil),             // 1: chatto.api.v1.LinkedExternalIdentity
-	(*ListExternalIdentitiesRequest)(nil),      // 2: chatto.api.v1.ListExternalIdentitiesRequest
-	(*ListExternalIdentitiesResponse)(nil),     // 3: chatto.api.v1.ListExternalIdentitiesResponse
-	(*StartExternalIdentityLinkRequest)(nil),   // 4: chatto.api.v1.StartExternalIdentityLinkRequest
-	(*StartExternalIdentityLinkResponse)(nil),  // 5: chatto.api.v1.StartExternalIdentityLinkResponse
-	(*DisconnectExternalIdentityRequest)(nil),  // 6: chatto.api.v1.DisconnectExternalIdentityRequest
-	(*DisconnectExternalIdentityResponse)(nil), // 7: chatto.api.v1.DisconnectExternalIdentityResponse
-	(*ProviderMetadata)(nil),                   // 8: chatto.api.v1.ProviderMetadata
+	(DisconnectEligibility)(0),                 // 0: chatto.api.v1.DisconnectEligibility
+	(*ExternalIdentityProvider)(nil),           // 1: chatto.api.v1.ExternalIdentityProvider
+	(*LinkedExternalIdentity)(nil),             // 2: chatto.api.v1.LinkedExternalIdentity
+	(*ListExternalIdentitiesRequest)(nil),      // 3: chatto.api.v1.ListExternalIdentitiesRequest
+	(*ListExternalIdentitiesResponse)(nil),     // 4: chatto.api.v1.ListExternalIdentitiesResponse
+	(*StartExternalIdentityLinkRequest)(nil),   // 5: chatto.api.v1.StartExternalIdentityLinkRequest
+	(*StartExternalIdentityLinkResponse)(nil),  // 6: chatto.api.v1.StartExternalIdentityLinkResponse
+	(*DisconnectExternalIdentityRequest)(nil),  // 7: chatto.api.v1.DisconnectExternalIdentityRequest
+	(*DisconnectExternalIdentityResponse)(nil), // 8: chatto.api.v1.DisconnectExternalIdentityResponse
+	(*ProviderMetadata)(nil),                   // 9: chatto.api.v1.ProviderMetadata
 }
 var file_chatto_api_v1_external_identities_proto_depIdxs = []int32{
-	8, // 0: chatto.api.v1.ExternalIdentityProvider.provider:type_name -> chatto.api.v1.ProviderMetadata
-	0, // 1: chatto.api.v1.ListExternalIdentitiesResponse.providers:type_name -> chatto.api.v1.ExternalIdentityProvider
-	1, // 2: chatto.api.v1.ListExternalIdentitiesResponse.linked_identities:type_name -> chatto.api.v1.LinkedExternalIdentity
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	9, // 0: chatto.api.v1.ExternalIdentityProvider.provider:type_name -> chatto.api.v1.ProviderMetadata
+	0, // 1: chatto.api.v1.LinkedExternalIdentity.disconnect_eligibility:type_name -> chatto.api.v1.DisconnectEligibility
+	1, // 2: chatto.api.v1.ListExternalIdentitiesResponse.providers:type_name -> chatto.api.v1.ExternalIdentityProvider
+	2, // 3: chatto.api.v1.ListExternalIdentitiesResponse.linked_identities:type_name -> chatto.api.v1.LinkedExternalIdentity
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_chatto_api_v1_external_identities_proto_init() }
@@ -544,13 +650,14 @@ func file_chatto_api_v1_external_identities_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chatto_api_v1_external_identities_proto_rawDesc), len(file_chatto_api_v1_external_identities_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_chatto_api_v1_external_identities_proto_goTypes,
 		DependencyIndexes: file_chatto_api_v1_external_identities_proto_depIdxs,
+		EnumInfos:         file_chatto_api_v1_external_identities_proto_enumTypes,
 		MessageInfos:      file_chatto_api_v1_external_identities_proto_msgTypes,
 	}.Build()
 	File_chatto_api_v1_external_identities_proto = out.File

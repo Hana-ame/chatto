@@ -2,7 +2,7 @@ package core
 
 import (
 	"errors"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 	"testing"
 	"time"
 
@@ -10,9 +10,9 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/core/subjects"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
+	"github.com/chattocorp/chatto/cli/internal/core/subjects"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
 )
 
 func subscribeRoomReadPubSubEvents(t *testing.T, nc *nats.Conn, userID string) *nats.Subscription {
@@ -66,9 +66,9 @@ func TestReadStateModel_MarkRoomAsReadSkipsPubSubEventWhenCursorUnchanged(t *tes
 	core, nc := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	poster, _ := core.CreateUser(ctx, "system", "read-signal-poster", "Read Signal Poster", "password123")
-	reader, _ := core.CreateUser(ctx, "system", "read-signal-reader", "Read Signal Reader", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	poster := mustCreateUser(t, ctx, core, "system", "read-signal-poster", "Read Signal Poster", "password123")
+	reader := mustCreateUser(t, ctx, core, "system", "read-signal-reader", "Read Signal Reader", "password123")
 	if _, err := core.JoinRoom(ctx, poster.Id, KindChannel, poster.Id, room.Id); err != nil {
 		t.Fatalf("JoinRoom poster: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestReadStateModel_MarkRoomAsReadSkipsPubSubEventWhenCursorUnchanged(t *tes
 	if err != nil {
 		t.Fatalf("PostMessage: %v", err)
 	}
-	if err := core.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, posted.Id); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, posted.Id); err != nil {
 		t.Fatalf("SetLastReadEventID: %v", err)
 	}
 
@@ -102,9 +102,9 @@ func TestReadStateModel_MarkRoomAsReadPublishesPubSubEventWhenCursorAdvances(t *
 	core, nc := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	poster, _ := core.CreateUser(ctx, "system", "read-advance-poster", "Read Advance Poster", "password123")
-	reader, _ := core.CreateUser(ctx, "system", "read-advance-reader", "Read Advance Reader", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	poster := mustCreateUser(t, ctx, core, "system", "read-advance-poster", "Read Advance Poster", "password123")
+	reader := mustCreateUser(t, ctx, core, "system", "read-advance-reader", "Read Advance Reader", "password123")
 	if _, err := core.JoinRoom(ctx, poster.Id, KindChannel, poster.Id, room.Id); err != nil {
 		t.Fatalf("JoinRoom poster: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestReadStateModel_MarkRoomAsReadPublishesPubSubEventWhenCursorAdvances(t *
 	if err != nil {
 		t.Fatalf("PostMessage first: %v", err)
 	}
-	if err := core.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, first.Id); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, first.Id); err != nil {
 		t.Fatalf("SetLastReadEventID: %v", err)
 	}
 	if _, err := core.PostMessage(ctx, KindChannel, room.Id, poster.Id, "second", nil, "", "", nil, false); err != nil {
@@ -135,9 +135,9 @@ func TestReadStateModel_MarkRoomAsReadPublishesPubSubEventWhenOccurrencesBecomeR
 	core, nc := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	poster, _ := core.CreateUser(ctx, "system", "read-notify-poster", "Read Notify Poster", "password123")
-	reader, _ := core.CreateUser(ctx, "system", "read-notify-reader", "Read Notify Reader", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	poster := mustCreateUser(t, ctx, core, "system", "read-notify-poster", "Read Notify Poster", "password123")
+	reader := mustCreateUser(t, ctx, core, "system", "read-notify-reader", "Read Notify Reader", "password123")
 	if _, err := core.JoinRoom(ctx, poster.Id, KindChannel, poster.Id, room.Id); err != nil {
 		t.Fatalf("JoinRoom poster: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestReadStateModel_MarkRoomAsReadPublishesPubSubEventWhenOccurrencesBecomeR
 	if err != nil {
 		t.Fatalf("PostMessage second: %v", err)
 	}
-	if err := core.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, second.Id); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, second.Id); err != nil {
 		t.Fatalf("SetLastReadEventID: %v", err)
 	}
 	firstEntry, ok := core.roomModel.timelineEntry(first.Id)
@@ -195,9 +195,9 @@ func TestReadStateModel_MarkRoomAsReadPublishesPubSubEventWhenOccurrencesBecomeR
 func TestNotificationReadBoundaryReconciliationRepairsInterruptedHandshake(t *testing.T) {
 	chattoCore, _ := setupTestCore(t)
 	ctx := testContext(t)
-	room, _ := chattoCore.CreateRoom(ctx, "test-user", KindChannel, "", "Read repair", "")
-	poster, _ := chattoCore.CreateUser(ctx, SystemActorID, "read-repair-poster", "Read Repair Poster", "password123")
-	reader, _ := chattoCore.CreateUser(ctx, SystemActorID, "read-repair-reader", "Read Repair Reader", "password123")
+	room := mustCreateRoom(t, ctx, chattoCore, "test-user", KindChannel, "", "Read repair", "")
+	poster := mustCreateUser(t, ctx, chattoCore, SystemActorID, "read-repair-poster", "Read Repair Poster", "password123")
+	reader := mustCreateUser(t, ctx, chattoCore, SystemActorID, "read-repair-reader", "Read Repair Reader", "password123")
 	for _, userID := range []string{poster.Id, reader.Id} {
 		if _, err := chattoCore.JoinRoom(ctx, userID, KindChannel, userID, room.Id); err != nil {
 			t.Fatalf("JoinRoom %s: %v", userID, err)

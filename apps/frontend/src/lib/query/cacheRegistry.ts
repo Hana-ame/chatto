@@ -28,9 +28,11 @@ export type ServerQueryCache = {
   refreshAdmin(serverId: string): void;
   /** Refresh role displays without invalidating the private-data generation. */
   refreshRoles(serverId: string): void;
+  /** Cancel and remove reads for a deleted member’s public profile. */
+  removeProfile(serverId: string, userId: string): void;
   /** Remove admin snapshots that can retain a removed user's private data. */
   removeAdminUser(serverId: string, userId: string): void;
-  /** Reconcile cached room groups with the visible groups of the projection. */
+  /** Reconcile visible room groups and refresh matrix columns after layout changes. */
   reconcileAdminRoomGroups(serverId: string, visibleGroupIds: readonly string[]): void;
 };
 
@@ -51,6 +53,8 @@ export type FollowedThreadCache = {
 
 /** Room-member snapshot operations registered by `query/roomMembers`. */
 export type RoomMemberQueryCache = {
+  /** Refresh member lists and invitation candidates after membership changes. */
+  refreshRoom(serverId: string, roomId: string): Promise<void>;
   /** Remove every session's member snapshots of a room the viewer lost. */
   purgeRoom(serverId: string, roomId: string): void;
   /** Remove a deleted user from every cached member and eligible-user list. */
@@ -156,6 +160,7 @@ export function connectQueryCaches(store: ServerStateStore): () => void {
     store.onUserDeleted((userId) => {
       queryCaches.followedThreads?.reset(serverId);
       queryCaches.roomMembers?.scrubUser(serverId, userId);
+      queryCaches.server?.removeProfile(serverId, userId);
       removeRegisteredAdminUserQueries(serverId, userId);
     }),
     store.onAuthorityChanged(({ lost }) => {
@@ -183,6 +188,11 @@ function refreshAfterUpdate(serverId: string, update: RealtimeProjectionUpdate):
   }
   const payload = update.event?.event;
   switch (payload?.case) {
+    case 'userJoinedRoom':
+    case 'userLeftRoom':
+    case 'roomUniversalChanged':
+      void queryCaches.roomMembers?.refreshRoom(serverId, payload.value.roomId);
+      return;
     case 'roleAssigned':
     case 'roleRevoked':
     case 'roleDeleted':

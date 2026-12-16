@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Yardım",
     "toggle_sidebar": "Kenar çubuğunu aç/kapat",
     "notifications": "Bildirimler",
     "open_quick_switcher": "Hızlı değiştiriciyi aç",
-    "quick_switcher_shortcut": "Hızlı değiştirici (Cmd+K)",
     "realtime_paused": "Gerçek zamanlı güncellemeler duraklatıldı. Yeniden bağlanılıyor...",
     "update_available": "Yeni bir sürüm mevcut",
     "reload": "Yeniden yükle",
-    "sign_out": "Oturumu kapat",
     "close": "Kapat",
     "auth_status": {
       "origin_title": "Oturumun süresi doldu",
@@ -65,12 +64,14 @@
       "loading": "Yükleniyor..."
     },
     "image_modal": {
+      "open_larger": "Daha büyük açın",
       "previous": "Önceki resim",
       "next": "Sonraki resim",
       "fallback_alt": "Resim",
       "zoom_in": "Yakınlaştır",
       "zoom_out": "Uzaklaştır",
       "fit": "Sığdır",
+      "pause_animation": "Animasyonu duraklatın",
       "details": "Ayrıntılar",
       "file_type": "Dosya türü"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Yükleniyor...",
       "empty": "Eşleşme yok",
-      "clear": "Temizle"
+      "clear": "Temizle",
+      "remove": "{label} seçimini kaldır"
     },
     "expiry": {
       "24h": "24 saat",
@@ -93,8 +95,7 @@
       "error_future": "Son kullanma tarihi gelecekte olmalıdır."
     },
     "form": {
-      "required": "Gerekli",
-      "max_bytes": "Maksimum {max} bayt; bazı karakterler birden fazla bayt kullanır."
+      "required": "Gerekli"
     },
     "dates": {
       "today": "Bugün",

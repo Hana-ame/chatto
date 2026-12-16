@@ -1,6 +1,44 @@
 {
   "room": {
+    "format": {
+      "label": "Formato da sala",
+      "chat": "Conversa",
+      "call": "Chamada",
+      "description": "Escolhe como a sala é organizada."
+    },
+    "notice": {
+      "title": "Aviso da sala",
+      "dismiss": "Fechar",
+      "body": "Aviso (Markdown)",
+      "too_long": "Os avisos podem conter no máximo {max} caracteres, incluindo espaços em branco.",
+      "help": "Guarde as correções sem voltar a mostrar o aviso. Anuncie-o para o mostrar novamente aos membros que o fecharam nos seus dispositivos.",
+      "conflict": "Este aviso foi alterado durante a edição. O rascunho continua disponível. Copie-o se necessário e carregue o aviso atual antes de guardar novamente.",
+      "reload": "Carregar aviso atual",
+      "save": "Atualizar",
+      "republish": "Anunciar",
+      "clear": "Limpar",
+      "clear_confirm_title": "Limpar o aviso da sala?",
+      "clear_confirm_description": "Esta ação remove imediatamente o aviso ativo para todos na sala. As alterações não guardadas não serão publicadas.",
+      "empty": "Não foi publicado nenhum aviso.",
+      "load_failed": "Não foi possível carregar o aviso.",
+      "edit": "Editar aviso"
+    },
+    "information": {
+      "description": "Descrição",
+      "created": "Criada",
+      "title": "Informações da sala",
+      "basic": "Geral",
+      "pinned_messages": "Mensagens afixadas",
+      "threads": "Tópicos",
+      "slow_mode": "Modo lento",
+      "channel_slow_mode": "Modo lento do canal",
+      "thread_slow_mode": "Modo lento das conversas",
+      "slow_mode_off": "Desativado"
+    },
     "create": {
+      "private_permanence": "Uma sala privada mantém-se sempre privada.",
+      "private_label": "Sala privada",
+      "private_description": "Podes entrar por convite ou quando alguém que gere a sala te adiciona.",
       "title": "Criar uma nova sala",
       "description": "As salas são conversas dentro do seu servidor.",
       "name_placeholder": "Introduza o nome da sala",
@@ -35,8 +73,11 @@
     "leave": {
       "title": "Sair da sala",
       "action": "Sair da sala",
-      "prompt": "Tem a certeza que pretende sair do #{room}? Pode voltar mais tarde.",
-      "failed": "Falha ao sair da sala"
+      "prompt": "Tem a certeza que pretende sair do #{room}?",
+      "failed": "Falha ao sair da sala",
+      "join_later": "Pode voltar mais tarde.",
+      "need_invite": "Vais precisar de um novo convite para entrar nesta sala.",
+      "rejoin_unknown": "Podes precisar de um novo convite para voltar."
     },
     "directory": {
       "universal_title": "As salas universais são unidas automaticamente",
@@ -59,7 +100,14 @@
       "join_group_failed": "Falha ao entrar no grupo",
       "left": "Esquerda #{room}",
       "left_generic": "Esquerda da sala",
-      "leave_confirm": "Tem a certeza que pretende sair do #{room}?"
+      "leave_confirm": "Tem a certeza que pretende sair do #{room}?",
+      "invited": "Convidado",
+      "filter_label": "Mostrar salas",
+      "filter_all": "Todas",
+      "filter_not_joined": "Sem adesão",
+      "empty_joined": "Ainda não aderiu a nenhuma sala.",
+      "empty_not_joined": "Aderiu a todas as salas disponíveis.",
+      "new": "Nova"
     },
     "server": {
       "remove_title": "Remover servidor",
@@ -73,7 +121,8 @@
       "beginning": "Este é o início desta conversa.",
       "read_denied": "Não tens permissão para ler mensagens nesta sala.",
       "limited_empty": "Ainda não há conversas que possas ler.",
-      "loading": "A carregar mensagens..."
+      "loading": "A carregar mensagens...",
+      "load_failed": "Não foi possível carregar as mensagens."
     },
     "message": {
       "empty": "Ainda não há mensagens",
@@ -97,7 +146,8 @@
         "edit": "Editar mensagem",
         "more": "Mais ações",
         "edit_short": "Editar",
-        "copy_text": "Copiar texto",
+        "copy_text": "Copiar texto da mensagem",
+        "copy_selected_text": "Copiar texto selecionado",
         "copy_text_failed": "Não foi possível copiar o texto",
         "copy_link": "Copiar link",
         "copy_message_link": "Copiar ligação da mensagem",
@@ -106,7 +156,8 @@
         "message_link_copied": "Ligação da mensagem copiada",
         "copy_link_failed": "Não foi possível copiar a ligação",
         "image_copied": "Imagem copiada",
-        "copy_image_failed": "Não foi possível copiar a imagem"
+        "copy_image_failed": "Não foi possível copiar a imagem",
+        "view_reactions": "Ver reações"
       },
       "meta": {
         "echo": "Eco",
@@ -124,6 +175,7 @@
         "reaction_users_more": "+ {count} mais",
         "copy_link_title": "Clique para copiar o link desta mensagem",
         "in_reply_to": "em resposta a",
+        "from_thread": "Do tópico",
         "reply_preview_fallback": "Mensagem",
         "deleted": "Esta mensagem foi eliminada."
       },
@@ -168,6 +220,7 @@
       "delete_label": "Apagar anexo",
       "delete_failed": "Falha ao eliminar anexo",
       "view_label": "Ver {filename}",
+      "save_or_share": "Guardar ou partilhar…",
       "download_label": "Transferir {filename}",
       "image_refresh_failed": "Não foi possível atualizar o link da imagem",
       "download_refresh_failed": "Não foi possível atualizar o link de download",
@@ -235,7 +288,7 @@
       "unpin_prompt": "Tem a certeza de que pretende remover esta mensagem fixada?",
       "loading": "A carregar mensagens fixadas...",
       "empty_title": "Nenhuma mensagem fixada",
-      "empty_description": "Os gestores da sala podem fixar mensagens importantes aqui.",
+      "empty_description": "As mensagens fixadas aparecem aqui.",
       "error_title": "Mensagens fixadas indisponíveis",
       "error_description": "Não foi possível carregar as mensagens fixadas. Tente novamente dentro de instantes.",
       "update_failed": "Não foi possível atualizar a mensagem fixada"
@@ -246,6 +299,7 @@
     "thread": {
       "title": "Tópico em #{room}",
       "back_to_room": "De volta à sala",
+      "participants": "Participantes da conversa ({count})",
       "follow": "Seguir tópico",
       "unfollow": "Deixar de seguir o tópico",
       "close": "Fechar tópico",
@@ -255,6 +309,89 @@
     "jump_to_present": "Ir para o presente",
     "jump_failed": "Não foi possível saltar para esta mensagem.",
     "unread_separator": "Novas mensagens",
-    "close_extras": "Fechar extras do quarto"
+    "close_extras": "Fechar extras do quarto",
+    "dm": {
+      "deactivated_user_notice": "Esta conta está desativada. Esta pessoa não pode ler nem responder às mensagens.",
+      "deleted_user_notice": "O outro utilizador foi eliminado."
+    },
+    "management": {
+      "room_name_too_long": "O nome da sala não pode ter mais de 30 caracteres",
+      "room_name_invalid": "O nome da sala não pode conter quebras de linha nem caracteres de controlo",
+      "create_room": "Criar sala",
+      "reorder_groups_failed": "Falha ao reordenar grupos: {error}",
+      "room_created": "Sala criada",
+      "link_updated": "Link atualizado",
+      "link_created": "Link criado",
+      "save_link_failed": "Falha ao guardar link: {error}",
+      "group_deleted": "Grupo eliminado",
+      "delete_group_failed": "Falha ao eliminar grupo: {error}",
+      "link_deleted": "Link eliminado",
+      "delete_link_failed": "Falha ao eliminar ligação: {error}",
+      "room_archived": "Sala arquivada",
+      "archive_room_failed": "Falha ao arquivar a sala: {error}",
+      "drag_room": "Arraste para reordenar a sala",
+      "drag_link": "Arraste para reordenar a ligação",
+      "drag_group": "Arraste para reordenar o grupo",
+      "new_room": "Criar sala",
+      "new_link": "Criar link",
+      "delete_group": "Apagar grupo",
+      "edit_link": "Editar link",
+      "delete_link": "Apagar link",
+      "create_link": "Criar link",
+      "label": "Etiqueta",
+      "url": "URL",
+      "link_url_placeholder": "https://docs.example.com ou /docs",
+      "delete_group_prompt": "Tem a certeza que pretende eliminar o conjunto {name}?",
+      "delete_link_prompt": "Tem a certeza que pretende eliminar {label}?",
+      "archive_room": "Arquivar sala",
+      "archive_room_prompt": "Tem a certeza que pretende arquivar #{room}? Os membros deixarão de poder aceder a esta sala.",
+      "group_created": "Grupo criado",
+      "create_group_failed": "Falha ao criar grupo: {error}",
+      "group_name": "Nome do grupo",
+      "group_name_placeholder": "por exemplo, Geral, Projetos, Equipas",
+      "create_group": "Criar grupo",
+      "new_group": "Novo grupo",
+      "threading_mode_required": "Obrigatório",
+      "threading_mode_encouraged": "Recomendado",
+      "threading_mode_enabled": "Ativado",
+      "threading_mode_disabled": "Desativado"
+    },
+    "moderation": {
+      "removing": "A remover...",
+      "remove_action": "Remover da sala",
+      "lift_title": "Levantar a suspensão de {user}",
+      "lift": "Levantar suspensão",
+      "lifting": "A levantar...",
+      "no_suspension": "Sem suspensão — pode voltar a entrar",
+      "indefinite": "Indefinida",
+      "remove_title": "Remover {user} da sala",
+      "suspension_period": "Período de suspensão"
+    },
+    "history": {
+      "include": "Incluir conversas anteriores",
+      "include_description": "Deixe a caixa desmarcada para partilhar apenas as conversas iniciadas depois de os novos membros aderirem à sala.",
+      "new_only": "Os novos membros podem ler as conversas iniciadas depois de aderirem à sala.",
+      "included": "Este convite inclui as conversas anteriores.",
+      "upgrade_required": "Atualize este servidor para controlar o histórico das salas privadas."
+    },
+    "invitation": {
+      "invite": "Convidar membro",
+      "invited": "Recebeu um convite",
+      "sent": "Convites enviados",
+      "expires": "Expira em {date}",
+      "unavailable": "Não é possível aceitar este convite de momento. Ainda o pode recusar.",
+      "accept": "Aceitar convite",
+      "decline": "Recusar",
+      "title": "Convidar membros para #{room}",
+      "description": "Escolhe quem queres convidar. Os utilizadores convidados receberão uma notificação e terão sete dias para aceitar ou recusar.",
+      "members": "Membros",
+      "send": "Enviar convites",
+      "failed": "Não foi possível convidar {name}: {error}",
+      "already_member": "Já está nesta sala",
+      "invited_by": "Recebeste um convite de",
+      "decline_title": "Recusar convite?",
+      "decline_join_later": "Podes entrar nesta sala mais tarde.",
+      "decline_need_invite": "Vais precisar de um novo convite para entrar nesta sala."
+    }
   }
 }

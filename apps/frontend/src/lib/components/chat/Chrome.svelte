@@ -11,11 +11,11 @@
   import ServerHeader from './ServerHeader.svelte';
   import ServerBanner from './ServerBanner.svelte';
   import ServerSubscriptionMarker from './ServerSubscriptionMarker.svelte';
-  import SidebarNav from '$lib/components/SidebarNav.svelte';
+  import OwnerWelcomeDialog from './OwnerWelcomeDialog.svelte';
+  import SettingsSidebar from '$lib/components/settings/SettingsSidebar.svelte';
   import MyThreadsNavItem from './MyThreadsNavItem.svelte';
-  import { MessageSearchState } from '$lib/state/server/messageSearch';
-  import { serverStorageKey } from '@chatto/client/storage/serverStorage';
-  import { getAdminNavItems } from './adminNav';
+  import { getSettingsNavGroups } from '$lib/navigation/settingsNav';
+  import { useSettingsManagementNav } from '$lib/navigation/settingsManagementNav';
   import { m } from '$lib/i18n/messages';
   import {
     DEFAULT_SERVER_SETTINGS_ROUTE,
@@ -25,6 +25,7 @@
   let { children }: { children?: Snippet } = $props();
 
   const serverScope = useServerScope();
+  const managementItems = useSettingsManagementNav();
   const serverSegment = $derived(serverIdToSegment(serverScope.serverId));
   const activeStore = serverScope.store;
 
@@ -43,51 +44,6 @@
   const isSettingsMode = $derived(page.url.pathname.startsWith(settingsPrefix));
   const isServerSettingsMode = $derived(isSettingsMode || isManageMode);
 
-  const userPreferenceNavItems = $derived([
-    {
-      href: resolve('/chat/[serverId]/settings/account', { serverId: serverSegment }),
-      label: m('settings.nav.account'),
-      icon: 'iconify icon-[uil--setting]'
-    },
-    {
-      href: resolve('/chat/[serverId]/settings/profile', { serverId: serverSegment }),
-      label: m('settings.nav.profile'),
-      icon: 'iconify icon-[uil--user]'
-    },
-    {
-      href: resolve('/chat/[serverId]/settings/time', { serverId: serverSegment }),
-      label: m('settings.preferences.title'),
-      icon: 'iconify icon-[uil--clock]'
-    },
-    {
-      href: resolve('/chat/[serverId]/settings/notifications', { serverId: serverSegment }),
-      label: m('settings.nav.notifications'),
-      icon: 'iconify icon-[uil--bell]'
-    }
-  ]);
-  const appPreferenceNavItems = $derived([
-    {
-      href: resolve(DEFAULT_SERVER_SETTINGS_ROUTE, { serverId: serverSegment }),
-      label: m('settings.app_preferences.appearance.title'),
-      icon: 'iconify icon-[uil--palette]'
-    },
-    {
-      href: resolve('/chat/[serverId]/settings/language', { serverId: serverSegment }),
-      label: m('settings.preferences.language.title'),
-      icon: 'iconify icon-[uil--language]'
-    },
-    {
-      href: resolve('/chat/[serverId]/settings/composer', { serverId: serverSegment }),
-      label: m('settings.app_preferences.composer.title'),
-      icon: 'iconify icon-[uil--edit]'
-    },
-    {
-      href: resolve('/chat/[serverId]/settings/voice', { serverId: serverSegment }),
-      label: m('voice.preferences.title'),
-      icon: 'iconify icon-[uil--headphones]'
-    }
-  ]);
-
   // Detect if we're on the server Overview page
   const isHomeActive = $derived(
     page.url.pathname === resolve('/chat/[serverId]/overview', { serverId: serverSegment })
@@ -95,19 +51,15 @@
 
   const searchHref = $derived(resolve('/chat/[serverId]/search', { serverId: serverSegment }));
   const isSearchActive = $derived(page.url.pathname === searchHref);
-  // Chrome renders before discovery confirms the server version. Do not query
-  // search status on a server this client does not support.
-  const serverSupported = $derived(activeStore.serverInfo.isSupportedVersion);
+  // Wait for remote discovery, but allow best-effort feature requests.
+  const serverCanConnect = $derived(activeStore.serverInfo.canConnect);
   const messageSearchAvailable = $derived(
-    serverSupported &&
-      (serverUi(activeStore).messageSearch.statusError ||
-        (serverUi(activeStore).messageSearch.statusLoaded &&
-          serverUi(activeStore).messageSearch.status.state !== MessageSearchState.DISABLED))
+    serverCanConnect && serverUi(activeStore).messageSearch.availability.showSearchControls
   );
 
   $effect(() => {
-    if (serverSupported && activeStore.isAuthenticated)
-      void serverUi(activeStore).messageSearch.ensureStatus();
+    if (serverCanConnect && activeStore.isAuthenticated)
+      void serverUi(activeStore).messageSearch.availability.ensureStatus();
   });
 
   // Detect if we're on the My Threads page
@@ -130,9 +82,7 @@
   let bannerUrl = $derived(serverData?.bannerUrl ?? null);
 
   // Admin navigation items - filtered based on permissions
-  const adminNavItems = $derived(
-    getAdminNavItems({ serverSegment, permissions: activeStore.permissions })
-  );
+  const adminNavItems = $derived(managementItems());
   const managedRoom = $derived(
     page.params.roomId
       ? (serverUi(activeStore).navigation.rooms.find((room) => room.id === page.params.roomId) ??
@@ -156,7 +106,7 @@
                 serverId: serverSegment,
                 roomId: managedRoom.id
               }),
-              label: m('room_list.room_settings'),
+              label: m('room_list.open_room_settings'),
               icon: 'iconify icon-[uil--setting]'
             }
           ]
@@ -173,92 +123,84 @@
             ]
           : []
   );
-  const settingsNavGroups = $derived([
-    {
-      label: m('settings.nav.app_preferences'),
-      items: appPreferenceNavItems,
-      persistKey: serverStorageKey(serverScope.serverId, 'collapsible:settings:app-preferences')
-    },
-    {
-      label: m('settings.nav.your_account'),
-      items: userPreferenceNavItems,
-      persistKey: serverStorageKey(serverScope.serverId, 'collapsible:settings:your-account')
-    },
-    {
-      label: m('settings.nav.server_configuration'),
-      items: managementNavItems,
-      persistKey: serverStorageKey(
-        serverScope.serverId,
-        'collapsible:settings:server-configuration'
-      )
-    }
-  ]);
+  const settingsNavGroups = $derived(
+    getSettingsNavGroups({
+      serverId: serverScope.serverId,
+      serverSegment,
+      managementNavItems
+    })
+  );
 </script>
 
 <ServerSubscriptionMarker />
+<OwnerWelcomeDialog />
 <!-- Sidebar -->
 <ServerSidebar>
   {#if isServerSettingsMode}
-    <SidebarNav
-      title={m('settings.nav.title')}
+    <SettingsSidebar
       subtitle={serverName ?? activeStore.serverInfo.name}
+      overviewHref={resolve(DEFAULT_SERVER_SETTINGS_ROUTE, { serverId: serverSegment })}
       groups={settingsNavGroups}
       backHref={resolve('/chat/[serverId]', { serverId: serverSegment })}
-      backLabel={m('settings.nav.back_to_server')}
     />
-  {:else if !serverData}
-    <ServerHeader serverName={activeStore.serverInfo.name} />
-    <!--
-      【本地改动 2026-09-01，2026-10-03 恢复】Room List 必须始终可见：原代码把
-      RoomList 绑定在 serverData 门控之后，当 store 被替换或冷 projection 迟迟
-      收不到 viewerUpsert 时 serverData 为 null，整块 RoomList 消失（只剩加载雾）。
-      RoomList 自己处理空/加载态，放此处与 {:else} 分支重复渲染——当 serverData
-      到达时分支切换即可；RoomList 展开状态经 storage 持久化不受重挂载影响。
-      默认不传 canReorderGroups（=false），加载期本就无需拖拽重排。
-    -->
-    <RoomList />
   {:else}
-    <!-- Server header - fixed at top -->
-    <ServerHeader serverName={serverName ?? ''} />
+    <!-- One header for both states, so an open server menu survives loading. -->
+    <ServerHeader
+      serverId={serverScope.serverId}
+      serverName={serverName ?? activeStore.serverInfo.name}
+    />
+    {#if !serverData}
+      <!--
+        【本地改动 2026-09-01，2026-10-03 恢复；2026-12-13 合并上游】Room List 必须始终
+        可见：原代码把 RoomList 绑定在 serverData 门控之后，当 store 被替换或冷
+        projection 迟迟收不到 viewerUpsert 时 serverData 为 null，整块 RoomList 消失
+        （只剩加载雾）。上游本轮把该分支并进 `{:else}` 并改用 LoadingDots；fork 保持
+        「冷 projection 期间也渲染 RoomList」（RoomList 自己处理空/加载态），因此这里
+        不用 LoadingDots（其 import 一并移除，避免未使用导入）。RoomList 展开状态经
+        storage 持久化不受重挂载影响。默认不传 canReorderGroups（=false），加载期本就
+        无需拖拽重排。
+      -->
+      <RoomList />
+    {:else}
+      <!-- Scrollable area for room list sidebar -->
+      <ScrollFader top bottom>
+        {#if bannerUrl}
+          <ServerBanner url={bannerUrl} />
+        {/if}
 
-    <!-- Scrollable area for room list sidebar -->
-    <ScrollFader top bottom>
-      {#if bannerUrl}
-        <ServerBanner url={bannerUrl} />
-      {/if}
-
-      <nav class="sidebar-nav p-2">
-        <a
-          href={resolve('/chat/[serverId]/overview', { serverId: serverSegment })}
-          aria-current={isHomeActive ? 'page' : undefined}
-          class="sidebar-item"
-        >
-          <span aria-hidden="true" class="iconify sidebar-icon icon-[uil--estate]"></span>
-          {m('chat.overview.title')}
-        </a>
-        {#if messageSearchAvailable}
-          <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- searchHref is resolved above -->
+        <nav class="sidebar-nav p-2">
           <a
-            href={searchHref}
-            aria-current={isSearchActive ? 'page' : undefined}
+            href={resolve('/chat/[serverId]/overview', { serverId: serverSegment })}
+            aria-current={isHomeActive ? 'page' : undefined}
             class="sidebar-item"
           >
-            <span class="iconify sidebar-icon icon-[uil--search]" aria-hidden="true"></span>
-            {m('search.action')}
+            <span aria-hidden="true" class="iconify sidebar-icon icon-[uil--estate]"></span>
+            {m('chat.overview.title')}
           </a>
-        {/if}
-        <MyThreadsNavItem active={isMyThreadsActive} />
-      </nav>
+          {#if messageSearchAvailable}
+            <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- searchHref is resolved above -->
+            <a
+              href={searchHref}
+              aria-current={isSearchActive ? 'page' : undefined}
+              class="sidebar-item"
+            >
+              <span class="iconify sidebar-icon icon-[uil--search]" aria-hidden="true"></span>
+              {m('search.action')}
+            </a>
+          {/if}
+          <MyThreadsNavItem active={isMyThreadsActive} />
+        </nav>
 
-      <hr class="border-border" />
+        <hr class="border-border" />
 
-      <!-- Room List - always visible to server members (shows rooms user has joined) -->
-      <RoomList canReorderGroups={activeStore.permissions.canManageRooms} />
-    </ScrollFader>
+        <!-- Room List - always visible to server members (shows rooms user has joined) -->
+        <RoomList canReorderGroups={activeStore.permissions.canManageRooms} />
+      </ScrollFader>
+    {/if}
   {/if}
 </ServerSidebar>
 
 <!-- Main content - always renders so room can load in parallel -->
-<div class="flex min-h-0 min-w-0 flex-1 flex-col">
+<div class="flex min-h-0 min-w-0 flex-1 flex-col" data-navigation-content>
   {@render children?.()}
 </div>

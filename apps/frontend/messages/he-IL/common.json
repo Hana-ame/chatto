@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "מקור",
+    "code_render": "תצוגה",
+    "code_render_failed": "התצוגה המקדימה אינה זמינה. המקור עדיין זמין.",
+    "keyboard_shortcuts": {
+      "description": "בחר מקשים לפעולות נפוצות",
+      "system": "קיצורי מקשים כלל־מערכתיים",
+      "push_to_talk": "לחיצה לדיבור",
+      "toggle_mute": "השתקת המיקרופון או ביטול ההשתקה",
+      "record": "לחץ על {modifier} או {alternative} יחד עם מקש",
+      "unavailable": "קיצור המקשים אינו זמין. בחר צירוף אחר.",
+      "reset": "איפוס",
+      "title": "קיצורי מקלדת",
+      "app": "יישום",
+      "undo": "בטל פעולה",
+      "redo": "בצע שוב",
+      "new_line": "שורה חדשה",
+      "edit_last": "ערוך את ההודעה האחרונה (טיוטה ריקה)",
+      "complete": "השלם אזכור או אימוג׳י"
+    },
+    "action_unavailable": "פעולה זו אינה זמינה כעת.",
+    "edit": "עריכה",
+    "copy_failed": "לא ניתן להעתיק ללוח. בחר את הטקסט והעתק אותו ידנית.",
     "cancel": "בטל",
     "close_sidebar": "סגור סרגל צד",
     "or": "או",
@@ -21,13 +43,14 @@
     "password_placeholder": "הסיסמה שלך",
     "email_placeholder": "you@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "לפחות 8 תווים",
+    "password_bytes_placeholder": "בחר סיסמה",
     "password_confirm_placeholder": "הזן שוב סיסמה",
     "validation": {
       "email": "אנא הזן כתובת דוא\"ל חוקית",
-      "password_min": "חייב להיות בן 8 תווים לפחות",
+      "password_min_bytes": "הסיסמה קצרה מדי",
+      "password_max": "הסיסמה ארוכה מדי",
       "username_min": "חייב להיות בן 2 תווים לפחות",
-      "username_max": "חייב להיות באורך של 32 תווים לכל היותר",
+      "username_max": "חייב להיות באורך של {max} תווים לכל היותר",
       "username_charset": "רק אותיות, מספרים, נקודות, מקפים, קווים תחתונים",
       "username_end_alphanumeric": "חייב להסתיים באות או מספר",
       "username_no_consecutive_periods": "אין תקופות רצופות",
@@ -53,6 +76,11 @@
     "saved": "נשמר!",
     "rooms": "חדרים",
     "copy_to_clipboard": "העתק ללוח",
-    "copied_to_clipboard": "הועתק ללוח"
+    "copied_to_clipboard": "הועתק ללוח",
+    "user_search_placeholder": "חפש לפי התחברות או שם תצוגה...",
+    "no_users": "לא נמצאו משתמשים",
+    "user_id": "מזהה משתמש",
+    "reason": "סיבה",
+    "message_of_the_day": "הודעת היום"
   }
 }

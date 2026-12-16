@@ -6,11 +6,14 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/streamidentity"
+	"github.com/chattocorp/chatto/cli/internal/streamidentity"
 )
 
 const (
 	// IdentityMetadataKey stores Chatto's durable EVT stream incarnation.
+	// When the value is missing, core derives it from the stream creation
+	// time. Stream updates and backups keep the value. A recreated stream
+	// gets a new value.
 	IdentityMetadataKey = "chatto.evt.incarnation"
 )
 

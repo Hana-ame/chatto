@@ -4,24 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/core/subjects"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
+	"github.com/chattocorp/chatto/cli/internal/core/subjects"
+	"github.com/chattocorp/chatto/cli/internal/notificationstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 )
 
 func TestNotificationOccurrenceLifecycleUsesStreamFacts(t *testing.T) {
+	// The alert worker consumes the signal concurrently. This recipient has no
+	// visible room, so the worker resolves the alert as undelivered before any
+	// handler runs. The returned occurrence is current projected state and can
+	// already contain that resolution. The immutable signal records the start
+	// state, so the pending-alert assertion reads the signal.
 	chattoCore, _ := newTestCore(t)
-	chattoCore.SetNotificationAlertHandler(func(context.Context, *notificationv1.NotificationOccurrence) error {
-		return errors.New("hold alert pending for lifecycle assertions")
-	})
 	startCoreServices(t, chattoCore)
 	ctx := testContext(t)
 	model := chattoCore.NotificationOccurrences()
@@ -49,8 +54,8 @@ func TestNotificationOccurrenceLifecycleUsesStreamFacts(t *testing.T) {
 	if created.GetId() != wantID || created.GetNotificationStreamSequence() == 0 {
 		t.Fatalf("created occurrence = %+v, want deterministic ID and stream sequence", created)
 	}
-	if created.GetAlertExpiresAt() == nil || !NotificationAlertPending(created) {
-		t.Fatalf("created delivery state = %+v, want pending alert", created)
+	if created.GetAlertExpiresAt() == nil || created.GetRead() {
+		t.Fatalf("created delivery state = %+v, want unread with an alert deadline", created)
 	}
 	storedSignal, err := chattoCore.storage.notificationStream.GetMsg(ctx, created.GetNotificationStreamSequence())
 	if err != nil {
@@ -62,6 +67,9 @@ func TestNotificationOccurrenceLifecycleUsesStreamFacts(t *testing.T) {
 	}
 	if got := signalEvent.GetSignalled(); signalEvent.GetNotificationId() != wantID || got.GetSourceEventId() != input.SourceEventID || got.GetSignal() == nil {
 		t.Fatalf("stored immutable signal = %+v", got)
+	}
+	if got := signalEvent.GetSignalled(); got.GetAlertExpiresAt() == nil || got.GetInitiallyRead() {
+		t.Fatalf("stored immutable signal = %+v, want pending alert", got)
 	}
 	duplicate, wasCreated, err := model.Create(ctx, input)
 	if err != nil || wasCreated || duplicate.GetId() != wantID {
@@ -78,7 +86,7 @@ func TestNotificationOccurrenceLifecycleUsesStreamFacts(t *testing.T) {
 	if _, err := model.Get(ctx, input.RecipientID, wantID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get after delete = %v, want not found", err)
 	}
-	if _, err := chattoCore.storage.notificationStream.GetMsg(ctx, created.GetNotificationStreamSequence()); !notificationSignalAlreadyAbsent(err) {
+	if _, err := chattoCore.storage.notificationStream.GetMsg(ctx, created.GetNotificationStreamSequence()); !streamMessageAlreadyAbsent(err) {
 		t.Fatalf("rich signal after delete = %v, want securely deleted", err)
 	}
 	// Model a restart or another replica, which does not share this process's
@@ -335,7 +343,7 @@ func TestConcurrentNotificationRemovalCountsOneCommit(t *testing.T) {
 }
 
 func TestNotificationProjectionExpiresOccurrencesAndTombstones(t *testing.T) {
-	p := NewNotificationProjection()
+	p := NewNotificationProjection(nil)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	p.now = func() time.Time { return now }
 	occurrence := &notificationv1.NotificationOccurrence{
@@ -353,7 +361,7 @@ func TestNotificationProjectionExpiresOccurrencesAndTombstones(t *testing.T) {
 		t.Fatalf("projected occurrence = (%+v, %v)", got, ok)
 	}
 	scope := notificationReadBoundaryScope{userID: "U1", roomID: "R1"}
-	if got := p.scopeOccurrences(scope, now); len(got) != 1 || got[0].GetId() != "N1" {
+	if got := p.unreadScopeOccurrences(scope, now); len(got) != 1 || got[0].GetId() != "N1" {
 		t.Fatalf("scope occurrences = %+v, want N1", got)
 	}
 	if err := p.Apply(&notificationv1.NotificationEvent{
@@ -377,7 +385,7 @@ func TestNotificationProjectionExpiresOccurrencesAndTombstones(t *testing.T) {
 	if state := states[notificationOccurrenceRef{recipientID: "U2", notificationID: "N1"}]; state.occurrence != nil || state.tombstoned {
 		t.Fatalf("cross-recipient occurrence state = %+v, want empty", state)
 	}
-	if got := p.scopeOccurrences(scope, now); len(got) != 0 {
+	if got := p.unreadScopeOccurrences(scope, now); len(got) != 0 {
 		t.Fatalf("dismissed scope occurrences = %+v, want none", got)
 	}
 	if got := p.pendingPhysicalDeletes(now)["N1"].signalSequence; got != 7 {
@@ -397,7 +405,7 @@ func TestNotificationProjectionExpiresOccurrencesAndTombstones(t *testing.T) {
 }
 
 func TestNotificationProjectionColdReplayRetainsExpiredDismissalCleanupCoordinate(t *testing.T) {
-	p := NewNotificationProjection()
+	p := NewNotificationProjection(nil)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	p.now = func() time.Time { return now }
 	expiresAt := now.Add(-time.Minute)
@@ -423,7 +431,7 @@ func TestNotificationProjectionColdReplayRetainsExpiredDismissalCleanupCoordinat
 }
 
 func TestNotificationProjectionKeepsFirstAlertResolution(t *testing.T) {
-	p := NewNotificationProjection()
+	p := NewNotificationProjection(nil)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	p.now = func() time.Time { return now }
 	occurrence := &notificationv1.NotificationOccurrence{
@@ -474,5 +482,160 @@ func TestUnsupportedNotificationSignalDetection(t *testing.T) {
 	}
 	if NotificationOccurrenceHasUnsupportedSignal(&notificationv1.NotificationOccurrence{Signal: &notificationv1.NotificationSignal{}}) {
 		t.Fatal("empty signal was treated as an unknown future signal")
+	}
+}
+
+// A reply can match both reply and followed-thread policy. The source ID,
+// rather than the shared thread target, must control suppression.
+func TestNotificationFanoutGuardsReasonsButKeepsDistinctReplies(t *testing.T) {
+	c, _ := newTestCore(t)
+	startCoreServices(t, c)
+	ctx := testContext(t)
+	model := c.NotificationOccurrences()
+	input := CreateNotificationOccurrenceInput{
+		RecipientID: "U-dedupe", SourceEventID: "E-reply-1", SourceCreated: time.Now().UTC(), ActorID: "U-author",
+		Signal:         testNotificationSignal(notificationTestSignalReply, "R-room", "E-reply-1"),
+		Mode:           evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION,
+		AttentionLevel: notificationv1.NotificationAttentionLevel_NOTIFICATION_ATTENTION_LEVEL_IMPORTANT, SkipReadLookup: true,
+	}
+	notificationSignalMessage(input.Signal).ThreadRootEventId = new("E-root")
+	push := input
+	push.Signal = testNotificationSignal(notificationTestSignalFollowedThread, "R-room", "E-reply-1")
+	notificationSignalMessage(push.Signal).ThreadRootEventId = new("E-root")
+	push.Mode = evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_PUSH_NOTIFICATION
+	if err := model.CreateMany(ctx, []CreateNotificationOccurrenceInput{input, push}); err != nil {
+		t.Fatal(err)
+	}
+	occurrences, err := model.List(ctx, input.RecipientID)
+	if err != nil || len(occurrences) != 1 {
+		t.Fatalf("List = (%v, %v), want one", occurrences, err)
+	}
+	first := occurrences[0]
+	if first.GetRead() || first.GetAlertExpiresAt() == nil || !testOccurrenceHasKind(first, notificationTestSignalFollowedThread) {
+		t.Fatalf("occurrence = %+v, want unread with strongest delivery mode", first)
+	}
+	// A separate call with a different reason exercises the broker guard.
+	if _, created, err := model.Create(ctx, input); err != nil || created {
+		t.Fatalf("duplicate = (%v, %v)", created, err)
+	}
+	input.SourceEventID = "E-reply-2"
+	input.Signal = testNotificationSignal(notificationTestSignalReply, "R-room", input.SourceEventID)
+	notificationSignalMessage(input.Signal).ThreadRootEventId = new("E-root")
+	if _, created, err := model.Create(ctx, input); err != nil || !created {
+		t.Fatalf("distinct reply = (%v, %v)", created, err)
+	}
+	if count, err := model.UnreadCount(ctx, input.RecipientID); err != nil || count != 2 {
+		t.Fatalf("UnreadCount = (%d, %v), want 2", count, err)
+	}
+	stored, err := model.Get(ctx, first.GetRecipientId(), first.GetId())
+	if err != nil || stored.GetRead() {
+		t.Fatalf("original pending notification = (%v, %v)", stored, err)
+	}
+}
+
+// pendingReadPublish reproduces the clustered JetStream response while a
+// competing replica owns the same message ID. The embedded broker stores
+// the winning write and answers the subsequent duplicate publish itself.
+type pendingReadPublish struct {
+	jetstream.JetStream
+	pending   chan struct{}
+	committed chan struct{}
+}
+
+func (js *pendingReadPublish) Publish(ctx context.Context, subject string, data []byte, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	if subject == notificationstream.ReadSubject {
+		select {
+		case <-js.pending:
+			select {
+			case <-js.committed:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		default:
+			close(js.pending)
+			return nil, &jetstream.APIError{Code: 409, ErrorCode: 10158, Description: "duplicate message id is in process"}
+		}
+	}
+	return js.JetStream.Publish(ctx, subject, data, opts...)
+}
+
+func TestMarkReadAcrossTwoReplicasWaitsForPendingDuplicate(t *testing.T) {
+	ctx := testContext(t)
+	ns, _ := testutil.StartNATS(t)
+	first := startReplica(t, ns, testCoreConfig())
+	poster, err := first.CreateUser(ctx, SystemActorID, "retry-read-poster", "Retry Read Poster", "password")
+	if err != nil {
+		t.Fatalf("CreateUser poster: %v", err)
+	}
+	reader, err := first.CreateUser(ctx, SystemActorID, "retry-read-reader", "Retry Read Reader", "password")
+	if err != nil {
+		t.Fatalf("CreateUser reader: %v", err)
+	}
+	room, err := first.CreateRoom(ctx, poster.Id, KindChannel, "", "retry-read-room", "")
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	for _, userID := range []string{poster.Id, reader.Id} {
+		if _, err := first.JoinRoom(ctx, userID, KindChannel, userID, room.Id); err != nil {
+			t.Fatalf("JoinRoom %s: %v", userID, err)
+		}
+	}
+	posted, err := first.PostMessage(ctx, KindChannel, room.Id, poster.Id, "covered source", nil, "", "", nil, false)
+	if err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	entry, ok := first.roomModel.timelineEntry(posted.GetId())
+	if !ok {
+		t.Fatal("posted message missing from timeline")
+	}
+	model := first.NotificationOccurrences()
+	occurrence, _, err := model.Create(ctx, CreateNotificationOccurrenceInput{
+		RecipientID: reader.Id, SourceEventID: posted.Id, SourceCreated: posted.GetCreatedAt().AsTime(), ActorID: poster.Id,
+		SourceStreamSequence: entry.StreamSeq,
+		Signal:               testNotificationSignal(notificationTestSignalDirectMention, room.Id, posted.Id),
+		Mode:                 evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION,
+		AttentionLevel:       notificationv1.NotificationAttentionLevel_NOTIFICATION_ATTENTION_LEVEL_IMPORTANT,
+		SkipReadLookup:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewChattoCore(ctx, newReplicaConn(t, ns), testCoreConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := &pendingReadPublish{JetStream: second.js, pending: make(chan struct{}), committed: make(chan struct{})}
+	other := second.NotificationOccurrences()
+	other.publisher = notificationstream.NewPublisher(js, other.stream, notificationPhysicalCleanupGrace, testCoreLogger())
+	startCoreServices(t, second)
+	result := make(chan error, 1)
+	go func() {
+		read, err := other.MarkRead(ctx, occurrence.GetRecipientId(), occurrence.GetId())
+		if err == nil && !read.GetRead() {
+			err = errors.New("second replica returned an unread occurrence")
+		}
+		result <- err
+	}()
+	select {
+	case <-js.pending:
+	case err := <-result:
+		t.Fatalf("second replica returned before publishing: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err = first.ReadState().MarkRoomAsRead(ctx, reader.Id, room.Id, posted.Id)
+	close(js.committed)
+	if err != nil {
+		t.Fatalf("first replica MarkRoomAsRead: %v", err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("second replica MarkRead: %v", err)
+	}
+	info, err := model.stream.Info(ctx, jetstream.WithSubjectFilter(notificationstream.ReadSubject))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.State.Subjects[notificationstream.ReadSubject]; got != 1 {
+		t.Fatalf("read facts = %d, want 1", got)
 	}
 }

@@ -15,24 +15,35 @@ import {
 } from '../realtime/eventBus.js';
 import {
   RealtimeInitialState,
+  RealtimeRecovery,
   RealtimeCloseCode,
   RealtimeServerFrame,
   RealtimeSubscribe,
   type RealtimeEvent
 } from '@chatto/api-types/realtime/v1/realtime_pb';
 import { RealtimeResourceUpdate } from '../api/realtimeResources.js';
+import { applyPresentableDisplayNames } from '../api/presentableUsers.js';
 import {
   ListRoomGroupsResponse,
   ListRoomsResponse
 } from '@chatto/api-types/api/v1/room_directory_pb';
 import { ListActiveCallsResponse } from '@chatto/api-types/api/v1/voice_calls_pb';
-import type { ConnectionStatus, ServerConnection } from './serverConnection.js';
+import type {
+  ConnectionStatus,
+  RealtimeReconnectOptions,
+  ServerConnection
+} from './serverConnection.js';
 import { RealtimeProjectionSyncState } from './realtimeSync.js';
 import { debugLog } from '../util/debugLog.js';
 
 const DEFAULT_HEARTBEAT_STALL_MS = 75_000;
 const HEARTBEAT_WATCHDOG_MS = 15_000;
+// Failed attempts double from five seconds; jitter stays within the one-minute cap.
+// Spread the first unexpected disconnect retry without showing a lost connection.
+const FIRST_RECONNECT_JITTER_MS = 1_000;
 const RECONNECT_WAIT_MS = 5_000;
+const RECONNECT_MAX_WAIT_MS = 60_000;
+const RECONNECT_JITTER_RATIO = 0.25;
 const INACTIVE_POLL_INTERVAL_MS = 60_000;
 const INACTIVE_POLL_JITTER_MS = 10_000;
 const INACTIVE_POLL_TIMEOUT_MS = 30_000;
@@ -66,8 +77,14 @@ export type RealtimeServerRegistration = {
   sync: RealtimeProjectionSyncState;
   /** Canonical store reducer that must be present before transport startup. */
   projectionHandler: ProjectionHandler;
-  /** Refresh auxiliary state once at the subscription's caught-up boundary. */
-  completeProjectionCatchUp?: (cursor: string) => Promise<void>;
+  /** Refresh auxiliary state at caught-up. The optional generation selects a
+   * privilege-only refresh after an uninterrupted, successfully resumed stream.
+   * `inactivePoll` is true for the catch-up of an inactive server's poll. */
+  completeProjectionCatchUp?: (
+    cursor: string,
+    authorizationRefreshGeneration?: number,
+    inactivePoll?: boolean
+  ) => Promise<void>;
   /** Wait for event-triggered reads without fetching unrelated resources. */
   waitForProjectionReconciliation?: () => Promise<void>;
 };
@@ -83,6 +100,7 @@ type TransportController = {
 
 let realtimeSocketFactory: RealtimeSocketFactory = (url) => new WebSocket(url) as RealtimeSocket;
 let pollRandom = Math.random;
+let reconnectRandom = Math.random;
 
 export function setRealtimeSocketFactoryForTests(factory: RealtimeSocketFactory | null): void {
   realtimeSocketFactory = factory ?? ((url) => new WebSocket(url) as RealtimeSocket);
@@ -90,6 +108,11 @@ export function setRealtimeSocketFactoryForTests(factory: RealtimeSocketFactory 
 
 export function setRealtimePollRandomForTests(random: (() => number) | null): void {
   pollRandom = random ?? Math.random;
+}
+
+/** Replace reconnect randomness for deterministic tests; null restores Math.random. */
+export function setRealtimeReconnectRandomForTests(random: (() => number) | null): void {
+  reconnectRandom = random ?? Math.random;
 }
 
 async function messageDataToBytes(data: RealtimeMessageEvent['data']): Promise<Uint8Array> {
@@ -179,6 +202,7 @@ export class EventBusManager {
     let reconnectAttempts = 0;
     let generation = 0;
     let socket: RealtimeSocket | null = null;
+    let caughtUpSocket: RealtimeSocket | null = null;
     let socketSubscribed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pollResolution: ((caughtUp: boolean) => void) | null = null;
@@ -215,8 +239,10 @@ export class EventBusManager {
     const detachSocket = (close = true, reason = 'replaced') => {
       const current = socket;
       socket = null;
+      caughtUpSocket = null;
       socketSubscribed = false;
       if (!current) return;
+      sync.endTransport();
       current.onopen = null;
       current.onmessage = null;
       current.onerror = null;
@@ -234,7 +260,7 @@ export class EventBusManager {
       // Going dormant is not an outcome. Keep a reported failure until an
       // attempt succeeds; a forced reconnect clears it before it gets here.
       serverConnection.setRealtimeConnectionStatus(
-        serverConnection.showConnectionLostIcon ? 'disconnected' : status
+        serverConnection.realtimeConnectionFailed ? 'disconnected' : status
       );
     };
 
@@ -251,7 +277,10 @@ export class EventBusManager {
         ...debugState()
       });
       current.onclose = null;
-      if (socket === current) socket = null;
+      if (socket === current) {
+        socket = null;
+        sync.endTransport();
+      }
       socketSubscribed = false;
       sync.markStale();
       // Renewal is part of reconnecting; only a failed renewal is a failure.
@@ -278,7 +307,10 @@ export class EventBusManager {
 
     const renewBrowserSession = async (current: RealtimeSocket) => {
       current.onclose = null;
-      if (socket === current) socket = null;
+      if (socket === current) {
+        socket = null;
+        sync.endTransport();
+      }
       socketSubscribed = false;
       sync.markStale();
       serverConnection.setRealtimeConnectionStatus('connecting', reconnectAttempts);
@@ -308,7 +340,10 @@ export class EventBusManager {
       projectionSupported = false;
       mode = 'dormant';
       current.onclose = null;
-      if (socket === current) socket = null;
+      if (socket === current) {
+        socket = null;
+        sync.endTransport();
+      }
       batch(() => {
         serverConnection.markRealtimeUnsupported();
         serverConnection.setRealtimeConnectionStatus('disconnected', reconnectAttempts);
@@ -332,7 +367,7 @@ export class EventBusManager {
       );
     };
 
-    const connect = (reason: string) => {
+    const connect = (reason: string, privilegeRefreshGeneration?: number) => {
       if (stopped || !projectionSupported || mode === 'dormant' || socket) return;
       clearReconnectTimer();
       generation++;
@@ -391,12 +426,16 @@ export class EventBusManager {
       };
 
       nextSocket.onmessage = (message) => {
+        if (stopped || socket !== nextSocket) return;
+        // Measure server liveness even while catch-up reads block frame processing.
+        lastEventAt = Date.now();
         frameProcessing = frameProcessing
           .then(async () => {
             if (stopped || socket !== nextSocket) return;
             let frame: RealtimeServerFrame;
             try {
               frame = RealtimeServerFrame.fromBinary(await messageDataToBytes(message.data));
+              applyPresentableDisplayNames(frame);
             } catch (error) {
               console.error(`[eventBus:${serverId}] failed to decode realtime frame`, error);
               // Never continue past a frame we could not understand: a later
@@ -406,10 +445,8 @@ export class EventBusManager {
               return;
             }
 
-            lastEventAt = Date.now();
             if (!socketSubscribed) {
               socketSubscribed = true;
-              reconnectAttempts = 0;
               debugLog(`[eventBus:${serverId}] realtime stream subscribed`, {
                 generation: socketGeneration,
                 mode
@@ -497,13 +534,40 @@ export class EventBusManager {
               case 'caughtUp': {
                 try {
                   await cursorReconciliation;
-                  await completeProjectionCatchUp?.(frame.frame.value.cursor);
+                  if (stopped || socket !== nextSocket) return;
+                  const inactivePoll = mode === 'polling';
+                  if (
+                    privilegeRefreshGeneration !== undefined &&
+                    privilegeRefreshGeneration === authorizationRefreshGeneration &&
+                    privilegeRefreshGeneration === sync.pendingAuthorizationRefreshGeneration &&
+                    !snapshotReceived &&
+                    frame.frame.value.recovery === RealtimeRecovery.RESUMED
+                  ) {
+                    await completeProjectionCatchUp?.(
+                      frame.frame.value.cursor,
+                      privilegeRefreshGeneration,
+                      inactivePoll
+                    );
+                  } else {
+                    await completeProjectionCatchUp?.(
+                      frame.frame.value.cursor,
+                      undefined,
+                      inactivePoll
+                    );
+                  }
+                  // A promotion during the catch-up of a poll keeps this socket.
+                  // Complete the reads that the inactive catch-up skipped.
+                  if (inactivePoll && mode === 'live' && !stopped && socket === nextSocket) {
+                    await completeProjectionCatchUp?.(frame.frame.value.cursor);
+                  }
                 } catch (error) {
                   failReconciliation(error);
                   return;
                 }
                 if (stopped || socket !== nextSocket) return;
+                reconnectAttempts = 0;
                 catchUpComplete = true;
+                caughtUpSocket = nextSocket;
                 sync.markCaughtUp(frame.frame.value.cursor, authorizationRefreshGeneration);
                 resolvePoll(true);
                 if (mode === 'polling') {
@@ -545,7 +609,10 @@ export class EventBusManager {
                   return;
                 }
                 nextSocket.onclose = null;
-                if (socket === nextSocket) socket = null;
+                if (socket === nextSocket) {
+                  socket = null;
+                  sync.endTransport();
+                }
                 // The close frame bypasses the socket's normal onclose handler.
                 // Release socket-scoped hydration state before reconnecting so a
                 // request whose response was lost can be sent on the replacement.
@@ -557,6 +624,8 @@ export class EventBusManager {
                 if (mode === 'live' && frame.frame.value.reconnect) {
                   scheduleReconnect(
                     'server requested close',
+                    undefined,
+                    undefined,
                     durationMilliseconds(frame.frame.value.retryAfter)
                   );
                 } else {
@@ -586,6 +655,7 @@ export class EventBusManager {
       nextSocket.onclose = (event) => {
         if (stopped || socket !== nextSocket) return;
         socket = null;
+        sync.endTransport();
         socketSubscribed = false;
         console.warn(`[eventBus:${serverId}] realtime socket closed`, {
           code: event.code,
@@ -602,35 +672,69 @@ export class EventBusManager {
       };
     };
 
-    function scheduleReconnect(reason: string, delayMs?: number): void {
+    function scheduleReconnect(
+      reason: string,
+      delayMs?: number,
+      privilegeRefreshGeneration?: number,
+      minimumDelayMs?: number
+    ): void {
       if (stopped || mode !== 'live' || !projectionSupported) return;
       clearReconnectTimer();
       reconnectCount++;
       reconnectAttempts++;
       sync.markStale();
-      const wait = delayMs ?? (reconnectAttempts <= 1 ? 0 : RECONNECT_WAIT_MS);
-      // An immediate retry is still part of reconnecting. Report a lost
-      // connection only when the client has to wait before the next attempt.
+      // One short retry follows a healthy connection. Only caught_up resets
+      // failures; receiving a frame does not prove that catch-up can finish.
+      const backoff =
+        reconnectAttempts <= 1
+          ? 0
+          : Math.min(
+              RECONNECT_MAX_WAIT_MS / (1 + RECONNECT_JITTER_RATIO),
+              RECONNECT_WAIT_MS * 2 ** Math.min(reconnectAttempts - 2, 10)
+            );
+      // An explicit server delay of zero keeps server-directed retries immediate.
+      const firstUnexpectedRetry =
+        delayMs === undefined && minimumDelayMs === undefined && reconnectAttempts === 1;
+      const baseDelay = Math.max(minimumDelayMs ?? 0, backoff);
+      // Server retry_after is a floor, including when it exceeds our local cap.
+      const wait =
+        delayMs === 0
+          ? 0
+          : firstUnexpectedRetry
+            ? FIRST_RECONNECT_JITTER_MS * reconnectRandom()
+            : Math.max(delayMs ?? 0, baseDelay) +
+              baseDelay * RECONNECT_JITTER_RATIO * reconnectRandom();
+      // The short first retry is still part of reconnecting. Only longer
+      // failure delays report a lost connection.
       serverConnection.setRealtimeConnectionStatus(
-        wait === 0 ? 'connecting' : 'disconnected',
+        wait === 0 || firstUnexpectedRetry ? 'connecting' : 'disconnected',
         reconnectAttempts
       );
-      reconnectTimer = setTimeout(() => connect(reason), wait);
+      reconnectTimer = setTimeout(() => connect(reason, privilegeRefreshGeneration), wait);
     }
 
-    const reconnectNow = (reason: string) => {
+    const reconnectNow = (reason: string, options?: RealtimeReconnectOptions) => {
       if (stopped || mode !== 'live' || !projectionSupported) return;
+      // Only a healthy mounted view can skip current-value recovery. Socket
+      // failure, polling, queued reconnects, and retry attempts use full reads.
+      const privilegeRefreshGeneration =
+        socket &&
+        socket === caughtUpSocket &&
+        socket.readyState === 1 &&
+        Date.now() - lastEventAt < heartbeatStallMs
+          ? options?.authorizationRefreshGeneration
+          : undefined;
       detachSocket(true);
       reconnectAttempts = 0;
-      scheduleReconnect(reason, 0);
+      scheduleReconnect(reason, 0, privilegeRefreshGeneration);
     };
 
     // For an inactive server, a forced reconnect (tab wake, network recovery)
     // drops any catch-up that started before it, clears a failure reported
     // before it, and catches up again at once.
-    const unregisterReconnect = serverConnection.registerRealtimeReconnect((reason) => {
+    const unregisterReconnect = serverConnection.registerRealtimeReconnect((reason, options) => {
       if (mode === 'live') {
-        reconnectNow(reason);
+        reconnectNow(reason, options);
         return;
       }
       if (stopped || !projectionSupported) return;
@@ -639,10 +743,14 @@ export class EventBusManager {
     });
 
     const heartbeatWatchdog = setInterval(() => {
-      if (stopped || mode !== 'live' || !projectionSupported) return;
+      // Preserve a scheduled backoff, but recover a live transport left without a socket.
+      if (stopped || mode !== 'live' || !projectionSupported || reconnectTimer) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const ageMs = Date.now() - lastEventAt;
-      if (ageMs >= heartbeatStallMs) reconnectNow('heartbeat stalled');
+      if (ageMs >= heartbeatStallMs) {
+        detachSocket(true, 'heartbeat stalled');
+        scheduleReconnect('heartbeat stalled');
+      }
     }, HEARTBEAT_WATCHDOG_MS);
 
     const controller: TransportController = {
@@ -652,7 +760,11 @@ export class EventBusManager {
       },
       update(supported) {
         projectionSupported = supported;
-        if (supported && mode === 'live') connect('projection capability confirmed');
+        // Reactive registration updates must preserve a scheduled reconnect's
+        // context and retry delay instead of opening a competing socket.
+        if (supported && mode === 'live' && !reconnectTimer) {
+          connect('projection capability confirmed');
+        }
         if (!supported && mode !== 'dormant') becomeDormant(false);
       },
       setMode(nextMode) {

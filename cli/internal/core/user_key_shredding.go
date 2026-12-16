@@ -9,24 +9,19 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
-	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/dekstore"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/dekstore"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
 )
 
 const (
-	userKeyShreddingConsumerName       = "chatto-user-key-shredding-v1"
-	userKeyShreddingConsumerAckWait    = 2 * time.Minute
-	userKeyShreddingDeliveryHeartbeat  = 30 * time.Second
-	userKeyShreddingRetryDelay         = 30 * time.Second
-	userKeyShreddingAcknowledgeTimeout = 5 * time.Second
-	userKeyShreddingMaxPending         = 16
+	userKeyShreddingRetryDelay = 30 * time.Second
 )
 
 var errUserKeyShreddingFactExists = errors.New("user key shredding fact already exists")
@@ -36,7 +31,7 @@ var errUserKeyShreddingFactExists = errors.New("user key shredding fact already 
 // recovers requests after crashes and safely redelivers partial attempts.
 type UserKeyShreddingModel struct {
 	core               *ChattoCore
-	worker             *events.DurableWorker
+	worker             *jobqueue.Effect
 	appendRequestAtFn  func(context.Context, string, *evtv1.Event, string, uint64) (uint64, error)
 	appendOnceFn       func(context.Context, string, *evtv1.Event, string) (uint64, error)
 	shredContentKeyFn  func(context.Context, string) error
@@ -44,39 +39,21 @@ type UserKeyShreddingModel struct {
 }
 
 func newUserKeyShreddingModel(ctx context.Context, core *ChattoCore, logger *log.Logger) (*UserKeyShreddingModel, error) {
-	consumer, err := evtstream.CreateEffectConsumer(ctx, core.storage.serverEvtStream, evtstream.EffectConsumerConfig{
-		Name:           userKeyShreddingConsumerName,
-		Description:    "Shared durable queue for Chatto user-key shredding",
-		FilterSubjects: []string{evtstream.UserEventTypeFilter(evtstream.EventUserKeyShreddingRequested)},
-		AckWait:        userKeyShreddingConsumerAckWait,
-		MaxAckPending:  userKeyShreddingMaxPending,
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create user-key shredding consumer: %w", err)
-	}
 	m := &UserKeyShreddingModel{
-		core:               core,
-		appendRequestAtFn:  core.EventPublisher.AppendAtFilter,
+		core: core,
+		appendRequestAtFn: func(ctx context.Context, subject string, event *evtv1.Event, filter string, filterSeq uint64) (uint64, error) {
+			return core.EventPublisher.AppendAt(ctx, subject, event, events.ExpectFilterSeq(filter, filterSeq))
+		},
 		shredContentKeyFn:  core.encryption.contentKeys.Shred,
 		shredWrappingKeyFn: core.encryption.keyWrapper.ShredKey,
 	}
 	m.appendOnceFn = m.appendOnce
-	m.worker, err = evtstream.NewEffectWorker(consumer, m.processDelivery, evtstream.EffectWorkerOptions{
-		MaxConcurrent:     userKeyShreddingMaxPending,
-		RetryDelay:        userKeyShreddingRetryDelay,
-		AckTimeout:        userKeyShreddingAcknowledgeTimeout,
-		HeartbeatInterval: userKeyShreddingDeliveryHeartbeat,
-		Logger:            logger,
-	})
+	var err error
+	m.worker, err = core.newEVTEffectJob(jobTypeUserKeyShredding, []string{evtstream.UserEventTypeFilter(evtstream.EventUserKeyShreddingRequested)}, m.processDelivery, jobqueue.EffectOptions{MaxAttempts: jobqueue.UnlimitedAttempts, RetryDelay: userKeyShreddingRetryDelay})
 	if err != nil {
 		return nil, fmt.Errorf("configure user-key shredding worker: %w", err)
 	}
 	return m, nil
-}
-
-func (m *UserKeyShreddingModel) Run(ctx context.Context) error {
-	return m.worker.Run(ctx)
 }
 
 func (m *UserKeyShreddingModel) Request(ctx context.Context, actorID, userID string) error {
@@ -116,39 +93,36 @@ func (m *UserKeyShreddingModel) Request(ctx context.Context, actorID, userID str
 func (m *UserKeyShreddingModel) appendRequest(ctx context.Context, actorID, userID string) (*evtv1.Event, uint64, error) {
 	aggregateFilter := evtstream.UserAggregate(userID).AllEventsFilter()
 	subject := evtstream.UserAggregate(userID).Subject(evtstream.EventUserKeyShreddingRequested)
-	for attempt := 0; attempt < maxUserMutationRetries; attempt++ {
+	type shreddingRequest struct {
+		event *evtv1.Event
+		seq   uint64
+	}
+	request, err := retryOnConflict(ctx, "user key shredding", nil, func(int) (shreddingRequest, error) {
 		aggregateSeq, err := m.core.EventPublisher.LastSubjectSeq(ctx, aggregateFilter)
 		if err != nil {
-			return nil, 0, fmt.Errorf("read user OCC filter seq: %w", err)
+			return shreddingRequest{}, fmt.Errorf("read user OCC filter seq: %w", err)
 		}
 		if exists, err := m.factExists(ctx, userID, evtstream.EventUserKeyShreddingRequested); err != nil {
-			return nil, 0, err
+			return shreddingRequest{}, err
 		} else if exists {
-			return nil, 0, errUserKeyShreddingFactExists
+			return shreddingRequest{}, errUserKeyShreddingFactExists
 		}
 		// Preflight recovery before making the fail-closed privacy boundary
 		// durable. The worker repeats this lookup after publication and on every
 		// retry rather than relying on coordinates copied into the request.
 		if _, _, err := m.shreddingTargets(ctx, userID); err != nil {
-			return nil, 0, err
+			return shreddingRequest{}, err
 		}
 		requestEvent := newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_UserKeyShreddingRequested{
 			UserKeyShreddingRequested: &evtv1.UserKeyShreddingRequestedEvent{UserId: userID},
 		}})
 		seq, err := m.appendRequestAtFn(ctx, subject, requestEvent, aggregateFilter, aggregateSeq)
-		if err == nil {
-			return requestEvent, seq, nil
+		if err != nil {
+			return shreddingRequest{}, err
 		}
-		if !errors.Is(err, events.ErrConflict) {
-			return nil, 0, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, 0, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
-		}
-	}
-	return nil, 0, fmt.Errorf("user key shredding OCC retry exhausted after %d attempts: %w", maxUserMutationRetries, events.ErrConflict)
+		return shreddingRequest{event: requestEvent, seq: seq}, nil
+	})
+	return request.event, request.seq, err
 }
 
 // shreddingTargets reconstructs the deletion set from immutable per-user key
@@ -266,6 +240,7 @@ func (m *UserKeyShreddingModel) complete(ctx context.Context, requestEvent *evtv
 		}
 	}
 	forgetDEKRequestCacheUser(ctx, request.GetUserId())
+	m.core.dekResolver.ForgetUser(request.GetUserId())
 	actorID := requestEvent.GetActorId()
 	if actorID == "" {
 		actorID = request.GetUserId()

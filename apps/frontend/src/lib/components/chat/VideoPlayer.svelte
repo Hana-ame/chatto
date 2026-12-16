@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, onMount } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import type { VideoProcessingStatus } from '@chatto/client/timeline/messageAttachments';
   import { fullscreenVideo } from '$lib/state/globals.svelte';
   import VideoProcessingPlaceholder from './VideoProcessingPlaceholder.svelte';
@@ -9,6 +9,13 @@
     shouldAbortHLSRecovery
   } from '$lib/media/hls';
   import { m } from '$lib/i18n/messages';
+  import { retainPlayback } from '$lib/media/playbackRetention';
+  import {
+    positiveVideoDimension as positiveDimension,
+    videoFrameStyle
+  } from '$lib/media/videoFrame';
+  import { LoadingFog, PreviewToolbar } from '$lib/ui';
+  import LoopVideo from '$lib/media/LoopVideo.svelte';
 
   import 'vidstack/player/styles/default/theme.css';
   import 'vidstack/player/styles/default/layouts/video.css';
@@ -50,8 +57,11 @@
     describedBy,
     autoLoop = false,
     viewer = false,
+    onPlaybackChange,
     onMediaError,
-    onPosterError
+    onPosterError,
+    actions,
+    onOpen
   }: {
     status: VideoProcessingStatus;
     variants?: Variant[];
@@ -67,14 +77,18 @@
     autoLoop?: boolean;
     /** Fit the player to the shared attachment viewer rather than a timeline thumbnail. */
     viewer?: boolean;
+    /**
+     * Report playback until pause, end, failure, source clearing, or player removal.
+     * Picture-in-picture keeps playback active until it ends. GIF loops are excluded.
+     */
+    onPlaybackChange?: (active: boolean) => void;
     onMediaError?: () => void | Promise<string | null>;
     onPosterError?: () => void;
+    /** Permission-gated management actions below the player. */
+    actions?: Snippet;
+    /** Open a converted GIF in the attachment viewer from its preview canvas. */
+    onOpen?: () => void;
   } = $props();
-
-  const MAX_WIDTH = 480;
-  const MAX_HEIGHT = 320;
-  const MIN_PLAYER_ASPECT_RATIO = 9 / 16;
-  const MAX_PLAYER_ASPECT_RATIO = 16 / 9;
 
   // Existing processed videos can carry stale encoded dimensions. Once the
   // browser loads the media, prefer its intrinsic display size for the frame.
@@ -89,6 +103,7 @@
       : null
   );
 
+  // Asset URLs have no file extension. Give Vidstack the media type explicitly.
   const fallbackSource = $derived(
     selectedVariant
       ? ({ src: selectedVariant.url, type: 'video/mp4' } as const)
@@ -115,35 +130,11 @@
     };
   });
 
-  const displaySize = $derived.by(() => {
-    const w = sourceDimensions.width;
-    const h = sourceDimensions.height;
-    const mediaAspectRatio = w / h;
-
-    // Vidstack's controls need a usable canvas even when the media itself is
-    // extremely tall or wide. Clamp only the player canvas; object-fit keeps
-    // the complete video at its true aspect ratio inside it.
-    const canvasWidth =
-      mediaAspectRatio < MIN_PLAYER_ASPECT_RATIO ? h * MIN_PLAYER_ASPECT_RATIO : w;
-    const canvasHeight =
-      mediaAspectRatio > MAX_PLAYER_ASPECT_RATIO ? w / MAX_PLAYER_ASPECT_RATIO : h;
-    const scale = Math.min(MAX_WIDTH / canvasWidth, MAX_HEIGHT / canvasHeight, 1);
-    return {
-      width: Math.max(1, Math.round(canvasWidth * scale)),
-      height: Math.max(1, Math.round(canvasHeight * scale))
-    };
-  });
-
   const frameStyle = $derived(
     viewer
       ? 'width: 100%; height: 100%; max-width: 100%; max-height: 100%;'
-      : `width: ${displaySize.width}px; max-width: 100%; aspect-ratio: ${displaySize.width} / ${displaySize.height};`
+      : videoFrameStyle(sourceDimensions.width, sourceDimensions.height, autoLoop)
   );
-
-  // Vidstack auto-detects media type from URL extensions, but our stable asset
-  // URLs have no extension (/assets/files/...). We must provide an
-  // explicit type so Vidstack recognizes it as video/mp4.
-  const videoSrc = $derived(playbackSource);
 
   const failureMessage = $derived.by(() => {
     switch (reasonCode) {
@@ -155,10 +146,6 @@
         return null;
     }
   });
-
-  function positiveDimension(value: number | null | undefined): number | null {
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
-  }
 
   function syncVideoDimensions(video: HTMLVideoElement) {
     if (!playbackSource) return;
@@ -242,15 +229,6 @@
         fullscreenFallbackSource,
         refreshSource
       );
-
-      // Request native fullscreen on the overlay after Svelte renders it.
-      // tick() preserves the user activation from this click event.
-      tick().then(() => {
-        document
-          .querySelector('.fullscreen-overlay')
-          ?.requestFullscreen()
-          .catch(() => {});
-      });
     }
 
     // Use capture phase so we intercept before Vidstack's internal handler.
@@ -322,80 +300,145 @@
   }
 </script>
 
-{#if status === 'COMPLETED' && selectedVariant && autoLoop}
-  <!-- Converted GIFs use a native <video> for reliable autoplay + loop behavior. -->
-  <div class="embed-frame" style={frameStyle}>
-    <video
-      autoplay
-      loop
-      muted
-      playsinline
-      data-autoloop
-      onerror={handlePlayerError}
-      onloadedmetadata={handleVideoMetadata}
-      class="block h-full w-full object-contain"
-      aria-describedby={describedBy}
-    >
-      <source src={selectedVariant.url} type="video/mp4" onerror={onMediaError} />
-    </video>
-  </div>
-{:else if status === 'COMPLETED' && playbackSource && elementsReady}
-  <div class="embed-frame" style={frameStyle}>
-    <media-player
-      {@attach attachMediaPlayer}
-      src={videoSrc}
-      stream-type="on-demand"
-      playsinline
-      onerror={handlePlayerError}
-      class="block h-full w-full"
-      aria-describedby={describedBy}
-    >
-      <media-provider>
-        {#if thumbnailUrl}
-          <media-poster
-            class="vds-poster"
-            src={thumbnailUrl}
-            alt={filename}
-            onerror={onPosterError ?? onMediaError}
-          ></media-poster>
-        {/if}
-      </media-provider>
-      <media-video-layout></media-video-layout>
-    </media-player>
-  </div>
-{:else if status === 'PENDING' || status === 'PROCESSING'}
-  <div class="embed-frame" style={frameStyle}>
-    <VideoProcessingPlaceholder
-      label={status === 'PENDING' ? m('media.video_queued') : m('media.video_processing')}
-    />
+{#if (status === 'COMPLETED' && playbackSource) || status === 'PENDING' || status === 'PROCESSING'}
+  <!-- Keep the same frame while loading, processing, and player registration change. -->
+  <div
+    class={[
+      'group/preview relative my-1.5 preview-frame',
+      viewer ? 'flex min-h-0 flex-col' : 'preview-media-frame'
+    ]}
+    style={frameStyle}
+  >
+    {#if status === 'COMPLETED' && selectedVariant && autoLoop}
+      {#snippet loopPreview()}
+        <!-- Converted GIFs use native video for reliable autoplay and looping. -->
+        <LoopVideo
+          src={selectedVariant.url}
+          onsourceerror={onMediaError}
+          onerror={handlePlayerError}
+          onloadedmetadata={handleVideoMetadata}
+          style={autoLoop && actions ? 'max-width: var(--preview-media-width)' : undefined}
+          class="mx-auto block h-full w-full preview-content object-contain"
+          aria-describedby={describedBy}
+        />
+      {/snippet}
+      {#if onOpen}
+        <button
+          type="button"
+          class="mx-auto block h-full w-full cursor-pointer preview-content"
+          style:max-width={actions ? 'var(--preview-media-width)' : undefined}
+          aria-label={m('room.attachment.view_label', { filename })}
+          aria-describedby={describedBy}
+          onclick={onOpen}
+        >
+          {@render loopPreview()}
+        </button>
+      {:else}
+        {@render loopPreview()}
+      {/if}
+    {:else if status === 'COMPLETED' && elementsReady}
+      <!-- Read the prop only on use: a rerun attachment would lose its playback state. -->
+      <media-player
+        {@attach attachMediaPlayer}
+        {@attach retainPlayback((active) => onPlaybackChange?.(active))}
+        src={playbackSource}
+        stream-type="on-demand"
+        playsinline
+        onerror={handlePlayerError}
+        class={['block h-full w-full preview-content', viewer ? 'min-h-0' : 'min-h-32']}
+        aria-describedby={describedBy}
+      >
+        <media-provider>
+          {#if thumbnailUrl}
+            <media-poster
+              class="vds-poster"
+              src={thumbnailUrl}
+              alt={filename}
+              onerror={onPosterError ?? onMediaError}
+            ></media-poster>
+          {/if}
+        </media-provider>
+        <media-video-layout></media-video-layout>
+        <!-- Vidstack's compact layout omits PiP; retain it beside the top controls. -->
+        <media-pip-button
+          class="compact-pip vds-button"
+          aria-label={m('voice.picture_in_picture')}
+          title={m('voice.picture_in_picture')}
+        >
+          <span class="icon-[mdi--picture-in-picture-bottom-right] text-xl" aria-hidden="true"
+          ></span>
+        </media-pip-button>
+      </media-player>
+    {:else if status === 'COMPLETED'}
+      <LoadingFog class={autoLoop ? 'h-full w-full' : 'h-full min-h-32 w-full'} />
+    {:else}
+      <VideoProcessingPlaceholder
+        label={status === 'PENDING' ? m('media.video_queued') : m('media.video_processing')}
+      />
+    {/if}
+    {#if actions}<PreviewToolbar>{@render actions()}</PreviewToolbar>{/if}
   </div>
 {:else if status === 'FAILED'}
-  <div class="embed-frame flex items-center gap-3 px-4 py-3" style={frameStyle}>
-    <span aria-hidden="true" class="iconify icon-[uil--exclamation-triangle] text-lg text-danger"
-    ></span>
-    <div class="text-sm text-muted">
-      {m('media.video_processing_failed')}
-      {#if failureMessage}
-        <span class="block text-xs text-muted/70">{failureMessage}</span>
-      {/if}
+  <div class="group/preview relative my-1.5 preview-frame" style={frameStyle}>
+    <div class="flex items-center gap-3 px-4 py-3 preview-actions-clearance">
+      <span aria-hidden="true" class="iconify icon-[uil--exclamation-triangle] text-lg text-danger"
+      ></span>
+      <div class="text-sm text-muted">
+        {m('media.video_processing_failed')}
+        {#if failureMessage}
+          <span class="block text-xs text-muted/70">{failureMessage}</span>
+        {/if}
+      </div>
     </div>
+    {#if actions}<PreviewToolbar>{@render actions()}</PreviewToolbar>{/if}
   </div>
 {:else}
-  <div class="embed-frame flex items-center gap-2 px-3 py-2">
-    <span aria-hidden="true" class="iconify icon-[uil--video] text-lg text-muted"></span>
-    <span class="text-sm">{filename}</span>
+  <div class="group/preview relative my-1.5 preview-frame" style={frameStyle}>
+    <div class="flex items-center gap-2 px-3 py-2 preview-actions-clearance">
+      <span aria-hidden="true" class="iconify icon-[uil--video] text-lg text-muted"></span>
+      <span class="text-sm">{filename}</span>
+    </div>
+    {#if actions}<PreviewToolbar>{@render actions()}</PreviewToolbar>{/if}
   </div>
 {/if}
 
 <style>
+  /* Vidstack creates its layout and state attributes outside Svelte markup. */
+  .compact-pip {
+    display: none;
+  }
+
+  :global(
+      media-player[data-can-pip][data-controls][data-started]:has(
+          media-video-layout[data-size='sm']
+        )
+    )
+    .compact-pip {
+    display: flex;
+    position: absolute;
+    /* Match Vidstack's compact row: 2px padding, 36px buttons, 2.5px gaps. */
+    --media-button-size: var(--video-sm-button-size, 36px);
+    top: 2px;
+    inset-inline-end: calc(
+      var(--video-sm-button-size, 36px) + 7px + var(--preview-actions-clearance, 0px)
+    );
+    z-index: 10;
+  }
+
+  /* The compact top control row shares the frame corner with the preview
+   * actions. Like a text row, it keeps clear of them. */
+  :global(.vds-video-layout[data-sm] .vds-controls-group:first-child) {
+    padding-inline-end: var(--preview-actions-clearance, 2px);
+  }
+
   /* Hide menus from Vidstack's default layout — not useful for embedded chat videos. */
   :global(media-player .vds-settings-menu),
   :global(media-player .vds-chapters-menu) {
     display: none !important;
   }
 
-  /* Vidstack defaults every video player to 16:9. Inherit the attachment's
-   * measured ratio and fill that frame while preserving the whole image. */
+  /* Viewer players fill their viewport. Inline geometry belongs to the shared
+   * preview-media-frame rule, which also sizes the loading placeholder. */
   :global(media-player) {
     aspect-ratio: inherit;
     height: 100%;

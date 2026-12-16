@@ -5,17 +5,31 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   app,
+  autoUpdater,
   BrowserWindow,
+  clipboard,
   desktopCapturer,
   dialog,
+  globalShortcut,
+  powerMonitor,
   ipcMain,
   MessageChannelMain,
+  Menu,
+  MenuItem,
+  nativeTheme,
   net,
+  Notification,
   protocol,
   session,
   shell
 } from 'electron';
-import { APP_ORIGIN, createFrontendProtocolHandler } from './frontend_protocol.mjs';
+import { createFrontendProtocolHandler } from './frontend_protocol.mjs';
+import { configureYouTubeEmbeds } from './youtube.mjs';
+import { configurePushToTalk } from './push_to_talk.mjs';
+import { configureMuteShortcut, protectReloadShortcuts } from './keyboard_shortcuts.mjs';
+import { configureNativeNavigation } from './native_navigation.mjs';
+import { configureMediaContextMenu } from './media_context_menu.mjs';
+import { configureLastServer } from './last_server.mjs';
 import {
   gameCaptureCancelListSourcesChannel,
   gameCaptureListSourcesChannel,
@@ -28,8 +42,38 @@ import {
   supportsMacOSGameCapture
 } from './game_capture.mjs';
 import { hasAppOrigin, isAuthorizationLaunchUrl, isDesktopPermissionAllowed } from './security.mjs';
+import packageJson from './package.json' with { type: 'json' };
+import { desktopBuildProfile } from './build_profile.mjs';
+import { StreamDiagnostics } from './stream_diagnostics.mjs';
+import { defaultScreenShareMode, screenShareModes } from './screen_share_modes.mjs';
+import { createBrowserAuthorization } from './browser_authorization.mjs';
+import { registerLinuxCallback } from './linux_protocol.mjs';
+import { passwordLogin } from './password_login.mjs';
+import { configureUpdateMenu } from './update_menu.mjs';
+import { configureUpdateBridge } from './update_bridge.mjs';
+import { unavailableDesktopUpdates } from './updates.mjs';
+import { configureBackgroundWindow } from './background.mjs';
+import { configureDesktopNotifications } from './notifications.mjs';
+import { configureScreenSharing } from './screen_sharing.mjs';
+
+const buildProfile = desktopBuildProfile(packageJson.chattoBuildVariant);
+app.setName(buildProfile.productName);
+// Match the Linux launcher on Wayland and X11, including direct tarball launches.
+if (process.platform === 'linux') app.setDesktopName(packageJson.desktopName);
+// Source launches can isolate their sessions and single-instance lock per worktree.
+const devProfile = !app.isPackaged && process.env.CHATTO_DESKTOP_DEV_PROFILE;
+app.setPath(
+  'userData',
+  devProfile
+    ? path.resolve(devProfile)
+    : path.join(app.getPath('appData'), buildProfile.userDataName)
+);
+const streamDiagnostics = new StreamDiagnostics();
+let screenShareMode = defaultScreenShareMode;
 
 const desktopRoot = path.dirname(fileURLToPath(import.meta.url));
+// Match the NSIS shortcut identity for Windows taskbar grouping and notifications.
+if (process.platform === 'win32') app.setAppUserModelId('run.chatto.desktop');
 const frontendRoot = app.isPackaged
   ? path.join(process.resourcesPath, 'build')
   : path.resolve(desktopRoot, '../frontend/build');
@@ -55,6 +99,26 @@ protocol.registerSchemesAsPrivileged([
     }
   }
 ]);
+
+// A cold-start callback has no PKCE verifier. Never navigate to a deep link.
+const browserAuthorization = createBrowserAuthorization({
+  register: () =>
+    process.platform === 'linux'
+      ? registerLinuxCallback(buildProfile.packageName)
+      : app.isDefaultProtocolClient('chatto') || app.setAsDefaultProtocolClient('chatto'),
+  openExternal: (url) => shell.openExternal(url)
+});
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  if (browserAuthorization.accept(url)) {
+    if (mainWindow?.isMinimized()) mainWindow.restore();
+    mainWindow?.show();
+    mainWindow?.focus();
+  }
+});
+app.on('second-instance', (_event, argv) => {
+  for (const value of argv) if (browserAuthorization.accept(value)) break;
+});
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -99,16 +163,88 @@ async function start() {
   );
   configureSession(session.defaultSession);
   configureGameCaptureIPC();
+  if (process.platform === 'darwin') {
+    ipcMain.on('chatto:window-buttons:header-height', (event, height) => {
+      if (!isTrustedMainRenderer(event) || !Number.isFinite(height) || height <= 0 || height > 256)
+        return;
+      // AppKit buttons are 14 points tall. Keep the hiddenInset horizontal margin.
+      const y = Math.max(4, Math.round((height - 14) / 2));
+      if (mainWindow.getWindowButtonPosition()?.y !== y)
+        mainWindow.setWindowButtonPosition({ x: 12, y });
+    });
+  }
+  ipcMain.handle('chatto:authorization:start', (event, origin, url) => {
+    if (!isTrustedMainRenderer(event))
+      throw new Error('Sign-in is available only to the Chatto renderer.');
+    return browserAuthorization.start(origin, url);
+  });
+  ipcMain.on('chatto:authorization:cancel', (event, state) => {
+    if (isTrustedMainRenderer(event)) browserAuthorization.cancel(state);
+  });
+  ipcMain.handle('chatto:password-login', (event, request) => {
+    if (!isTrustedMainRenderer(event))
+      throw new Error('Sign-in is available only to the Chatto renderer.');
+    return passwordLogin(request);
+  });
   mainWindow = createMainWindow();
+  configureMuteShortcut({
+    ipcMain,
+    globalShortcut,
+    contents: mainWindow.webContents,
+    isTrusted: isTrustedMainRenderer,
+    wayland:
+      process.platform === 'linux' &&
+      (process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY)
+  });
+  configurePushToTalk({
+    ipcMain,
+    powerMonitor,
+    contents: mainWindow.webContents,
+    isTrusted: isTrustedMainRenderer,
+    appId: buildProfile.bundleIdentifier,
+    executable: path.join(
+      app.isPackaged ? process.resourcesPath : path.join(desktopRoot, 'dist/native'),
+      process.platform === 'win32' ? 'push-to-talk.exe' : 'push-to-talk'
+    )
+  });
+  const background = configureBackgroundWindow({
+    app,
+    autoUpdater,
+    window: mainWindow
+  });
+  const notifications = configureDesktopNotifications({
+    ipcMain,
+    Notification,
+    getWindow: () => mainWindow,
+    open: background.open,
+    isTrusted: isTrustedMainRenderer
+  });
+  mainWindow.webContents.on('render-process-gone', () => browserAuthorization.clear());
+  mainWindow.webContents.on('destroyed', () => browserAuthorization.clear());
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      browserAuthorization.clear();
+      notifications.clear();
+    }
+  });
+  mainWindow.webContents.on('render-process-gone', () => notifications.clear());
+  app.on('before-quit', () => notifications.clear());
+  configureDiagnosticsMenu();
+  // Update setup errors must not prevent local startup or expose request URLs.
+  const updateController = configureUpdateMenu(packageJson).catch(() => {
+    console.error('Update setup failed.');
+    return unavailableDesktopUpdates(packageJson.version);
+  });
+  configureUpdateBridge({
+    ipcMain,
+    controller: updateController,
+    isTrusted: isTrustedMainRenderer,
+    send: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed() && hasAppOrigin(mainWindow.webContents.getURL()))
+        mainWindow.webContents.send('chatto:updates:changed', state);
+    }
+  });
 
-  app.on('second-instance', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  });
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createMainWindow();
-  });
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
@@ -412,12 +548,19 @@ async function runMacOSCaptureProbeList() {
 
 function createMainWindow() {
   const window = new BrowserWindow({
-    title: 'Chatto Desktop',
+    title: 'Chatto',
+    // Keep this name stable so Electron can restore this window across releases.
+    name: 'main-window',
+    windowStatePersistence: true,
     width: 1280,
     height: 820,
-    minWidth: 800,
+    minWidth: 480,
     minHeight: 600,
-    backgroundColor: '#111827',
+    show: false,
+    // Hide the Windows and Linux menu bars until the user presses Alt.
+    autoHideMenuBar: process.platform === 'linux' || process.platform === 'win32',
+    // Match the frontend's default loading colours before its first paint.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#171717' : '#f3f4f6',
     // Let the app header share the title area with the native window buttons.
     ...(process.platform === 'darwin'
       ? { titleBarStyle: 'hiddenInset', titleBarOverlay: true }
@@ -426,7 +569,12 @@ function createMainWindow() {
     webPreferences: mainWindowWebPreferences()
   });
 
+  // The first page paint includes the user's saved theme and loading palette.
+  window.once('ready-to-show', () => window.show());
   protectNavigation(window);
+  protectReloadShortcuts(window.webContents, app.isPackaged);
+  configureNativeNavigation(window);
+  configureMediaContextMenu(window, Menu);
   window.on('closed', () => {
     if (mainWindow === window) {
       cancelActiveGameCaptureSourceList();
@@ -434,15 +582,33 @@ function createMainWindow() {
       mainWindow = undefined;
     }
   });
-  window.loadURL(APP_ORIGIN);
+  window.loadURL(
+    configureLastServer(window.webContents, path.join(app.getPath('userData'), 'last-server.json'))
+  );
   return window;
+}
+
+/** Only the main document of the bundled frontend may use privileged host IPC. */
+function isTrustedMainRenderer(event) {
+  return Boolean(
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    event.senderFrame &&
+    event.sender === mainWindow.webContents &&
+    event.senderFrame === event.sender.mainFrame &&
+    hasAppOrigin(event.senderFrame.url)
+  );
 }
 
 function mainWindowWebPreferences() {
   const preferences = secureWebPreferences();
-  if (isGameCaptureAvailable()) {
-    preferences.preload = path.join(desktopRoot, 'preload.cjs');
-  }
+  // Hidden windows still receive notifications and maintain authenticated connections.
+  preferences.backgroundThrottling = false;
+  preferences.preload = path.join(desktopRoot, 'preload.cjs');
+  preferences.additionalArguments = isGameCaptureAvailable()
+    ? ['--chatto-native-screen-share']
+    : [];
+  if (app.isPackaged) preferences.additionalArguments.push('--chatto-browser-authorization');
   return preferences;
 }
 
@@ -505,6 +671,10 @@ function configureGameCaptureIPC() {
 
 function startGameCaptureSession(source, publisherRequest, port) {
   stopActiveGameCaptureSession();
+  const requestedCodec = screenShareMode.codec;
+  // Snapshot the next-share settings so menu changes cannot relabel an active share.
+  const { simulcast, tunedH264, rateControl: tunedRateControl } = screenShareMode;
+  streamDiagnostics.recordLifecycle('start', requestedCodec, simulcast, tunedH264);
   const sourceArguments = [
     source.kind === 'window' ? '--window' : '--display',
     String(source.nativeId)
@@ -541,7 +711,17 @@ function startGameCaptureSession(source, publisherRequest, port) {
         if (lineEnd < 0) break;
         const line = stdout.slice(0, lineEnd).trim();
         stdout = stdout.slice(lineEnd + 1);
-        if (line) port.postMessage(parseGameCapturePublisherStatus(line));
+        if (line) {
+          const value = JSON.parse(line);
+          if (value?.kind === 'diagnostic') {
+            const record = streamDiagnostics.recordNative(value);
+            console.info('[screen-share]', JSON.stringify(record));
+          } else {
+            const status = parseGameCapturePublisherStatus(line);
+            streamDiagnostics.recordLifecycle('started', requestedCodec, simulcast, tunedH264);
+            port.postMessage(status);
+          }
+        }
       }
     } catch {
       port.postMessage({
@@ -557,12 +737,19 @@ function startGameCaptureSession(source, publisherRequest, port) {
     if (stderr.length > 64 * 1024) stderr = stderr.slice(-64 * 1024);
   });
   child.once('error', () => {
+    streamDiagnostics.recordLifecycle('failed', requestedCodec, simulcast, tunedH264);
     port.postMessage({
       kind: 'error',
       message: 'The native screen-share helper could not start.'
     });
   });
   child.once('exit', (code, signal) => {
+    streamDiagnostics.recordLifecycle(
+      code === 0 || stopping ? 'ended' : 'failed',
+      requestedCodec,
+      simulcast,
+      tunedH264
+    );
     clearTimeout(forceStopTimer);
     if (activeGameCaptureSession === session) activeGameCaptureSession = undefined;
     if (!stopping && (code !== 0 || signal)) {
@@ -585,13 +772,18 @@ function startGameCaptureSession(source, publisherRequest, port) {
       protocolVersion: 1,
       livekitURL: publisherRequest.livekitUrl,
       token: publisherRequest.token,
-      e2eeKey: publisherRequest.e2eeKey
+      e2eeKey: publisherRequest.e2eeKey,
+      videoCodec: requestedCodec,
+      videoSimulcast: simulcast,
+      videoTunedH264: tunedH264,
+      videoTunedRateControl: tunedH264 ? tunedRateControl : undefined
     })
   );
 
   function stop() {
     if (stopping) return;
     stopping = true;
+    streamDiagnostics.recordLifecycle('stop', requestedCodec, simulcast, tunedH264);
     if (activeGameCaptureSession === session) activeGameCaptureSession = undefined;
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGTERM');
@@ -601,6 +793,46 @@ function startGameCaptureSession(source, publisherRequest, port) {
       forceStopTimer.unref();
     }
   }
+}
+
+/** Copy only our bounded, allowlisted report. Nothing is sent to a service. */
+function configureDiagnosticsMenu() {
+  const menu = Menu.getApplicationMenu() ?? new Menu();
+  menu.append(
+    new MenuItem({
+      label: 'Diagnostics',
+      submenu: [
+        {
+          label: 'Copy Screen Sharing Diagnostics',
+          click: () => {
+            void clipboard
+              .writeText(
+                streamDiagnostics.report({
+                  version: app.getVersion(),
+                  electron: process.versions.electron,
+                  platform: process.platform,
+                  arch: process.arch,
+                  variant: buildProfile.variant
+                })
+              )
+              .catch(() => {
+                dialog.showErrorBox('Copy failed', 'Could not copy screen sharing diagnostics.');
+              });
+          }
+        },
+        { type: 'separator' },
+        ...screenShareModes.map((mode) => ({
+          label: `${mode.label} for Next Share`,
+          type: 'radio',
+          checked: screenShareMode === mode,
+          click: () => {
+            screenShareMode = mode;
+          }
+        }))
+      ]
+    })
+  );
+  Menu.setApplicationMenu(menu);
 }
 
 function stopActiveGameCaptureSession() {
@@ -643,7 +875,11 @@ function protectNavigation(window) {
     };
   });
 
-  window.webContents.on('did-create-window', (child) => {
+  window.webContents.on('did-create-window', (child, { frameName }) => {
+    // Electron retains the native window after a provider isolates its page.
+    child.once('closed', () => {
+      if (!window.isDestroyed()) window.webContents.send('chatto:authorization:closed', frameName);
+    });
     child.webContents.on('will-navigate', (event, target) => {
       if (isWebUrl(target) || hasAppOrigin(target)) return;
       event.preventDefault();
@@ -653,40 +889,17 @@ function protectNavigation(window) {
 }
 
 function configureSession(appSession) {
+  configureYouTubeEmbeds(appSession);
   appSession.setPermissionCheckHandler((_contents, permission, origin) =>
     isDesktopPermissionAllowed(permission, origin)
   );
   appSession.setPermissionRequestHandler((contents, permission, callback) => {
     callback(isDesktopPermissionAllowed(permission, contents.getURL()));
   });
-  appSession.setDisplayMediaRequestHandler(async (request, callback) => {
-    if (!hasAppOrigin(request.securityOrigin) || !request.userGesture) {
-      callback({});
-      return;
-    }
-
-    try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen', 'window']
-      });
-      if (sources.length === 0) {
-        callback({});
-        return;
-      }
-      const choice = await dialog.showMessageBox(mainWindow, {
-        type: 'question',
-        title: 'Share your screen',
-        message: 'Choose what Chatto may share',
-        buttons: [...sources.map((source) => source.name), 'Cancel'],
-        cancelId: sources.length,
-        defaultId: 0,
-        noLink: true
-      });
-      const source = sources[choice.response];
-      callback(source ? { video: source } : {});
-    } catch {
-      callback({});
-    }
+  configureScreenSharing(appSession, {
+    desktopCapturer,
+    dialog,
+    getMainWindow: () => mainWindow
   });
 }
 

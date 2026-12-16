@@ -6,8 +6,9 @@ import (
 	"net/url"
 	"time"
 
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/passwordreset"
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/passwordreset"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
 )
 
 // mountPasswordReset registers email verification and password recovery.
@@ -100,6 +101,10 @@ func mountPasswordReset(mux *http.ServeMux, deps Dependencies, publicOrigin *url
 			render(w, r, http.StatusOK, passwordResetCompletePage())
 			return
 		}
+		if err := recordSignIn(r, deps, account.ID, corev1.SignInMethod_SIGN_IN_METHOD_PASSWORD_RESET); err != nil {
+			render(w, r, http.StatusServiceUnavailable, passwordResetCompletePage())
+			return
+		}
 		if err := establishSessionAtAuthenticationVersion(w, r, deps, account.ID, account.AuthenticationVersion, authenticatedAt); err != nil {
 			render(w, r, http.StatusServiceUnavailable, passwordResetCompletePage())
 			return
@@ -108,6 +113,6 @@ func mountPasswordReset(mux *http.ServeMux, deps Dependencies, publicOrigin *url
 			redirect(w, r, "/oidc/consent?id="+url.QueryEscape(requestID))
 			return
 		}
-		redirect(w, r, "/account")
+		redirect(w, r, "/")
 	})
 }

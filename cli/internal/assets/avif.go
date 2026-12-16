@@ -252,7 +252,10 @@ func writeTempImageInput(data []byte) (string, error) {
 func IsAnimatedImageBytes(data []byte) bool {
 	switch {
 	case len(data) >= 3 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F':
-		frames, err := inspectGIFFrames(data)
+		// inspectGIFFrames 自上游改为 (io.Reader, enforceAnimationLimits) 后，
+		// 这里的调用没跟着改，fork main 本身就编译不过。这里只判断是否多帧，
+		// 不做动画帧数/累计像素限制（limits 由 images.go 的准入路径负责）。
+		frames, err := inspectGIFFrames(bytes.NewReader(data), false)
 		return err == nil && frames > 1
 	case isWebPBytes(data):
 		return bytes.Contains(data, []byte("ANMF"))

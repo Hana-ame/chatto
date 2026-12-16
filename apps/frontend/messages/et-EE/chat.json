@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Ava mustand ruumis…",
+      "title": "Chatto kaudu jagamine",
+      "unavailable": "Jagatud sisu pole saadaval. Jagage seda teisest rakendusest uuesti.",
+      "no_rooms": "Ühtegi ruumi pole saadaval. Logige sisse serverisse, kus saate mõnda ruumi postitada."
+    },
     "privileged_mode": {
       "enable": "Lülita privilegeeritud režiim sisse",
       "disable": "Lülita privilegeeritud režiim välja",
+      "select_roles": "Valige rollid, mida soovite 15 minutiks aktiveerida.",
       "confirmation": "See aktiveerib 15 minutiks sulle selles serveris määratud lisaõigused."
     },
     "notifications": {
+      "all_notifications": "Kõik teavitused",
+      "all_types": "Kõik tüübid",
+      "filter_status": "Olek",
+      "filter_type": "Tüüp",
+      "reactions": "Reaktsioonid",
+      "replies": "Vastused",
+      "mentions": "Mainimised",
+      "next_unread_source": "Minge järgmise lugemata allika juurde",
+      "no_unread": "Lugemata teavitusi pole",
       "title": "Märguanded",
       "subtitle": "Siin on, mis on uut",
-      "list_title": "Hiljutine tegevus",
       "clear_read": "Kustuta loetud",
       "empty_title": "Märguandeid pole",
       "empty_body": "Olete kõik kinni!",
@@ -19,24 +34,43 @@
       "unread": "Lugemata",
       "activity": "Uus tegevus",
       "summary": {
-        "direct_message": "{actor} saatis sulle otsesõnumi.",
-        "reaction": "{actor} reageeris emotikoniga „{emoji}” sinu sõnumile kanalis {channel}.",
-        "reaction_group": "{actor} ja teised reageerisid emotikoniga „{emoji}” sinu sõnumile kanalis {channel}.",
-        "reply": "{actor} vastas sinu sõnumile.",
-        "mention": "{actor} mainis sind.",
-        "followed_thread": "{actor} vastas lõimes, mida jälgid.",
-        "new_message": "{actor} postitas uue sõnumi.",
-        "activity": "{actor} saatis sulle teavituse."
+        "direct_message": "{actor} saatis sulle otsesõnumi",
+        "reaction": "{actor} reageeris emotikoniga {emoji} sinu sõnumile",
+        "reaction_group": "{actor} ja teised reageerisid emotikoniga {emoji} sinu sõnumile",
+        "reply": "{actor} vastas sinu sõnumile",
+        "mention": "{actor} mainis sind",
+        "followed_thread": "{actor} vastas lõimes, mida jälgid",
+        "new_message": "{actor} postitas uue sõnumi",
+        "activity": "{actor} saatis sulle teavituse",
+        "incoming_call": "{actor} alustas kõnet",
+        "room_invitation": "{actor} kutsus sind ruumi"
       }
     },
-    "sign_out": {
-      "title": "Logi välja",
-      "current_server": "Praegune server",
-      "all_servers": "Kõik serverid",
-      "description": "Logige välja ainult valitud serverist või katkestage kõigi serverite ühendus selle kliendiga."
-    },
     "overview": {
-      "title": "Ülevaade"
+      "title": "Ülevaade",
+      "welcome_title": "Tere tulemast",
+      "happening_now": "Praegu toimub",
+      "call_participants_count": {
+        "one": "{count} inimene kõnes",
+        "other": "{count} inimest kõnes"
+      },
+      "catch_up": "Järele jõudmine",
+      "catch_up_unread": "Lugemata sõnumid",
+      "neighbors": "Naabrid",
+      "open_neighbor": "Ava {server}",
+      "view_neighbor": "Leia {server} serverite kataloogist",
+      "setup": {
+        "title": "Lõpetage oma serveri seadistamine",
+        "missing": "Veel puudu: {items}.",
+        "edit_profile": "Muuda serveri profiili",
+        "hide": "Peida seadistamise meeldetuletus",
+        "items": {
+          "logo": "logo",
+          "banner": "bänner",
+          "description": "kirjeldus",
+          "welcome_message": "tervitussõnum"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Tagasi serverisse",
@@ -44,22 +78,50 @@
       "administration": "Serveri haldus"
     },
     "user_menu": {
+      "edit_profile": "Muuda profiili",
       "profile": "Kasutajaprofiil",
-      "send_message": "Saada sõnum",
+      "send_message": "Avage vestlus",
       "view_profile": "Vaata profiili",
       "profile_requires_direct_message": "Selle profiili vaatamiseks on vaja privaatsõnumit.",
       "manage_bot": "Halda botti",
       "view_in_admin": "Vaata serveri halduses",
       "copy_user_id": "Kopeeri kasutaja ID"
     },
+    "server_info": {
+      "title": "Serveri teave",
+      "details": "Serveri üksikasjad"
+    },
+    "compatibility": {
+      "older_frontend": "Teie rakendus ei toeta kõiki selle serveri funktsioone",
+      "frontend_upgrade": "Kasutate rakenduse versiooni {version}. Uuendage rakendust või paluge seda teha rakendust pakkuva serveri administraatoril. Juurdepääs funktsioonidele sõltub ka serveri seadetest ja teie õigustest.",
+      "frontend_requires": "Vajab rakenduse versiooni {version} või uuemat",
+      "title": "Ühilduvus",
+      "view": "Vaata ühilduvust",
+      "limited": "Vanem serveri versioon",
+      "supported": "Teadaolevaid ühilduvusprobleeme pole",
+      "affected": "Mõjutatud funktsioonid",
+      "requires": "Nõuab versiooni {version} või uuemat",
+      "thread_views_title": "Lõimevaadete tugi on piiratud",
+      "thread_views_description": "Jälgitavaid lõimi ja Teie alustatud lõimi ei pruugita selles serveris eraldi kuvada.",
+      "independent_slow_mode_title": "Sõltumatu aeglane režiim pole saadaval",
+      "independent_slow_mode_description": "See server kasutab kanalisõnumite ja lõimevastuste jaoks ühist ooteaega.",
+      "upgrade": "Täieliku toe saamiseks paluge serveri administraatoril uuendada versioonile {version} või uuemale.",
+      "background_jobs_title": "Taustatööd pole saadaval",
+      "background_jobs_description": "See server ei saa serveri seadetes taustatöid kuvada ega uuesti proovida.",
+      "shield_role_selection_title": "Rollide valik kõrgendatud õigustega režiimis",
+      "shield_role_selection_description": "See server aktiveerib kõik saadaolevad õigused korraga."
+    },
     "server_gutter": {
+      "move_up": "Liigutage üles",
+      "move_down": "Liigutage alla",
       "add_server": "Lisa server",
-      "log_in": "Logi sellesse serverisse sisse",
-      "sign_out": "Logi sellest serverist välja",
+      "log_in": "Logige serverisse sisse",
+      "sign_out": "Logige serverist välja",
       "version": "Versioon {version}",
       "unreachable": "Server pole kättesaadav",
       "connection_unavailable": "Ühendus pole saadaval",
-      "compatibility_server_too_old": "See server peab olema üle viidud versioonile Chatto 0.5 või uuemale, enne kui see rakendus saab ühenduse luua.",
+      "protocol_unsupported": "See server ei toeta rakenduses kasutatavat reaalajaprotokolli.",
+      "compatibility_server_too_old": "See server peab olema üle viidud versioonile Chatto {version} või uuemale, enne kui see rakendus saab ühenduse luua.",
       "compatibility_unknown": "See rakendus ei saa serveri versiooni järgi ühilduvust kindlaks teha.",
       "go_to_notifications_count": {
         "one": "Ava {count} teatis",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} teatis",
         "other": "{count} teatist"
-      }
+      },
+      "sign_out_this_device": "See seade",
+      "sign_out_all_devices": "Kõik seadmed ja rakendused",
+      "sign_out_this_prompt": "Lõpeb ainult see seanss. Teie teised seadmed ja rakendused jäävad sisse logituks.",
+      "sign_out_failed": "Sellest serverist väljalogimine ebaõnnestus. Proovige uuesti.",
+      "sign_out_all_auth_required": "Logige uuesti sisse, et teistest seadmetest ja rakendustest välja logida.",
+      "sign_out_all_prompt": "Teid logitakse sellest serverist välja selles seadmes ning kõigis teistes seadmetes ja rakendustes."
     },
     "server_unavailable": {
       "too_old_title": "Serverit tuleb uuendada",
@@ -88,9 +156,16 @@
       "body": "Logige sisse, et selles serveris sõnumeid lugeda ja saata."
     },
     "threads": {
-      "title": "Minu lõimed",
-      "subtitle": "Lõimed, mida jälgite",
-      "list_title": "Jälgitavad lõimed",
+      "sort_label": "Järjesta lõimed",
+      "sort_activity": "Tegevus",
+      "sort_created": "Vanus",
+      "tab_started": "Minu",
+      "tab_followed": "Jälgitavad",
+      "tab_label": "Lõimede vaade",
+      "empty_mine_title": "Te pole lõimesid alustanud",
+      "empty_mine_body": "Siin kuvatakse lõimed, mille olete alustanud ja mida jälgite.",
+      "title": "Lõimed",
+      "subtitle": "Uus tegevus teie lõimedes",
       "filter_label": "Filtreeri niidid",
       "filter_all": "Kõik",
       "filter_unread": "Lugemata",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Kinnitatud identiteedid",
       "title": "Profiil",
       "fallback_title": "Profiil",
       "not_found": "Kasutajat ei leitud",
       "bot": "Bot",
-      "local_time": "{time} kohalik aeg ({zone})",
+      "local_time": "{time} kohalik aeg",
       "permissions": {
         "title": "Mida ta saab teha",
         "empty": "Sulle pole nähtavaid aktiivseid õigusi.",
@@ -138,7 +214,40 @@
         "manage_messages": "Hallata sõnumeid"
       },
       "owned_by": "Omanik",
-      "open_card": "Ava kasutaja {name} profiilikaart"
+      "time_offset": {
+        "ahead": "{offset} teie ees",
+        "behind": "{offset} teie järel",
+        "same": "Sama kellaaeg mis teil"
+      },
+      "member_since": "Liige alates {date}",
+      "roles": "Rollid",
+      "details": "Üksikasjad",
+      "actions": "Toimingud"
+    },
+    "management_nav": {
+      "general": "Kindral",
+      "neighbors": "Naabrid",
+      "members": "liikmed",
+      "rooms": "Toad",
+      "moderation": "Mõõdukus",
+      "roles": "Rollid",
+      "permissions": "load",
+      "security": "Turvalisus",
+      "event_log": "Sündmuste logi",
+      "system": "Süsteem",
+      "back_to_server": "Tagasi serverisse",
+      "invites": "Kutsed",
+      "registration": "Registreerimine",
+      "jobs": "Tööd"
+    },
+    "owner_welcome": {
+      "title": "Teie server on valmis",
+      "intro": "Olete selle serveri omanik. Teie konto kaitsmiseks on omaniku õigused tavakasutuse ajal välja lülitatud.",
+      "shield_active": "Privilegeeritud režiim on järgmised 15 minutit sees, nii et saate oma serveri kohe seadistada. Hiljem lülitage see uuesti sisse oma nime kõrval oleva kilbinupuga.",
+      "shield_inactive": "Serveri seadistamiseks aktiveerige privilegeeritud režiim oma nime kõrval oleva kilbinupuga. See jääb sisse 15 minutiks.",
+      "shield_failed": "Privilegeeritud režiimi ei õnnestunud aktiveerida.",
+      "next_steps": "Järgmised sammud",
+      "continue_setup": "Jätka seadistamist"
     }
   }
 }

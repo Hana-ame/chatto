@@ -1,4 +1,5 @@
 import { test, expect } from './setup';
+import * as routes from './routes';
 
 test.describe('Password Reset', () => {
   test.describe('Forgot Password Page', () => {
@@ -55,7 +56,7 @@ test.describe('Password Reset', () => {
       await expect(authPage.page.getByText(/check your email/i)).toBeVisible();
 
       // Verify email was actually sent
-      const emailData = await authPage.getLastVerificationEmail();
+      const emailData = await authPage.getLastVerificationEmail(testEmail);
       expect(emailData.to).toBe(testEmail);
       expect(emailData.subject).toContain('Reset');
       expect(emailData.body).toContain('reset-password');
@@ -96,7 +97,7 @@ test.describe('Password Reset', () => {
       await authPage.requestPasswordReset(testEmail);
 
       // Get the reset URL and navigate to it
-      const emailData = await authPage.getLastVerificationEmail();
+      const emailData = await authPage.getLastVerificationEmail(testEmail);
       const resetUrl = authPage.extractPasswordResetUrl(emailData.body);
       await authPage.page.goto(resetUrl);
 
@@ -122,7 +123,7 @@ test.describe('Password Reset', () => {
       await authPage.requestPasswordReset(testEmail);
 
       // Get the reset URL and navigate to it
-      const emailData = await authPage.getLastVerificationEmail();
+      const emailData = await authPage.getLastVerificationEmail(testEmail);
       const resetUrl = authPage.extractPasswordResetUrl(emailData.body);
       await authPage.page.goto(resetUrl);
 
@@ -133,7 +134,7 @@ test.describe('Password Reset', () => {
       await authPage.confirmPasswordInput.focus();
 
       // Should show length error
-      await authPage.expectError(/at least 8 characters/i);
+      await authPage.expectError(/password is too short/i);
     });
   });
 
@@ -156,7 +157,7 @@ test.describe('Password Reset', () => {
       await expect(authPage.page.getByText(/check your email/i)).toBeVisible();
 
       // Step 3: Complete password reset via email link
-      await authPage.completePasswordReset(newPassword);
+      await authPage.completePasswordReset(testEmail, newPassword);
 
       // Step 4: Should be on login page with success banner
       await authPage.expectOnLoginPage();
@@ -190,7 +191,7 @@ test.describe('Password Reset', () => {
       await authPage.requestPasswordReset(testEmail);
 
       // Get the reset URL
-      const emailData = await authPage.getLastVerificationEmail();
+      const emailData = await authPage.getLastVerificationEmail(testEmail);
       const resetUrl = authPage.extractPasswordResetUrl(emailData.body);
 
       // First reset succeeds
@@ -215,7 +216,7 @@ test.describe('Password Reset', () => {
 
       const signInLink = authPage.signInLink;
       await expect(signInLink).toBeVisible();
-      await expect(signInLink).toHaveAttribute('href', '/login');
+      await expect(signInLink).toHaveAttribute('href', routes.passwordLogin);
     });
 
     test('reset password page has link to login', async ({ authPage }) => {
@@ -230,13 +231,13 @@ test.describe('Password Reset', () => {
       await authPage.requestPasswordReset(testEmail);
 
       // Get the reset URL and navigate to it
-      const emailData = await authPage.getLastVerificationEmail();
+      const emailData = await authPage.getLastVerificationEmail(testEmail);
       const resetUrl = authPage.extractPasswordResetUrl(emailData.body);
       await authPage.page.goto(resetUrl);
 
       const signInLink = authPage.signInLink;
       await expect(signInLink).toBeVisible();
-      await expect(signInLink).toHaveAttribute('href', '/login');
+      await expect(signInLink).toHaveAttribute('href', routes.passwordLogin);
     });
   });
 });

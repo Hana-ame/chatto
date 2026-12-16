@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	logv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/log/v1"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	logv1 "hmans.de/chatto/internal/pb/chatto/core/log/v1"
 )
 
 func appendTestLog(t *testing.T, c *ChattoCore, bot, webhook, id string) {
@@ -32,7 +32,7 @@ func TestLogPaginationScopeAndRetention(t *testing.T) {
 	owner, bot, _ := webhookTestBot(t, c)
 	endpoint, _, err := c.CreateBotOutboundWebhook(ctx, owner, bot, "Logs", "https://example.com", "", true)
 	require.NoError(t, err)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		appendTestLog(t, c, bot, endpoint.ID, fmt.Sprintf("entry%d", i))
 	}
 	// A late replica cold-replays configuration and reads the same retained log.

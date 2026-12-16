@@ -48,10 +48,11 @@ function realtimeRegistrations({
           {
             serverId: server.id,
             connection: connections.getClient(server.id),
-            projectionSupported: store.serverInfo.isSupportedVersion,
+            projectionSupported: store.serverInfo.canConnect,
             sync: store.realtimeSync,
             projectionHandler: store.realtimeProjectionHandler,
-            completeProjectionCatchUp: (cursor: string) => store.completeRealtimeCatchUp(cursor),
+            completeProjectionCatchUp: (cursor, authorizationRefreshGeneration, inactivePoll) =>
+              store.completeRealtimeCatchUp(cursor, authorizationRefreshGeneration, inactivePoll),
             waitForProjectionReconciliation: () => store.waitForRealtimeReconciliation()
           }
         ]

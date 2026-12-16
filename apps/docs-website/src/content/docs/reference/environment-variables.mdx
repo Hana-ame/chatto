@@ -5,7 +5,16 @@ description: All environment variables for configuring Chatto.
 
 import EnvVar from '../../../components/EnvVar.astro';
 
-Every `chatto.toml` setting can be overridden with an environment variable. The naming pattern is `CHATTO_{SECTION}_{KEY}` in uppercase.
+Environment variables override the corresponding `chatto.toml` settings. Use the
+names listed here; not every name follows the same section pattern. Check for
+unknown or deprecated names with `chatto config check --config chatto.toml`.
+See [Check configuration](/guides/operations/server-operations/#check-configuration).
+
+Defaults below apply when a setting is omitted. `chatto init` also writes setup
+choices: port `4000`, URL `http://localhost:4000`, embedded NATS enabled with data
+directory `./data`, the asset worker enabled, SMTP port `587`, and random secrets.
+Set the same choices and provide secrets for an equivalent ENV-only deployment.
+Commented values are examples; they do not override runtime defaults.
 
 ## General
 
@@ -20,11 +29,19 @@ Every `chatto.toml` setting can be overridden with an environment variable. The 
 ## Web Server
 
 <EnvVar name="CHATTO_WEBSERVER_URL" toml="webserver.url" required>
-  Public URL of the server, used for absolute links, public API asset URLs, and OAuth redirects. Set this to the external HTTPS origin when Chatto runs behind a reverse proxy; forwarded proxy headers are not trusted for public URL generation.
+  Public HTTP or HTTPS URL used for absolute links, public API asset URLs, and OAuth redirects. `chatto run` and `chatto config check` require this value. Standalone commands such as `chatto asset-processing` and `chatto search-provider` can omit it. Set this to the external HTTPS origin when Chatto runs behind a reverse proxy; forwarded proxy headers are not trusted for public URL generation.
 </EnvVar>
 
-<EnvVar name="CHATTO_WEBSERVER_PORT" toml="webserver.port" default="4000">
-  Port to listen on.
+<EnvVar name="CHATTO_WEBSERVER_PORT" toml="webserver.port">
+  Port to listen on. Required without built-in TLS. With TLS, an omitted port uses
+  `443`. `chatto init` writes `4000`.
+</EnvVar>
+
+<EnvVar name="CHATTO_WEBSERVER_BIND_ADDRESS" toml="webserver.bind_address">
+  Address to listen on, without a port. Empty binds all interfaces. Set this to
+  `127.0.0.1` to accept connections only from the same machine, for example through
+  a local reverse proxy. This also applies to the HTTP challenge and redirect
+  listener when built-in TLS is enabled.
 </EnvVar>
 
 <EnvVar name="CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET" toml="webserver.cookie_signing_secret" required>
@@ -51,12 +68,13 @@ Every `chatto.toml` setting can be overridden with an environment variable. The 
   Log HTTP requests. Successful requests are debug-level and require `CHATTO_LOG_LEVEL=debug`; 4xx and 5xx responses remain visible at warning and error levels.
 </EnvVar>
 
+
 <EnvVar name="CHATTO_WEBSERVER_TRUSTED_PROXIES" toml="webserver.trusted_proxies">
   Comma-separated IP addresses or CIDR ranges for reverse proxies that Chatto may trust to supply `X-Forwarded-For`, `X-Real-IP`, and `X-Forwarded-Host`. The default is empty, so direct clients cannot spoof audit attribution or WebSocket same-origin checks with forwarded headers. Configure the narrow network used by your proxy—for example, `127.0.0.1` for a same-host proxy or the specific container-network CIDR—and make the proxy overwrite forwarded headers rather than preserving client-supplied values. This does not make forwarded protocol headers authoritative for public URL generation; continue setting `webserver.url`.
 </EnvVar>
 
 <EnvVar name="CHATTO_WEBSERVER_ALLOWED_ORIGINS" toml="webserver.allowed_origins">
-  Comma-separated exact additional HTTPS origins for reverse-proxy aliases. Each origin can use browser cookie authentication, publish a matching bundled frontend OAuth identity, and serve an origin-bound MCP resource. API responses to a request on that origin use it in absolute URLs, such as server images, invite links, and webhook URLs. Do not include a path, query, or fragment. Do not configure HTTP and HTTPS origins that produce the same request host. Do not use `*`; it permits none of these behaviors.
+  Comma-separated exact additional HTTPS origins for reverse-proxy aliases. Each origin can use browser cookie authentication, publish a matching bundled frontend OAuth identity, and serve an origin-bound MCP resource. API responses to a request on that origin use it in absolute URLs, such as server images and webhook URLs. Do not include a path, query, or fragment. Do not configure HTTP and HTTPS origins that produce the same request host. Do not use `*`; it permits none of these behaviors.
 </EnvVar>
 
 ### TLS
@@ -81,6 +99,14 @@ Built-in automatic TLS via Let's Encrypt. When enabled, Chatto handles certifica
 
 <EnvVar name="CHATTO_WEBSERVER_TLS_HTTP_PORT" toml="webserver.tls.http_port" default="80">
   Port for the HTTP server (ACME challenges and HTTPS redirect). Use a higher port if running without elevated privileges.
+</EnvVar>
+
+## Frontend
+
+These settings apply to the bundled frontend that Chatto serves. The standalone frontend and the desktop app ignore them.
+
+<EnvVar name="CHATTO_FRONTEND_GUTTER_ENABLED" toml="frontend.gutter.enabled" default="false">
+  Show the Server Gutter and the Server Directory. Users can then add other Chatto servers and switch between them. When `false`, the bundled frontend shows only this server.
 </EnvVar>
 
 ## Metrics
@@ -167,6 +193,22 @@ See [Enabling Search](/guides/operations/search/) for a complete setup guide, an
   Comma-separated Bleve analyzer codes to use when indexing messages and analyzing queries. Supported values are `ar`, `cjk`, `ckb`, `da`, `de`, `en`, `es`, `fa`, `fi`, `fr`, `hi`, `hr`, `hu`, `it`, `nl`, `no`, `pl`, `pt`, `ro`, `ru`, `sv`, and `tr`. Changing the set automatically rebuilds a recognized Chatto index on restart. See [index recovery](/guides/operations/search/#rebuild-the-search-index) if startup reports an error. Use `none` for language-neutral literal and typo-tolerant matching only; the TOML equivalent is `languages = []`.
 </EnvVar>
 
+<EnvVar name="CHATTO_SEARCH_PROVIDER_HEALTH_ENABLED" toml="search_provider.health.enabled" default="false">
+  Serve `/livez`, `/readyz`, and `/metrics` on a separate HTTP listener from `chatto search-provider`. `chatto run` ignores the `[search_provider.health]` settings. See [Monitor a separate provider](/guides/operations/search/#monitor-a-separate-provider).
+</EnvVar>
+
+<EnvVar name="CHATTO_SEARCH_PROVIDER_HEALTH_BIND_ADDRESS" toml="search_provider.health.bind_address" default="127.0.0.1">
+  Address of the search provider health listener. Use `0.0.0.0` when Kubernetes probes or Prometheus must connect to it.
+</EnvVar>
+
+<EnvVar name="CHATTO_SEARCH_PROVIDER_HEALTH_PORT" toml="search_provider.health.port" default="9091">
+  Port of the search provider health listener.
+</EnvVar>
+
+<EnvVar name="CHATTO_SEARCH_PROVIDER_HEALTH_DIAGNOSTICS" toml="search_provider.health.diagnostics" default="false">
+  Serve Go pprof under `/debug/pprof/` and index diagnostics under `/debug/search` on the health listener. These routes answer only connections from the same host, for example through `kubectl port-forward`, also when the listener binds a public address.
+</EnvVar>
+
 ## Diagnostics
 
 <EnvVar name="CHATTO_DIAGNOSTICS_STARTUP_CPU_PROFILE" toml="diagnostics.startup_cpu_profile">
@@ -184,6 +226,20 @@ See [Enabling Search](/guides/operations/search/) for a complete setup guide, an
 </EnvVar>
 
 ## Core
+
+<EnvVar name="CHATTO_CORE_JOB_CONCURRENCY" toml="core.job_concurrency" default="8">
+  Maximum simultaneous webhook jobs in each server replica. The same limit applies to file cleanup, message-body erasure,
+  runtime credential cleanup, and key-deletion jobs together.
+  Notification alerts and media processing also have separate limits. Media
+  processing uses `asset_processing.max_concurrent_jobs` instead.
+</EnvVar>
+
+<EnvVar name="CHATTO_CORE_JOB_FAILED_RETENTION" toml="core.job_failed_retention" default="not set">
+  How long failed background jobs stay before Chatto removes them, for example
+  `30d`. When not set, a failed job stays until someone retries or deletes it
+  in Server Administration → **Jobs**. Use the same value in standalone
+  `chatto asset-processing` workers.
+</EnvVar>
 
 <EnvVar name="CHATTO_CORE_SKIP_SETUP_WIZARD" toml="core.skip_setup_wizard" default="false">
   Disable the first-run web setup wizard. Use this for installations where you
@@ -213,7 +269,18 @@ See [Enabling Search](/guides/operations/search/) for a complete setup guide, an
 </EnvVar>
 
 <EnvVar name="CHATTO_CORE_SECRET_KEY" toml="core.secret_key" required>
-  256-bit hex secret for HMAC-derived bearer-token, cookie-session, OAuth-code, account-flow, and invite-link verifiers. Generate with `openssl rand -hex 32`. Keep this stable across restores if you want sessions, pending credentials, and existing invite links to remain valid. Changing it invalidates the old links without deleting their durable invitation records; authorised administrators can copy newly derived links. It also makes projection snapshots unreadable, which Chatto safely rebuilds from `EVT`.
+  256-bit hex secret for HMAC-derived bearer-token, cookie-session, OAuth-code, account-flow, and invitation-code verifiers. Generate with `openssl rand -hex 32`. Keep this stable across restores if you want sessions, pending credentials, and existing invitation codes to remain valid. Changing it invalidates distributed codes without deleting their durable invitation records; authorised administrators can copy newly derived codes. It also makes projection snapshots unreadable, which Chatto safely rebuilds from `EVT`.
+</EnvVar>
+
+### Accounts
+
+<EnvVar name="CHATTO_CORE_ACCOUNTS_MAX_LOGIN_LENGTH" toml="core.accounts.max_login_length" default="64">
+  Maximum number of characters in a new or changed username. Set a value from 2 to 254.
+  Existing users can still sign in if you lower the limit.
+</EnvVar>
+
+<EnvVar name="CHATTO_CORE_ACCOUNTS_MAX_USERS" toml="core.accounts.max_users" default="-1">
+  Maximum number of verified accounts on this server. Use `-1` for unlimited accounts or `0` to disable creation. An account counts once it has at least one verified sign-in factor: a verified email or a linked SSO identity. Enforced when accounts are created and when the first verified factor is added. Note that the check is non-atomic, so a burst at the boundary can briefly overshoot by one or two.
 </EnvVar>
 
 ## Assets
@@ -223,7 +290,7 @@ See [Enabling Search](/guides/operations/search/) for a complete setup guide, an
 </EnvVar>
 
 <EnvVar name="CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE" toml="core.assets.max_upload_size" default="25 MB">
-  Max upload size for images and non-video files (e.g., `25MB`, `25 MiB`). Videos use a separate limit — see `CHATTO_VIDEO_MAX_UPLOAD_SIZE`.
+  Maximum upload size for all files, including images, GIFs, and videos (e.g., `25MB`, `25 MiB`). Video upload enablement does not change this limit.
 </EnvVar>
 
 <EnvVar name="CHATTO_CORE_ASSETS_STORAGE_BACKEND" toml="core.assets.storage_backend" default="nats">
@@ -268,13 +335,10 @@ Only used when `storage_backend` is set to `s3`. See the [S3 Storage guide](/gui
 
 ### Image Cache
 
-<EnvVar name="CHATTO_CORE_ASSETS_CACHE_ENABLED" toml="core.assets.cache.enabled" default="false">
-  Enable caching for resized image transforms. Reduces CPU usage for repeated thumbnail generation.
-</EnvVar>
-
-<EnvVar name="CHATTO_CORE_ASSETS_CACHE_TTL" toml="core.assets.cache.ttl" default="7d">
-  Time-to-live for cached images. Supports durations like `7d`, `1w`, `168h`.
-</EnvVar>
+Chatto always caches resized images and Neighborhood images for seven days.
+Remove the obsolete `[core.assets.cache]` section and the
+`CHATTO_CORE_ASSETS_CACHE_ENABLED` and `CHATTO_CORE_ASSETS_CACHE_TTL`
+environment variables from your configuration. These settings no longer have an effect.
 
 ## NATS
 
@@ -284,8 +348,8 @@ Only used when `storage_backend` is set to `s3`. See the [S3 Storage guide](/gui
 
 ### Embedded Server
 
-<EnvVar name="CHATTO_NATS_EMBEDDED_ENABLED" toml="nats.embedded.enabled" default="true">
-  Enable the embedded NATS server. Set to `false` when connecting to an external NATS server.
+<EnvVar name="CHATTO_NATS_EMBEDDED_ENABLED" toml="nats.embedded.enabled" default="false">
+  Enable the embedded NATS server. `chatto init` writes `true`. Set to `false` when connecting to an external NATS server.
 </EnvVar>
 
 <EnvVar name="CHATTO_NATS_EMBEDDED_PORT" toml="nats.embedded.port" default="0">
@@ -300,8 +364,9 @@ Only used when `storage_backend` is set to `s3`. See the [S3 Storage guide](/gui
   NATS monitoring/stats HTTP port. Set to `0` to disable. Useful for debugging with the NATS dashboard.
 </EnvVar>
 
-<EnvVar name="CHATTO_NATS_EMBEDDED_DATA_DIR" toml="nats.embedded.data_dir" default="./data">
-  JetStream data directory for the embedded server.
+<EnvVar name="CHATTO_NATS_EMBEDDED_DATA_DIR" toml="nats.embedded.data_dir">
+  JetStream data directory for the embedded server. Set an explicit persistent
+  directory. `chatto init` writes `./data`.
 </EnvVar>
 
 <EnvVar name="CHATTO_NATS_EMBEDDED_SYNC_INTERVAL" toml="nats.embedded.sync_interval" default="NATS default">
@@ -348,16 +413,16 @@ Only used when `storage_backend` is set to `s3`. See the [S3 Storage guide](/gui
 
 ## Authentication
 
-<EnvVar name="CHATTO_AUTH_ACCOUNT_CREATION_POLICY" toml="auth.account_creation_policy" default="open">
-  Controls who may create a new account. Use `open` for public self-service account creation or `invite_only` to require a valid invite link for direct registration and external-provider auto-provisioning. Existing account sign-in, account linking, and operator-created accounts are unaffected. Upgrade every serving replica before enabling `invite_only`.
-</EnvVar>
-
 <EnvVar name="CHATTO_AUTH_DIRECT_REGISTRATION" toml="auth.direct_registration" default="true">
-  Enable direct (email/password) registration. When `false`, the registration page is hidden and the registration API returns `403`. Existing users can still sign in through enabled password login or configured SSO providers.
+  Enable direct (email/password) registration. When `false`, the registration page is hidden and the registration API returns `403`. Existing users can still sign in through enabled password login or configured SSO providers. Direct registration requires direct login: while `auth.direct_login` is `false`, this setting has no effect and Chatto logs a warning at startup.
 </EnvVar>
 
 <EnvVar name="CHATTO_AUTH_DIRECT_LOGIN" toml="auth.direct_login" default="true">
-  Enable direct sign-in with a username or email address and password. When `false`, the password form and recovery link are hidden and the password login endpoint returns `403`. Existing sessions, registration, and authenticated password management are unaffected.
+  Enable direct sign-in with a username or email address and password. When `false`, the password login form and recovery link are hidden. Password sign-in, user password changes, and password recovery are disabled on the server. Account settings shows disabled password controls with an SSO notice. Sensitive account actions require fresh SSO authentication instead of local password proof. Direct registration is also disabled. Existing sessions, stored passwords, and operator recovery are unaffected.
+</EnvVar>
+
+<EnvVar name="CHATTO_AUTH_REQUEST_RATE_LIMIT_ENABLED" toml="auth.request_rate_limit_enabled" default="false">
+  Limit authentication requests by client network. Each replica allows a burst of 120 requests, then two each second. Set `CHATTO_WEBSERVER_TRUSTED_PROXIES` if Chatto runs behind a reverse proxy. Password-attempt limits apply independently of this setting.
 </EnvVar>
 
 <EnvVar name="CHATTO_AUTH_TOKEN_TTL" toml="auth.token_ttl" default="90d">
@@ -394,7 +459,7 @@ External login providers are configured as repeated `[[auth.providers]]` tables 
 Supported provider types are `oidc`, `github`, `gitlab`, `google`, and `discord`.
 
 <EnvVar name="CHATTO_AUTH_PROVIDERS_<index>_<field>" toml="auth.providers">
-  Counted environment-variable equivalent of repeated `[[auth.providers]]` tables. Indexes start at `0` and must not have gaps. Supported fields are `ID`, `TYPE`, `LABEL`, `CLIENT_ID`, `CLIENT_SECRET`, `TOKEN_ENDPOINT_AUTH_METHOD`, `ISSUER_URL`, `SCOPES`, `REQUEST_EMAIL`, `AUTO_PROVISION`, and `PROVIDER_OPTIONS_<KEY>`. `CLIENT_SECRET` is optional only for public OIDC clients; OAuth provider types still require it.
+  Counted environment-variable equivalent of repeated `[[auth.providers]]` tables. Indexes start at `0` and must not have gaps. Supported fields are `ID`, `TYPE`, `LABEL`, `CLIENT_ID`, `CLIENT_SECRET`, `TOKEN_ENDPOINT_AUTH_METHOD`, `ISSUER_URL`, `SCOPES`, `REQUEST_EMAIL`, `AUTO_PROVISION`, `ALLOWED_GROUPS`, `GROUPS_CLAIM`, and `GROUP_ROLES`. `GROUP_ROLES` takes space-separated `group:role` pairs, the same as the TOML value. `SCOPES` and `ALLOWED_GROUPS` take comma-separated lists. An empty `ALLOWED_GROUPS` value is an error. Use `chatto.toml` for group names that contain commas. `CLIENT_SECRET` is optional only for public OIDC clients; OAuth provider types still require it.
 </EnvVar>
 
 For compatibility with older single-provider OIDC deployments, Chatto also accepts `CHATTO_AUTH_OIDC_ENABLED`, `CHATTO_AUTH_OIDC_ISSUER_URL`, `CHATTO_AUTH_OIDC_CLIENT_ID`, `CHATTO_AUTH_OIDC_CLIENT_SECRET`, and optional `CHATTO_AUTH_OIDC_LABEL`. These create one `oidc` provider with `id = "oidc"`. Do not combine them with counted `CHATTO_AUTH_PROVIDERS_<index>_*` variables.
@@ -422,7 +487,21 @@ Basic/POST with a secret. See [token authentication configuration](/guides/integ
 
 For a CIMD-capable OIDC provider, set `CHATTO_AUTH_PROVIDERS_<index>_CLIENT_ID` to `{webserver.url}/oauth/client-metadata.json` and omit `CHATTO_AUTH_PROVIDERS_<index>_CLIENT_SECRET`. Chatto then publishes the public client metadata at that URL. See the [External Login Providers guide](/guides/integrations/external-login-providers/#cimd-public-clients) for an example.
 
+To allow only the members of some groups of an OIDC provider, set `allowed_groups`. To give roles to group members, set `group_roles`. See [Map groups to roles](/guides/integrations/external-login-providers/#map-groups-to-roles). See [Restrict who can sign in](/guides/integrations/external-login-providers/#restrict-who-can-sign-in).
+
 Set `auto_provision = true` only for providers whose users should be allowed to create accounts. Unlinked identities from providers without auto-provisioning can still be linked by existing signed-in users from account settings.
+
+Provider account settings also support counted environment variables:
+
+| TOML option | Environment suffix after `CHATTO_AUTH_PROVIDERS_0_` | Default |
+| --- | --- | --- |
+| `manage_usernames` | `MANAGE_USERNAMES` | `false` |
+| `update_usernames` | `UPDATE_USERNAMES` | `false`; requires `manage_usernames` |
+| `username_claim` | `USERNAME_CLAIM` | `preferred_username`; OIDC only |
+| `allow_unlinking` | `ALLOW_UNLINKING` | `true` |
+
+See [managed usernames and account links](/guides/integrations/external-login-providers/#manage-usernames-and-account-links)
+for collision handling, existing accounts, and operator controls.
 
 See [External Login Providers](/guides/integrations/external-login-providers/) for callback URLs, provider-specific examples, and discovery behavior.
 
@@ -445,7 +524,7 @@ SMTP is the default transactional email transport. Set `email.transport = "jmap"
 </EnvVar>
 
 <EnvVar name="CHATTO_EMAIL_JMAP_FROM" toml="email.jmap.from">
-  From address for outgoing email. It must match a sending identity in the JMAP account. Required when `email.transport` is `jmap`.
+  From address for outgoing email. It must match a sending identity in the JMAP account. Required when `email.transport` is `jmap`. If the address has no display name, such as `chat@example.com`, Chatto uses the server name as the display name.
 </EnvVar>
 
 <EnvVar name="CHATTO_EMAIL_JMAP_ACCOUNT_ID" toml="email.jmap.account_id">
@@ -495,7 +574,7 @@ SMTP is the default transactional email transport. Set `email.transport = "jmap"
 </EnvVar>
 
 <EnvVar name="CHATTO_SMTP_FROM" toml="smtp.from">
-  From address for outgoing emails.
+  From address for outgoing emails. If the address has no display name, such as `chat@example.com`, Chatto uses the server name as the display name.
 </EnvVar>
 
 ## Push Notifications
@@ -544,14 +623,20 @@ SMTP is the default transactional email transport. Set `email.transport = "jmap"
   Allow video uploads and enqueue their derivative processing. At least one embedded or standalone asset-processing worker must have `ffmpeg` and `ffprobe` available.
 </EnvVar>
 
-<EnvVar name="CHATTO_VIDEO_MAX_UPLOAD_SIZE" toml="video.max_upload_size" default="100 MB">
-  Max upload size for video files (e.g., `100MB`, `200 MiB`). Only applies when video uploads are enabled. Non-video files use `CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE` instead.
+<EnvVar name="CHATTO_VIDEO_MAX_UPLOAD_SIZE" toml="video.max_upload_size" default="unset">
+  Deprecated. Set `CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE` to the desired limit for all files, then remove this setting. While this setting is present, the larger of it and the general limit applies to all files, even when video uploads are disabled. An absent general limit uses its 25 MB default. The old implicit 100 MB video default no longer applies.
 </EnvVar>
 
 ## LiveKit (Voice & Video Calls)
 
 <EnvVar name="CHATTO_LIVEKIT_ENABLED" toml="livekit.enabled" default="false">
   Enable LiveKit voice and video call support. Requires a running LiveKit server.
+</EnvVar>
+
+<EnvVar name="CHATTO_LIVEKIT_MAX_GLOBAL_PARTICIPANTS" toml="livekit.max_global_participants" default="-1">
+  Set the maximum number of participants Chatto can admit across all calls on this server. Use the same value on each replica. Use `-1` for unlimited participants or `0` to close admission. Lowering the limit lets current participants finish their calls.
+
+  A member or bot uses one place in each call it joins, including while it connects. A native screen-share helper uses the participant's existing place. LiveKit can reconnect a client with an existing token.
 </EnvVar>
 
 <EnvVar name="CHATTO_LIVEKIT_URL" toml="livekit.url">
@@ -564,10 +649,6 @@ SMTP is the default transactional email transport. Set `email.transport = "jmap"
 
 <EnvVar name="CHATTO_LIVEKIT_API_SECRET" toml="livekit.api_secret">
   LiveKit API secret for signing JWT tokens. Keep this confidential.
-</EnvVar>
-
-<EnvVar name="CHATTO_LIVEKIT_WEBHOOK_URL" toml="livekit.webhook_url">
-  URL where LiveKit sends webhook events. Defaults to `{webserver.url}/webhooks/livekit`.
 </EnvVar>
 
 <EnvVar name="CHATTO_LIVEKIT_SERVER_ID" toml="livekit.server_id">
@@ -588,16 +669,12 @@ SMTP is the default transactional email transport. Set `email.transport = "jmap"
 
 ## Owners
 
-<EnvVar name="CHATTO_OWNERS_EMAILS" toml="owners.emails">
-  Comma-separated list of email addresses that confer server-owner status. A user with any verified email matching the list gets full server access (including `/admin` routes). Only verified email addresses are matched.
+<EnvVar name="CHATTO_OWNERS_DIDS" toml="owners.dids">
+  AT Protocol DIDs that grant the owner role, for example `["did:web:owner.example.com"]` in TOML. Use a comma-separated list in the environment variable. Only linked identities from a configured AT Protocol provider count. Handles are not accepted. Chatto grants the role at account creation, identity linking, and startup. Removing a DID does not revoke the role. With password login off and at least one configured owner email or DID, Chatto shows sign-in instead of the setup wizard.
 </EnvVar>
 
-## Limits
-
-Server-wide resource limits. Use `-1` for unlimited (the default), `0` to disable creation entirely, or any positive integer to cap.
-
-<EnvVar name="CHATTO_LIMITS_MAX_USERS" toml="limits.max_users" default="-1">
-  Maximum number of verified accounts on this server. An account counts once it has at least one verified sign-in factor: a verified email or a linked SSO identity. Enforced when accounts are created and when the first verified factor is added. Note that the check is non-atomic, so a burst at the boundary can briefly overshoot by one or two.
+<EnvVar name="CHATTO_OWNERS_EMAILS" toml="owners.emails">
+  Comma-separated list of email addresses that confer server-owner status. A user with any verified email matching the list gets full server access (including `/admin` routes). Only verified email addresses are matched.
 </EnvVar>
 
 ## Outbound bot webhooks
@@ -654,5 +731,5 @@ builds ignore bootstrap settings. Later starts do not change existing data.
 | `CHATTO_BOOTSTRAP_BOTS_0_CREDENTIAL_FILE` | `credential_file` | File for the initial API key, written with owner-only permissions. |
 | `CHATTO_BOOTSTRAP_BOTS_0_OUTBOUND_WEBHOOK_URL` | `outbound_webhook_url` | Optional destination for an enabled outbound webhook named **Local development**. The signing secret is not exported. |
 
-Use consecutive indices from zero for additional bots. The `mise dev` stack
+Use consecutive indices from zero for additional bots. The development stack
 sets these values for TestBot and points its webhook at the local Runling port.

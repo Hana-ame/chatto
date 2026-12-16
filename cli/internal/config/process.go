@@ -47,19 +47,14 @@ func (c *TLSConfig) HTTPPortOrDefault() int {
 }
 
 type WebserverConfig struct {
-	URL            string   `toml:"url" env:"CHATTO_WEBSERVER_URL" comment:"Public URL where the webserver is accessible. Used for generating absolute URLs."`
-	AllowedOrigins []string `toml:"allowed_origins,commented" env:"CHATTO_WEBSERVER_ALLOWED_ORIGINS" comment:"Additional exact public origins that can use cookie authentication, publish the bundled frontend OAuth identity, and serve MCP through a reverse proxy. Do not include paths or configure both HTTP and HTTPS for the same request host. Wildcards apply only to CORS and authorize none of these behaviors."`
-	Port           int      `toml:"port" env:"CHATTO_WEBSERVER_PORT" comment:"Port for the webserver to listen on."`
-	// 【本地改动 92d33bff】webserver 监听地址。上游只有 :port(绑定所有接口)，
-	// 本地加此字段是为了 cloudcone 部署：nginx 反代 + chatto 只监听 127.0.0.1，
-	// 避免端口直接暴露公网。
-	// 2026-08-29 合并 upstream：保留本字段。此前注释写过"跟随上游删除
-	// AllowedOrigins/OAuthRedirectOrigins"，那次判断已被推翻——upstream 仍在使用
-	// AllowedOrigins（config.go 校验、http_server/cimd.go、request_auth.go 三处），
-	// OAuthRedirectOrigins 已被上游删除，AllowedOrigins 保留不动。
-	// 2026-08-30 合并 upstream：字段与上游注释再次冲突，本次跟随上游注释措辞（新增
-	// "serve MCP"），BindAddress 字段继续保留（cloudcone 只监听 127.0.0.1）。
-	BindAddress            string        `toml:"bind_address,commented" env:"CHATTO_WEBSERVER_BIND_ADDRESS" comment:"Address to bind the webserver. Default: all interfaces (0.0.0.0). Set to 127.0.0.1 to restrict access to localhost only."`
+	// 【本地改动 2026-12-13 合并上游】BindAddress 原是 fork 独有字段（92d33bff，
+	// cloudcone 部署：nginx 反代 + 只监听 127.0.0.1）。上游本次已原生加入同名
+	// 同语义字段（含 ACME HTTP listener 绑定），fork 侧注释与 tag 一并采用上游
+	// 写法，不再需要本地版本；URL / AllowedOrigins 的注释也跟随上游更新。
+	URL                    string        `toml:"url" env:"CHATTO_WEBSERVER_URL" comment:"Public HTTP or HTTPS URL of the server. Required for chatto run. Used for generating absolute URLs."`
+	AllowedOrigins         []string      `toml:"allowed_origins,commented" env:"CHATTO_WEBSERVER_ALLOWED_ORIGINS" comment:"Additional exact public origins that can use cookie authentication, publish the bundled frontend OAuth identity, and serve MCP through a reverse proxy. API responses to a request on such an origin use that origin in absolute URLs. Do not include paths or configure both HTTP and HTTPS for the same request host. Wildcards apply only to CORS and authorize none of these behaviors."`
+	Port                   int           `toml:"port" env:"CHATTO_WEBSERVER_PORT" comment:"Port for the webserver to listen on."`
+	BindAddress            string        `toml:"bind_address,commented" env:"CHATTO_WEBSERVER_BIND_ADDRESS" comment:"Address to bind the webserver and its optional ACME HTTP listener, without a port. Empty binds all interfaces. Use 127.0.0.1 for a reverse proxy on the same machine."`
 	TrustedProxies         []string      `toml:"trusted_proxies,commented" env:"CHATTO_WEBSERVER_TRUSTED_PROXIES" comment:"IP addresses or CIDR ranges of reverse proxies allowed to supply forwarded host and client-IP headers. Default: none."`
 	APICompression         *bool         `toml:"api_compression" env:"CHATTO_WEBSERVER_API_COMPRESSION" comment:"Compress eligible ConnectRPC API responses with gzip. Disable to reduce compressor memory and CPU at the cost of higher network usage. Default: true."`
 	APICompressionMinBytes *int          `toml:"api_compression_min_bytes" env:"CHATTO_WEBSERVER_API_COMPRESSION_MIN_BYTES" comment:"Minimum uncompressed ConnectRPC response size eligible for gzip compression. Default: 1024."`
@@ -125,10 +120,12 @@ type MCPConfig struct {
 const (
 	// MCPMessagesReadScope grants bounded message reads through MCP.
 	MCPMessagesReadScope = "chatto:messages:read"
-	// MCPMessagesWriteScope grants message creation through MCP.
+	// MCPMessagesWriteScope grants message sends, edits, deletions, and reaction changes through MCP.
 	MCPMessagesWriteScope = "chatto:messages:write"
 	// MCPRoomsReadScope grants bounded room-directory reads through MCP.
 	MCPRoomsReadScope = "chatto:rooms:read"
+	// MCPProfileReadScope grants public user-profile lookup through MCP.
+	MCPProfileReadScope = "chatto:profile:read"
 	// MCPRoomsWriteScope grants room membership changes through MCP.
 	MCPRoomsWriteScope = "chatto:rooms:write"
 )
@@ -139,9 +136,26 @@ func MCPOAuthScopes() []string {
 	return []string{
 		MCPMessagesReadScope,
 		MCPMessagesWriteScope,
+		MCPProfileReadScope,
 		MCPRoomsReadScope,
 		MCPRoomsWriteScope,
 	}
+}
+
+// ValidMCPOAuthScopes accepts any nonempty subset of the supported MCP scopes.
+// Each scope grants only its own operation class; writes do not imply reads.
+func ValidMCPOAuthScopes(scopes []string) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+	for _, scope := range scopes {
+		switch scope {
+		case MCPMessagesReadScope, MCPMessagesWriteScope, MCPRoomsReadScope, MCPRoomsWriteScope, MCPProfileReadScope:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // MCPResourceURL returns the canonical MCP endpoint and OAuth resource. MCP is
@@ -186,9 +200,36 @@ type SearchConfig struct {
 
 // SearchProviderConfig controls the bundled Bleve search provider.
 type SearchProviderConfig struct {
-	Enabled   bool     `toml:"enabled" env:"CHATTO_SEARCH_PROVIDER_ENABLED" comment:"Start the bundled Bleve search provider from chatto run. Default: false."`
-	Directory string   `toml:"directory,commented" env:"CHATTO_SEARCH_PROVIDER_DIRECTORY" comment:"Directory for the disposable local Bleve index. Default: ./data/search."`
-	Languages []string `toml:"languages,commented" env:"CHATTO_SEARCH_PROVIDER_LANGUAGES" comment:"Bleve language analyzers used for message indexing and queries. Omit to enable all bundled analyzers; use an empty list for literal matching only."`
+	Enabled   bool                       `toml:"enabled" env:"CHATTO_SEARCH_PROVIDER_ENABLED" comment:"Start the bundled Bleve search provider from chatto run. Default: false."`
+	Directory string                     `toml:"directory,commented" env:"CHATTO_SEARCH_PROVIDER_DIRECTORY" comment:"Directory for the disposable local Bleve index. Default: ./data/search."`
+	Languages []string                   `toml:"languages,commented" env:"CHATTO_SEARCH_PROVIDER_LANGUAGES" comment:"Bleve language analyzers used for message indexing and queries. Omit to enable all bundled analyzers; use an empty list for literal matching only."`
+	Health    SearchProviderHealthConfig `toml:"health,commented" comment:"Process-local health listener of chatto search-provider. chatto run ignores this section."`
+}
+
+// SearchProviderHealthConfig controls the health listener of a standalone
+// search provider. The listener serves /livez, /readyz, and /metrics, and
+// optionally loopback-only diagnostics under /debug/.
+type SearchProviderHealthConfig struct {
+	Enabled     bool   `toml:"enabled" env:"CHATTO_SEARCH_PROVIDER_HEALTH_ENABLED" comment:"Serve /livez, /readyz, and /metrics on a separate HTTP listener from chatto search-provider. Default: false."`
+	BindAddress string `toml:"bind_address,commented" env:"CHATTO_SEARCH_PROVIDER_HEALTH_BIND_ADDRESS" comment:"Address to bind the health listener. Default: 127.0.0.1 (localhost only)."`
+	Port        int    `toml:"port,commented" env:"CHATTO_SEARCH_PROVIDER_HEALTH_PORT" comment:"Port for the health listener. Default: 9091."`
+	Diagnostics bool   `toml:"diagnostics,commented" env:"CHATTO_SEARCH_PROVIDER_HEALTH_DIAGNOSTICS" comment:"Expose Go pprof under /debug/pprof/ and index diagnostics under /debug/search. These routes answer only loopback clients, for example through kubectl port-forward. Default: false."`
+}
+
+// BindAddressOrDefault returns the health bind address, defaulting to localhost.
+func (c SearchProviderHealthConfig) BindAddressOrDefault() string {
+	if strings.TrimSpace(c.BindAddress) == "" {
+		return "127.0.0.1"
+	}
+	return strings.TrimSpace(c.BindAddress)
+}
+
+// PortOrDefault returns the health listener port, defaulting to 9091.
+func (c SearchProviderHealthConfig) PortOrDefault() int {
+	if c.Port == 0 {
+		return 9091
+	}
+	return c.Port
 }
 
 var searchProviderLanguageCodes = []string{
@@ -425,8 +466,8 @@ func validateAbsoluteHTTPSURL(name, raw string) error {
 func hostnameEndsInNumber(hostname string) bool {
 	labels := strings.Split(strings.TrimSuffix(hostname, "."), ".")
 	last := labels[len(labels)-1]
-	if strings.HasPrefix(last, "0x") {
-		last = strings.TrimPrefix(last, "0x")
+	if after, ok := strings.CutPrefix(last, "0x"); ok {
+		last = after
 		if last == "" {
 			return false
 		}
@@ -511,14 +552,4 @@ func (c *WebserverConfig) EffectivePort() int {
 		return 443
 	}
 	return c.Port
-}
-
-// BindAddressOrDefault 返回监听地址;未配置时返回 ":"(监听所有接口,
-// 与上游原行为一致)。
-// 【本地改动 92d33bff】见 WebserverConfig.BindAddress 注释。
-func (c *WebserverConfig) BindAddressOrDefault() string {
-	if c.BindAddress == "" {
-		return ":"
-	}
-	return c.BindAddress
 }

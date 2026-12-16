@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Abi",
     "toggle_sidebar": "Lülita külgriba sisse",
     "notifications": "Märguanded",
     "open_quick_switcher": "Avage kiirlüliti",
-    "quick_switcher_shortcut": "Kiirlüliti (Cmd+K)",
     "realtime_paused": "Reaalajas värskendused peatati. Ühenduse taastamine...",
     "update_available": "Saadaval on uus versioon",
     "reload": "Laadi uuesti",
-    "sign_out": "Logi välja",
     "close": "Sule",
     "auth_status": {
       "origin_title": "Seanss aegus",
@@ -65,12 +64,14 @@
       "loading": "Laadimine..."
     },
     "image_modal": {
+      "open_larger": "Ava suuremalt",
       "previous": "Eelmine pilt",
       "next": "Järgmine pilt",
       "fallback_alt": "Pilt",
       "zoom_in": "Suurenda",
       "zoom_out": "Vähenda",
       "fit": "Mahuta",
+      "pause_animation": "Peatage animatsioon",
       "details": "Üksikasjad",
       "file_type": "Faili tüüp"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Laadimine...",
       "empty": "Vasteid pole",
-      "clear": "Selge"
+      "clear": "Selge",
+      "remove": "Eemalda {label}"
     },
     "expiry": {
       "24h": "24 tundi",
@@ -93,8 +95,7 @@
       "error_future": "Kehtivusaeg peab olema tulevikus."
     },
     "form": {
-      "required": "Nõutav",
-      "max_bytes": "Maksimaalselt {max} baiti; mõned märgid kasutavad rohkem kui ühte baiti."
+      "required": "Nõutav"
     },
     "dates": {
       "today": "Täna",

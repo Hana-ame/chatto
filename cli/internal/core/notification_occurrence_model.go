@@ -6,22 +6,24 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+
 	"github.com/charmbracelet/log"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/notificationstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/notificationstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
@@ -170,7 +172,7 @@ func (m *NotificationOccurrenceModel) reconcileCoveredUnread(ctx context.Context
 		occurrences = m.projection.Projection().allOccurrences(m.now().UTC())
 	} else {
 		for _, scope := range scopes {
-			occurrences = append(occurrences, m.projection.Projection().scopeOccurrences(scope, m.now().UTC())...)
+			occurrences = append(occurrences, m.projection.Projection().unreadScopeOccurrences(scope, m.now().UTC())...)
 		}
 	}
 	matches := make([]*notificationv1.NotificationOccurrence, 0)
@@ -216,19 +218,20 @@ func (m *NotificationOccurrenceModel) cleanupDismissedSignals(ctx context.Contex
 		if cleaned {
 			continue
 		}
-		// 【本地改动 2026-08-31 合并 upstream #2258】采用上游把删除+absent 确认
-		// 封装进 secureDeleteNotificationSignal 的写法（本 fork 原内联 switch 的
-		// 逻辑并入该方法），确认手段跟随上游：删除失败后 GetMsg 该 seq，
-		// 报 absent（10043/10057 等）即视为已不存在，可安全标 cleaned。
+		// 【本地改动 2026-12-13 合并上游】fork 的 absent 确认语义保持不变：
+		// 物理删除失败后必须用 GetMsg 复查同一 seq，报 absent（10043/10057 等）
+		// 才视为信号已不存在、可标 cleaned；否则继续重试。删除+确认的封装改用
+		// 上游抽到 durable_delivery.go 的共享 secureDeleteStreamMessage /
+		// streamMessageAlreadyAbsent（与本 fork 原 secureDeleteNotificationSignal /
+		// notificationSignalAlreadyAbsent 逐行等价，同一组 10043/10057 判定）。
 		// 取舍记录：本 fork 此前曾实现「StreamInfo 存活区间（seq < FirstSeq）
 		// 二次确认 + fail-closed」的加固（commit 6484b49d2），2026-08-31 合并
-		// upstream 时用户决策改为跟随上游 #2258 的 GetMsg 确认方案——上游方案
-		// 语义：删除失败本身就是「消息不在活跃索引」的强信号，再用 GetMsg 独立
-		// 复查同一 seq 确认 absent，能同时覆盖多副本/重启后 cleaned 缓存丢失的
-		// 收敛（上游有对应重启用例）。原 StreamInfo 区间方法
+		// upstream #2258 时用户决策改为 GetMsg 确认方案——删除失败本身就是
+		// 「消息不在活跃索引」的强信号，再用 GetMsg 独立复查同一 seq 确认 absent，
+		// 能同时覆盖多副本/重启后 cleaned 缓存丢失的收敛。原 StreamInfo 区间方法
 		// （signalSequenceGoneFromStream / notificationSignalGoneFromStreamRange）
-		// 及其单测已随本次合并删除。
-		if err := m.secureDeleteNotificationSignal(ctx, tombstone.signalSequence); err != nil {
+		// 及其单测已随该次合并删除。
+		if err := secureDeleteStreamMessage(ctx, m.stream, tombstone.signalSequence); err != nil {
 			m.logger.Warn("Notification signal physical deletion will retry", "notification_id", notificationID, "error", err)
 			continue
 		}
@@ -238,75 +241,29 @@ func (m *NotificationOccurrenceModel) cleanupDismissedSignals(ctx context.Contex
 	}
 }
 
-// secureDeleteNotificationSignal makes physical cleanup idempotent across
-// replicas and process restarts. nats.go can hide the structured "not found"
-// API error behind ErrMsgDeleteUnsuccessful, so a failed delete must confirm
-// the exact stream sequence before it is safe to retry.
-func (m *NotificationOccurrenceModel) secureDeleteNotificationSignal(ctx context.Context, sequence uint64) error {
-	deleteErr := m.stream.SecureDeleteMsg(ctx, sequence)
-	if deleteErr == nil {
-		return nil
-	}
-	if _, lookupErr := m.stream.GetMsg(ctx, sequence); notificationSignalAlreadyAbsent(lookupErr) {
-		return nil
-	} else if lookupErr != nil {
-		return errors.Join(deleteErr, fmt.Errorf("confirm notification signal absence: %w", lookupErr))
-	}
-	return deleteErr
-}
-
-// NATS does not currently expose these server API error codes as Go constants.
-const (
-	jetStreamMessageNotFoundErrorCode  = 10057
-	jetStreamSequenceNotFoundErrorCode = 10043
-)
-
-// 【本地改动 28ba8cddd】2026-08-30 修复：nats.go 的 SecureDeleteMsg 失败时只把
-// 预制的 ErrMsgDeleteUnsuccessful 用 %w 放进 error 链，JetStream APIError
-// 本身用 %s 拼成文本（"message deletion unsuccessful: nats: API error:
-// code=400 err_code=… description=…"），所以 errors.As 只能拿到
-// APIError()==nil 的封装错误，下面基于 jsErr.APIError() 的 10043/10057
-// 判定永远不命中。线上表现：cloudcone 2026-08-27 起每分钟刷
+// 【本地改动 2026-12-13 合并上游】本文件原有的 secureDeleteNotificationSignal /
+// notificationSignalAlreadyAbsent / jetStreamMessageNotFoundErrorCode /
+// jetStreamSequenceNotFoundErrorCode 已删除，改用上游抽到 durable_delivery.go 的
+// 共享实现 secureDeleteStreamMessage / streamMessageAlreadyAbsent（同包同名常量
+// 已由 durable_delivery.go 声明，保留本文件的副本会与之重复声明、无法编译）。
+// 行为逐行等价：SecureDeleteMsg 失败 → GetMsg 同一 seq → absent（10057/10043）
+// 才算已不存在；GetMsg 自身报错则 errors.Join 后继续重试。
+//
+// 【本地改动 28ba8cddd】2026-08-30 线上事故记录（历史）：nats.go 的
+// SecureDeleteMsg 失败时只把预制的 ErrMsgDeleteUnsuccessful 用 %w 放进 error 链，
+// JetStream APIError 本身用 %s 拼成文本（"message deletion unsuccessful: nats:
+// API error: code=400 err_code=… description=…"），所以 errors.As 只能拿到
+// APIError()==nil 的封装错误，基于 jsErr.APIError() 的 10043/10057 判定永远不
+// 命中。线上表现：cloudcone 2026-08-27 起每分钟刷
 // "Notification signal physical deletion will retry … code=400 err_code=10043
-// sequence N not found" —— 信号消息已按 TTL 过期被 NATS 移除后，物理删除
-// 本应视为"消息已不存在"直接跳过，却因检测失效被当失败无限重试，直到
-// tombstone 过期（最长约 90 天）。修复：在 error 链判定之外，再从 nats.go
-// 稳定的 "nats: API error: code=… err_code=N" 文本里提取 err_code 兜底。
-// 影响范围：只影响已不存在消息的删除判定路径；真正的瞬时错误（网络、超时）
-// 不含该文本，仍按失败重试。
-// 【合并后状态 2026-08-31 取舍更新】28ba8cddd 的文本提取兜底当初服务于
-//「直接判定 SecureDeleteMsg 的错误」这条路径（当时 cleanupDismissedSignals
-// 内联 switch 把 SecureDeleteMsg 的 err 喂给本函数）。合并 upstream #2258
-// 后删除+确认改由 secureDeleteNotificationSignal 承担（删失败→GetMsg 同一
-// seq 复查），SecureDeleteMsg 的错误不再直接判定，本函数只剩 GetMsg 复查
-// 这一个调用点；GetMsg 的 absent 是干净的 ErrMsgNotFound/APIError 链，
-// errors.Is/errors.As 两路即足够（上游仓库无文本提取、其自带重启收敛用例
-// CI 全绿证实）。因此正则兜底已删除，完全对齐上游。上文注释保留为线上
-// 事故的历史记录。
-
-// 【本地改动 2026-08-31 合并 upstream #2258】本函数只负责「识别错误码是否为
-// absent」；「是否真的不存在」的二次确认由 secureDeleteNotificationSignal
-// 完成：删除失败后再 GetMsg 同一 seq，报 absent 才视为已不存在、可标
-// cleaned（跟随上游方案）。28ba8cddd 的正则文本提取兜底原服务于「直接
-// 判定 SecureDeleteMsg 错误」路径，合并后该路径已不存在，GetMsg 复查的
-// absent 是干净的 ErrMsgNotFound/APIError 链，errors.Is/errors.As 两路即
-// 足够——正则兜底已删除；本函数文本结构已重新对齐上游 #2258 原版
-// （cd9042ec 的 early-return 写法，merge 时曾保留 fork 嵌套写法）。
-func notificationSignalAlreadyAbsent(err error) bool {
-	if errors.Is(err, jetstream.ErrMsgNotFound) {
-		return true
-	}
-	var jsErr jetstream.JetStreamError
-	if !errors.As(err, &jsErr) || jsErr.APIError() == nil {
-		return false
-	}
-	switch jsErr.APIError().ErrorCode {
-	case jetStreamMessageNotFoundErrorCode, jetStreamSequenceNotFoundErrorCode:
-		return true
-	default:
-		return false
-	}
-}
+// sequence N not found" —— 信号消息已按 TTL 过期被 NATS 移除后，物理删除本应
+// 视为"消息已不存在"直接跳过，却因检测失效被当失败无限重试，直到 tombstone
+// 过期（最长约 90 天）。
+// 【合并后状态】28ba8cddd 的文本提取兜底服务于「直接判定 SecureDeleteMsg 的
+// 错误」这条路径；删除+确认改由 GetMsg 复查承担后，SecureDeleteMsg 的错误不再
+// 直接判定，只剩 GetMsg 复查这一个调用点，其 absent 是干净的
+// ErrMsgNotFound/APIError 链，errors.Is/errors.As 两路即足够（上游自带重启收敛
+// 用例 CI 全绿证实）。因此正则兜底已删除，完全对齐上游。
 
 func notificationOccurrenceID(recipientID, sourceEventID, signalKind string) string {
 	digest := sha256.Sum256([]byte(recipientID + "\x00" + sourceEventID + "\x00" + signalKind))
@@ -361,6 +318,21 @@ func NotificationOccurrenceMessageReference(occurrence *notificationv1.Notificat
 	return notificationSignalMessage(occurrence.GetSignal())
 }
 
+// NotificationOccurrenceRoomID returns the room destination for either message
+// activity or an invitation, without inventing a message target.
+func NotificationOccurrenceRoomID(occurrence *notificationv1.NotificationOccurrence) string {
+	if occurrence == nil {
+		return ""
+	}
+	if call := occurrence.GetSignal().GetIncomingCall(); call != nil {
+		return call.GetRoomId()
+	}
+	if invitation := occurrence.GetSignal().GetRoomInvitationReceived(); invitation != nil {
+		return invitation.GetRoomId()
+	}
+	return notificationSignalMessage(occurrence.GetSignal()).GetRoomId()
+}
+
 func notificationSignalIdentity(signal *notificationv1.NotificationSignal) string {
 	if signal == nil {
 		return ""
@@ -386,6 +358,10 @@ func notificationSignalIdentity(signal *notificationv1.NotificationSignal) strin
 		return "reaction_received"
 	case *notificationv1.NotificationSignal_RoomMessageReceived:
 		return "room_message_received"
+	case *notificationv1.NotificationSignal_IncomingCall:
+		return "incoming_call"
+	case *notificationv1.NotificationSignal_RoomInvitationReceived:
+		return "room_invitation_received"
 	default:
 		return ""
 	}
@@ -476,6 +452,9 @@ func (m *NotificationOccurrenceModel) createMany(ctx context.Context, inputs []C
 			continue
 		}
 		expiresAt := input.SourceCreated.UTC().Add(notificationTTL)
+		if invitation := input.Signal.GetRoomInvitationReceived(); invitation != nil && invitation.GetExpiresAt().AsTime().Before(expiresAt) {
+			expiresAt = invitation.GetExpiresAt().AsTime()
+		}
 		if !expiresAt.After(now) {
 			continue
 		}
@@ -485,6 +464,11 @@ func (m *NotificationOccurrenceModel) createMany(ctx context.Context, inputs []C
 		})
 		refs = append(refs, notificationOccurrenceRef{recipientID: input.RecipientID, notificationID: notificationID})
 	}
+	// Process push before in-app reasons so the source guard preserves push.
+	// These are the only two modes that produce occurrences.
+	slices.SortStableFunc(prepared, func(a, b preparedNotificationCreateInput) int {
+		return int(b.input.Mode) - int(a.input.Mode)
+	})
 	initialStates := m.projection.Projection().occurrenceStates(refs, now)
 	pendingByID := make(map[string]*pendingNotificationCreate)
 	pending := make([]*pendingNotificationCreate, 0, len(prepared))
@@ -638,7 +622,7 @@ func (m *NotificationOccurrenceModel) reconcileOccurrenceReadBoundaries(ctx cont
 	for _, occurrence := range covered {
 		occurrence.Read = true
 		if occurrence.GetAlertExpiresAt() != nil && occurrence.AlertDelivered == nil {
-			occurrence.AlertDelivered = proto.Bool(false)
+			occurrence.AlertDelivered = new(false)
 		}
 	}
 	return nil
@@ -649,8 +633,12 @@ func validateNotificationCreateInput(input CreateNotificationOccurrenceInput) er
 		return invalidArgument("recipient_id, source_event_id, and source_created_at are required")
 	}
 	message := notificationSignalMessage(input.Signal)
-	if message == nil || message.GetRoomId() == "" || message.GetEventId() == "" || notificationSignalIdentity(input.Signal) == "" {
-		return invalidArgument("a supported notification signal with an exact message is required")
+	invitation := input.Signal.GetRoomInvitationReceived()
+	validInvitation := invitation != nil && invitation.GetRoomId() != "" && invitation.GetInvitationId() != "" && invitation.GetExpiresAt() != nil && invitation.GetExpiresAt().IsValid() && invitation.GetExpiresAt().AsTime().After(input.SourceCreated)
+	call := input.Signal.GetIncomingCall()
+	validCall := call.GetRoomId() != "" && call.GetCallId() != ""
+	if !validCall && !validInvitation && (message == nil || message.GetRoomId() == "" || message.GetEventId() == "" || notificationSignalIdentity(input.Signal) == "") {
+		return invalidArgument("a supported notification signal with a message, invitation, or call target is required")
 	}
 	if !notificationModeProducesOccurrence(input.Mode) {
 		return nil
@@ -884,20 +872,15 @@ func (m *NotificationOccurrenceModel) publishNotificationInvalidations(ctx conte
 }
 
 func (m *NotificationOccurrenceModel) MarkCoveredRead(ctx context.Context, userID, roomID, threadRootEventID, targetEventID string) (int, error) {
-	occurrences, err := m.List(ctx, userID)
-	if err != nil {
-		return 0, err
-	}
+	occurrences := m.projection.Projection().unreadScopeOccurrences(notificationReadBoundaryScope{
+		userID: userID, roomID: roomID, threadRootEventID: threadRootEventID,
+	}, m.now().UTC())
 	boundary, err := m.recordNotificationReadBoundary(ctx, userID, roomID, threadRootEventID, targetEventID)
 	if err != nil {
 		return 0, err
 	}
 	matches := make([]*notificationv1.NotificationOccurrence, 0)
 	for _, occurrence := range occurrences {
-		message := notificationSignalMessage(occurrence.GetSignal())
-		if message == nil || message.GetRoomId() != roomID || message.GetThreadRootEventId() != threadRootEventID || occurrence.GetRead() {
-			continue
-		}
 		if !m.occurrenceCoveredByBoundary(occurrence, boundary) {
 			continue
 		}
@@ -912,8 +895,8 @@ func (m *NotificationOccurrenceModel) MarkCoveredRead(ctx context.Context, userI
 	return len(matches), nil
 }
 
-// VisibleOccurrences returns the occurrences whose target messages
-// recipientID can currently read, in input order. It waits once for the
+// VisibleOccurrences returns occurrences whose message or pending invitation
+// targets recipientID can currently access, in input order. It waits once for the
 // current authorization inputs and then checks the occurrences in chunks, each
 // under one content-view barrier. The notification API deletes occurrences
 // that it omits; alert delivery skips them.
@@ -921,7 +904,14 @@ func (m *NotificationOccurrenceModel) VisibleOccurrences(ctx context.Context, re
 	if len(occurrences) == 0 {
 		return nil, nil
 	}
-	userPosition, err := m.core.EventPublisher.LastSubjectPosition(ctx, evtstream.UserAggregate(recipientID).AllEventsFilter())
+	userFilter := evtstream.UserAggregate(recipientID).AllEventsFilter()
+	if slices.ContainsFunc(occurrences, func(occurrence *notificationv1.NotificationOccurrence) bool {
+		return occurrence.GetSignal().GetRoomInvitationReceived() != nil
+	}) {
+		// Invitation authority depends on both the recipient and the sender.
+		userFilter = evtstream.UserSubjectFilter()
+	}
+	userPosition, err := m.core.EventPublisher.LastSubjectPosition(ctx, userFilter)
 	if err != nil {
 		return nil, fmt.Errorf("capture notification recipient boundary: %w", err)
 	}
@@ -945,6 +935,8 @@ func (m *NotificationOccurrenceModel) VisibleOccurrences(ctx context.Context, re
 	if !roomPosition.IsZero() {
 		if err := waitForPositionAll(ctx, roomPosition,
 			waitForProjection("notification room directory", m.core.roomModel.directory.Projector()),
+			waitForProjection("notification calls", m.core.callModel.callState.Projector()),
+			waitForProjection("notification invitations", m.core.roomInvitations.projection.Projector()),
 			waitForProjection("notification room timeline", m.core.roomModel.timeline.Projector()),
 			waitForProjection("notification reactions", m.core.roomModel.reactions.Projector()),
 		); err != nil {
@@ -969,8 +961,10 @@ func (m *NotificationOccurrenceModel) VisibleOccurrences(ctx context.Context, re
 		// timeline entry that it sees. One barrier per chunk also avoids two
 		// barriers per occurrence, which serialize with event application.
 		err := m.core.ReadServerContentView(ctx, func(readCtx context.Context, _ uint64) error {
+			// Room-level results hold only for this barrier.
+			rooms := make(map[string]notificationRoomVisibility)
 			for _, occurrence := range chunk {
-				allowed, err := m.targetVisibleFromCurrentProjections(readCtx, recipientID, occurrence)
+				allowed, err := m.targetVisibleFromCurrentProjections(readCtx, recipientID, occurrence, rooms)
 				if err != nil {
 					return err
 				}
@@ -984,45 +978,100 @@ func (m *NotificationOccurrenceModel) VisibleOccurrences(ctx context.Context, re
 			return nil, err
 		}
 	}
-	return visible, nil
+	// Read durable joins outside the content-view barrier. A queued push
+	// uses this same visibility check immediately before provider delivery.
+	unanswered := visible[:0]
+	for _, occurrence := range visible {
+		if call := occurrence.GetSignal().GetIncomingCall(); call != nil {
+			candidates := map[string]bool{recipientID: true}
+			if err := m.core.excludeAnsweredCallRecipients(ctx, call.GetRoomId(), call.GetCallId(), candidates); err != nil {
+				return nil, err
+			}
+			if !candidates[recipientID] {
+				continue
+			}
+		}
+		unanswered = append(unanswered, occurrence)
+	}
+	return unanswered, nil
+}
+
+// notificationRoomVisibility is the part of a message-target check that
+// depends only on the recipient and the room. One value is valid only under
+// the content-view barrier that computed it.
+type notificationRoomVisibility struct {
+	// room is nil when the room does not exist.
+	room   *readmodel.Room
+	member bool
+	access roomMessageReadAccess
+	err    error
+}
+
+// roomVisibility resolves the room, the recipient's membership, and the
+// room-level read access once for each room in rooms. A room ID with no entry
+// is computed and stored. The order and the early exits match a check of one
+// occurrence, so a cached result gives the same answer and the same error.
+// Time-limited access, such as privileged mode or a temporary ban, is read
+// once for each room and barrier. The result is the access at the start of the
+// barrier, as for a request that the server read some microseconds earlier.
+func (m *NotificationOccurrenceModel) roomVisibility(ctx context.Context, recipientID, roomID string, rooms map[string]notificationRoomVisibility) notificationRoomVisibility {
+	if result, ok := rooms[roomID]; ok {
+		return result
+	}
+	var result notificationRoomVisibility
+	room, err := m.core.FindRoomByID(ctx, roomID)
+	switch {
+	case errors.Is(err, ErrNotFound):
+	case err != nil:
+		result.err = err
+	default:
+		result.room = room
+		result.member, result.err = m.core.RoomMembershipExists(ctx, KindOfRoom(room), recipientID, roomID)
+		if result.err == nil && result.member {
+			result.access, result.err = m.core.authorization.roomMessageReadAccess(ctx, recipientID, KindOfRoom(room), roomID)
+		}
+	}
+	rooms[roomID] = result
+	return result
 }
 
 // targetVisibleFromCurrentProjections checks one occurrence against in-memory
 // projections only. The caller must confirm that the recipient exists and hold
-// the content-view barrier.
-func (m *NotificationOccurrenceModel) targetVisibleFromCurrentProjections(ctx context.Context, recipientID string, occurrence *notificationv1.NotificationOccurrence) (bool, error) {
+// the content-view barrier. rooms caches room-level results for that barrier.
+func (m *NotificationOccurrenceModel) targetVisibleFromCurrentProjections(ctx context.Context, recipientID string, occurrence *notificationv1.NotificationOccurrence, rooms map[string]notificationRoomVisibility) (bool, error) {
 	if occurrence == nil || occurrence.GetRecipientId() != recipientID {
 		return false, nil
+	}
+	if invitation := occurrence.GetSignal().GetRoomInvitationReceived(); invitation != nil {
+		return m.invitationVisible(ctx, recipientID, invitation)
+	}
+	if call := occurrence.GetSignal().GetIncomingCall(); call != nil {
+		return m.callVisible(ctx, recipientID, call)
 	}
 	message := notificationSignalMessage(occurrence.GetSignal())
 	if message == nil || message.GetRoomId() == "" {
 		return false, nil
 	}
-	entry, ok := m.core.roomModel.timelineEntry(message.GetEventId())
-	if !ok || entry == nil || entry.RoomID != message.GetRoomId() {
+	timeline := m.core.roomModel.timeline.Projection()
+	if roomID, ok := timeline.EventRoomID(message.GetEventId()); !ok || roomID != message.GetRoomId() {
 		return false, nil
 	}
-	room, err := m.core.FindRoomByID(ctx, message.GetRoomId())
-	if errors.Is(err, ErrNotFound) {
+	target := m.roomVisibility(ctx, recipientID, message.GetRoomId(), rooms)
+	if target.err != nil {
+		return false, target.err
+	}
+	if target.room == nil || !target.member {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	member, err := m.core.RoomMembershipExists(ctx, KindOfRoom(room), recipientID, room.GetId())
-	if err != nil || !member {
-		return member, err
-	}
-	allowed, err := m.core.CanReadMessage(ctx, recipientID, KindOfRoom(room), room.GetId(), message.GetEventId())
-	if err != nil || !allowed {
-		return allowed, err
+	room := target.room
+	if !m.core.authorization.canReadMessageWithAccess(target.access, recipientID, room.GetId(), message.GetEventId()) {
+		return false, nil
 	}
 	messageVisible := func(eventID string) bool {
-		entry, ok := m.core.roomModel.timelineEntry(eventID)
-		if !ok || entry.RoomID != room.GetId() {
+		if roomID, ok := timeline.EventRoomID(eventID); !ok || roomID != room.GetId() {
 			return false
 		}
-		_, retracted, known := m.core.roomModel.latestBodyReference(eventID)
+		_, retracted, known := timeline.LatestBodyReference(eventID)
 		return known && !retracted
 	}
 	if !messageVisible(message.GetEventId()) || (message.GetThreadRootEventId() != "" && !messageVisible(message.GetThreadRootEventId())) {
@@ -1066,8 +1115,8 @@ func (m *NotificationOccurrenceModel) RemoveRoomForUser(ctx context.Context, use
 	}
 	matches := make([]*notificationv1.NotificationOccurrence, 0)
 	for _, occurrence := range occurrences {
-		message := notificationSignalMessage(occurrence.GetSignal())
-		if message == nil || message.GetRoomId() != roomID || (removedThroughSequence != 0 && occurrence.GetSourceStreamSequence() >= removedThroughSequence) {
+		targetRoomID := NotificationOccurrenceRoomID(occurrence)
+		if targetRoomID != roomID || (removedThroughSequence != 0 && occurrence.GetSourceStreamSequence() >= removedThroughSequence) {
 			continue
 		}
 		matches = append(matches, occurrence)
@@ -1077,8 +1126,7 @@ func (m *NotificationOccurrenceModel) RemoveRoomForUser(ctx context.Context, use
 
 func (m *NotificationOccurrenceModel) RemoveRoom(ctx context.Context, roomID string) (int, error) {
 	return m.removeMatching(ctx, func(occurrence *notificationv1.NotificationOccurrence) bool {
-		message := notificationSignalMessage(occurrence.GetSignal())
-		return message != nil && message.GetRoomId() == roomID
+		return NotificationOccurrenceRoomID(occurrence) == roomID
 	})
 }
 

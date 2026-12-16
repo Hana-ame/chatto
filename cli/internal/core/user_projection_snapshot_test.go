@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/projection/v1"
 	"testing"
 	"time"
+
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	projectionv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func TestUserProjectionSnapshotRoundTripExcludesAuthenticationState(t *testing.T) {
@@ -32,7 +35,7 @@ func TestUserProjectionSnapshotRoundTripExcludesAuthenticationState(t *testing.T
 		{Id: "E2", Event: &evtv1.Event_UserPasswordHashChanged{UserPasswordHashChanged: &evtv1.UserPasswordHashChangedEvent{UserId: "U1", PasswordHash: []byte("password-hash-secret")}}},
 		{Id: "E3", Event: &evtv1.Event_UserExternalIdentityLinked{UserExternalIdentityLinked: &evtv1.UserExternalIdentityLinkedEvent{UserId: "U1", Issuer: "https://private-issuer.example", Subject: "private-provider-subject", ProviderId: "private-provider"}}},
 		{Id: "E4", Event: &evtv1.Event_OauthConsentGranted{OauthConsentGranted: &evtv1.OAuthConsentGrantedEvent{UserId: "U1", RedirectOrigin: "https://private-client.example"}}},
-		userEvent("E5", createdAt.Add(time.Minute), &evtv1.Event{Event: &evtv1.Event_UserServerPreferencesChanged{UserServerPreferencesChanged: &evtv1.UserServerPreferencesChangedEvent{UserId: "U1", Preferences: &evtv1.ServerUserPreferences{Timezone: proto.String("Europe/Berlin")}}}}),
+		userEvent("E5", createdAt.Add(time.Minute), &evtv1.Event{Event: &evtv1.Event_UserServerPreferencesChanged{UserServerPreferencesChanged: &evtv1.UserServerPreferencesChangedEvent{UserId: "U1", Preferences: &evtv1.ServerUserPreferences{Timezone: new("Europe/Berlin")}}}}),
 	}
 	for i, event := range eventsToApply {
 		require.NoError(t, original.Apply(event, uint64(i+1)))
@@ -130,7 +133,7 @@ func TestUserProjectionSnapshotPreservesPrimaryVerifiedEmail(t *testing.T) {
 	// references the second fact and must survive snapshot restore.
 	for index, address := range []string{"first@example.com", "second@example.com"} {
 		eventID := fmt.Sprintf("E%d", index+2)
-		encryptedEmail, err := encryptUserPIIStringWithContentKey(contentKey, eventID, "U1", evtstream.EventUserVerifiedEmailAdded, "email", address)
+		encryptedEmail, err := encryptUserPIIStringWithDEK(contentKey, eventID, "U1", evtstream.EventUserVerifiedEmailAdded, "email", address)
 		require.NoError(t, err)
 		require.NoError(t, original.Apply(userEvent(eventID, createdAt.Add(time.Duration(index+1)*time.Minute), &evtv1.Event{
 			Event: &evtv1.Event_UserVerifiedEmailAdded{UserVerifiedEmailAdded: &evtv1.UserVerifiedEmailAddedEvent{
@@ -169,7 +172,7 @@ func TestUserProjectionSnapshotPreservesCanonicalOwnersForDuplicateDigests(t *te
 	require.NoError(t, original.Apply(userEvent("E2", createdAt.Add(time.Minute), accountCreated(t, contentKey, "E2", "U2", "Alice", "Alice Two")), 4))
 	for seq, userID := range []string{"U1", "U2"} {
 		eventID := fmt.Sprintf("M%d", seq+1)
-		encryptedEmail, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserVerifiedEmailAdded, "email", "alice@example.com")
+		encryptedEmail, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserVerifiedEmailAdded, "email", "alice@example.com")
 		require.NoError(t, err)
 		require.NoError(t, original.Apply(&evtv1.Event{
 			Id: eventID,
@@ -206,7 +209,7 @@ func TestUserProjectionSnapshotPreservesUnclaimedDuplicateDigests(t *testing.T) 
 	require.NoError(t, original.Apply(userEvent("E2", createdAt.Add(time.Minute), accountCreated(t, contentKey, "E2", "U2", "Alice", "Alice Two")), 4))
 	for seq, userID := range []string{"U1", "U2"} {
 		eventID := fmt.Sprintf("M%d", seq+1)
-		encryptedEmail, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserVerifiedEmailAdded, "email", "alice@example.com")
+		encryptedEmail, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserVerifiedEmailAdded, "email", "alice@example.com")
 		require.NoError(t, err)
 		require.NoError(t, original.Apply(&evtv1.Event{
 			Id: eventID,
@@ -255,13 +258,24 @@ func TestUserProjectionRestoreIsTransactionalAndDoesNotTouchAuthState(t *testing
 	require.Equal(t, []byte("hash"), hash)
 }
 
-func TestUserProjectionRestoreRejectsPlaintextUserFields(t *testing.T) {
-	payload, err := proto.Marshal(&projectionv1.UserProfileProjectionSnapshot{Users: []*projectionv1.ProjectedUserProfileSnapshot{{
-		UserId: "U1", User: &evtv1.User{Id: "U1", Login: "plaintext"},
-	}}})
-	require.NoError(t, err)
+func TestUserProjectionSnapshotSchemaExcludesPlaintextUserFields(t *testing.T) {
+	fields := (&projectionv1.UserSnapshot{}).ProtoReflect().Descriptor().Fields()
+	require.Nil(t, fields.ByName("login"))
+	require.Nil(t, fields.ByName("display_name"))
+	require.Nil(t, fields.ByName("bio"))
+
+	// Even an accidentally hydrated retained model cannot add plaintext fields
+	// to the dedicated snapshot record.
 	p := NewUserProjection(nil, nil)
-	require.ErrorContains(t, p.Restore(payload), "plaintext user")
+	p.users["U1"] = &projectedUser{deleted: true, user: &readmodel.User{
+		Id: "U1", Login: "private-login", DisplayName: "private-display", Bio: "private-bio",
+	}}
+	payload, err := p.Snapshot()
+	require.NoError(t, err)
+	for _, plaintext := range []string{"private-login", "private-display", "private-bio"} {
+		require.NotContains(t, string(payload), plaintext)
+	}
+	require.NoError(t, NewUserProjection(nil, nil).Restore(payload))
 }
 
 func TestUserProjectionRestoreRejectsInconsistentProfileState(t *testing.T) {
@@ -274,7 +288,7 @@ func TestUserProjectionRestoreRejectsInconsistentProfileState(t *testing.T) {
 	valid := &projectionv1.UserProfileProjectionSnapshot{
 		Keys: []*evtv1.UserDEKGeneratedEvent{{UserId: "U1", Purpose: evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII, Epoch: 1, ContentKeyRef: "dek.test"}},
 		Users: []*projectionv1.ProjectedUserProfileSnapshot{{
-			UserId: "U1", User: &evtv1.User{Id: "U1"}, Login: pii("login"), LoginHash: "digest", DisplayName: pii("display_name"),
+			UserId: "U1", User: &projectionv1.UserSnapshot{Id: "U1"}, Login: pii("login"), LoginHash: "digest", DisplayName: pii("display_name"),
 		}},
 		LoginIndex: []*projectionv1.StringStringSnapshot{{Key: "digest", Value: "U1"}},
 	}
@@ -306,7 +320,7 @@ func TestUserProjectionRestoreRejectsInconsistentProfileState(t *testing.T) {
 func TestUserAuthProjectionSubjectsStayFocused(t *testing.T) {
 	p := newUserAuthProjection()
 	require.NotContains(t, p.Subjects(), evtstream.UserSubjectFilter())
-	require.Len(t, p.Subjects(), 18)
+	require.Len(t, p.Subjects(), 20)
 }
 
 func TestUserAuthProjectionReplaysBotIncomingWebhookLifecycle(t *testing.T) {

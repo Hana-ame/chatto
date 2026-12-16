@@ -1,8 +1,15 @@
 <script lang="ts">
+  import KeyboardShortcut from '$lib/components/KeyboardShortcut.svelte';
+  import {
+    bindingText,
+    shortcutPreferences,
+    shortcutProps
+  } from '$lib/state/shortcutPreferences.svelte';
+  import { page } from '$app/state';
+  import { gutterEnabled as configuredGutterEnabled } from '$lib/frontendConfig';
   import { pushState } from '$app/navigation';
   import { serverUi } from '$lib/state/server/serverUi';
   import { resolve } from '$app/paths';
-  import { page } from '$app/state';
   import { serverRegistry, serverConnectionManager } from '$lib/client';
   import { firstAuthenticatedServerId } from '$lib/serverCatalogue';
   import { getActiveServer } from '$lib/state/activeServer.svelte';
@@ -13,11 +20,54 @@
   import UnreadDot from '$lib/ui/UnreadDot.svelte';
   import MotdContent from '$lib/ui/MotdContent.svelte';
   import { SERVER_SETTINGS_ROOT_ROUTE } from '$lib/navigation/settingsRoutes';
+  import { desktopUpdates, type DesktopUpdates } from '$lib/desktop/updates.svelte';
+  import { alignWindowButtons } from '$lib/desktop/windowButtons';
+  import type { Snippet } from 'svelte';
+  import type { Attachment } from 'svelte/attachments';
+  import type { ServerStateStore } from '@chatto/client/server/store';
 
-  // MOTD follows the active server; the connection-lost icon below stays
-  // bound to the origin store since it reflects the SPA host's own connection.
+  let {
+    updates = desktopUpdates,
+    gutterEnabled = configuredGutterEnabled,
+    callControls,
+    enhanceMotdLink
+  }: {
+    updates?: DesktopUpdates;
+    /** Whether the hosting frontend offers multi-server navigation. */
+    gutterEnabled?: boolean;
+    /** App-owned controls for the connected call, independent of navigation. */
+    callControls?: Snippet<[ServerStateStore]>;
+    /** App-owned link enhancement for the MOTD preview, such as Chatto link pills. */
+    enhanceMotdLink?: Attachment<HTMLAnchorElement>;
+  } = $props();
+
+  // The MOTD and the connection warning follow the active server. Without a
+  // server in the URL, the active server is the origin.
   const motd = $derived(serverRegistry.tryGetStore(getActiveServer())?.serverInfo.motd);
-  const originStore = $derived(serverRegistry.tryGetStore(serverRegistry.originServer?.id ?? ''));
+  // A server without a signed-in user has no connection to warn about.
+  const connectionWarning = $derived.by(() => {
+    const serverId = getActiveServer();
+    if (!serverRegistry.getServer(serverId)) return null;
+    if (!serverRegistry.tryGetStore(serverId)?.currentUser.user) return null;
+    const connection = serverConnectionManager.getClient(serverId);
+    if (!connection.showConnectionLostIcon) return null;
+    return {
+      urgent: connection.showConnectionLostBanner,
+      // API requests can fail while the realtime connection is open.
+      label:
+        connection.status === 'connected'
+          ? m('chat.server_gutter.connection_unavailable')
+          : m('ui.realtime_paused')
+    };
+  });
+  // Call controls follow their owner, even when navigation selects another server.
+  const activeCallStore = $derived.by(() => {
+    for (const server of serverRegistry.servers) {
+      const store = serverRegistry.tryGetStore(server.id);
+      if (store && serverUi(store).voiceCall.connected) return store;
+    }
+    return null;
+  });
 
   /** A server's notification counts without viewed ones; zero without a store. */
   function attentionCounts(serverId: string) {
@@ -41,16 +91,26 @@
     )
   );
 
-  // Show sign-out button when any server is registered
+  const showChatNavigation = $derived(
+    gutterEnabled || serverRegistry.isAuthenticated(getActiveServer())
+  );
+  // Help and app preferences have their own sidebars, including before sign-in.
+  const showSidebarToggle = $derived(
+    showChatNavigation ||
+      page.route.id?.startsWith('/help') ||
+      page.route.id?.startsWith('/chat/preferences')
+  );
   const hasInstances = $derived(serverRegistry.servers.length > 0);
+  const notificationsServerId = $derived.by(() => {
+    const activeServerId = getActiveServer();
+    return activeServerId && serverRegistry.isAuthenticated(activeServerId) ? activeServerId : null;
+  });
+  let settingsLink: HTMLAnchorElement;
   const preferencesServerId = $derived.by(() => {
     const activeServerId = getActiveServer();
     if (activeServerId && serverRegistry.isAuthenticated(activeServerId)) return activeServerId;
     return firstAuthenticatedServerId();
   });
-  function handleSignOut() {
-    pushState('', { modal: { type: 'logout' } });
-  }
 
   function showAboutChatto() {
     pushState('', { modal: { type: 'aboutChatto' } });
@@ -115,32 +175,37 @@
 
 <!-- WebKit extends the solid background of a sticky header into its top system bar. -->
 <header
-  class="app-header sticky top-0 flex keyboard-hide-mobile h-[var(--app-header-height)] shrink-0 items-center justify-between gap-2 bg-surface p-2 text-muted desktop-presentation:text-sm"
+  {@attach alignWindowButtons}
+  class="app-header @container sticky top-0 flex keyboard-hide-mobile h-[var(--app-header-height)] shrink-0 items-center justify-between gap-1 overflow-x-auto bg-surface px-2 text-muted sm:gap-3 desktop-presentation:text-sm"
 >
   <!-- Leading: global navigation, notifications, and client-wide actions -->
-  <div class="flex items-center gap-3">
-    <!-- Sidebar toggle - 44px tap target for mobile accessibility -->
-    <button
-      type="button"
-      class="app-header-icon"
-      onclick={handleHamburger}
-      aria-label={m('ui.toggle_sidebar')}
-      aria-expanded={sidebarNav.isOpen}
-      title={m('ui.toggle_sidebar')}
-    >
-      <span
-        aria-hidden="true"
-        class={[
-          'iconify text-xl rtl:-scale-x-100',
-          sidebarNav.isOpen ? 'icon-[lucide--panel-left-close]' : 'icon-[lucide--panel-left-open]'
-        ]}
-      ></span>
-    </button>
+  <div class="flex shrink-0 items-center gap-3">
+    {#if showSidebarToggle}
+      <!-- Sidebar toggle - 44px tap target for mobile accessibility -->
+      <!-- 【本地改动 2026-12-13 合并上游】保留上游新增的 showSidebarToggle 门控与
+           bars 图标，但点击仍走 fork 的 handleHamburger（移动端 + 非 [serverId]
+           路由时先开侧栏再导航到默认已认证服务器的房间列表），不能退回上游的
+           `sidebarNav.toggle()`。 -->
+      <button
+        type="button"
+        class="app-header-icon"
+        onclick={handleHamburger}
+        aria-label={m('ui.toggle_sidebar')}
+        aria-expanded={sidebarNav.isOpen}
+        title={m('ui.toggle_sidebar')}
+      >
+        <span aria-hidden="true" class="iconify icon-[uil--bars] text-xl"></span>
+      </button>
+    {/if}
 
-    {#if hasInstances}
+    {#if showChatNavigation && hasInstances}
       <!-- Notification bell - 44px tap target for mobile accessibility -->
       <a
-        href={resolve('/chat/notifications')}
+        href={notificationsServerId
+          ? resolve('/chat/[serverId]/notifications', {
+              serverId: serverIdToSegment(notificationsServerId)
+            })
+          : resolve('/chat/notifications')}
         aria-label={m('ui.notifications')}
         title={m('ui.notifications')}
         class="app-header-icon relative"
@@ -154,22 +219,28 @@
           />
         {/if}
       </a>
-    {/if}
 
-    <!-- Quick switcher trigger -->
-    {#if hasInstances}
+      <!-- Quick switcher trigger -->
       <button
         type="button"
         class="app-header-icon"
         onclick={() => quickSwitcher.open()}
         aria-label={m('ui.open_quick_switcher')}
-        title={m('ui.quick_switcher_shortcut')}
+        title={[m('ui.open_quick_switcher'), bindingText(shortcutPreferences.bindings.switcher)]
+          .filter(Boolean)
+          .join(' · ')}
       >
         <span aria-hidden="true" class="iconify icon-[uil--apps] text-lg"></span>
       </button>
     {/if}
 
+    <KeyboardShortcut
+      {...shortcutProps(shortcutPreferences.bindings.settings)}
+      description={m('settings.app_preferences.title')}
+      ontrigger={() => settingsLink.click()}
+    />
     <a
+      bind:this={settingsLink}
       href={preferencesServerId
         ? resolve(SERVER_SETTINGS_ROOT_ROUTE, {
             serverId: serverIdToSegment(preferencesServerId)
@@ -182,35 +253,55 @@
       <span class="iconify icon-[uil--setting] text-lg" aria-hidden="true"></span>
     </a>
 
-    <!-- Connection lost indicator: only show when an authenticated server has lost connection.
-         Skip the origin server if the user isn't authenticated (no WebSocket expected). -->
-    {#if originStore?.currentUser.user && serverConnectionManager.originClient.showConnectionLostIcon}
+    <!-- Connection warning of the active server: a failed realtime attempt or
+         API requests that fail on the network. -->
+    {#if connectionWarning}
       <span
         class={[
           'iconify icon-[uil--wifi-slash] text-lg',
-          serverConnectionManager.originClient.showConnectionLostBanner
-            ? 'text-warning'
-            : 'animate-pulse'
+          connectionWarning.urgent ? 'text-warning' : 'animate-pulse'
         ]}
         role="img"
-        aria-label={m('ui.realtime_paused')}
-        title={m('ui.realtime_paused')}
+        aria-label={connectionWarning.label}
+        title={connectionWarning.label}
       ></span>
     {/if}
   </div>
 
-  <!-- MOTD -->
-  {#if motd}
-    <MotdContent {motd} onclick={() => pushState('', { modal: { type: 'motd', motd } })} />
-  {:else}
-    <span class="flex-1"></span>
+  {#if activeCallStore && callControls}
+    <div class="shrink-0">
+      {#key activeCallStore}
+        {@render callControls(activeCallStore)}
+      {/key}
+    </div>
   {/if}
 
-  <!-- Actions: About + Logout -->
+  <!-- MOTD -->
+  {#if motd}
+    <MotdContent
+      {motd}
+      enhanceLink={enhanceMotdLink}
+      onclick={() => pushState('', { modal: { type: 'motd', motd } })}
+    />
+  {:else}
+    <span class={['flex-1', activeCallStore && callControls && 'max-sm:hidden']}></span>
+  {/if}
+
+  <!-- Client version, About, and Help actions -->
   <div class="flex shrink-0 items-center gap-3">
+    {#if updates.status?.status === 'ready'}
+      <a
+        href={resolve('/chat/preferences/desktop')}
+        class="app-header-icon text-action"
+        title={m('settings.desktop.ready_link')}
+        aria-label={m('settings.desktop.ready_link')}
+      >
+        <span class="iconify icon-[uil--download-alt] text-lg" aria-hidden="true"></span>
+      </a>
+    {/if}
     {#if version}
       <!-- Wide viewports have room to show the client version next to the About action. -->
-      <span class="hidden text-xs tabular-nums md:inline" data-testid="app-header-version"
+      <span class="hidden text-sm tabular-nums md:inline" data-testid="app-header-version"
         >v{version}</span
       >
       <button
@@ -223,19 +314,14 @@
         <span class="iconify icon-[uil--info-circle] text-lg" aria-hidden="true"></span>
       </button>
     {/if}
-
-    {#if hasInstances}
-      <button
-        type="button"
-        class="app-header-icon"
-        onclick={handleSignOut}
-        title={m('ui.sign_out')}
-        aria-label={m('ui.sign_out')}
-      >
-        <span class="iconify icon-[uil--signout] text-lg rtl:-scale-x-100" aria-hidden="true"
-        ></span>
-      </button>
-    {/if}
+    <a
+      href={resolve('/help')}
+      class="app-header-icon"
+      aria-label={m('ui.help')}
+      title={m('ui.help')}
+    >
+      <span class="iconify icon-[uil--question-circle] text-lg" aria-hidden="true"></span>
+    </a>
   </div>
 </header>
 
@@ -244,6 +330,8 @@
      Overlay coordinates use the viewport, not the padded shell width.
      The custom properties also let stories model the host-provided safe area. */
   .app-header {
+    /* Apply the minimum only while the host overlays its window buttons. */
+    min-height: min(var(--app-header-native-min-height, 0px), env(titlebar-area-height, 0px));
     padding-left: calc(0.5rem + var(--app-header-titlebar-x, env(titlebar-area-x, 0px)));
     padding-right: calc(
       0.5rem + 100vw - var(--app-header-titlebar-x, env(titlebar-area-x, 0px)) -

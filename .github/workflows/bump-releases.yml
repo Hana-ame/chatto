@@ -1,0 +1,30 @@
+name: Prepare releases
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/.sweet/**'
+      - '**/.sweet.yml'
+      - '.sweet.config.yml'
+      - '.github/workflows/bump-releases.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    # 【本地改动 2026-12-13 合并上游】上游新增的 Sweet 发版准备 job,需要
+    # secrets.RELEASE_PLEASE_PAT 去上游 org 建 PR/发版;fork 没配这个 secret,
+    # 触发即红(与 release.yml 里 release-please 的处理一致)。只在
+    # chattocorp/chatto 上跑,fork 跳过。非常量条件,避免 actionlint 的 [if-cond]。
+    if: github.repository == 'chattocorp/chatto'
+    # Sweet Release 0.5.0, pinned by commit. Keep every Sweet pin and
+    # `sweet-version` equal, and equal to the Sweet version in mise.toml.
+    uses: chattocorp/sweet-release/.github/workflows/bump.yml@70a402d3552871474f3a0f152fb2795592ec714a # sweet@0.5.0
+    with:
+      sweet-version: sweet@0.5.0
+    secrets:
+      release-token: ${{ secrets.RELEASE_PLEASE_PAT }}

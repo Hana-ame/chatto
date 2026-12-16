@@ -19,7 +19,7 @@ through `roomManagementContext`.
   import {
     AccessDenied,
     EmptyState,
-    LoadingFog,
+    LoadingDots,
     PaneContent,
     PaneHeader,
     PageTitle,
@@ -34,6 +34,8 @@ through `roomManagementContext`.
     purgeAdminRoomQuery
   } from '$lib/query/adminInvalidation';
   import { invalidateRoomMemberQueries } from '$lib/query/roomMembers';
+  import RoomName from '$lib/components/chat/RoomName.svelte';
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
   import { m } from '$lib/i18n/messages';
   import { provideRoomManagement, type RoomMutationScope } from './roomManagementContext';
 
@@ -42,6 +44,9 @@ through `roomManagementContext`.
   const serverScope = useServerScope();
 
   const roomId = $derived(page.params.roomId!);
+  const isPermissionsSection = $derived(
+    page.route.id === '/chat/[serverId]/manage/rooms/[roomId]/permissions'
+  );
   const activeServerId = serverScope.serverId;
   const serverSegment = serverIdToSegment(activeServerId);
 
@@ -56,11 +61,10 @@ through `roomManagementContext`.
   });
 
   const roomQuery = createQuery(() => {
-    const serverId = activeServerId;
     const connection = serverScope.connection;
     const targetRoomId = roomId;
     return {
-      queryKey: adminQueryKeys.room(serverId, connection, targetRoomId),
+      queryKey: adminQueryKeys.room(serverScope, targetRoomId),
       queryFn: async ({ signal }) => {
         const revalidation = pendingMemberRevalidation;
         const room = await connection
@@ -74,7 +78,7 @@ through `roomManagementContext`.
           revalidation.roomId === targetRoomId
         ) {
           pendingMemberRevalidation = null;
-          void invalidateRoomMemberQueries(serverId, connection, targetRoomId);
+          void invalidateRoomMemberQueries(serverScope, targetRoomId);
         }
         return room;
       },
@@ -129,21 +133,27 @@ through `roomManagementContext`.
 
   useProjectionEvent((event) => {
     if (event.resource?.case === 'rooms') {
+      if (
+        !event.replaceResource &&
+        !event.removedRoomIds.includes(roomId) &&
+        !event.resource.value.rooms.some((room) => room.room?.id === roomId)
+      )
+        return;
       if (event.resource.value.rooms.some((room) => room.room?.id === roomId)) {
         snapshotGeneration += 1;
-        invalidateAdminRoomLayoutQueries(activeServerId, serverScope.connection, roomId);
+        invalidateAdminRoomLayoutQueries(serverScope, roomId);
         return;
       }
       snapshotGeneration += 1;
       session.invalidate();
-      purgeAdminRoomQuery(activeServerId, serverScope.connection, roomId);
+      purgeAdminRoomQuery(serverScope, roomId);
       return;
     }
     if (event.event?.event.case === 'roomDeleted' && event.event.event.value.roomId === roomId) {
       snapshotGeneration += 1;
       session.invalidate();
       pendingMemberRevalidation = { roomId };
-      purgeAdminRoomQuery(activeServerId, serverScope.connection, roomId);
+      purgeAdminRoomQuery(serverScope, roomId);
       return;
     }
   });
@@ -173,14 +183,16 @@ through `roomManagementContext`.
         href: resolve('/chat/[serverId]/manage/rooms/[roomId]/permissions', params),
         label: m('admin.rooms_admin.tabs.permissions'),
         icon: 'icon-[uil--shield-check]',
-        current: routeId === `${base}/permissions`
+        current: isPermissionsSection
       }
     );
     return items;
   });
 
+  const isCallRoom = $derived(room?.format === RoomFormat.CALL);
+  const roomTitle = $derived(room ? `${isCallRoom ? '' : '#'}${room.name}` : null);
   const pageTitle = $derived(
-    room ? `#${room.name} · ${m('room_list.room_settings')}` : m('room_list.room_settings')
+    roomTitle ? `${roomTitle} · ${m('room_list.room_settings')}` : m('room_list.room_settings')
   );
 </script>
 
@@ -199,12 +211,16 @@ through `roomManagementContext`.
   <AccessDenied
     message={m('ui.access_denied.message')}
     backHref={resolve('/chat/[serverId]', { serverId: serverSegment })}
-    backLabel={m('admin.nav.back_to_server')}
+    backLabel={m('chat.management_nav.back_to_server')}
   />
 {:else}
   <div class="pane-page">
+    {#snippet roomTitleContent()}
+      {#if room}<RoomName {...room} truncate />{/if}
+    {/snippet}
     <PaneHeader
-      title={room ? `#${room.name}` : m('room_list.room_settings')}
+      title={roomTitle ?? m('room_list.room_settings')}
+      titleContent={isCallRoom ? roomTitleContent : undefined}
       subtitle={m('room_list.room_settings')}
       {backHref}
     >
@@ -213,12 +229,12 @@ through `roomManagementContext`.
       {/snippet}
     </PaneHeader>
 
-    <PaneContent bind:scrollContainer>
-      <div class="flex flex-col gap-6">
+    <PaneContent bind:scrollContainer fillHeight={isPermissionsSection}>
+      <div class={['flex flex-col gap-6', isPermissionsSection && 'min-h-0 flex-1']}>
         {#if room}
           {@render children()}
         {:else}
-          <LoadingFog class="h-40 w-full" />
+          <LoadingDots class="h-40 w-full" />
         {/if}
       </div>
     </PaneContent>

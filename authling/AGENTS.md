@@ -49,23 +49,25 @@ shared boundary is stable for normal versioned use.
 
 ## Code And Dependency Boundaries
 
-- Authling must not import `hmans.de/chatto/internal/...`, Chatto domain
-  packages, Chatto protobuf event envelopes, or Chatto application
+- Authling must not import `github.com/chattocorp/chatto/cli/internal/...`,
+  Chatto domain packages, Chatto protobuf event envelopes, or Chatto application
   configuration.
 - Do not copy Chatto subjects, stream or bucket names, event types, aggregate
   boundaries, runtime-state keys, or diagnostic identities into Authling.
 - Reusable mechanics must move behind explicitly application-neutral shared
-  package boundaries. The unstable `hmans.de/chatto/pkg/events` module owns
-  generic event-sourcing mechanics,
-  `hmans.de/chatto/pkg/natsruntime` owns embedded NATS lifecycle mechanics, and
-  `hmans.de/chatto/pkg/datacrypto` owns raw XChaCha20-Poly1305 and 256-bit key
-  wrapping primitives. `hmans.de/chatto/pkg/appconfig` owns TOML and
-  environment loading mechanics. Authling owns its associated data, key
-  hierarchy, configuration schema, environment names, defaults, and
-  validation.
-  Authling should consume them only for concrete use cases. Each product owns
-  its event vocabulary, storage coordinates, identity formats, configuration,
-  policy, and composition.
+  package boundaries. The unstable `github.com/chattocorp/chatto/pkg/events`
+  module owns generic event-sourcing mechanics,
+  `github.com/chattocorp/chatto/pkg/jetstreamutil` owns JetStream client helpers
+  such as key-value reads through the stream leader,
+  `github.com/chattocorp/chatto/pkg/jobs` owns durable background job execution,
+  `github.com/chattocorp/chatto/pkg/natsruntime` owns embedded NATS lifecycle
+  mechanics, and `github.com/chattocorp/chatto/pkg/datacrypto` owns raw
+  XChaCha20-Poly1305 and 256-bit key wrapping primitives.
+  `github.com/chattocorp/chatto/pkg/appconfig` owns TOML and environment loading
+  mechanics. Authling owns its associated data, key hierarchy, configuration
+  schema, environment names, defaults, and validation. Authling should consume
+  them only for concrete use cases. Each product owns its event vocabulary,
+  storage coordinates, identity formats, configuration, policy, and composition.
 - Changes that extract or modify shared framework code also fall under
   [`cli/AGENTS.md`](../cli/AGENTS.md),
   [ADR-056](../docs/adr/ADR-056-extractable-nats-event-sourcing-framework.md),
@@ -111,8 +113,7 @@ Authling-specific skills must use the path
 `.agents/skills/authling-<name>/SKILL.md`, have a matching `authling-<name>`
 skill name, and state that they operate on Authling's namespaces. Do not
 substitute a similarly named Chatto skill. Global, plugin, and other configured
-skills remain applicable when their trigger rules match. Release Please treats
-repository skills as non-product infrastructure.
+skills remain applicable when their trigger rules match. Repository skills do not require product release notes unless behavior changes.
 
 ## Security
 
@@ -128,6 +129,27 @@ repository skills as non-product infrastructure.
   Authling's exact subjects or resources from Chatto.
 - Use least privilege by default. Fail closed when identity, key, issuer, or
   authorization state is unavailable.
+- Read and write runtime state only through the bound handles from
+  `storage.OpenStores`. Their `Get` reads through the stream leader. Use
+  `UpdateWithTTL` and `DeleteAt` for revision-checked writes; do not publish
+  raw `$KV` messages. Classify an OCC conflict with
+  `jetstreamutil.IsSequenceConflict`: a replicated stream reports a conflict
+  with a write in progress with a code that matches `jetstream.ErrKeyExists`
+  only for `Create`. On a replicated stream, a `Create` that replaces a
+  removal marker reports a conflict with a code that does not match
+  `jetstream.ErrKeyExists`.
+- Follow the repository-wide storage rules in
+  [ADR-114](../docs/adr/ADR-114-jetstream-storage-conventions.md). Authling
+  applies them as follows:
+  - `internal/storage` declares the resource names and configurations.
+  - Key prefixes use kebab-case. Build keys from secret or personal input
+    with `storage.DigestKey`, which uses an unpadded base64url HMAC.
+  - Use `storage.IncrementCounter` and `storage.ReadCounter` for rate-limit
+    counters.
+  - Known exceptions: runtime records and key-vault records are JSON. These
+    shapes are persisted contracts.
+  - Known gaps: no test pins the resource configurations, and Authling has
+    no operator diagnostics for its durable consumer.
 
 ## Identity Events And Recovery
 
@@ -137,8 +159,9 @@ repository skills as non-product infrastructure.
   require historical-replay and mixed-version rollout reasoning.
 - Durable, PII-free identity and security facts belong in `AUTHLING_EVT`.
   Expiring OTP digests, recovery bearers, attempt counters, delivery limits,
-  and other workflow coordination belong in encrypted
-  `AUTHLING_RUNTIME_STATE`, not permanent event history.
+  and other workflow coordination belong in `AUTHLING_RUNTIME_STATE`, not
+  permanent event history. Encrypt workflow records; rate-limit counters
+  hold only counts and are not encrypted.
 - Never put raw email addresses, login identifiers, provider subjects, IP
   addresses, user agents, OTPs, recovery bearers, reset links, or equivalent
   sensitive material in event envelopes, event payloads, subjects, runtime
@@ -171,12 +194,12 @@ repository skills as non-product infrastructure.
 
 ## Releases And Compatibility
 
-- Authling's Release Please component is `authling/`, its version source is
+- Authling's Sweet manifest is `.sweet.yml`, its version target is
   `version.go`, its changelog is `CHANGELOG.md`, and its tags use
   `authling/v<version>`. The slash follows Go's nested-module tag convention.
-- Authling releases are source-only during the initial scaffold. Add binary or
-  container artifact workflows only when an implemented runtime is ready to
-  distribute.
+- When CI tags an Authling version, the same CI run starts its container image
+  workflow. GitHub release notes and image publication are separate jobs; check
+  both before announcing a release.
 - Authling releases are independent from Chatto releases. An Authling-only
   commit must not require a Chatto release.
 - Treat persisted identity data, signing-key references, issuer identifiers,
@@ -225,4 +248,5 @@ Persisted-event and recovery changes require relevant malformed-event,
 historical replay or restart, OCC conflict, enumeration-resistance, and
 PII/recovery-material leakage tests. Regenerate and commit derived protobuf or
 templ output after changing its source. Review visible Authling browser changes
-with Chrome DevTools MCP in addition to running the relevant automated tests.
+with an available browser tool suited to the task, such as Playwright MCP or
+Chrome DevTools MCP, in addition to running the relevant automated tests.

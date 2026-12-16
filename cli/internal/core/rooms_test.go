@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 func TestChattoCore_CreateRoom(t *testing.T) {
@@ -48,6 +50,28 @@ func TestChattoCore_CreateRoom(t *testing.T) {
 	}
 }
 
+// TestChattoCore_GetRoomReportsMissesAsErrNotFound pins GetRoom's error
+// contract: a missing room and a room of another kind are core.ErrNotFound,
+// not a storage error.
+func TestChattoCore_GetRoomReportsMissesAsErrNotFound(t *testing.T) {
+	core, _ := setupTestCore(t)
+	ctx := testContext(t)
+	room, err := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "")
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	for name, lookup := range map[string]func() error{
+		"missing room": func() error { _, err := core.GetRoom(ctx, KindChannel, "R-missing"); return err },
+		"other kind":   func() error { _, err := core.GetRoom(ctx, KindDM, room.Id); return err },
+	} {
+		err := lookup()
+		if !errors.Is(err, ErrNotFound) || errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Errorf("%s: GetRoom error = %v, want ErrNotFound and not jetstream.ErrKeyNotFound", name, err)
+		}
+	}
+}
+
 func TestChattoCore_CreateAnnouncementsRoomCommitsDefaultPermissionsWithCreation(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
@@ -59,8 +83,10 @@ func TestChattoCore_CreateAnnouncementsRoomCommitsDefaultPermissionsWithCreation
 	if got := core.rbacModel.decision(ScopeRoom, room.Id, RoleEveryone, PermMessagePost); got != DecisionDeny {
 		t.Fatalf("message.post decision on return = %s, want %s", got, DecisionDeny)
 	}
-	if got := core.rbacModel.decision(ScopeRoom, room.Id, RoleAdmin, PermMessagePost); got != DecisionAllow {
-		t.Fatalf("admin message.post decision on return = %s, want %s", got, DecisionAllow)
+	for _, role := range []string{RoleAdmin, RoleOwner} {
+		if got := core.rbacModel.decision(ScopeRoom, room.Id, role, PermMessagePost); got != DecisionAllow {
+			t.Fatalf("%s message.post decision on return = %s, want %s", role, got, DecisionAllow)
+		}
 	}
 
 	created, createdSeq, err := core.EventPublisher.SubjectEvents(
@@ -91,10 +117,11 @@ func TestChattoCore_CreateAnnouncementsRoomCommitsDefaultPermissionsWithCreation
 	if err != nil {
 		t.Fatalf("read room group membership: %v", err)
 	}
-	if len(created) != 1 || len(added) != 1 || len(denied) != 1 || len(granted) != 1 {
-		t.Fatalf("created events = %d, added events = %d, denied events = %d, granted events = %d; want 1 each", len(created), len(added), len(denied), len(granted))
+	if len(created) != 1 || len(added) != 1 || len(denied) != 1 || len(granted) != 2 {
+		t.Fatalf("created events = %d, added events = %d, denied events = %d, granted events = %d; want 1, 1, 1, 2", len(created), len(added), len(denied), len(granted))
 	}
-	if addedSeq != createdSeq+1 || grantedSeq != addedSeq+1 || deniedSeq != grantedSeq+1 {
+	// Defaults are ordered by role: admin grant, everyone denial, owner grant.
+	if addedSeq != createdSeq+1 || deniedSeq != addedSeq+2 || grantedSeq != deniedSeq+1 {
 		t.Fatalf("room creation sequences = created %d, added %d, denied %d, granted %d; want one contiguous batch", createdSeq, addedSeq, deniedSeq, grantedSeq)
 	}
 }
@@ -281,14 +308,14 @@ func TestValidateRoomName(t *testing.T) {
 	for i, tt := range tests {
 		if tt.name == "valid 30 chars" {
 			validName := ""
-			for j := 0; j < 30; j++ {
+			for range 30 {
 				validName += "a"
 			}
 			tests[i].input = validName
 		}
 		if tt.name == "too long 31 chars" {
 			longName := ""
-			for j := 0; j < 31; j++ {
+			for range 31 {
 				longName += "a"
 			}
 			tests[i].input = longName
@@ -403,14 +430,14 @@ func TestValidateRoomDescription(t *testing.T) {
 	for i, tt := range tests {
 		if tt.name == "valid 500 chars" {
 			validDesc := ""
-			for j := 0; j < 500; j++ {
+			for range 500 {
 				validDesc += "a"
 			}
 			tests[i].input = validDesc
 		}
 		if tt.name == "too long 501 chars" {
 			longDesc := ""
-			for j := 0; j < 501; j++ {
+			for range 501 {
 				longDesc += "a"
 			}
 			tests[i].input = longDesc
@@ -473,12 +500,10 @@ func TestChattoCore_CreateRoom_ConcurrentDuplicateName(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
-	successes := make(chan *evtv1.Room, 8)
+	successes := make(chan *readmodel.Room, 8)
 
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			<-start
 			room, err := core.CreateRoom(ctx, "test-user", KindChannel, "", "concurrent-name", "")
 			if err != nil {
@@ -486,7 +511,7 @@ func TestChattoCore_CreateRoom_ConcurrentDuplicateName(t *testing.T) {
 				return
 			}
 			successes <- room
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -685,7 +710,7 @@ func TestChattoCore_UpdateRoom_DuplicateName(t *testing.T) {
 	managerID := newRoomManagerForTest(t, ctx, core, "duplicate-name-manager", roomB.Id)
 	rename := func(name string) error {
 		_, err := core.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-			ActorID: managerID, RoomID: roomB.Id, Name: stringPtrForCoreTest(name), Description: stringPtrForCoreTest("Updated description"),
+			ActorID: managerID, RoomID: roomB.Id, Name: new(name), Description: new("Updated description"),
 		})
 		return err
 	}
@@ -716,7 +741,7 @@ func TestChattoCore_UpdateRoom_SameName_DifferentCase(t *testing.T) {
 	// Update room to same name with different casing - should succeed
 	managerID := newRoomManagerForTest(t, ctx, core, "same-name-manager", room.Id)
 	updated, err := core.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-		ActorID: managerID, RoomID: room.Id, Name: stringPtrForCoreTest("GENERAL"), Description: stringPtrForCoreTest("Updated description"),
+		ActorID: managerID, RoomID: room.Id, Name: new("GENERAL"), Description: new("Updated description"),
 	})
 	if err != nil {
 		t.Fatalf("Expected success when updating to same name with different case, got: %v", err)
@@ -730,7 +755,7 @@ func TestChattoCore_UpdateRoom_PreservesArchived(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "original-name", "Description")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "original-name", "Description")
 
 	if _, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id); err != nil {
 		t.Fatalf("Failed to archive room: %v", err)
@@ -738,7 +763,7 @@ func TestChattoCore_UpdateRoom_PreservesArchived(t *testing.T) {
 
 	managerID := newRoomManagerForTest(t, ctx, core, "archived-room-manager", room.Id)
 	updated, err := core.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-		ActorID: managerID, RoomID: room.Id, Name: stringPtrForCoreTest("new-name"), Description: stringPtrForCoreTest("New description"),
+		ActorID: managerID, RoomID: room.Id, Name: new("new-name"), Description: new("New description"),
 	})
 	if err != nil {
 		t.Fatalf("Failed to update room: %v", err)
@@ -765,8 +790,8 @@ func TestChattoCore_RoomNameExistsExcluding(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create rooms
-	roomA, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "Room-A", "First room")
-	roomB, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "Room-B", "Second room")
+	roomA := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "Room-A", "First room")
+	roomB := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "Room-B", "Second room")
 
 	// Check if "Room-A" exists excluding roomA - should return false
 	exists, err := core.RoomNameExistsExcluding(ctx, KindChannel, "Room-A", roomA.Id)
@@ -801,7 +826,7 @@ func TestChattoCore_DeleteRoom(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create space and room
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "ToDelete", "Will be deleted")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "ToDelete", "Will be deleted")
 
 	// Verify room exists
 	_, err := core.GetRoom(ctx, KindChannel, room.Id)
@@ -810,7 +835,7 @@ func TestChattoCore_DeleteRoom(t *testing.T) {
 	}
 
 	// Delete the room
-	err = core.DeleteRoom(ctx, "test-user", KindChannel, room.Id)
+	err = core.roomCommands.DeleteRoom(ctx, "test-user", KindChannel, room.Id)
 	if err != nil {
 		t.Fatalf("Failed to delete room: %v", err)
 	}
@@ -851,7 +876,7 @@ func TestChattoCore_RoomName_ReuseAfterDelete(t *testing.T) {
 		t.Fatalf("CreateRoom: %v", err)
 	}
 
-	if err := core.DeleteRoom(ctx, "test-user", KindChannel, room.Id); err != nil {
+	if err := core.roomCommands.DeleteRoom(ctx, "test-user", KindChannel, room.Id); err != nil {
 		t.Fatalf("DeleteRoom: %v", err)
 	}
 
@@ -874,7 +899,7 @@ func TestChattoCore_RoomName_ReuseAfterRename(t *testing.T) {
 
 	managerID := newRoomManagerForTest(t, ctx, core, "rename-room-manager", room.Id)
 	if _, err := core.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-		ActorID: managerID, RoomID: room.Id, Name: stringPtrForCoreTest("new-name"),
+		ActorID: managerID, RoomID: room.Id, Name: new("new-name"),
 	}); err != nil {
 		t.Fatalf("UpdateRoom rename: %v", err)
 	}
@@ -895,7 +920,7 @@ func TestChattoCore_RoomName_ReuseAfterRename(t *testing.T) {
 // RoomCatalog projection's FindByName; there's no backfill path left
 // to exercise.)
 
-func TestChattoCore_ListRoomsBySpace(t *testing.T) {
+func TestChattoCore_ListRoomsByKind(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
@@ -911,9 +936,9 @@ func TestChattoCore_ListRoomsBySpace(t *testing.T) {
 	}
 
 	// Create some rooms
-	room1, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "room-1", "First room")
-	room2, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "room-2", "Second room")
-	room3, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "room-3", "Third room")
+	room1 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "room-1", "First room")
+	room2 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "room-2", "Second room")
+	room3 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "room-3", "Third room")
 
 	// List should return all rooms
 	rooms, err = core.ListRooms(ctx, KindChannel)
@@ -930,7 +955,7 @@ func TestChattoCore_ListRoomsBySpace(t *testing.T) {
 		ids[room.Id] = true
 	}
 	if !ids[room1.Id] || !ids[room2.Id] || !ids[room3.Id] {
-		t.Error("Not all created rooms were returned by ListRoomsBySpace")
+		t.Error("Not all created rooms were returned by ListRooms")
 	}
 }
 
@@ -1045,11 +1070,11 @@ func TestChattoCore_ListMemberRoomsSortsByThreadReplyRecency(t *testing.T) {
 		t.Fatalf("PostMessage reply: %v", err)
 	}
 
-	replyRoomLast, err := core.GetRoomLastMessageAt(ctx, KindChannel, roomWithReply.Id)
+	replyRoomLast, err := core.roomModel.GetRoomLastMessageAt(ctx, KindChannel, roomWithReply.Id)
 	if err != nil {
 		t.Fatalf("GetRoomLastMessageAt roomWithReply: %v", err)
 	}
-	rootRoomLast, err := core.GetRoomLastMessageAt(ctx, KindChannel, roomWithNewerRoot.Id)
+	rootRoomLast, err := core.roomModel.GetRoomLastMessageAt(ctx, KindChannel, roomWithNewerRoot.Id)
 	if err != nil {
 		t.Fatalf("GetRoomLastMessageAt roomWithNewerRoot: %v", err)
 	}
@@ -1081,7 +1106,7 @@ func TestChattoCore_ArchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "")
 
 		_, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id)
 		if err != nil {
@@ -1101,7 +1126,7 @@ func TestChattoCore_ArchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "General chat")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "General chat")
 
 		result, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id)
 		if err != nil {
@@ -1122,7 +1147,7 @@ func TestChattoCore_ArchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "")
 
 		_, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id)
 		if err != nil {
@@ -1152,8 +1177,8 @@ func TestChattoCore_ArchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		_, _ = core.CreateRoom(ctx, "test-user", KindChannel, "", "keep", "")
-		room2, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "archive-me", "")
+		_ = mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "keep", "")
+		room2 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "archive-me", "")
 
 		// Both rooms land in the seed group via CreateRoom's
 		// default-group lookup.
@@ -1177,7 +1202,7 @@ func TestChattoCore_ArchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "")
 
 		// Archive when no layout exists — should not error
 		_, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id)
@@ -1196,7 +1221,7 @@ func TestChattoCore_UnarchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "")
 
 		_, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id)
 		if err != nil {
@@ -1221,7 +1246,7 @@ func TestChattoCore_UnarchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "")
 
 		core.ArchiveRoom(ctx, "test-user", KindChannel, room.Id)
 
@@ -1241,7 +1266,7 @@ func TestChattoCore_UnarchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "general", "")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "general", "")
 
 		// Unarchive a room that is not archived — should succeed
 		result, err := core.UnarchiveRoom(ctx, "test-user", KindChannel, room.Id)
@@ -1270,8 +1295,8 @@ func TestChattoCore_UnarchiveRoom(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		_, _ = core.CreateRoom(ctx, "test-user", KindChannel, "", "keep", "")
-		room2, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "archive-and-unarchive", "")
+		_ = mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "keep", "")
+		room2 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "archive-and-unarchive", "")
 
 		// Both rooms land in the seed group via CreateRoom's default-group lookup.
 		if _, err := core.ArchiveRoom(ctx, "test-user", KindChannel, room2.Id); err != nil {

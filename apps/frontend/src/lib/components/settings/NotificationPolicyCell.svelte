@@ -7,9 +7,11 @@ Inherited room-group and room cells render the effective mode at reduced
 intensity.
 -->
 <script lang="ts">
+  import { UnreadDot } from '$lib/ui';
   import { MatrixCellButton } from '$lib/ui/matrix';
   import {
     NotificationDeliveryMode,
+    notificationPolicySupportsUnreadBadge,
     type NotificationPolicyField,
     type NotificationPolicyScope
   } from '@chatto/client/api/notifications';
@@ -75,7 +77,9 @@ intensity.
     if (current === null && inheritanceAvailable) return NotificationDeliveryMode.OFF;
     const displayed = current ?? currentEffective;
     if (displayed === NotificationDeliveryMode.OFF) {
-      return NotificationDeliveryMode.UNREAD_BADGE;
+      return notificationPolicySupportsUnreadBadge(field)
+        ? NotificationDeliveryMode.UNREAD_BADGE
+        : NotificationDeliveryMode.IN_APP_NOTIFICATION;
     }
     if (displayed === NotificationDeliveryMode.UNREAD_BADGE) {
       return NotificationDeliveryMode.IN_APP_NOTIFICATION;
@@ -96,7 +100,8 @@ intensity.
     tone={presentation.tone}
     explicit={explicitVisual}
     variant="icon"
-    icon={presentation.icon}
+    icon={presentation.icon ?? undefined}
+    iconContent={presentation.icon === null ? unreadDot : undefined}
     {loading}
     {disabled}
     pressed={override !== null}
@@ -104,3 +109,7 @@ intensity.
     onActivate={() => onChange(next)}
   />
 </span>
+
+{#snippet unreadDot()}
+  <UnreadDot color="neutral" />
+{/snippet}

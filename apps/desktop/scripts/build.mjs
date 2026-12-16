@@ -1,23 +1,38 @@
-import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
+import { buildPushToTalk } from './build-push-to-talk.mjs';
+import { bundleUpdater } from './bundle-updater.mjs';
 import packageJson from '../package.json' with { type: 'json' };
 import { pruneElectronLocales } from './locales.mjs';
 import { embedMacOSCaptureHelper } from './macos-capture-helper.mjs';
 import { macOSDistributionOptions } from './macos-signing.mjs';
-import { macOSVersions, releaseBuildVersion } from './version.mjs';
+import { macOSVersions, releaseBuildVersion, restoreReleaseVersion } from './version.mjs';
+import { desktopArchitecture } from './architecture.mjs';
+import { desktopBuildProfile } from '../build_profile.mjs';
 
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = path.resolve(desktopRoot, '../..');
 const distRoot = path.join(desktopRoot, 'dist');
 const packagerOut = path.join(distRoot, '.packager');
 const platform = process.platform;
+const architecture = desktopArchitecture(platform, process.arch, process.env);
+const profile = desktopBuildProfile(process.env.CHATTO_DESKTOP_BUILD);
+const autoUpdate =
+  process.env.CHATTO_DESKTOP_AUTO_UPDATE === 'true' && profile.variant === 'release';
+if (autoUpdate && platform === 'win32' && !process.env.CHATTO_WINDOWS_EXPECTED_PUBLISHER) {
+  throw new Error('Update-capable Windows builds require CHATTO_WINDOWS_EXPECTED_PUBLISHER.');
+}
 const electronChecksum = process.env.CHATTO_ELECTRON_CHECKSUM;
-const electronArchiveName = `electron-v${packageJson.devDependencies.electron}-${platform}-${process.arch}.zip`;
+if (electronChecksum && architecture === 'universal') {
+  throw new Error('CHATTO_ELECTRON_CHECKSUM requires a single-architecture build.');
+}
+const electronArchiveName = `electron-v${packageJson.devDependencies.electron}-${platform}-${architecture}.zip`;
 const embedCaptureHelper = platform === 'darwin';
 const macVersions = platform === 'darwin' ? macOSVersions(packageJson.version) : undefined;
 const macOSDistribution = macOSDistributionOptions(platform, process.env);
+let signingStartedAt;
 const supportedLocales = (
   await readdir(path.resolve(desktopRoot, '../frontend/messages'), {
     withFileTypes: true
@@ -34,11 +49,41 @@ const [bundleRoot] = await packager({
   out: packagerOut,
   overwrite: true,
   asar: true,
-  name: packageJson.productName,
+  arch: architecture,
+  osxUniversal: { mergeASARs: true },
+  name: profile.productName,
   executableName: platform === 'darwin' ? undefined : 'chatto-desktop',
   appVersion: macVersions?.shortVersion ?? packageJson.version,
   buildVersion: macVersions?.bundleVersion ?? releaseBuildVersion(packageJson.version),
-  appBundleId: 'run.chatto.desktop',
+  protocols: [{ name: 'Chatto Desktop sign-in', schemes: ['chatto'] }],
+  appBundleId: profile.bundleIdentifier,
+  // The packager overwrites package.json after afterCopy and afterPrune.
+  // Restore SemVer before archiving so update channels and comparisons retain it.
+  beforeAsar: [async ({ buildPath }) => restoreReleaseVersion(buildPath, packageJson.version)],
+  afterCopy: [
+    async ({ buildPath }) => {
+      // Electron reads this metadata before main starts. Separate names also
+      // separate its default session and single-instance lock.
+      await writeFile(
+        path.join(buildPath, 'package.json'),
+        JSON.stringify(
+          {
+            ...packageJson,
+            name: profile.packageName,
+            productName: profile.productName,
+            desktopName: `${profile.bundleIdentifier}.desktop`,
+            chattoBuildVariant: profile.variant,
+            chattoAutoUpdate: autoUpdate
+          },
+          null,
+          2
+        )
+      );
+      // Keep pnpm's symlink layout out of the app. Bundle the updater and its
+      // dependencies into one CommonJS file, with only Electron external.
+      await bundleUpdater(buildPath);
+    }
+  ],
   icon:
     platform === 'win32'
       ? path.join(desktopRoot, 'icons/icon.ico')
@@ -46,6 +91,7 @@ const [bundleRoot] = await packager({
         ? path.join(desktopRoot, 'icons/icon.icns')
         : undefined,
   extraResource: [
+    buildPushToTalk(architecture),
     path.resolve(desktopRoot, '../frontend/build'),
     path.join(desktopRoot, 'node_modules/electron/dist/LICENSE'),
     path.join(desktopRoot, 'node_modules/electron/dist/LICENSES.chromium.html'),
@@ -62,16 +108,46 @@ const [bundleRoot] = await packager({
     : undefined,
   afterPrune: embedCaptureHelper
     ? [
-        async ({ buildPath }) => {
+        async ({ buildPath, arch }) => {
           const appBundle = path.resolve(buildPath, '../../..');
           const prunedLocales = await pruneElectronLocales(appBundle, platform, supportedLocales);
           logPrunedLocales(prunedLocales);
-          await embedMacOSCaptureHelper(appBundle, macVersions);
+          await embedMacOSCaptureHelper(appBundle, {
+            ...macVersions,
+            architecture: arch,
+            bundleIdentifier: `${profile.bundleIdentifier}.capture-helper`
+          });
         }
       ]
     : undefined,
   osxSign: macOSDistribution.osxSign,
-  osxNotarize: macOSDistribution.osxNotarize,
+  // `build:macos-dmg --release` notarises this app inside the disk image.
+  afterCopyExtraResources: [
+    async ({ buildPath }) => {
+      if (autoUpdate) {
+        // This must be inside Resources before macOS signing. JSON is valid YAML.
+        const resources =
+          platform === 'darwin'
+            ? path.join(buildPath, `${profile.productName}.app/Contents/Resources`)
+            : path.join(buildPath, 'resources');
+        await writeFile(
+          path.join(resources, 'app-update.yml'),
+          JSON.stringify({
+            provider: 'github',
+            owner: 'chattocorp',
+            repo: 'chatto',
+            updaterCacheDirName: 'chatto-desktop-updater',
+            ...(platform === 'win32'
+              ? { publisherName: process.env.CHATTO_WINDOWS_EXPECTED_PUBLISHER }
+              : {})
+          })
+        );
+      }
+      if (!macOSDistribution.osxSign) return;
+      signingStartedAt = performance.now();
+      console.log('Signing macOS app and nested code...');
+    }
+  ],
   ignore: [
     /^\/dist(?:\/|$)/,
     /^\/native(?:\/|$)/,
@@ -81,14 +157,20 @@ const [bundleRoot] = await packager({
   ]
 });
 
+if (signingStartedAt !== undefined) {
+  console.log(
+    `macOS signing and packaging finished in ${((performance.now() - signingStartedAt) / 1000).toFixed(1)}s`
+  );
+}
+
 const appBundle =
-  platform === 'darwin' ? path.join(bundleRoot, `${packageJson.productName}.app`) : bundleRoot;
+  platform === 'darwin' ? path.join(bundleRoot, `${profile.productName}.app`) : bundleRoot;
 if (platform !== 'darwin') {
   logPrunedLocales(await pruneElectronLocales(appBundle, platform, supportedLocales));
 }
 
 if (platform === 'darwin') {
-  await rename(appBundle, path.join(distRoot, `${packageJson.productName}.app`));
+  await rename(appBundle, path.join(distRoot, `${profile.productName}.app`));
 } else if (platform === 'win32') {
   await rename(bundleRoot, path.join(distRoot, 'windows'));
 } else {
@@ -96,6 +178,12 @@ if (platform === 'darwin') {
 }
 
 await rm(packagerOut, { recursive: true, force: true });
+
+console.log(`Desktop build complete: ${distRoot}`);
+if (platform === 'darwin' && profile.variant === 'development') {
+  console.log('To open it from the repository root: open "apps/desktop/dist/Chatto Dev.app"');
+  console.log('To build and open it next time: mise desktop-run-dev');
+}
 
 function logPrunedLocales(prunedLocales) {
   console.log(

@@ -15,6 +15,10 @@ Search uses NATS request/reply because callers need an immediate query result.
 Asset processing is different: accepting a message creates an asynchronous
 obligation that must survive absent workers, process crashes, and handover.
 
+The queue and execution choices below are superseded by
+[ADR-123](ADR-123-durable-background-jobs.md). Domain lifecycle and security
+rules remain applicable.
+
 ## Decision
 
 Run video derivative generation in the `asset-processing` Chatto runtime unit.
@@ -36,7 +40,8 @@ orphan processing request, and a committed video message cannot lose its
 request in a post-commit crash window.
 
 All worker replicas share the durable pull consumer
-`chatto-asset-processing-v1` on `EVT`, filtered to canonical
+`chatto-asset-processing-v1` on `EVT` (ADR-123 later replaced it with a media
+job handoff on `chatto-effect-handoff-v2`), filtered to canonical
 `evt.asset.*.asset_processing_started` and legacy
 `evt.room.*.asset_processing_started` facts. Workers wait for their private
 `AssetProjection` through the delivery sequence, process with bounded local

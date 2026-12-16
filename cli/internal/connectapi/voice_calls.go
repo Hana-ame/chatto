@@ -7,14 +7,15 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 type voiceCallService struct {
 	api *API
+	now func() time.Time
 }
 
 func (s *voiceCallService) ListActiveCalls(ctx context.Context, _ *connect.Request[apiv1.ListActiveCallsRequest]) (*connect.Response[apiv1.ListActiveCallsResponse], error) {
@@ -150,27 +151,27 @@ func (s *voiceCallService) CreateCallToken(ctx context.Context, req *connect.Req
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("voice calls are not configured"))
 	}
 
-	permissions, err := s.api.core.AuthorizeCall(ctx, caller.UserID, req.Msg.GetRoomId(), false)
-	if err != nil {
-		return nil, err
-	}
-	user, err := s.api.core.GetUser(ctx, caller.UserID)
-	if err != nil {
-		return nil, err
-	}
-	access, err := s.api.core.GetVoiceCallAccessMaterial(ctx, req.Msg.GetRoomId())
+	permissions, access, err := s.api.core.CallTokenAccess(ctx, caller.UserID, req.Msg.GetRoomId())
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("no active voice call for room %s", req.Msg.GetRoomId()))
 		}
 		return nil, err
 	}
-	avatarSize := 96
+	user, err := s.api.core.GetUser(ctx, caller.UserID)
+	if err != nil {
+		return nil, err
+	}
+	avatarSize := listAvatarSize
 	avatarURL, _ := s.api.core.GetUserAvatarURL(ctx, caller.UserID, &avatarSize, &avatarSize, "cover")
 	// Other call participants read this metadata, so it uses the canonical
 	// origin, not the hostname alias of this request.
 	avatarURL = s.api.canonicalServerURL(avatarURL)
 	roomName := core.LiveKitRoomName(s.api.config.LiveKit.ServerID, kind, req.Msg.GetRoomId(), access.CallID)
+	selectionRef, err := s.api.core.StoreCallRoleSelection(ctx, roomName, caller.UserID, caller.UserID, s.now())
+	if err != nil {
+		return nil, err
+	}
 	token, err := core.GenerateVoiceCallToken(
 		s.api.config.LiveKit.APIKey,
 		s.api.config.LiveKit.APISecret,
@@ -182,7 +183,7 @@ func (s *voiceCallService) CreateCallToken(ctx context.Context, req *connect.Req
 		user.GetIsBot(),
 		access.E2EEKey,
 		permissions,
-		core.PrivilegedModeDeadline(ctx, caller.UserID),
+		selectionRef,
 		access.CallID,
 	)
 	if err != nil {
@@ -240,6 +241,10 @@ func (s *voiceCallService) CreateCallMediaPublisherToken(ctx context.Context, re
 	}
 	publisherIdentity := core.NewCallMediaPublisherID()
 	roomName := core.LiveKitRoomName(s.api.config.LiveKit.ServerID, kind, req.Msg.GetRoomId(), access.CallID)
+	selectionRef, err := s.api.core.StoreCallRoleSelection(ctx, roomName, publisherIdentity, caller.UserID, s.now())
+	if err != nil {
+		return nil, err
+	}
 	token, err := core.GenerateCallMediaPublisherToken(
 		s.api.config.LiveKit.APIKey,
 		s.api.config.LiveKit.APISecret,
@@ -250,7 +255,7 @@ func (s *voiceCallService) CreateCallMediaPublisherToken(ctx context.Context, re
 		access.E2EEKey,
 		access.CallID,
 		publisherKind,
-		core.PrivilegedModeDeadline(ctx, caller.UserID),
+		selectionRef,
 	)
 	if err != nil {
 		return nil, err
@@ -321,12 +326,7 @@ func callParticipant(ctx context.Context, api *API, participant core.CallPartici
 		}
 		return nil, err
 	}
-	avatarSize := 96
-	apiUser, err := userSummary(ctx, api, user, &apiv1.ImageTransformOptions{
-		Width:  int32(avatarSize),
-		Height: int32(avatarSize),
-		Fit:    apiv1.ImageFitMode_IMAGE_FIT_MODE_COVER,
-	})
+	apiUser, err := userSummary(ctx, api, user, squareAvatar(listAvatarSize))
 	if err != nil {
 		return nil, err
 	}

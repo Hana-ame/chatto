@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/sessions"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/authling/internal/web"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/keyvault"
-	"hmans.de/authling/internal/sessions"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/authling/internal/web"
 )
 
 func TestBrowserAuthenticationCannotUpgradeStaleGeneration(t *testing.T) {
@@ -78,7 +78,7 @@ func TestBrowserAuthenticationCannotUpgradeStaleGeneration(t *testing.T) {
 			changed := false
 			// The first generation lookup is the session constructor's boundary,
 			// after the HTTP handler has obtained its authentication result.
-			sessionService := sessions.New(stores.RuntimeState, js, key, func(ctx context.Context, accountID string) (uint64, bool, error) {
+			sessionService := sessions.New(stores.RuntimeState, key, func(ctx context.Context, accountID string) (uint64, bool, error) {
 				if !changed {
 					changed = true
 					target, err := runtime.Accounts.PreparePasswordChange(ctx, accountID, proofPassword, laterPassword)

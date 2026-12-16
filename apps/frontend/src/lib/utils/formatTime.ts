@@ -196,6 +196,22 @@ export function formatMessageTime(
 }
 
 /**
+ * Format one hour of the day (0–23) as message times show it (e.g., "14" or "02 PM").
+ * Use it to label hour choices so that they follow the viewer's 12/24-hour setting.
+ */
+export function formatHourOfDay(
+  hour: number,
+  settings: Pick<TimeFormatSettings, 'effectiveHour12'>,
+  locale: string = activeLocale()
+): string {
+  return formatVisibleDateTime(new Date(Date.UTC(2000, 0, 1, hour)), locale, {
+    hour: '2-digit',
+    hour12: settings.effectiveHour12,
+    timeZone: 'UTC'
+  });
+}
+
+/**
  * Format a date for display (e.g., "Jan 15, 2025").
  */
 export function formatDate(
@@ -226,6 +242,28 @@ export function formatDateTime(
     hour: '2-digit',
     minute: '2-digit',
     hour12: settings.effectiveHour12,
+    timeZone: settings.effectiveTimezone
+  });
+}
+
+/**
+ * Format a compact timestamp for dense UI: the time for today, the month and
+ * day for this year, and the full short date for earlier years. Pair it with
+ * {@link formatDateTime} as the accessible full value.
+ */
+export function formatCompactDateTime(
+  date: Date | string,
+  settings: TimeFormatSettings,
+  locale: string = activeLocale(),
+  now: Date = new Date()
+): string {
+  const d = toDate(date);
+  if (isSameDay(d, now, settings)) return formatMessageTime(d, settings, locale);
+  const yearFmt = getFormatter('en-US', { year: 'numeric', timeZone: settings.effectiveTimezone });
+  if (yearFmt.format(d) !== yearFmt.format(now)) return formatDate(d, settings, locale);
+  return formatVisibleDateTime(d, locale, {
+    month: 'short',
+    day: 'numeric',
     timeZone: settings.effectiveTimezone
   });
 }
@@ -357,6 +395,43 @@ export function groupByActivityDate<T>(
   return sections;
 }
 
+/** Group dated activity by calendar day in each item's viewer timezone, retaining input order. */
+export function groupByActivityDay<T>(
+  items: readonly T[],
+  activityAt: (item: T) => Date | string | null,
+  settingsFor: (item: T) => TimeFormatSettings,
+  now: Date = new Date(),
+  locale: string = activeLocale()
+): ActivityDateSection<T>[] {
+  const sections = new Map<string, ActivityDateSection<T>>();
+  for (const item of items) {
+    const timestamp = activityAt(item);
+    if (!timestamp) continue;
+    const settings = settingsFor(item);
+    const parts = dateParts(toDate(timestamp), settings);
+    const daysAgo = daySerial(dateParts(now, settings)) - daySerial(parts);
+    const key =
+      daysAgo === 0
+        ? 'today'
+        : daysAgo === 1
+          ? 'yesterday'
+          : `${parts.year}-${parts.month}-${parts.day}`;
+    let section = sections.get(key);
+    if (!section) {
+      const label =
+        daysAgo === 0
+          ? m('ui.dates.today')
+          : daysAgo === 1
+            ? m('ui.dates.yesterday')
+            : formatDate(timestamp, settings, locale);
+      section = { key, label, items: [] };
+      sections.set(key, section);
+    }
+    section.items.push(item);
+  }
+  return [...sections.values()];
+}
+
 /** Format recent activity as elapsed time and older activity as a calendar date. */
 export function formatRelativeTime(
   timestamp: Date | string | null | undefined,
@@ -376,4 +451,44 @@ export function formatRelativeTime(
   if (diffHours < 24) return m('chat.notifications.time_hours', { count: diffHours });
   if (diffDays < 7) return m('chat.notifications.time_days', { count: diffDays });
   return formatDate(date, settings, locale);
+}
+
+/** UTC offset of a time zone at one instant, in minutes. Undefined is the browser zone. */
+function utcOffsetMinutes(at: Date, timeZone: string | undefined): number | null {
+  const name = getFormatter('en-US', { timeZone, timeZoneName: 'longOffset' })
+    .formatToParts(at)
+    .find((part) => part.type === 'timeZoneName')?.value;
+  if (name === 'GMT') return 0;
+  const match = name?.match(/^GMT([+-])(\d{2}):(\d{2})$/);
+  if (!match) return null;
+  const minutes = Number(match[2]) * 60 + Number(match[3]);
+  return match[1] === '-' ? -minutes : minutes;
+}
+
+/**
+ * Minutes that a shared profile time zone is ahead of the viewer's effective
+ * zone at one instant. Negative values are behind. Returns null for an unknown zone.
+ */
+export function timeZoneDifferenceMinutes(
+  zone: string,
+  settings: TimeFormatSettings,
+  at: Date = new Date()
+): number | null {
+  try {
+    const target = utcOffsetMinutes(at, zone);
+    const viewer = utcOffsetMinutes(at, settings.effectiveTimezone);
+    return target === null || viewer === null ? null : target - viewer;
+  } catch {
+    return null;
+  }
+}
+
+/** Format an absolute number of minutes as hours in the active locale, such as "5.5 hrs". */
+export function formatHourDifference(minutes: number, locale: string = activeLocale()): string {
+  return new Intl.NumberFormat(locale, {
+    style: 'unit',
+    unit: 'hour',
+    unitDisplay: 'short',
+    maximumFractionDigits: 2
+  }).format(Math.abs(minutes) / 60);
 }

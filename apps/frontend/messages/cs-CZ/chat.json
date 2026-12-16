@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Otevřít koncept v…",
+      "title": "Sdílet do Chatto",
+      "unavailable": "Sdílený obsah není k dispozici. Sdílejte jej znovu z původní aplikace.",
+      "no_rooms": "Žádné dostupné místnosti. Přihlaste se k serveru s místností, do které můžete přispívat."
+    },
     "privileged_mode": {
       "enable": "Zapnout privilegovaný režim",
       "disable": "Vypnout privilegovaný režim",
+      "select_roles": "Vyberte role, které chcete aktivovat na 15 minut.",
       "confirmation": "Tímto na 15 minut zapnete další oprávnění, která vám byla na tomto serveru přidělena."
     },
     "notifications": {
+      "all_notifications": "Všechna oznámení",
+      "all_types": "Všechny typy",
+      "filter_status": "Stav",
+      "filter_type": "Typ",
+      "reactions": "Reakce",
+      "replies": "Odpovědi",
+      "mentions": "Zmínky",
+      "next_unread_source": "Přejít na další nepřečtený zdroj",
+      "no_unread": "Žádná nepřečtená oznámení",
       "title": "Oznámení",
       "subtitle": "Zde je novinka",
-      "list_title": "Nedávná aktivita",
       "clear_read": "Odstranit přečtené",
       "empty_title": "Žádná upozornění",
       "empty_body": "Už jste všichni chyceni!",
@@ -19,24 +34,45 @@
       "unread": "Nepřečtené",
       "activity": "Nová aktivita",
       "summary": {
-        "direct_message": "Od uživatele {actor} máte novou přímou zprávu.",
-        "reaction": "Uživatel {actor} reagoval pomocí „{emoji}“ na vaši zprávu v kanálu {channel}.",
-        "reaction_group": "Uživatel {actor} a další reagovali pomocí „{emoji}“ na vaši zprávu v kanálu {channel}.",
-        "reply": "Uživatel {actor} odpověděl na vaši zprávu.",
-        "mention": "Uživatel {actor} vás zmínil.",
-        "followed_thread": "Uživatel {actor} odpověděl ve vlákně, které sledujete.",
-        "new_message": "Uživatel {actor} zveřejnil novou zprávu.",
-        "activity": "Uživatel {actor} vám poslal oznámení."
+        "direct_message": "Od uživatele {actor} máte novou přímou zprávu",
+        "reaction": "Uživatel {actor} reagoval pomocí {emoji} na vaši zprávu",
+        "reaction_group": "Uživatel {actor} a další reagovali pomocí {emoji} na vaši zprávu",
+        "reply": "Uživatel {actor} odpověděl na vaši zprávu",
+        "mention": "Uživatel {actor} vás zmínil",
+        "followed_thread": "Uživatel {actor} odpověděl ve vlákně, které sledujete",
+        "new_message": "Uživatel {actor} zveřejnil novou zprávu",
+        "activity": "Uživatel {actor} vám poslal oznámení",
+        "incoming_call": "{actor} zahajuje hovor",
+        "room_invitation": "{actor} vás pozval do místnosti"
       }
     },
-    "sign_out": {
-      "title": "Odhlásit se",
-      "current_server": "Aktuální server",
-      "all_servers": "Všechny servery",
-      "description": "Odhlaste se pouze z vybraného serveru nebo odpojte všechny servery od tohoto klienta."
-    },
     "overview": {
-      "title": "Přehled"
+      "title": "Přehled",
+      "welcome_title": "Vítejte",
+      "happening_now": "Právě probíhá",
+      "call_participants_count": {
+        "one": "{count} osoba v hovoru",
+        "few": "{count} osoby v hovoru",
+        "many": "{count} osoby v hovoru",
+        "other": "{count} osob v hovoru"
+      },
+      "catch_up": "K dohnání",
+      "catch_up_unread": "Nepřečtené zprávy",
+      "neighbors": "Sousedé",
+      "open_neighbor": "Otevřít {server}",
+      "view_neighbor": "Najít {server} v adresáři serverů",
+      "setup": {
+        "title": "Dokončete nastavení serveru",
+        "missing": "Stále chybí: {items}.",
+        "edit_profile": "Upravit profil serveru",
+        "hide": "Skrýt připomenutí nastavení",
+        "items": {
+          "logo": "logo",
+          "banner": "banner",
+          "description": "popis",
+          "welcome_message": "uvítací zpráva"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Zpět na Server",
@@ -44,22 +80,50 @@
       "administration": "Správa serveru"
     },
     "user_menu": {
+      "edit_profile": "Upravit profil",
       "profile": "Uživatelský profil",
-      "send_message": "Odeslat zprávu",
+      "send_message": "Otevřít konverzaci",
       "view_profile": "Zobrazit profil",
       "profile_requires_direct_message": "K zobrazení tohoto profilu je nutná přímá zpráva.",
       "manage_bot": "Spravovat robota",
       "view_in_admin": "Zobrazit ve správě serveru",
       "copy_user_id": "Zkopírovat ID uživatele"
     },
+    "server_info": {
+      "title": "Informace o serveru",
+      "details": "Podrobnosti serveru"
+    },
+    "compatibility": {
+      "older_frontend": "Vaše aplikace nepodporuje všechny funkce tohoto serveru",
+      "frontend_upgrade": "Používáte aplikaci ve verzi {version}. Aktualizujte ji nebo požádejte správce serveru, který ji poskytuje, o aktualizaci. Přístup k funkcím závisí také na nastavení serveru a vašich oprávněních.",
+      "frontend_requires": "Vyžaduje aplikaci ve verzi {version} nebo novější",
+      "title": "Kompatibilita",
+      "view": "Zobrazit kompatibilitu",
+      "limited": "Starší verze serveru",
+      "supported": "Žádné známé problémy s kompatibilitou",
+      "affected": "Dotčené funkce",
+      "requires": "Vyžaduje verzi {version} nebo novější",
+      "thread_views_title": "Zobrazení vláken má omezenou podporu",
+      "thread_views_description": "Sledovaná vlákna a vlákna, která jste založili, se na tomto serveru nemusí zobrazovat odděleně.",
+      "independent_slow_mode_title": "Nezávislý pomalý režim není dostupný",
+      "independent_slow_mode_description": "Tento server používá společnou čekací dobu pro zprávy kanálu a odpovědi ve vláknech.",
+      "upgrade": "Pro plnou podporu požádejte správce serveru o aktualizaci na verzi {version} nebo novější.",
+      "background_jobs_title": "Úlohy na pozadí nejsou dostupné",
+      "background_jobs_description": "Tento server nemůže v nastavení serveru zobrazit úlohy na pozadí ani je opakovat.",
+      "shield_role_selection_title": "Výběr rolí v privilegovaném režimu",
+      "shield_role_selection_description": "Tento server aktivuje všechna dostupná oprávnění najednou."
+    },
     "server_gutter": {
+      "move_up": "Přesunout nahoru",
+      "move_down": "Přesunout dolů",
       "add_server": "Přidat server",
-      "log_in": "Přihlásit se k tomuto serveru",
-      "sign_out": "Odhlásit se z tohoto serveru",
+      "log_in": "Přihlásit se k serveru",
+      "sign_out": "Odhlásit se ze serveru",
       "version": "Verze {version}",
       "unreachable": "Server je nedostupný",
       "connection_unavailable": "Připojení není dostupné",
-      "compatibility_server_too_old": "Aby se tato aplikace mohla připojit, musí být tento server upgradován na Chatto 0.5 nebo novější.",
+      "protocol_unsupported": "Tento server nepodporuje protokol pro komunikaci v reálném čase, který tato aplikace používá.",
+      "compatibility_server_too_old": "Aby se tato aplikace mohla připojit, musí být tento server upgradován na Chatto {version} nebo novější.",
       "compatibility_unknown": "Tato aplikace nemůže určit kompatibilitu z verze serveru.",
       "go_to_notifications_count": {
         "one": "Přejít na {count} oznámení",
@@ -70,7 +134,13 @@
       "notifications_count": {
         "one": "{count} oznámení",
         "other": "{count} oznámení"
-      }
+      },
+      "sign_out_this_device": "Toto zařízení",
+      "sign_out_all_devices": "Všechna zařízení a aplikace",
+      "sign_out_this_prompt": "Ukončí se pouze tato relace. Vaše ostatní zařízení a aplikace zůstanou přihlášené.",
+      "sign_out_failed": "Z tohoto serveru se nepodařilo odhlásit. Zkuste to znovu.",
+      "sign_out_all_auth_required": "Chcete-li odhlásit ostatní zařízení a aplikace, přihlaste se znovu.",
+      "sign_out_all_prompt": "Budete odhlášeni z tohoto serveru na tomto zařízení i na všech ostatních zařízeních a v aplikacích."
     },
     "server_unavailable": {
       "too_old_title": "Je nutná aktualizace serveru",
@@ -88,9 +158,16 @@
       "body": "Přihlaste se, abyste mohli na tomto serveru číst a posílat zprávy."
     },
     "threads": {
-      "title": "Moje vlákna",
-      "subtitle": "Vlákna, která sledujete",
-      "list_title": "Sledovaná vlákna",
+      "sort_label": "Řazení vláken",
+      "sort_activity": "Aktivita",
+      "sort_created": "Stáří",
+      "tab_started": "Moje",
+      "tab_followed": "Sledovaná",
+      "tab_label": "Zobrazení vláken",
+      "empty_mine_title": "Žádná vámi založená vlákna",
+      "empty_mine_body": "Zde se zobrazí vlákna, která založíte a sledujete.",
+      "title": "Vlákna",
+      "subtitle": "Nová aktivita ve vašich vláknech",
       "filter_label": "Filtrační závity",
       "filter_all": "všechny",
       "filter_unread": "Nepřečteno",
@@ -109,11 +186,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Ověřené identity",
       "title": "Profil",
       "fallback_title": "Profil",
       "not_found": "Uživatel nenalezen",
       "bot": "Bot",
-      "local_time": "{time} místního času ({zone})",
+      "local_time": "{time} místního času",
       "permissions": {
         "title": "Co může dělat",
         "empty": "Nejsou pro tebe viditelná žádná aktivní oprávnění.",
@@ -138,7 +216,40 @@
         "manage_messages": "Spravovat zprávy"
       },
       "owned_by": "Vlastník",
-      "open_card": "Otevřít profilovou kartu uživatele {name}"
+      "time_offset": {
+        "ahead": "{offset} před vámi",
+        "behind": "{offset} za vámi",
+        "same": "Stejný čas jako u vás"
+      },
+      "member_since": "Členem od {date}",
+      "roles": "Role",
+      "details": "Podrobnosti",
+      "actions": "Akce"
+    },
+    "management_nav": {
+      "general": "Generál",
+      "neighbors": "Sousedé",
+      "members": "členové",
+      "rooms": "Pokoje",
+      "moderation": "Moderování",
+      "roles": "Role",
+      "permissions": "Oprávnění",
+      "security": "Bezpečnost",
+      "event_log": "Protokol událostí",
+      "system": "Systém",
+      "back_to_server": "Návrat na server",
+      "invites": "Pozvánky",
+      "registration": "Registrace",
+      "jobs": "Úlohy"
+    },
+    "owner_welcome": {
+      "title": "Váš server je připraven",
+      "intro": "Jste vlastníkem tohoto serveru. Kvůli ochraně vašeho účtu zůstávají oprávnění vlastníka při běžném používání vypnutá.",
+      "shield_active": "Privilegovaný režim je zapnutý na příštích 15 minut, takže můžete server nastavit hned teď. Později jej znovu zapnete tlačítkem štítu vedle svého jména.",
+      "shield_inactive": "Chcete-li nastavit server, aktivujte privilegovaný režim tlačítkem štítu vedle svého jména. Zůstane zapnutý 15 minut.",
+      "shield_failed": "Privilegovaný režim se nepodařilo aktivovat.",
+      "next_steps": "Další kroky",
+      "continue_setup": "Pokračovat v nastavení"
     }
   }
 }

@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Esperimenti",
+      "title": "Funzioni sperimentali",
+      "new_message_header": "Nuova intestazione del messaggio"
+    },
+    "desktop": {
+      "title": "Aggiornamenti",
+      "subtitle": "Aggiornamenti di questa installazione",
+      "updates": "Aggiornamenti dell’applicazione",
+      "unavailable": "Gli aggiornamenti automatici non sono disponibili in questa installazione.",
+      "version": "Versione installata: {version}",
+      "ready_link": "Aggiornamento pronto",
+      "restart_warning": "Il riavvio termina le chiamate attive e la condivisione dello schermo.",
+      "restart": "Riavvia per aggiornare",
+      "check": "Cerca aggiornamenti",
+      "preferences": "Preferenze degli aggiornamenti",
+      "automatic": "Cerca e scarica automaticamente",
+      "channel": "Canale delle versioni",
+      "stable": "Stabile",
+      "beta": "Beta",
+      "channel_help": "Gli aggiornamenti stabili automatici vengono distribuiti nell’arco di 36 ore. I controlli manuali e Beta ignorano questa attesa. Il passaggio a Stabile non installa mai una versione precedente.",
+      "privacy": "Gli aggiornamenti contattano GitHub, che riceve il tuo indirizzo IP e le richieste di aggiornamento. Chatto non invia informazioni sull’account o sui server connessi.",
+      "status": {
+        "idle": "Pronto a cercare aggiornamenti.",
+        "checking": "Ricerca aggiornamenti…",
+        "downloading": "Download dell’aggiornamento…",
+        "ready": "Pronto al riavvio.",
+        "current": "Non è disponibile un aggiornamento più recente su questo canale.",
+        "error": "L’operazione di aggiornamento non è riuscita. Riprova.",
+        "changed": "La versione disponibile è cambiata. Controlla di nuovo.",
+        "installing": "Preparazione al riavvio…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Gestisci password, indirizzi e-mail e metodi di accesso.",
+        "profile": "Aggiorna nome, avatar e dettagli del profilo.",
+        "time": "Scegli come questo server mostra date e orari per te",
+        "notifications": "Configura il modo in cui ricevi le notifiche",
+        "language": "Scegli la lingua e la dicitura regionale per questo browser.",
+        "bots": "Crea account API e controlla esattamente cosa possono fare",
+        "general": "Identità del server, branding e messaggi",
+        "neighbors": "Pubblica server Chatto amici nella directory pubblica",
+        "members": "Visualizza e gestisci i membri del server e i loro ruoli",
+        "registration": "Controlla come i nuovi account si uniscono a questo server.",
+        "invitations": "Crea e gestisci i codici di invito.",
+        "rooms": "Crea, modifica, organizza e archivia le stanze",
+        "moderation": "Esamina le sospensioni attive dalle stanze",
+        "roles": "Gestisci i ruoli e i loro membri.",
+        "permissions": "Gestisci le impostazioni predefinite dei ruoli a livello di server",
+        "security": "Restrizioni di registrazione e protezione dell'account",
+        "appearance": "Personalizza l’app con colori, temi e opzioni di visualizzazione.",
+        "composer": "Scegli il tuo editor e come inviare i messaggi.",
+        "voice": "Configura microfono, altoparlanti e preferenze delle chiamate.",
+        "system": "Controlla lo stato del server, lo spazio di archiviazione e le attività in background.",
+        "event_log": "Esplora gli eventi del server e analizza le modifiche.",
+        "jobs": "Visualizza le attività in background e riprova quelle non riuscite."
+      },
+      "title": "Panoramica",
+      "shield_active": "Modalità privilegiata attiva",
+      "shield_notice": "Per usare i tuoi permessi aggiuntivi su questo server, attiva la modalità privilegiata con il pulsante dello scudo accanto al tuo nome."
+    },
     "nav": {
       "title": "Impostazioni",
       "back_to_server": "Ritorno al server",
@@ -31,7 +93,7 @@
         "drop_title": "Rilascia l'immagine",
         "drop_subtitle": "Carica come avatar",
         "alt": "Il tuo avatar",
-        "description": "Carica un avatar. Le immagini verranno ridimensionate a 256x256 pixel.",
+        "description": "Carica un avatar. Le immagini verranno ridimensionate a 512x512 pixel.",
         "uploading": "Caricamento...",
         "upload": "Carica l'avatar",
         "change": "Cambia avatar",
@@ -118,10 +180,10 @@
       "conflict": "Questo profilo è cambiato mentre lo modificavi. Ricarica la pagina, quindi salva di nuovo le modifiche.",
       "save_button": "Salva modifiche",
       "bio": {
-        "label": "Bio",
+        "label": "Informazioni",
         "description": "Fino a {max} caratteri, mostrato nel tuo profilo.",
         "placeholder": "Racconta brevemente di te",
-        "too_long": "La bio può contenere al massimo {max} caratteri."
+        "too_long": "Il testo può contenere al massimo {max} caratteri."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Buio",
           "description": "Utilizza l'interfaccia oscura su questo browser"
+        }
+      },
+      "animations": {
+        "title": "Animazioni",
+        "automatic": {
+          "label": "Automatico",
+          "description": "Segui la preferenza di sistema per il movimento ridotto"
+        },
+        "enabled": {
+          "label": "Attivate",
+          "description": "Mostra sempre le animazioni"
+        },
+        "disabled": {
+          "label": "Disattivate",
+          "description": "Mostra le modifiche senza animazioni"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Notifiche push",
         "not_supported": "Le notifiche push non sono supportate in questo browser.",
+        "server_unconfigured": "Le notifiche push non sono disponibili su questo server. L’amministratore del server non le ha configurate.",
         "ios_home_screen_title": "Aggiungi Chatto alla schermata iniziale",
         "ios_home_screen_description": "Nelle versioni iOS/iPadOS supportate, aggiungi Chatto alla schermata principale e aprila dall'icona dell'app per abilitare le notifiche push.",
         "blocked_title": "Notifiche push bloccate",
@@ -283,13 +361,6 @@
         "label": "Notifiche push su questo dispositivo",
         "description": "{device} · Vale per tutti i server su questo dispositivo.",
         "setup_failed": "Non è stato possibile configurare le notifiche push: {reason}"
-      },
-      "push_prompt": {
-        "title": "Abilita le notifiche push",
-        "message": "Ricevi notifiche su messaggi diretti, menzioni e risposte anche quando Chatto è chiuso.",
-        "enable": "Abilita",
-        "enabled": "Notifiche push abilitate",
-        "not_now": "Non ora"
       },
       "sound": {
         "title": "Suono di notifica",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Eredita",
           "off": "Disattivato",
-          "badge": "Indicatore",
+          "badge": "Punto dei contenuti non letti",
           "badge_hint": "Aggiunge solo un punto neutro per i contenuti non letti. Non crea una notifica, non riproduce un suono e non invia una notifica push.",
-          "notification": "Notifica",
+          "notification": "Notifica nell’app",
           "push_notification": "Notifica push"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Discussioni seguite",
           "reaction": "Reazioni ai tuoi messaggi",
           "activity": "Attività",
+          "direct_call": "Chiamate dirette",
+          "room_call": "Chiamate nelle stanze",
           "room_invitation": "Inviti alle stanze"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Messaggi che usano @here quando la tua presenza non è offline.",
           "all": "Messaggi che usano @all in una stanza di cui fai parte.",
           "followed_thread": "Nuove risposte nelle discussioni che segui.",
-          "reaction": "Reazioni aggiunte ai tuoi messaggi da altri membri."
+          "reaction": "Reazioni aggiunte ai tuoi messaggi da altri membri.",
+          "direct_call": "Chiamate avviate in una conversazione privata.",
+          "room_call": "Chiamate avviate nella stanza di un canale.",
+          "room_invitation": "Inviti a entrare nelle stanze."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Parola d'ordine",
         "add_description": "Aggiungi una password per poter accedere direttamente e disconnettere il tuo ultimo provider SSO.",
         "change_description": "Modificare la password utilizzata per l'accesso diretto.",
+        "sso_managed": "Non puoi aggiungere o modificare una password perché questo server utilizza l'accesso unico (SSO). Gestisci i tuoi dati di accesso presso il tuo provider di identità.",
         "current_label": "Password attuale",
         "current_required": "Inserisci la tua password attuale.",
         "add_button": "Aggiungi password",
@@ -442,6 +519,9 @@
         "already_set": "Questo account ha già una password."
       },
       "sso": {
+        "username_unavailable": "Non è possibile assegnare il nome utente del provider di accesso. Contatta il gestore del server.",
+        "username_managed": "Il tuo nome utente è gestito dal provider di accesso e non può essere modificato qui.",
+        "unlink_disabled": "Il gestore del server non consente di scollegare questo provider.",
         "popup_blocked": "Consenti i popup per questo sito, poi riprova il collegamento.",
         "account_mismatch": "Accedi all’account corretto su questo server, poi avvia di nuovo il collegamento dalla finestra originale.",
         "provider_unavailable": "Questo provider di accesso non è più disponibile.",
@@ -453,7 +533,19 @@
         "not_linked": "Non collegato",
         "link_button": "Collegamento",
         "link_failed": "Impossibile collegare il provider di accesso",
+        "linked_close": "{provider} è ora collegato. Puoi chiudere questa finestra.",
+        "link_confirm_body": "Una volta collegato, puoi usare {provider} per accedere a Chatto.",
+        "close_window": "Chiudi finestra",
         "fresh_auth_required": "Accedi nuovamente prima di collegare un altro provider.",
+        "sso_fresh_auth_required": "Per sicurezza, accedi di nuovo prima di modificare i tuoi metodi di accesso. Esci, accedi tramite il tuo provider di accesso e poi riprova.",
+        "reverification_failed": "Chatto non è riuscito a confermare il tuo accesso. Riprova.",
+        "reverification_mismatch": "Hai effettuato l’accesso con un’identità che appartiene a un altro account. Usa un’identità collegata a questo account.",
+        "reverify_modal": {
+          "title": "Conferma che sei tu",
+          "link_body": "Per collegare {provider}, Chatto deve prima confermare che sei tu. Accedi di nuovo con un provider già collegato a questo account. Poi Chatto prosegue con {provider}.",
+          "disconnect_body": "Per scollegare {provider}, Chatto deve prima confermare che sei tu. Accedi di nuovo con un provider già collegato a questo account. Poi potrai confermare lo scollegamento.",
+          "action": "Accedi di nuovo con {provider}"
+        },
         "provider_unconfigured": "Fornitore non più configurato",
         "disconnect_button": "Disconnetti",
         "disconnecting": "Disconnessione...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Il provider non può essere disconnesso",
-          "body": "{provider} è il tuo unico metodo di accesso. Aggiungi prima una password o collega prima un altro provider."
+          "body": "Configura un altro metodo di accesso supportato da questo server prima di scollegare {provider}."
         },
         "fresh_auth_modal": {
-          "title": "Conferma la password",
-          "body": "Inserisci la tua password attuale prima di collegare {provider}.",
-          "action": "Continua"
+          "title": "Collegare {provider}?",
+          "body": "Dopo il collegamento potrai usare {provider} per accedere a Chatto. Inserisci la tua password attuale di Chatto per continuare.",
+          "password": "Password di Chatto"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Conferma la password",
@@ -499,6 +591,8 @@
       "subtitle": "Crea account API e controlla esattamente cosa possono fare",
       "singular": "bot",
       "list_title": "Account bot",
+      "deactivated": "Disattivato",
+      "deactivated_notice": "Questo bot è disattivato. Il server rifiuta le sue chiavi API e i webhook in entrata finché un amministratore non lo riattiva.",
       "loading": "Caricamento bot...",
       "empty_title": "Ancora nessun bot",
       "empty_body": "Crea un bot quando un'integrazione necessita della propria identità e autorizzazioni.",

@@ -8,10 +8,11 @@ import (
 	"net/http/pprof"
 	"sync/atomic"
 
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/search"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"hmans.de/chatto/internal/core"
 )
 
 type processMetrics struct {
@@ -77,6 +78,14 @@ func (s *HTTPServer) newMetricsServer() (*http.Server, error) {
 		newChattoCollector(s),
 	)
 
+	if s.core != nil {
+		registry.MustRegister(s.core.ProjectionSnapshotMetrics(), s.core.RateLimitMetrics())
+	}
+	if s.config.Search.Enabled && s.nc != nil {
+		registry.MustRegister(newSearchProviderCollector(search.NewClient(s.nc)))
+	}
+	registry.MustRegister(s.metricsExtra...)
+
 	mux := http.NewServeMux()
 	mux.Handle(s.config.Metrics.PathOrDefault(), promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 	if s.config.Metrics.Pprof {
@@ -98,36 +107,44 @@ func registerPprofHandlers(mux *http.ServeMux) {
 type chattoCollector struct {
 	server *HTTPServer
 
-	buildInfo                *prometheus.Desc
-	ready                    *prometheus.Desc
-	realtimeWebSockets       *prometheus.Desc
-	realtimeCatchUps         *prometheus.Desc
-	realtimeCatchUpsStarted  *prometheus.Desc
-	realtimeCatchUpsTimedOut *prometheus.Desc
-	realtimeCatchUpsRejected *prometheus.Desc
-	realtimeSnapshotBytes    *prometheus.Desc
-	myEventsActive           *prometheus.Desc
-	myEventsDelivered        *prometheus.Desc
-	myEventsSlowDisconnects  *prometheus.Desc
-	presenceRefreshes        *prometheus.Desc
-	presenceFailures         *prometheus.Desc
-	modelInfo                *prometheus.Desc
-	natsConnected            *prometheus.Desc
-	natsRTT                  *prometheus.Desc
-	natsMessages             *prometheus.Desc
-	natsBytes                *prometheus.Desc
-	natsReconnects           *prometheus.Desc
-	projectionStarted        *prometheus.Desc
-	projectionStartup        *prometheus.Desc
-	projectionStartupMsgs    *prometheus.Desc
-	projectionFailed         *prometheus.Desc
-	projectionLastApplied    *prometheus.Desc
-	projectionTarget         *prometheus.Desc
-	projectionLag            *prometheus.Desc
-	projectionEntries        *prometheus.Desc
-	projectionBytes          *prometheus.Desc
-	projectionComponentBytes *prometheus.Desc
-	scrapeError              *prometheus.Desc
+	buildInfo                   *prometheus.Desc
+	ready                       *prometheus.Desc
+	realtimeWebSockets          *prometheus.Desc
+	realtimeCatchUps            *prometheus.Desc
+	realtimeCatchUpsStarted     *prometheus.Desc
+	realtimeCatchUpsTimedOut    *prometheus.Desc
+	realtimeCatchUpsRejected    *prometheus.Desc
+	realtimeSnapshotBytes       *prometheus.Desc
+	myEventsActive              *prometheus.Desc
+	myEventsDelivered           *prometheus.Desc
+	myEventsSlowDisconnects     *prometheus.Desc
+	presenceRefreshes           *prometheus.Desc
+	presenceFailures            *prometheus.Desc
+	modelInfo                   *prometheus.Desc
+	natsConnected               *prometheus.Desc
+	natsRTT                     *prometheus.Desc
+	natsMessages                *prometheus.Desc
+	natsBytes                   *prometheus.Desc
+	natsReconnects              *prometheus.Desc
+	projectionStarted           *prometheus.Desc
+	projectionStartup           *prometheus.Desc
+	projectionStartupMsgs       *prometheus.Desc
+	projectionFailed            *prometheus.Desc
+	projectionLastApplied       *prometheus.Desc
+	projectionTarget            *prometheus.Desc
+	projectionLag               *prometheus.Desc
+	projectionEntries           *prometheus.Desc
+	projectionBytes             *prometheus.Desc
+	projectionComponentBytes    *prometheus.Desc
+	projectionStalled           *prometheus.Desc
+	projectionPending           *prometheus.Desc
+	projectionOperation         *prometheus.Desc
+	projectionLastCommit        *prometheus.Desc
+	projectionCommitDuration    *prometheus.Desc
+	authGenerationChecks        *prometheus.Desc
+	authGenerationStrict        *prometheus.Desc
+	authGenerationReplicaProofs *prometheus.Desc
+	scrapeError                 *prometheus.Desc
 }
 
 func newChattoCollector(server *HTTPServer) *chattoCollector {
@@ -191,6 +208,24 @@ func newChattoCollector(server *HTTPServer) *chattoCollector {
 		myEventsDelivered: prometheus.NewDesc(
 			"chatto_my_events_delivered_total",
 			"Total live event envelopes delivered by this process.",
+			nil,
+			nil,
+		),
+		authGenerationChecks: prometheus.NewDesc(
+			"chatto_auth_generation_checks_total",
+			"Total auth generation checks of runtime credentials in this process, by kind: fast (local User Auth projection inside the check window) or strict (positions read from the EVT stream leader).",
+			[]string{"kind"},
+			nil,
+		),
+		authGenerationStrict: prometheus.NewDesc(
+			"chatto_auth_generation_strict_checks_total",
+			"Total strict auth generation checks in this process, by reason: path (the caller requires it), window (no current window for the user), gate (NATS or User Auth projector gate closed), or mismatch (the local projection did not accept the credential).",
+			[]string{"reason"},
+			nil,
+		),
+		authGenerationReplicaProofs: prometheus.NewDesc(
+			"chatto_auth_generation_replica_proofs_total",
+			"Total replica proofs in this process. A proof reads positions from the EVT stream leader for all users and permits the fast auth generation check for one check window.",
 			nil,
 			nil,
 		),
@@ -308,6 +343,36 @@ func newChattoCollector(server *HTTPServer) *chattoCollector {
 			[]string{"component"},
 			nil,
 		),
+		projectionStalled: prometheus.NewDesc(
+			"chatto_projection_stalled",
+			"Whether pending events of a process-local projection had no committed progress for the stall threshold.",
+			[]string{"projection"},
+			nil,
+		),
+		projectionPending: prometheus.NewDesc(
+			"chatto_projection_pending_seconds",
+			"Seconds that pending events of a process-local projection had no committed progress; zero when caught up.",
+			[]string{"projection"},
+			nil,
+		),
+		projectionOperation: prometheus.NewDesc(
+			"chatto_projection_current_operation_seconds",
+			"Seconds that the current restore, apply, or batch of a process-local projection has run; absent when idle.",
+			[]string{"projection", "operation"},
+			nil,
+		),
+		projectionLastCommit: prometheus.NewDesc(
+			"chatto_projection_last_commit_timestamp_seconds",
+			"Unix time of the last committed progress of a process-local projection; absent before the first commit.",
+			[]string{"projection"},
+			nil,
+		),
+		projectionCommitDuration: prometheus.NewDesc(
+			"chatto_projection_last_commit_duration_seconds",
+			"Seconds that the last committed apply or batch of a process-local projection took.",
+			[]string{"projection"},
+			nil,
+		),
 		scrapeError: prometheus.NewDesc(
 			"chatto_metrics_scrape_error",
 			"Whether a Chatto metrics collector failed during this scrape.",
@@ -329,6 +394,9 @@ func (c *chattoCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.myEventsActive
 	ch <- c.myEventsDelivered
 	ch <- c.myEventsSlowDisconnects
+	ch <- c.authGenerationChecks
+	ch <- c.authGenerationStrict
+	ch <- c.authGenerationReplicaProofs
 	ch <- c.presenceRefreshes
 	ch <- c.presenceFailures
 	ch <- c.modelInfo
@@ -339,6 +407,7 @@ func (c *chattoCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.natsReconnects
 	ch <- c.projectionStarted
 	ch <- c.projectionStartup
+	ch <- c.projectionStartupMsgs
 	ch <- c.projectionFailed
 	ch <- c.projectionLastApplied
 	ch <- c.projectionTarget
@@ -346,6 +415,11 @@ func (c *chattoCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.projectionEntries
 	ch <- c.projectionBytes
 	ch <- c.projectionComponentBytes
+	ch <- c.projectionStalled
+	ch <- c.projectionPending
+	ch <- c.projectionOperation
+	ch <- c.projectionLastCommit
+	ch <- c.projectionCommitDuration
 	ch <- c.scrapeError
 }
 
@@ -412,6 +486,15 @@ func (c *chattoCollector) collectCoreMetrics(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.myEventsSlowDisconnects, prometheus.CounterValue, float64(myEvents.SlowDisconnects))
 	ch <- prometheus.MustNewConstMetric(c.presenceRefreshes, prometheus.CounterValue, float64(myEvents.PresenceRefreshes))
 	ch <- prometheus.MustNewConstMetric(c.presenceFailures, prometheus.CounterValue, float64(myEvents.PresenceFailures))
+	authChecks := c.server.core.AuthGenerationCheckMetrics()
+	var strictTotal uint64
+	for reason, count := range authChecks.Strict {
+		strictTotal += count
+		ch <- prometheus.MustNewConstMetric(c.authGenerationStrict, prometheus.CounterValue, float64(count), reason)
+	}
+	ch <- prometheus.MustNewConstMetric(c.authGenerationChecks, prometheus.CounterValue, float64(authChecks.Fast), "fast")
+	ch <- prometheus.MustNewConstMetric(c.authGenerationChecks, prometheus.CounterValue, float64(strictTotal), "strict")
+	ch <- prometheus.MustNewConstMetric(c.authGenerationReplicaProofs, prometheus.CounterValue, float64(authChecks.ReplicaProofs))
 	for _, modelKey := range core.ModelKeys() {
 		ch <- prometheus.MustNewConstMetric(c.modelInfo, prometheus.GaugeValue, 1, modelKey)
 	}
@@ -434,6 +517,19 @@ func (c *chattoCollector) collectCoreMetrics(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.projectionLastApplied, prometheus.GaugeValue, float64(projection.LastAppliedSeq), projection.Key)
 		ch <- prometheus.MustNewConstMetric(c.projectionTarget, prometheus.GaugeValue, float64(projection.MatchingStreamSeq), projection.Key)
 		ch <- prometheus.MustNewConstMetric(c.projectionLag, prometheus.GaugeValue, float64(projection.Lag), projection.Key)
+		ch <- prometheus.MustNewConstMetric(c.projectionStalled, prometheus.GaugeValue, boolMetric(projection.Stalled), projection.Key)
+		ch <- prometheus.MustNewConstMetric(c.projectionPending, prometheus.GaugeValue, projection.PendingFor.Seconds(), projection.Key)
+		ch <- prometheus.MustNewConstMetric(c.projectionCommitDuration, prometheus.GaugeValue, projection.LastCommitDuration.Seconds(), projection.Key)
+		if projection.CurrentOperation != "" {
+			ch <- prometheus.MustNewConstMetric(c.projectionOperation, prometheus.GaugeValue, projection.CurrentOperationDuration.Seconds(), projection.Key, projection.CurrentOperation)
+		}
+		if !projection.LastCommitAt.IsZero() {
+			ch <- prometheus.MustNewConstMetric(c.projectionLastCommit, prometheus.GaugeValue, float64(projection.LastCommitAt.UnixNano())/1e9, projection.Key)
+		}
+		// Omit estimates that did not finish rather than export misleading zeros.
+		if !projection.EstimateAvailable {
+			continue
+		}
 		ch <- prometheus.MustNewConstMetric(c.projectionEntries, prometheus.GaugeValue, float64(projection.EntryCount), projection.Key)
 		ch <- prometheus.MustNewConstMetric(c.projectionBytes, prometheus.GaugeValue, float64(projection.EstimatedBytes), projection.Key)
 		for _, metric := range projection.Metrics {

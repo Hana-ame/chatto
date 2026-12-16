@@ -2,15 +2,13 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"time"
 
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	runtimestatev1 "hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 type userDEK struct {
@@ -142,7 +140,7 @@ func (c *ChattoCore) generateInitialUserDEK(ctx context.Context, userID string, 
 	filter := agg.AllEventsFilter()
 	subject := agg.Subject(evtstream.EventUserDEKGenerated)
 
-	for attempt := 0; attempt < maxUserMutationRetries; attempt++ {
+	return retryOnConflict(ctx, "generate user DEK", nil, func(int) (*userDEK, error) {
 		filterSeq, err := c.EventPublisher.LastSubjectSeq(ctx, filter)
 		if err != nil {
 			return nil, fmt.Errorf("read DEK OCC filter seq: %w", err)
@@ -181,28 +179,19 @@ func (c *ChattoCore) generateInitialUserDEK(ctx context.Context, userID string, 
 			UserDekGenerated: wrapped,
 		}})
 
-		seq, err := c.EventPublisher.AppendAtFilter(ctx, subject, event, filter, filterSeq)
-		if err == nil {
-			if err := c.userModel.waitForContentKeys(ctx, events.SubjectPosition(subject, seq)); err != nil {
-				return nil, fmt.Errorf("wait for DEK projection: %w", err)
+		seq, err := c.EventPublisher.AppendAt(ctx, subject, event, events.ExpectFilterSeq(filter, filterSeq))
+		if err != nil {
+			_ = c.encryption.contentKeys.Shred(context.WithoutCancel(ctx), wrapped.GetContentKeyRef())
+			if createdKey {
+				_ = c.encryption.keyWrapper.ShredKey(context.WithoutCancel(ctx), keyRef)
 			}
-			return &userDEK{epoch: 1, purpose: purpose, key: key}, nil
-		}
-		_ = c.encryption.contentKeys.Shred(context.WithoutCancel(ctx), wrapped.GetContentKeyRef())
-		if createdKey {
-			_ = c.encryption.keyWrapper.ShredKey(context.WithoutCancel(ctx), keyRef)
-		}
-		if !errors.Is(err, events.ErrConflict) {
 			return nil, err
 		}
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(1<<attempt) * time.Millisecond):
+		if err := c.userModel.waitForContentKeys(ctx, events.SubjectPosition(subject, seq)); err != nil {
+			return nil, fmt.Errorf("wait for DEK projection: %w", err)
 		}
-	}
-	return nil, fmt.Errorf("DEK OCC retry exhausted after %d attempts: %w", maxUserMutationRetries, events.ErrConflict)
+		return &userDEK{epoch: 1, purpose: purpose, key: key}, nil
+	})
 }
 
 func (c *ChattoCore) newWrappedUserDEK(ctx context.Context, userID, keyRef string, epoch int32, purpose evtv1.UserDEKPurpose) ([]byte, *evtv1.UserDEKGeneratedEvent, error) {

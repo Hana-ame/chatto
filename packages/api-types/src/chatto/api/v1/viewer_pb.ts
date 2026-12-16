@@ -6,6 +6,7 @@
 import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialMessage, PlainMessage } from "@bufbuild/protobuf";
 import { Message, proto3, Timestamp } from "@bufbuild/protobuf";
 import { User } from "./users_pb.js";
+import { AccountActions } from "./account_actions_pb.js";
 import { CapabilityGrant, PermissionGrant } from "./permissions_pb.js";
 
 /**
@@ -59,7 +60,7 @@ export class UserSettings extends Message<UserSettings> {
   /**
    * Optional IANA timezone override. Absent means no choice has been recorded.
    * Empty means the user explicitly chose the browser's local timezone.
-   * Both use browser-local time; only absence permits automatic device reporting.
+   * Both use browser-local time. Save a named zone only after an explicit user choice.
    *
    * @generated from field: optional string timezone = 1;
    */
@@ -133,8 +134,11 @@ export class ViewerUser extends Message<ViewerUser> {
 
   /**
    * Whether the authenticated user may delete this account.
+   * New clients use actions.delete_account and fall back to this field only
+   * when that action is absent.
    *
-   * @generated from field: bool viewer_can_delete_account = 9;
+   * @generated from field: bool viewer_can_delete_account = 9 [deprecated = true];
+   * @deprecated
    */
   viewerCanDeleteAccount = false;
 
@@ -159,6 +163,13 @@ export class ViewerUser extends Message<ViewerUser> {
    */
   hasPassword = false;
 
+  /**
+   * Self-service account action snapshots. Absent on older servers.
+   *
+   * @generated from field: chatto.api.v1.AccountActions actions = 13;
+   */
+  actions?: AccountActions;
+
   constructor(data?: PartialMessage<ViewerUser>) {
     super();
     proto3.util.initPartial(data, this);
@@ -173,6 +184,7 @@ export class ViewerUser extends Message<ViewerUser> {
     { no: 10, name: "last_login_change", kind: "message", T: Timestamp },
     { no: 11, name: "profile", kind: "message", T: User },
     { no: 12, name: "has_password", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 13, name: "actions", kind: "message", T: AccountActions },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ViewerUser {
@@ -330,15 +342,14 @@ export class ServerViewerState extends Message<ServerViewerState> {
  */
 export class PrivilegedModeState extends Message<PrivilegedModeState> {
   /**
-   * Whether the user has an elevation-required permission entitlement. This
-   * includes owner entitlement and explicit allows at any supported scope.
+   * Whether the user has an assigned protected role.
    *
    * @generated from field: bool available = 1;
    */
   available = false;
 
   /**
-   * Whether elevated permissions are effective for this session now.
+   * Whether protected roles have been activated for this session now.
    *
    * @generated from field: bool active = 2;
    */
@@ -351,6 +362,13 @@ export class PrivilegedModeState extends Message<PrivilegedModeState> {
    */
   expiresAt?: Timestamp;
 
+  /**
+   * Present when this server supports selective activation, even when no roles are available.
+   *
+   * @generated from field: chatto.api.v1.PrivilegedRoleSelection role_selection = 4;
+   */
+  roleSelection?: PrivilegedRoleSelection;
+
   constructor(data?: PartialMessage<PrivilegedModeState>) {
     super();
     proto3.util.initPartial(data, this);
@@ -362,6 +380,7 @@ export class PrivilegedModeState extends Message<PrivilegedModeState> {
     { no: 1, name: "available", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 2, name: "active", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 3, name: "expires_at", kind: "message", T: Timestamp },
+    { no: 4, name: "role_selection", kind: "message", T: PrivilegedRoleSelection },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PrivilegedModeState {
@@ -380,6 +399,147 @@ export class PrivilegedModeState extends Message<PrivilegedModeState> {
     return proto3.util.equals(PrivilegedModeState, a, b);
   }
 }
+
+/**
+ * Protected roles that the caller can select for this session.
+ *
+ * @generated from message chatto.api.v1.PrivilegedRoleSelection
+ */
+export class PrivilegedRoleSelection extends Message<PrivilegedRoleSelection> {
+  /**
+   * Assigned protected roles. An empty list means there are no roles to activate.
+   *
+   * @generated from field: repeated string available_roles = 1;
+   */
+  availableRoles: string[] = [];
+
+  /**
+   * Alternative grants for Settings discovery. Absent for users without protected roles and on older servers.
+   *
+   * @generated from field: chatto.api.v1.PrivilegedPermissionPreview permission_preview = 2;
+   */
+  permissionPreview?: PrivilegedPermissionPreview;
+
+  constructor(data?: PartialMessage<PrivilegedRoleSelection>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.PrivilegedRoleSelection";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "available_roles", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 2, name: "permission_preview", kind: "message", T: PrivilegedPermissionPreview },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PrivilegedRoleSelection {
+    return new PrivilegedRoleSelection().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PrivilegedRoleSelection {
+    return new PrivilegedRoleSelection().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PrivilegedRoleSelection {
+    return new PrivilegedRoleSelection().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: PrivilegedRoleSelection | PlainMessage<PrivilegedRoleSelection> | undefined, b: PrivilegedRoleSelection | PlainMessage<PrivilegedRoleSelection> | undefined): boolean {
+    return proto3.util.equals(PrivilegedRoleSelection, a, b);
+  }
+}
+
+/**
+ * Permission and capability decisions for the role configuration identified by basis.
+ * Use effective viewer decisions for access to resources and actions.
+ *
+ * @generated from message chatto.api.v1.PrivilegedPermissionPreview
+ */
+export class PrivilegedPermissionPreview extends Message<PrivilegedPermissionPreview> {
+  /**
+   * Server-level permission decisions for that role state.
+   *
+   * @generated from field: chatto.api.v1.ServerViewerPermissions viewer_permissions = 1;
+   */
+  viewerPermissions?: ServerViewerPermissions;
+
+  /**
+   * Capability decisions for that role state.
+   *
+   * @generated from field: repeated chatto.api.v1.CapabilityGrant grants = 2;
+   */
+  grants: CapabilityGrant[] = [];
+
+  /**
+   * Ignore the preview if the basis is unknown or does not match the current Shield Mode state.
+   *
+   * @generated from field: chatto.api.v1.PrivilegedPermissionPreview.Basis basis = 3;
+   */
+  basis = PrivilegedPermissionPreview_Basis.UNSPECIFIED;
+
+  constructor(data?: PartialMessage<PrivilegedPermissionPreview>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.PrivilegedPermissionPreview";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "viewer_permissions", kind: "message", T: ServerViewerPermissions },
+    { no: 2, name: "grants", kind: "message", T: CapabilityGrant, repeated: true },
+    { no: 3, name: "basis", kind: "enum", T: proto3.getEnumType(PrivilegedPermissionPreview_Basis) },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PrivilegedPermissionPreview {
+    return new PrivilegedPermissionPreview().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PrivilegedPermissionPreview {
+    return new PrivilegedPermissionPreview().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PrivilegedPermissionPreview {
+    return new PrivilegedPermissionPreview().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: PrivilegedPermissionPreview | PlainMessage<PrivilegedPermissionPreview> | undefined, b: PrivilegedPermissionPreview | PlainMessage<PrivilegedPermissionPreview> | undefined): boolean {
+    return proto3.util.equals(PrivilegedPermissionPreview, a, b);
+  }
+}
+
+/**
+ * Protected roles used to evaluate this preview.
+ *
+ * @generated from enum chatto.api.v1.PrivilegedPermissionPreview.Basis
+ */
+export enum PrivilegedPermissionPreview_Basis {
+  /**
+   * The role configuration is unknown. Clients must ignore this preview.
+   *
+   * @generated from enum value: BASIS_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * All assigned protected roles are active. Sent while Shield Mode is off.
+   *
+   * @generated from enum value: BASIS_ALL_PROTECTED_ROLES_ACTIVE = 1;
+   */
+  ALL_PROTECTED_ROLES_ACTIVE = 1,
+
+  /**
+   * No protected roles are active. Sent while Shield Mode is on.
+   *
+   * @generated from enum value: BASIS_NO_PROTECTED_ROLES_ACTIVE = 2;
+   */
+  NO_PROTECTED_ROLES_ACTIVE = 2,
+}
+// Retrieve enum metadata with: proto3.getEnumType(PrivilegedPermissionPreview_Basis)
+proto3.util.setEnumType(PrivilegedPermissionPreview_Basis, "chatto.api.v1.PrivilegedPermissionPreview.Basis", [
+  { no: 0, name: "BASIS_UNSPECIFIED" },
+  { no: 1, name: "BASIS_ALL_PROTECTED_ROLES_ACTIVE" },
+  { no: 2, name: "BASIS_NO_PROTECTED_ROLES_ACTIVE" },
+]);
 
 /**
  * Request for the authenticated viewer snapshot.
@@ -488,7 +648,7 @@ export class GetViewerResponse extends Message<GetViewerResponse> {
 }
 
 /**
- * Request to activate all currently entitled elevation-required permissions.
+ * Request to activate all assigned protected roles.
  *
  * @generated from message chatto.api.v1.ActivatePrivilegedModeRequest
  */
@@ -578,7 +738,105 @@ export class ActivatePrivilegedModeResponse extends Message<ActivatePrivilegedMo
 }
 
 /**
- * Request to deactivate all elevation-required permissions for this session.
+ * Request to activate grants from specific protected roles.
+ *
+ * @generated from message chatto.api.v1.ActivatePrivilegedRolesRequest
+ */
+export class ActivatePrivilegedRolesRequest extends Message<ActivatePrivilegedRolesRequest> {
+  /**
+   * One or more assigned protected roles. An empty selection returns INVALID_ARGUMENT for an eligible user.
+   *
+   * @generated from field: repeated string role_names = 1;
+   */
+  roleNames: string[] = [];
+
+  constructor(data?: PartialMessage<ActivatePrivilegedRolesRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.ActivatePrivilegedRolesRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "role_names", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ActivatePrivilegedRolesRequest {
+    return new ActivatePrivilegedRolesRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ActivatePrivilegedRolesRequest {
+    return new ActivatePrivilegedRolesRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ActivatePrivilegedRolesRequest {
+    return new ActivatePrivilegedRolesRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ActivatePrivilegedRolesRequest | PlainMessage<ActivatePrivilegedRolesRequest> | undefined, b: ActivatePrivilegedRolesRequest | PlainMessage<ActivatePrivilegedRolesRequest> | undefined): boolean {
+    return proto3.util.equals(ActivatePrivilegedRolesRequest, a, b);
+  }
+}
+
+/**
+ * Result of activating privileged mode for the current session.
+ *
+ * @generated from message chatto.api.v1.ActivatePrivilegedRolesResponse
+ */
+export class ActivatePrivilegedRolesResponse extends Message<ActivatePrivilegedRolesResponse> {
+  /**
+   * Current privileged-mode state after activation.
+   *
+   * @generated from field: chatto.api.v1.PrivilegedModeState privileged_mode = 1;
+   */
+  privilegedMode?: PrivilegedModeState;
+
+  /**
+   * Permission-derived capabilities that are effective after activation.
+   *
+   * @generated from field: chatto.api.v1.ViewerCapabilities capabilities = 2;
+   */
+  capabilities?: ViewerCapabilities;
+
+  /**
+   * Effective server permission decisions after activation.
+   *
+   * @generated from field: chatto.api.v1.ServerViewerPermissions viewer_permissions = 3;
+   */
+  viewerPermissions?: ServerViewerPermissions;
+
+  constructor(data?: PartialMessage<ActivatePrivilegedRolesResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "chatto.api.v1.ActivatePrivilegedRolesResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "privileged_mode", kind: "message", T: PrivilegedModeState },
+    { no: 2, name: "capabilities", kind: "message", T: ViewerCapabilities },
+    { no: 3, name: "viewer_permissions", kind: "message", T: ServerViewerPermissions },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ActivatePrivilegedRolesResponse {
+    return new ActivatePrivilegedRolesResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ActivatePrivilegedRolesResponse {
+    return new ActivatePrivilegedRolesResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ActivatePrivilegedRolesResponse {
+    return new ActivatePrivilegedRolesResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ActivatePrivilegedRolesResponse | PlainMessage<ActivatePrivilegedRolesResponse> | undefined, b: ActivatePrivilegedRolesResponse | PlainMessage<ActivatePrivilegedRolesResponse> | undefined): boolean {
+    return proto3.util.equals(ActivatePrivilegedRolesResponse, a, b);
+  }
+}
+
+/**
+ * Request to deactivate all selected protected roles for this session.
  *
  * @generated from message chatto.api.v1.DeactivatePrivilegedModeRequest
  */

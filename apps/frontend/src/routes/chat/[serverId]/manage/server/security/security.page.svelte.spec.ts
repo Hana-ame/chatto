@@ -1,9 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import '../../../../../../app.css';
+import { beforeAll } from 'vitest';
+import { loadLocaleMessages } from '$lib/i18n/messages';
+
+// Standalone management components do not run the route catalog loader.
+beforeAll(() => loadLocaleMessages('en-GB'));
+
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import { render } from 'vitest-browser-svelte';
 import type { OAuthClient } from '$lib/api/oauthClients';
 import { adminQueryKeys } from '$lib/query/admin';
 import { queryClient } from '$lib/query/client';
+import { serverRegistry } from '$lib/client';
 import { removeRegisteredAdminQueries } from '$lib/query/cacheRegistry';
 import { createTestServerScope, type TestServerScope } from '$lib/test-utils/serverScope.svelte';
 
@@ -35,25 +43,22 @@ vi.mock('@chatto/client/api/serverState', async () => {
 });
 
 vi.mock('$lib/ui/Panel.svelte', async () => ({
-  default: (await import('../permissions/[name]/RolePageSnippetMock.svelte')).default
-}));
-vi.mock('$lib/ui/DataTable.svelte', async () => ({
-  default: (await import('./DataTableMock.svelte')).default
+  default: (await import('../roles/[name]/RolePageSnippetMock.svelte')).default
 }));
 vi.mock('$lib/ui', async () => ({
   Panel: (await import('$lib/ui/Panel.svelte')).default,
   PaneHeader: (await import('$lib/ui/PaneHeader.svelte')).default,
   PageTitle: (await import('$lib/ui/PageTitle.svelte')).default,
-  LoadingFog: (await import('$lib/ui/LoadingFog.svelte')).default,
-  DataTable: (await import('$lib/ui/DataTable.svelte')).default,
-  Hint: (await import('../permissions/[name]/RolePageSnippetMock.svelte')).default,
-  PaneContent: (await import('../permissions/[name]/RolePageSnippetMock.svelte')).default
+  LoadingDots: (await import('$lib/ui/LoadingDots.svelte')).default,
+  EmptyState: (await import('$lib/ui/EmptyState.svelte')).default,
+  Hint: (await import('../roles/[name]/RolePageSnippetMock.svelte')).default,
+  PaneContent: (await import('../roles/[name]/RolePageSnippetMock.svelte')).default
 }));
 vi.mock('$lib/ui/PaneHeader.svelte', async () => ({
-  default: (await import('../permissions/[name]/RolePageSnippetMock.svelte')).default
+  default: (await import('../roles/[name]/RolePageSnippetMock.svelte')).default
 }));
 vi.mock('$lib/ui/PageTitle.svelte', async () => ({
-  default: (await import('../permissions/[name]/RolePageSnippetMock.svelte')).default
+  default: (await import('../roles/[name]/RolePageSnippetMock.svelte')).default
 }));
 vi.mock('$lib/ui/toast', () => ({
   toast: { success: mocks.success, error: mocks.error }
@@ -83,7 +88,10 @@ describe('server security query lifecycle', () => {
     server = createTestServerScope({
       serverId: 'origin',
       viewer: null,
-      api: { list: mocks.listOAuthClients, updatePolicy: mocks.updateOAuthClientPolicy }
+      api: {
+        list: mocks.listOAuthClients,
+        updatePolicy: mocks.updateOAuthClientPolicy
+      }
     });
     mocks.getServerSecurityConfig.mockResolvedValue({ blockedUsernames: 'root\nadmin' });
     mocks.updateBlockedUsernames.mockResolvedValue({
@@ -130,12 +138,15 @@ describe('server security query lifecycle', () => {
 
   it('saves changed values and replaces the exact cached snapshot', async () => {
     const connection = server.scope.connection;
-    const queryKey = adminQueryKeys.securityConfig('origin', connection);
+    const queryKey = adminQueryKeys.securityConfig({ serverId: 'origin', connection });
     const { container } = render(SecurityPage);
     await settle();
 
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
-    const save = container.querySelector('button[type="submit"]') as HTMLButtonElement;
+    const save = container
+      .querySelector('textarea')!
+      .closest('form')!
+      .querySelector('button[type="submit"]') as HTMLButtonElement;
     expect(save.disabled).toBe(true);
 
     textarea.value = 'root\nadmin\nreserved';
@@ -163,7 +174,7 @@ describe('server security query lifecycle', () => {
     const saveResult = deferred<{ blockedUsernames: string }>();
     mocks.updateBlockedUsernames.mockReturnValue(saveResult.promise);
     const connection = server.scope.connection;
-    const queryKey = adminQueryKeys.securityConfig('origin', connection);
+    const queryKey = adminQueryKeys.securityConfig({ serverId: 'origin', connection });
     const view = render(SecurityPage);
     await settle();
 
@@ -171,7 +182,12 @@ describe('server security query lifecycle', () => {
     textarea.value = 'private-pattern';
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
-    (view.container.querySelector('button[type="submit"]') as HTMLButtonElement).click();
+    (
+      view.container
+        .querySelector('textarea')!
+        .closest('form')!
+        .querySelector('button[type="submit"]') as HTMLButtonElement
+    ).click();
     await vi.waitFor(() => expect(mocks.updateBlockedUsernames).toHaveBeenCalledOnce());
 
     removeRegisteredAdminQueries('origin');
@@ -194,7 +210,7 @@ describe('server security query lifecycle', () => {
     const view = render(SecurityPage);
     await settle();
 
-    expect(view.container.querySelector('[data-loading-fog][aria-busy="true"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-loading-dots][aria-busy="true"]')).not.toBeNull();
     expect(view.container.textContent).not.toContain('No OAuth clients have been authorised');
 
     listResult.resolve({ oauthClients: [], totalCount: 0, hasMore: false });
@@ -237,12 +253,21 @@ describe('server security query lifecycle', () => {
 
     const { container } = render(SecurityPage);
     await vi.waitFor(() => expect(container.textContent).toContain('Remote Chatto'));
-    expect(container.textContent).toContain('Last authorisation');
+    expect(container.textContent).not.toContain('Last authorisation');
+    expect(container.textContent).toContain('Users');
+    expect(container.textContent).not.toContain(client.clientId);
+    const metadataLink = container.querySelector('a')!;
+    expect(metadataLink.textContent).toBe(client.redirectOrigins[0]);
+    expect(metadataLink.getAttribute('href')).toBe(client.clientId);
+    expect(metadataLink.getAttribute('target')).toBe('_blank');
+    expect(metadataLink.getAttribute('rel')).toBe('noopener noreferrer');
     expect(
       Array.from(container.querySelectorAll('bdi[dir="ltr"]'), (element) => element.textContent)
-    ).toEqual([client.clientId, client.redirectOrigins[0]]);
+    ).toEqual([client.redirectOrigins[0]]);
 
-    const policy = container.querySelector('select') as HTMLSelectElement;
+    const policy = container.querySelector(
+      'select:not(#registration-admission)'
+    ) as HTMLSelectElement;
     policy.value = 'blocked';
     policy.dispatchEvent(new Event('change', { bubbles: true }));
 
@@ -252,6 +277,101 @@ describe('server security query lifecycle', () => {
     await vi.waitFor(() => expect(mocks.listOAuthClients).toHaveBeenCalledTimes(2));
     expect(mocks.success).toHaveBeenCalledWith('OAuth client policy saved');
     expect(policy.value).toBe('blocked');
+  });
+
+  it('keeps a CIMD URL unchanged when its path looks like a Chatto route', async () => {
+    const originSpy = vi.spyOn(serverRegistry, 'originServer', 'get').mockReturnValue({
+      id: 'origin',
+      url: window.location.origin,
+      name: 'Local server',
+      iconUrl: null,
+      token: null,
+      userId: null,
+      userLogin: null,
+      userDisplayName: null,
+      userAvatarUrl: null,
+      reauthRequiredAt: null,
+      addedAt: 1
+    });
+    onTestFinished(() => originSpy.mockRestore());
+    const clientId = `${window.location.origin}/chat/-/client-metadata.json`;
+    mocks.listOAuthClients.mockResolvedValue({
+      oauthClients: [
+        {
+          clientId,
+          clientName: 'Local metadata client',
+          policy: 'default',
+          redirectOrigins: [window.location.origin],
+          authorizedUserCount: 1
+        }
+      ],
+      totalCount: 1,
+      hasMore: false
+    });
+    const { container } = render(SecurityPage);
+    await vi.waitFor(() => expect(container.querySelector('a')).not.toBeNull());
+    expect(container.querySelector('a')!.getAttribute('href')).toBe(clientId);
+  });
+
+  it.each(['chatto://desktop', 'javascript:alert(1)'])(
+    'does not link a non-web client identifier: %s',
+    async (clientId) => {
+      mocks.listOAuthClients.mockResolvedValue({
+        oauthClients: [
+          {
+            clientId,
+            clientName: 'Native client',
+            policy: 'default',
+            redirectOrigins: ['chatto://desktop'],
+            authorizedUserCount: 1
+          }
+        ],
+        totalCount: 1,
+        hasMore: false
+      });
+      const { container } = render(SecurityPage);
+      await vi.waitFor(() => expect(container.textContent).toContain('Native client'));
+      expect(container.textContent).toContain('chatto://desktop');
+      expect(container.querySelector('a')).toBeNull();
+    }
+  );
+
+  it.each([320, 480, 960])('keeps client details and policy within a %ipx pane', async (width) => {
+    mocks.listOAuthClients.mockResolvedValue({
+      oauthClients: [
+        {
+          clientId: 'https://remote.example/oauth/client-metadata.json',
+          clientName: 'Remote Chatto',
+          policy: 'default',
+          redirectOrigins: ['https://remote.example'],
+          authorizedUserCount: 2,
+          lastAuthorizationAt: '2026-08-11T12:00:00.000Z'
+        }
+      ],
+      totalCount: 1,
+      hasMore: false
+    });
+    const host = document.createElement('div');
+    host.style.width = `${width}px`;
+    document.body.append(host);
+    const view = render(SecurityPage, { target: host });
+    try {
+      await vi.waitFor(() => expect(host.querySelector('select')).not.toBeNull());
+      const list = host.querySelector<HTMLUListElement>('ul[aria-label="OAuth clients"]')!;
+      const policy = host.querySelector('select')!;
+      const listBounds = list.getBoundingClientRect();
+      const policyBounds = policy.getBoundingClientRect();
+
+      expect(list.scrollWidth).toBeLessThanOrEqual(list.clientWidth);
+      expect(policyBounds.left).toBeGreaterThanOrEqual(listBounds.left);
+      expect(policyBounds.right).toBeLessThanOrEqual(listBounds.right);
+      expect(policyBounds.width).toBeGreaterThanOrEqual(144);
+      expect(list.textContent).toContain('https://remote.example');
+      expect(list.textContent).not.toContain('Last authorisation');
+    } finally {
+      view.unmount();
+      host.remove();
+    }
   });
 
   it('tracks pending policy saves independently for each OAuth client', async () => {
@@ -287,9 +407,11 @@ describe('server security query lifecycle', () => {
     );
 
     const { container } = render(SecurityPage);
-    await vi.waitFor(() => expect(container.querySelectorAll('select')).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(container.querySelectorAll('select:not(#registration-admission)')).toHaveLength(2)
+    );
     const [alphaPolicy, bravoPolicy] = Array.from(
-      container.querySelectorAll('select')
+      container.querySelectorAll('select:not(#registration-admission)')
     ) as HTMLSelectElement[];
 
     alphaPolicy.value = 'blocked';
@@ -339,7 +461,9 @@ describe('server security query lifecycle', () => {
     const { container } = render(SecurityPage);
     await vi.waitFor(() => expect(container.textContent).toContain('Remote Chatto'));
 
-    const policy = container.querySelector('select') as HTMLSelectElement;
+    const policy = container.querySelector(
+      'select:not(#registration-admission)'
+    ) as HTMLSelectElement;
     policy.value = 'blocked';
     policy.dispatchEvent(new Event('change', { bubbles: true }));
 
@@ -374,7 +498,9 @@ describe('server security query lifecycle', () => {
     const { container } = render(SecurityPage);
     await vi.waitFor(() => expect(container.textContent).toContain('Future Client'));
 
-    const policy = container.querySelector('select') as HTMLSelectElement;
+    const policy = container.querySelector(
+      'select:not(#registration-admission)'
+    ) as HTMLSelectElement;
     expect(policy.value).toBe('unknown');
     expect(policy.disabled).toBe(true);
     expect(policy.selectedOptions[0]?.textContent?.trim()).toBe('Unknown (101)');
@@ -405,7 +531,9 @@ describe('server security query lifecycle', () => {
     const { container } = render(SecurityPage);
     await vi.waitFor(() => expect(container.textContent).toContain('Remote Chatto'));
 
-    const policy = container.querySelector('select') as HTMLSelectElement;
+    const policy = container.querySelector(
+      'select:not(#registration-admission)'
+    ) as HTMLSelectElement;
     policy.value = 'blocked';
     policy.dispatchEvent(new Event('change', { bubbles: true }));
 

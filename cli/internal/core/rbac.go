@@ -1,22 +1,19 @@
 package core
 
-// rbac.go is the unified RBAC surface on ChattoCore. It used to live in
-// instance_rbac.go (server-tier) and space_rbac.go (space-tier); after Phase
-// 5 of #330 there is only one tier. Role and permission state is now derived
-// from the RBAC event-sourced aggregate.
-//
-// The remaining naming drift (Instance- vs Space-prefixed methods, spaceID
-// parameters that the engine ignores) is preserved deliberately to keep the
-// public API stable for resolvers, tests, and bootstrap.
+// rbac.go is the RBAC surface on ChattoCore. There is one tier: the server.
+// Role and permission state is derived from the RBAC event-sourced aggregate.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // SystemActorID is used for internal/bootstrap operations that bypass permission checks.
@@ -33,26 +30,22 @@ var (
 // RoleWithPermissions represents a role with its grants and denials, used by
 // the public API and admin tooling.
 type RoleWithPermissions struct {
-	Name              string
-	DisplayName       string
-	Description       string
-	Permissions       []Permission // Permissions granted (allowed) by this role
-	PermissionDenials []Permission // Permissions denied by this role
-	IsSystem          bool
-	Position          int32 // Display/order position. Everyone=0, Owner=1000.
-	Pingable          bool
+	Name               string
+	DisplayName        string
+	Description        string
+	Permissions        []Permission // Permissions granted (allowed) by this role
+	PermissionDenials  []Permission // Permissions denied by this role
+	IsSystem           bool
+	Position           int32 // Display/order position. Everyone=0, Owner=1000.
+	Pingable           bool
+	RequiresShieldMode bool
+	// Counts is present on authorized administrative catalog reads.
+	Counts *RoleCounts
 }
 
 // ============================================================================
 // Initialization
 // ============================================================================
-
-// initServerRBAC exists for older tests and tools that explicitly ask for the
-// historical bootstrap step. NewChattoCore seeds the default RBAC aggregate
-// directly on fresh servers.
-func (c *ChattoCore) initServerRBAC(ctx context.Context) error {
-	return c.CreateDefaultRoles(ctx)
-}
 
 // CreateDefaultRoles appends the system roles and their default permissions to
 // the RBAC aggregate. It is idempotent at the projection level.
@@ -74,15 +67,7 @@ func (c *ChattoCore) CreateDefaultRoles(ctx context.Context) error {
 // Note: Config-based admin check (owners.emails) should be done separately
 // by the caller before calling this function.
 func (c *ChattoCore) HasServerPermission(ctx context.Context, userID string, perm Permission) (bool, error) {
-	return c.permissionResolver.HasServerPermission(ctx, userID, perm)
-}
-
-// IsServerAdmin checks if a user has the admin role via RBAC.
-// Does NOT check config fallback (owners.emails) - caller should check that separately.
-func (c *ChattoCore) IsServerAdmin(ctx context.Context, userID string) (bool, error) {
-	return c.readContentBool(ctx, func(context.Context) bool {
-		return c.rbacModel.hasRole(userID, RoleAdmin)
-	})
+	return c.authorization.HasServerPermission(ctx, userID, perm)
 }
 
 // IsServerOwner checks whether a user has the durable owner role. Configured
@@ -90,36 +75,11 @@ func (c *ChattoCore) IsServerAdmin(ctx context.Context, userID string) (bool, er
 // durable notification-effects worker after email verification, so live and
 // event-time authorization cannot diverge.
 func (c *ChattoCore) IsServerOwner(ctx context.Context, userID string) (bool, error) {
-	return c.readContentBool(ctx, func(context.Context) bool {
-		return c.isServerOwner(userID)
-	})
-}
-
-func (c *ChattoCore) isServerOwner(userID string) bool {
-	return c.rbacModel.hasRole(userID, RoleOwner)
-}
-
-func (c *ChattoCore) readContentBool(ctx context.Context, read func(context.Context) bool) (bool, error) {
-	return c.readContentDecision(ctx, func(readCtx context.Context) (bool, error) {
-		return read(readCtx), nil
-	})
-}
-
-func (c *ChattoCore) readContentDecision(ctx context.Context, read func(context.Context) (bool, error)) (bool, error) {
-	if c.contentView == nil {
-		return read(ctx)
-	}
-	var result bool
-	err := c.ReadServerContentView(ctx, func(readCtx context.Context, _ uint64) error {
-		var readErr error
-		result, readErr = read(readCtx)
-		return readErr
-	})
-	return result, err
+	return c.authorization.IsServerOwner(ctx, userID)
 }
 
 func (c *ChattoCore) isConfiguredOwner(ctx context.Context, userID string) (bool, error) {
-	if len(c.config.Owners.Emails) == 0 {
+	if !c.config.Owners.Configured() {
 		return false, nil
 	}
 	emails, err := c.userModel.verifiedEmails(ctx, userID)
@@ -131,7 +91,25 @@ func (c *ChattoCore) isConfiguredOwner(ctx context.Context, userID string) (bool
 			return true, nil
 		}
 	}
-	return false, nil
+	if len(c.config.Owners.DIDs) > 0 {
+		if err := c.userModel.waitForUserAuthCurrent(ctx, "configured owner"); err != nil {
+			return false, err
+		}
+	}
+	return slices.ContainsFunc(c.userModel.externalIdentities(userID), c.isConfiguredOwnerIdentity), nil
+}
+
+// isConfiguredOwnerIdentity accepts only the namespace of a configured AT Protocol provider.
+func (c *ChattoCore) isConfiguredOwnerIdentity(identity ExternalIdentity) bool {
+	if identity.ProviderType != "atproto" || !c.config.Owners.IsServerOwnerDID(identity.Subject) {
+		return false
+	}
+	for _, provider := range c.config.AuthProviders {
+		if provider.Type == "atproto" && provider.ID == identity.Issuer {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveUserPermission returns the walker's decision (allow / deny / none)
@@ -139,7 +117,7 @@ func (c *ChattoCore) isConfiguredOwner(ctx context.Context, userID string) (bool
 // authorizer and the inspector. Pass roomID="" with KindDM to resolve the
 // singleton direct-message scope before the server scope.
 func (c *ChattoCore) ResolveUserPermission(ctx context.Context, userID string, kind RoomKind, roomID string, perm Permission) (DecisionKind, error) {
-	return c.permissionResolver.Resolve(ctx, userID, kind, roomID, perm)
+	return c.authorization.ResolveUserPermission(ctx, userID, kind, roomID, perm)
 }
 
 // HasUserPermissionViaRoles is a bool wrapper around ResolveUserPermission
@@ -159,25 +137,12 @@ func (c *ChattoCore) HasUserPermissionDeniedViaRoles(ctx context.Context, userID
 	return decision == DecisionDeny, err
 }
 
-// hasServerPermission checks a server-wide permission via the unified
-// permission resolver. Internal building block — use the Can* helpers
-// in can.go for authorization checks.
-func (c *ChattoCore) hasServerPermission(ctx context.Context, userID string, perm Permission) (bool, error) {
-	return c.permissionResolver.HasSpacePermission(ctx, userID, KindChannel, perm)
-}
-
-// hasKindPermission is the kind-sensitive variant of hasServerPermission.
-// For KindDM, the resolver uses the direct-message scope before Server.
-func (c *ChattoCore) hasKindPermission(ctx context.Context, kind RoomKind, userID string, perm Permission) (bool, error) {
-	return c.permissionResolver.HasSpacePermission(ctx, userID, kind, perm)
-}
-
 // hasRoomPermission checks a permission at the room level. Each direct user or
 // named role contributes its nearest room/group/server decision; named denies
 // win across those subjects. Everyone supplies a scoped baseline: a named allow
 // overrides its deny only at the same or a nearer scope.
 func (c *ChattoCore) hasRoomPermission(ctx context.Context, kind RoomKind, roomID, userID string, perm Permission) (bool, error) {
-	return c.permissionResolver.HasRoomPermission(ctx, userID, kind, roomID, perm)
+	return c.authorization.hasRoomPermission(ctx, kind, roomID, userID, perm)
 }
 
 // hasGroupPermission checks a permission at the room-group level (no room
@@ -185,11 +150,7 @@ func (c *ChattoCore) hasRoomPermission(ctx context.Context, kind RoomKind, roomI
 // permissions that are also ScopeServer, the resolver falls back to the
 // server tier when no group decision exists.
 func (c *ChattoCore) hasGroupPermission(ctx context.Context, kind RoomKind, groupID, userID string, perm Permission) (bool, error) {
-	decision, err := c.permissionResolver.ResolveGroup(ctx, userID, kind, groupID, perm)
-	if err != nil {
-		return false, err
-	}
-	return decision == DecisionAllow, nil
+	return c.authorization.hasGroupPermission(ctx, kind, groupID, userID, perm)
 }
 
 // ============================================================================
@@ -260,12 +221,24 @@ func (c *ChattoCore) AssignServerRole(ctx context.Context, actorID, userID, role
 // loop so operator APIs cannot report NotFound after persisting a role fact for
 // a user that was already deleted.
 func (c *ChattoCore) AssignServerRoleToExistingUser(ctx context.Context, actorID, userID, roleName string) error {
+	return c.assignServerRoleToExistingUser(ctx, actorID, userID, roleName, nil)
+}
+
+// AssignConfiguredOwnerRole assigns the owner role because owners.emails in
+// the server configuration names a verified email of the user. The event
+// records that reason.
+func (c *ChattoCore) AssignConfiguredOwnerRole(ctx context.Context, userID string) error {
+	reason := &evtv1.RbacRoleChangeReason{Reason: &evtv1.RbacRoleChangeReason_ConfiguredOwner{ConfiguredOwner: &evtv1.RbacConfiguredOwnerReason{}}}
+	return c.assignServerRoleToExistingUser(ctx, SystemActorID, userID, RoleOwner, reason)
+}
+
+func (c *ChattoCore) assignServerRoleToExistingUser(ctx context.Context, actorID, userID, roleName string, reason *evtv1.RbacRoleChangeReason) error {
 	if roleName == RoleEveryone {
 		return ErrImplicitRole
 	}
 
 	event := newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_RbacRoleAssigned{
-		RbacRoleAssigned: &evtv1.RbacRoleAssignedEvent{UserId: userID, RoleName: roleName},
+		RbacRoleAssigned: &evtv1.RbacRoleAssignedEvent{UserId: userID, RoleName: roleName, Reason: reason},
 	}})
 
 	if _, err := c.appendRoleAssignmentEvent(ctx, userID, true, event, func() error {
@@ -392,17 +365,9 @@ func (c *ChattoCore) GetRoleUsers(ctx context.Context, roleName string) ([]strin
 
 // GetUserRoles returns the explicit role assignments for a user. The implicit
 // `everyone` role is omitted — callers that need it can prepend it themselves
-// based on the relevant scope (e.g. space membership).
+// when the user is a server member.
 func (c *ChattoCore) GetUserRoles(ctx context.Context, userID string) ([]string, error) {
-	assignedRoles := c.rbacModel.userRoles(userID)
-	result := make([]string, 0, len(assignedRoles))
-	for _, role := range assignedRoles {
-		if role != RoleEveryone {
-			result = append(result, role)
-		}
-	}
-
-	return result, nil
+	return c.rbacModel.GetUserRoles(ctx, userID)
 }
 
 // ============================================================================
@@ -415,7 +380,7 @@ func (c *ChattoCore) GetUserRoles(ctx context.Context, userID string) ([]string,
 //
 // (GrantServerPermission, DenyServerPermission, and
 // ClearServerPermissionState live in permission_ops.go, alongside the
-// space-tier and room-tier counterparts.)
+// room-tier counterparts.)
 func (c *ChattoCore) RevokeServerPermission(ctx context.Context, actorID, roleName string, perm Permission) error {
 	if err := ValidatePermission(perm); err != nil {
 		return err
@@ -505,14 +470,15 @@ func (c *ChattoCore) ListServerRoles(ctx context.Context) ([]RoleWithPermissions
 		denials, _ := c.GetServerRolePermissionDenials(ctx, role.Name)
 
 		result = append(result, RoleWithPermissions{
-			Name:              role.Name,
-			DisplayName:       role.DisplayName,
-			Description:       role.Description,
-			Permissions:       perms,
-			PermissionDenials: denials,
-			IsSystem:          IsSystemRole(role.Name),
-			Position:          role.Position,
-			Pingable:          role.Pingable,
+			Name:               role.Name,
+			DisplayName:        role.DisplayName,
+			Description:        role.Description,
+			Permissions:        perms,
+			PermissionDenials:  denials,
+			IsSystem:           IsSystemRole(role.Name),
+			Position:           role.Position,
+			Pingable:           role.Pingable,
+			RequiresShieldMode: role.RequiresShieldMode,
 		})
 	}
 
@@ -527,6 +493,10 @@ func (c *ChattoCore) CreateServerRole(ctx context.Context, actorID, name, displa
 	if len(pingableValue) > 0 {
 		pingable = pingableValue[0]
 	}
+	return c.createServerRole(ctx, actorID, name, displayName, description, pingable, false, nil)
+}
+
+func (c *ChattoCore) createServerRole(ctx context.Context, actorID, name, displayName, description string, pingable, protected bool, authorize func() error) (*RoleWithPermissions, error) {
 	if err := ValidateRoleName(name); err != nil {
 		return nil, ErrInvalidRoleName
 	}
@@ -540,29 +510,36 @@ func (c *ChattoCore) CreateServerRole(ctx context.Context, actorID, name, displa
 		return nil, ErrRoleAlreadyExists
 	}
 
-	var role *evtv1.Role
+	var role *readmodel.Role
 	event := newEvent(actorID, &evtv1.Event{})
 	if _, err := c.appendRBACEventWithMentionableCheck(ctx, event, func() error {
+		if authorize != nil {
+			if err := authorize(); err != nil {
+				return err
+			}
+		}
 		if c.rbacModel.roleExists(name) {
 			return ErrRoleAlreadyExists
 		}
 		if err := c.requireRoleMentionHandleAvailable(name); err != nil {
 			return err
 		}
-		role = &evtv1.Role{
-			Name:        name,
-			DisplayName: displayName,
-			Description: description,
-			Position:    c.rbacModel.nextAvailablePosition(),
-			Pingable:    pingable,
+		role = &readmodel.Role{
+			Name:               name,
+			DisplayName:        displayName,
+			Description:        description,
+			Position:           c.rbacModel.nextAvailablePosition(),
+			Pingable:           pingable,
+			RequiresShieldMode: protected,
 		}
 		event.Event = &evtv1.Event_RbacRoleCreated{
 			RbacRoleCreated: &evtv1.RbacRoleCreatedEvent{
-				RoleName:    role.GetName(),
-				DisplayName: role.GetDisplayName(),
-				Description: role.GetDescription(),
-				Rank:        role.GetPosition(),
-				Pingable:    role.GetPingable(),
+				RoleName:           role.GetName(),
+				DisplayName:        role.GetDisplayName(),
+				Description:        role.GetDescription(),
+				Rank:               role.GetPosition(),
+				Pingable:           role.GetPingable(),
+				RequiresShieldMode: role.RequiresShieldMode,
 			},
 		}
 		return nil
@@ -573,125 +550,26 @@ func (c *ChattoCore) CreateServerRole(ctx context.Context, actorID, name, displa
 	c.logger.Info("Created role", "name", name, "display_name", displayName, "position", role.GetPosition(), "actor_id", actorID)
 
 	return &RoleWithPermissions{
-		Name:              role.GetName(),
-		DisplayName:       role.GetDisplayName(),
-		Description:       role.GetDescription(),
-		Permissions:       []Permission{},
-		PermissionDenials: []Permission{},
-		IsSystem:          false,
-		Position:          role.GetPosition(),
-		Pingable:          role.GetPingable(),
+		Name:               role.GetName(),
+		DisplayName:        role.GetDisplayName(),
+		Description:        role.GetDescription(),
+		Permissions:        []Permission{},
+		PermissionDenials:  []Permission{},
+		IsSystem:           false,
+		Position:           role.GetPosition(),
+		Pingable:           role.GetPingable(),
+		RequiresShieldMode: role.RequiresShieldMode,
 	}, nil
 }
 
 // UpdateServerRole updates an existing role's metadata.
 // The role name cannot be changed.
 func (c *ChattoCore) UpdateServerRole(ctx context.Context, actorID, name, displayName, description string, pingableValue ...bool) (*RoleWithPermissions, error) {
-	if err := validateRoleMetadata(displayName, description); err != nil {
-		return nil, err
-	}
-
-	var updated *evtv1.Role
-	if _, err := c.appendRBACEvent(ctx, newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_RbacRoleDisplayNameChanged{
-		RbacRoleDisplayNameChanged: &evtv1.RbacRoleDisplayNameChangedEvent{RoleName: name, DisplayName: displayName},
-	}}), func() error {
-		existing, ok := c.rbacModel.role(name)
-		if !ok {
-			return ErrRoleNotFound
-		}
-		if existing.GetDisplayName() == displayName {
-			updated = existing
-			return errRBACNoop
-		}
-		updated = &evtv1.Role{
-			Name:        existing.GetName(),
-			DisplayName: displayName,
-			Description: existing.GetDescription(),
-			Position:    existing.GetPosition(),
-			Pingable:    existing.GetPingable(),
-		}
-		return nil
-	}); err != nil {
-		if !errors.Is(err, errRBACNoop) {
-			return nil, err
-		}
-	}
-
-	if _, err := c.appendRBACEvent(ctx, newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_RbacRoleDescriptionChanged{
-		RbacRoleDescriptionChanged: &evtv1.RbacRoleDescriptionChangedEvent{RoleName: name, Description: description},
-	}}), func() error {
-		existing, ok := c.rbacModel.role(name)
-		if !ok {
-			return ErrRoleNotFound
-		}
-		if existing.GetDescription() == description {
-			updated = existing
-			return errRBACNoop
-		}
-		updated = &evtv1.Role{
-			Name:        existing.GetName(),
-			DisplayName: existing.GetDisplayName(),
-			Description: description,
-			Position:    existing.GetPosition(),
-			Pingable:    existing.GetPingable(),
-		}
-		return nil
-	}); err != nil {
-		if !errors.Is(err, errRBACNoop) {
-			return nil, err
-		}
-	}
-
+	input := AdminRoleUpdateInput{Name: name, DisplayName: &displayName, Description: &description}
 	if len(pingableValue) > 0 {
-		pingable := pingableValue[0]
-		if _, err := c.appendRBACEvent(ctx, newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_RbacRolePingableChanged{
-			RbacRolePingableChanged: &evtv1.RbacRolePingableChangedEvent{RoleName: name, Pingable: pingable},
-		}}), func() error {
-			existing, ok := c.rbacModel.role(name)
-			if !ok {
-				return ErrRoleNotFound
-			}
-			if existing.GetPingable() == pingable {
-				updated = existing
-				return errRBACNoop
-			}
-			updated = &evtv1.Role{
-				Name:        existing.GetName(),
-				DisplayName: existing.GetDisplayName(),
-				Description: existing.GetDescription(),
-				Position:    existing.GetPosition(),
-				Pingable:    pingable,
-			}
-			return nil
-		}); err != nil {
-			if !errors.Is(err, errRBACNoop) {
-				return nil, err
-			}
-		}
+		input.Pingable = &pingableValue[0]
 	}
-
-	if updated == nil {
-		existing, ok := c.rbacModel.role(name)
-		if !ok {
-			return nil, ErrRoleNotFound
-		}
-		updated = existing
-	}
-
-	c.logger.Info("Updated role", "name", name, "display_name", displayName, "actor_id", actorID)
-
-	perms, _ := c.GetServerRolePermissions(ctx, name)
-	denials, _ := c.GetServerRolePermissionDenials(ctx, name)
-	return &RoleWithPermissions{
-		Name:              updated.Name,
-		DisplayName:       updated.DisplayName,
-		Description:       updated.Description,
-		Permissions:       perms,
-		PermissionDenials: denials,
-		IsSystem:          IsSystemRole(name),
-		Position:          updated.Position,
-		Pingable:          updated.Pingable,
-	}, nil
+	return c.updateServerRole(ctx, actorID, input, nil)
 }
 
 // GetServerRole returns a single role by name.
@@ -709,14 +587,15 @@ func (c *ChattoCore) GetServerRole(ctx context.Context, name string) (*RoleWithP
 	denials, _ := c.GetServerRolePermissionDenials(ctx, name)
 
 	return &RoleWithPermissions{
-		Name:              role.Name,
-		DisplayName:       role.DisplayName,
-		Description:       role.Description,
-		Permissions:       perms,
-		PermissionDenials: denials,
-		IsSystem:          IsSystemRole(name),
-		Position:          role.Position,
-		Pingable:          role.Pingable,
+		Name:               role.Name,
+		DisplayName:        role.DisplayName,
+		Description:        role.Description,
+		Permissions:        perms,
+		PermissionDenials:  denials,
+		IsSystem:           IsSystemRole(name),
+		Position:           role.Position,
+		Pingable:           role.Pingable,
+		RequiresShieldMode: role.RequiresShieldMode,
 	}, nil
 }
 
@@ -794,14 +673,15 @@ func (c *ChattoCore) ReorderServerRoles(ctx context.Context, actorID string, rol
 		denials, _ := c.GetServerRolePermissionDenials(ctx, role.Name)
 
 		result = append(result, RoleWithPermissions{
-			Name:              role.Name,
-			DisplayName:       role.DisplayName,
-			Description:       role.Description,
-			Permissions:       perms,
-			PermissionDenials: denials,
-			IsSystem:          IsSystemRole(role.Name),
-			Position:          role.Position,
-			Pingable:          role.Pingable,
+			Name:               role.Name,
+			DisplayName:        role.DisplayName,
+			Description:        role.Description,
+			Permissions:        perms,
+			PermissionDenials:  denials,
+			IsSystem:           IsSystemRole(role.Name),
+			Position:           role.Position,
+			Pingable:           role.Pingable,
+			RequiresShieldMode: role.RequiresShieldMode,
 		})
 	}
 
@@ -864,15 +744,15 @@ func (c *ChattoCore) ClearGroupPermissionState(ctx context.Context, actorID, gro
 	return err
 }
 
-// GetUserEffectiveSpacePermissions returns all permissions the user effectively has for a
-// room kind. Delegates to PermissionResolver.HasSpacePermission for each space-scoped
+// GetUserEffectiveKindPermissions returns all permissions the user effectively has for a
+// room kind. Delegates to PermissionResolver.HasKindPermission for each server-scoped
 // permission, ensuring consistent resolution logic (DM rooms
 // additionally have their boundary deny-list applied).
-func (c *ChattoCore) GetUserEffectiveSpacePermissions(ctx context.Context, kind RoomKind, userID string) ([]Permission, error) {
+func (c *ChattoCore) GetUserEffectiveKindPermissions(ctx context.Context, kind RoomKind, userID string) ([]Permission, error) {
 	var result []Permission
 	for _, permMeta := range PermissionsForScope(ScopeServer) {
 		perm := permMeta.Permission
-		has, err := c.permissionResolver.HasSpacePermission(ctx, userID, kind, perm)
+		has, err := c.permissionResolver.HasKindPermission(ctx, userID, kind, perm)
 		if err != nil {
 			return nil, fmt.Errorf("failed to check permission %s: %w", perm, err)
 		}
@@ -905,7 +785,7 @@ func (c *ChattoCore) waitForCurrentRoleState(ctx context.Context) error {
 
 // RevokeAllUserRoles removes every role assignment for a user. Post-#330
 // roles are server-wide, so this clears the user from every role they hold.
-// Used during LeaveSpace cleanup and account deletion.
+// Used during account deletion.
 // Authorization: Internal use only (no permission check needed).
 func (c *ChattoCore) RevokeAllUserRoles(ctx context.Context, actorID, userID string) error {
 	rbacSeq, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.RBACSubjectFilter())

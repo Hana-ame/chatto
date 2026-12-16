@@ -50,6 +50,40 @@ function timelineAPI() {
 }
 
 describe('createRoomTimelineAPI', () => {
+  it.each(['deadline', 'ready', 'legacy'] as const)(
+    'hydrates independent thread state: %s',
+    async (mode) => {
+      const deadline = '2026-10-15T12:00:30.000Z';
+      const response = {
+        page: { events: [] },
+        viewerState:
+          mode === 'legacy'
+            ? undefined
+            : {
+                slowModeNextPostAt:
+                  mode === 'deadline' ? Timestamp.fromDate(new Date(deadline)) : undefined
+              }
+      };
+      threads.getThreadEvents.mockReturnValue(response);
+      threads.getThreadEventsAround.mockReturnValue(response);
+      const api = timelineAPI();
+      const expected = mode === 'legacy' ? undefined : mode === 'ready' ? null : deadline;
+      expect(
+        (await api.getThreadEvents({ roomId: 'room', threadRootEventId: 'root', limit: 20 }))
+          .threadSlowModeNextPostAt
+      ).toBe(expected);
+      expect(
+        (
+          await api.getThreadEventsAround({
+            roomId: 'room',
+            threadRootEventId: 'root',
+            eventId: 'reply',
+            limit: 20
+          })
+        ).threadSlowModeNextPostAt
+      ).toBe(expected);
+    }
+  );
   beforeEach(() => {
     vi.resetAllMocks();
     users.batchGetUsers.mockReturnValue({ users: [] });
@@ -220,6 +254,25 @@ describe('createRoomTimelineAPI', () => {
       actor: { id: 'u1', displayName: 'Alice' },
       event: { kind: 'messagePosted', body: 'thread reply', threadRootEventId: 'root-1' }
     });
+  });
+
+  it('bounds timeline page reads without a cursor', async () => {
+    // A window refresh waits for a pending page read, so a stalled read must fail.
+    threads.getThreadEvents.mockReturnValue({});
+    threads.getThreadEventsAround.mockReturnValue({});
+    const api = timelineAPI();
+
+    await api.getThreadEvents({ roomId: 'room', threadRootEventId: 'root', limit: 20 });
+    await api.getThreadEventsAround({
+      roomId: 'room',
+      threadRootEventId: 'root',
+      eventId: 'reply',
+      limit: 20
+    });
+
+    for (const handler of [threads.getThreadEvents, threads.getThreadEventsAround]) {
+      expect(receivedContext(handler)?.timeoutMs()).toBeGreaterThan(9_000);
+    }
   });
 
   it('bounds realtime-triggered message reads by the event cursor', async () => {

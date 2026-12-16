@@ -1,12 +1,12 @@
 ---
 title: Identity & Login
-description: Configure accounts, email, login providers, invite links, owner recovery, and connections from other Chatto clients.
+description: Configure accounts, email, login providers, invitation codes, owner recovery, and connections from other Chatto clients.
 ---
 
 import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
 
 Chatto supports local password accounts, external login providers, email
-verification and password reset, invite links, and owner recovery. This page
+verification and password reset, invitation codes, and owner recovery. This page
 also tells you how other Chatto clients connect to your server.
 
 ## Choose Your Account Model
@@ -17,6 +17,32 @@ also tells you how other Chatto clients connect to your server.
 | Invite-only server | Set [invite-only account creation](#invite-only-account-creation). |
 | Organization SSO | Add [login providers](/guides/integrations/external-login-providers/) and turn off [password login](#sso-only-login). |
 | Mixed community | Keep password accounts and add selected login providers. |
+
+## Deactivate an Account
+
+Upgrade every server replica to a version that supports account deactivation
+before you use this feature. Older replicas do not enforce the access flag.
+
+To stop access and keep the user's data, open **Server configuration → Members**,
+select the member, and open **Account → Deactivate Account**. You need
+`admin.view-users` and `user.manage-accounts`. Confirm the account and effect.
+You cannot deactivate your own account or an owner account.
+
+One-to-one conversations show a notice when the other account is deactivated
+and stop accepting new messages.
+Deactivated accounts do not appear in new-conversation, mention, or invitation
+pickers. Existing messages and profiles remain readable. Reactivation restores
+these controls without a page reload. Administrative details remain private.
+
+Deactivation blocks sign-in and invalidates existing sessions within one
+minute in the worst case. The profile,
+messages, files, memberships, and roles remain intact. The user's bots also
+lose access. Existing call connections are removed at the next participant
+permission check. The account's login and email addresses remain claimed.
+
+Select **Reactivate Account** to permit access again. The user must sign in
+again; old human sessions stay invalid. Bot credentials work again after
+reactivation. Account deletion remains a separate action that removes data.
 
 ## SSO-Only Login
 
@@ -45,17 +71,40 @@ CHATTO_AUTH_DIRECT_REGISTRATION=false
 
 With `direct_login = false`, the login page shows only the configured
 providers, and the password login endpoint returns `403`. Existing sessions
-stay valid. `direct_registration` controls registration separately.
+stay valid. Direct registration requires password login, so it is also
+disabled. Chatto logs a warning at startup if `direct_registration` is still
+`true`.
+
+When you configure providers and keep password login, the login page shows the
+providers and a **Password** button. That button opens a
+separate page with the password form, password recovery, and, if email registration
+is enabled, **Create an account with email**.
+
+Password changes and resets are unavailable while password login is disabled.
+Stored passwords and local operator recovery remain available. Before you disable
+password login, link the owner account to a working provider. An old or removed
+provider link does not provide an alternative sign-in method.
 
 <Aside type="caution">
   If no provider works, signed-out users cannot sign in. Keep an operator
   recovery path, such as the [Operator CLI](/guides/operations/operator-cli/).
 </Aside>
 
+If a provider's issuer changes, use the
+[operator identity commands](/guides/operations/operator-cli/#recover-access-after-an-oidc-issuer-change)
+to link the verified current identity to each original account. Password login
+can remain disabled.
+
 ## Transactional Email
 
 Chatto sends email for registration codes, email verification, and password
 reset. Configure a transport before you invite members. SMTP is the default.
+
+Mail requests return after the background queue accepts the message. If mail
+does not arrive, check email jobs on the Jobs page for retry status and failure
+categories. Temporary transport failures retry until the original code or reset
+link expires. Fix the transport and request a new code or link if it has expired.
+A restart after transport acceptance can cause a duplicate message.
 Use JMAP only when your mail provider supports JMAP submission with a bearer
 token.
 
@@ -124,99 +173,69 @@ provider accepted the email, not that the email arrived.
 
 ## External Providers
 
-Add login providers as repeated `[[auth.providers]]` entries. Chatto supports
-`oidc`, `github`, `gitlab`, `google`, and `discord`:
-
-```toml
-[[auth.providers]]
-id = "company-oidc"
-type = "oidc"
-label = "Company SSO"
-issuer_url = "https://idp.example.com"
-client_id = "..."
-client_secret = "..."
-auto_provision = false
-```
-
-Do not change a provider `id` after users link accounts. A change disconnects
-those links.
-
-Chatto never merges accounts by email address. It links an external identity
-by its provider and subject. With `auto_provision = true`, a new user confirms
-a username before Chatto creates the account. A signed-in user can link a
-provider from account settings. Chatto does not let a user remove the last
-sign-in method of an account without a password.
-
-See [Login Providers](/guides/integrations/external-login-providers/) for
-callback URLs, scopes, and examples.
+Use [Login Providers](/guides/integrations/external-login-providers/) to configure
+provider IDs, callback URLs, claims, and role mappings. Keep provider IDs stable
+after accounts are linked. Chatto does not merge accounts by email address.
 
 ## Verified Email Addresses
 
-Users add email addresses under **Settings → Account**. The user enters the
-address twice. Chatto then sends a six-digit code. Chatto adds the address only
-after the user enters this code. If the user reloads the page in the same tab,
-the pending verification stays available.
-
-An account can have multiple verified addresses. The first address is the
-primary address until the user selects another one. Chatto sends account email
+An account can have multiple verified email addresses. Chatto sends account email
 to the primary address. Sign-in, password reset, and owner matching accept all
-verified addresses.
+verified addresses. Configure transactional email before members need verification
+or password recovery.
 
 ## Invite-Only Account Creation
 
-<Tabs>
-<TabItem label="TOML">
+Open **Server Admin → Registration → Account creation** and select **Invite Code
+Required**. This needs `server.manage`. Registration is open by default; changes
+apply to all replicas without a restart.
+
+The policy applies to email/password registration and provider auto-provisioning,
+including signups already in progress. It does not affect existing accounts or
+accounts that operators create. Chatto consumes a code only after successful
+account creation. Each code permits one account and expires after seven days.
+
+Grant `user.manage-invites` to administrators who manage all codes. Grant
+`user.invite` only to members who can issue and revoke their own codes. The
+**Server Admin → Invites** page provides these actions. Managers who receive this permission through a protected role must select that role in Shield Mode.
+
+A code grants admission to anyone who has it. Do not put codes in logs or URLs.
+Keep `core.secret_key` stable on all replicas and after a restore. A change makes
+existing invitation credentials invalid.
+
+See the [invitation API reference](/reference/connectrpc-api/admin-invitation-codes/)
+for automated invitation management.
+
+### First owner without password login
+
+For a new SSO-only server, configure the provider and put the owner's verified email in `owners.emails`. For an AT Protocol-only server, use the owner's DID in `owners.dids` instead:
 
 ```toml
 [auth]
-account_creation_policy = "invite_only"
+direct_login = false
+
+[owners]
+dids = ["did:web:owner.example.com"]
+
+[[auth.providers]]
+id = "internet"
+type = "atproto"
+auto_provision = true
 ```
 
-</TabItem>
-<TabItem label="Environment">
+Use the same configuration on every replica. Start Chatto and sign in through the configured provider. The normal AT Protocol sign-in creates the account; the owner list does not create it. Account creation still follows invitation and provider admission rules. An AT Protocol-only server needs `auto_provision = true` for new accounts to join.
 
-```bash
-CHATTO_AUTH_ACCOUNT_CREATION_POLICY=invite_only
-```
-
-</TabItem>
-</Tabs>
-
-Each new self-service account then needs an invite link. This applies to
-email/password registration and to provider auto-provisioning. Existing users
-can still sign in and link providers. Accounts that operators create are not
-affected.
-
-Administrators with the `user.invite` permission create and revoke links under
-**Server Admin → Invite links**. By default, a link has one use and expires
-after seven days. You can set a different use limit, unlimited uses, a
-different expiry, or no expiry. You can copy an active link again later.
-
-People join through the `/invite/{token}` URL of the link. An invite link gives
-admission, not identity: Chatto still verifies the email address, and the
-provider still authenticates the user. An expired, used, revoked, or incorrect
-link shows as unavailable.
-
-<Aside type="caution">
-  An invite link gives access to anyone who has it. Chatto removes the token
-  from its request logs. Configure your reverse proxy and CDN to remove the part
-  after `/invite/` from their access logs too.
-</Aside>
-
-<Aside type="caution">
-  Keep `core.secret_key` the same on all replicas and after a restore. A new
-  key makes all shared invite links invalid. Administrators can then copy new
-  links for the same invites.
-</Aside>
+The login page appears without the setup wizard. Sign-in grants the owner role without an automatic welcome dialog or Shield Mode activation. For a company provider, replace the AT Protocol provider with your SSO configuration and use `owners.emails`.
 
 ## Owner Recovery
 
 ```toml
 [owners]
 emails = ["admin@example.com"]
+dids = ["did:web:owner.example.com"]
 ```
 
-A user becomes an owner only after they verify one of these addresses. Owners
+A user becomes an owner after they verify a listed email or link a listed DID through a configured AT Protocol provider. Chatto also applies these grants at startup. Removing an email or DID from configuration does not revoke an existing owner role. Owners
 have every normal permission, and role denies cannot lock them out.
 
 <Aside type="tip">
@@ -243,7 +262,7 @@ renew the session in the background. A session that is not used for one full
 `auth.token_ttl` period expires, and the user must sign in again.
 
 A password change, a password reset, or account deletion makes older sessions
-invalid. Removing a login provider from an account keeps its sessions. See
+invalid within one minute in the worst case. Removing a login provider from an account keeps its sessions. See
 [Security & Privacy](/guides/operations/security/#accounts-and-sessions) for
 the durations.
 

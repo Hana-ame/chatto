@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func TestUserAuthProjectionUnlinkCredentialReplay(t *testing.T) {
@@ -52,16 +56,16 @@ func BenchmarkUserProjectionGetReferences(b *testing.B) {
 		eventID := fmt.Sprintf("event-%05d", i)
 		userIDs[i] = userID
 		contentKey := &messageContentKey{epoch: 1, purpose: evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII, key: key}
-		encryptedLogin, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "login", userID)
+		encryptedLogin, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "login", userID)
 		if err != nil {
 			b.Fatal(err)
 		}
-		encryptedDisplayName, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "display_name", userID)
+		encryptedDisplayName, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "display_name", userID)
 		if err != nil {
 			b.Fatal(err)
 		}
 		p.users[userID] = &projectedUser{
-			user:        &evtv1.User{Id: userID, CreatedAt: timestamppb.New(time.Unix(int64(i), 0))},
+			user:        &readmodel.User{Id: userID, CreatedAt: timestamppb.New(time.Unix(int64(i), 0))},
 			login:       newProjectedUserPII(eventID, evtstream.EventUserAccountCreated, "login", encryptedLogin),
 			displayName: newProjectedUserPII(eventID, evtstream.EventUserAccountCreated, "display_name", encryptedDisplayName),
 		}
@@ -97,7 +101,7 @@ func TestUserProjectionActiveIDsDoesNotHydrateProfiles(t *testing.T) {
 	p := NewUserProjection(nil, nil)
 	for _, id := range []string{"active", "deleted", "shredded"} {
 		p.users[id] = &projectedUser{
-			user:     &evtv1.User{Id: id},
+			user:     &readmodel.User{Id: id},
 			login:    newProjectedUserPII("event", evtstream.EventUserAccountCreated, "login", &evtv1.EncryptedUserString{}),
 			deleted:  id == "deleted",
 			shredded: id == "shredded",
@@ -163,6 +167,96 @@ func (s staticProjectionDEKStore) Get(context.Context, string) (*runtimestatev1.
 	}, nil
 }
 
+// overlappingDEKStore blocks each read until want reads are in flight. A
+// sequential caller cannot reach the barrier and gets an error instead.
+type overlappingDEKStore struct {
+	want    int32
+	arrived atomic.Int32
+	ready   chan struct{}
+}
+
+func (s *overlappingDEKStore) Get(ctx context.Context, ref string) (*runtimestatev1.UserDataEncryptionKey, error) {
+	if s.arrived.Add(1) == s.want {
+		close(s.ready)
+	}
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return nil, errors.New("DEK reads did not overlap")
+	}
+	return staticProjectionDEKStore{}.Get(ctx, ref)
+}
+
+// failingDEKStore fails reads for one content key reference.
+type failingDEKStore struct {
+	failRef string
+}
+
+func (s failingDEKStore) Get(ctx context.Context, ref string) (*runtimestatev1.UserDataEncryptionKey, error) {
+	if ref == s.failRef {
+		return nil, errors.New("DEK store unavailable")
+	}
+	return staticProjectionDEKStore{}.Get(ctx, ref)
+}
+
+// addHydratableTestUser adds an active user whose PII uses its own DEK record.
+func addHydratableTestUser(t *testing.T, p *UserProjection, key []byte, userID string) {
+	t.Helper()
+	eventID := "event-" + userID
+	contentKey := &messageContentKey{epoch: 1, purpose: evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII, key: key}
+	encryptedLogin, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "login", userID)
+	require.NoError(t, err)
+	encryptedDisplayName, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "display_name", "Name "+userID)
+	require.NoError(t, err)
+	p.users[userID] = &projectedUser{
+		user:        &readmodel.User{Id: userID},
+		login:       newProjectedUserPII(eventID, evtstream.EventUserAccountCreated, "login", encryptedLogin),
+		displayName: newProjectedUserPII(eventID, evtstream.EventUserAccountCreated, "display_name", encryptedDisplayName),
+	}
+	p.dekEvents[userID] = map[evtv1.UserDEKPurpose]map[int32]*evtv1.UserDEKGeneratedEvent{
+		evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII: {
+			1: {UserId: userID, Epoch: 1, Purpose: evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII, ContentKeyRef: "dek." + userID},
+		},
+	}
+}
+
+func TestUserProjectionUsersContextHydratesConcurrently(t *testing.T) {
+	key, err := encryption.GenerateKey()
+	require.NoError(t, err)
+	userIDs := []string{"U1", "U2", "U3", "U4"}
+	store := &overlappingDEKStore{want: int32(len(userIDs)), ready: make(chan struct{})}
+	p := NewUserProjection(staticProjectionKeyWrapper{key: key}, store)
+	for _, userID := range userIDs {
+		addHydratableTestUser(t, p, key, userID)
+	}
+
+	users, err := p.UsersContext(testContext(t))
+	require.NoError(t, err)
+	got := make([]string, 0, len(users))
+	for _, user := range users {
+		require.Equal(t, user.GetId(), user.GetLogin())
+		require.Equal(t, "Name "+user.GetId(), user.GetDisplayName())
+		got = append(got, user.GetId())
+	}
+	sort.Strings(got)
+	require.Equal(t, userIDs, got)
+}
+
+func TestUserProjectionUsersContextFailsClosedOnKeyError(t *testing.T) {
+	key, err := encryption.GenerateKey()
+	require.NoError(t, err)
+	p := NewUserProjection(staticProjectionKeyWrapper{key: key}, failingDEKStore{failRef: "dek.U2"})
+	for _, userID := range []string{"U1", "U2", "U3"} {
+		addHydratableTestUser(t, p, key, userID)
+	}
+
+	users, err := p.UsersContext(testContext(t))
+	require.ErrorContains(t, err, "DEK store unavailable", "a key failure must not look like a missing user")
+	require.Nil(t, users)
+}
+
 func newEncryptedUserProjection(t *testing.T, userID string) (*UserProjection, *messageContentKey) {
 	t.Helper()
 	key, err := encryption.GenerateKey()
@@ -182,9 +276,9 @@ func newEncryptedUserProjection(t *testing.T, userID string) (*UserProjection, *
 
 func accountCreated(t *testing.T, contentKey *messageContentKey, eventID, userID, login, displayName string) *evtv1.Event {
 	t.Helper()
-	encryptedLogin, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "login", login)
+	encryptedLogin, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "login", login)
 	require.NoError(t, err)
-	encryptedDisplayName, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "display_name", displayName)
+	encryptedDisplayName, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserAccountCreated, "display_name", displayName)
 	require.NoError(t, err)
 	return &evtv1.Event{Event: &evtv1.Event_UserAccountCreated{UserAccountCreated: &evtv1.UserAccountCreatedEvent{
 		UserId:               userID,
@@ -195,7 +289,7 @@ func accountCreated(t *testing.T, contentKey *messageContentKey, eventID, userID
 
 func loginChanged(t *testing.T, contentKey *messageContentKey, eventID, userID, login string) *evtv1.Event {
 	t.Helper()
-	encryptedLogin, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserLoginChanged, "login", login)
+	encryptedLogin, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserLoginChanged, "login", login)
 	require.NoError(t, err)
 	return &evtv1.Event{Event: &evtv1.Event_UserLoginChanged{UserLoginChanged: &evtv1.UserLoginChangedEvent{
 		UserId:         userID,
@@ -211,7 +305,7 @@ func loginCooldownStarted(userID string) *evtv1.Event {
 
 func displayNameChanged(t *testing.T, contentKey *messageContentKey, eventID, userID, displayName string) *evtv1.Event {
 	t.Helper()
-	encryptedDisplayName, err := encryptUserPIIStringWithContentKey(contentKey, eventID, userID, evtstream.EventUserDisplayNameChanged, "display_name", displayName)
+	encryptedDisplayName, err := encryptUserPIIStringWithDEK(contentKey, eventID, userID, evtstream.EventUserDisplayNameChanged, "display_name", displayName)
 	require.NoError(t, err)
 	return &evtv1.Event{Event: &evtv1.Event_UserDisplayNameChanged{UserDisplayNameChanged: &evtv1.UserDisplayNameChangedEvent{
 		UserId:               userID,
@@ -243,6 +337,8 @@ func TestUserProjection_RetainsEncryptedPIIAndDecryptsOnRead(t *testing.T) {
 	require.NoError(t, err)
 	unwrapCalls := 0
 	p := NewUserProjection(staticProjectionKeyWrapper{key: key, unwrapCalls: &unwrapCalls}, staticProjectionDEKStore{})
+	// Count each resolution: without the process cache, only the request cache reuses a key.
+	p.dekResolver.processCache = nil
 	require.NoError(t, p.Apply(&evtv1.Event{
 		Id: "K1",
 		Event: &evtv1.Event_UserDekGenerated{UserDekGenerated: &evtv1.UserDEKGeneratedEvent{
@@ -276,7 +372,7 @@ func TestUserProjection_RetainsEncryptedPIIAndDecryptsOnRead(t *testing.T) {
 	require.Equal(t, "Alice A.", got.GetDisplayName())
 	require.Equal(t, 2, unwrapCalls, "one user hydration should reuse its DEK within the read")
 
-	encryptedEmail, err := encryptUserPIIStringWithContentKey(contentKey, "E2", "U1", evtstream.EventUserVerifiedEmailAdded, "email", "Alice@Example.com")
+	encryptedEmail, err := encryptUserPIIStringWithDEK(contentKey, "E2", "U1", evtstream.EventUserVerifiedEmailAdded, "email", "Alice@Example.com")
 	require.NoError(t, err)
 	require.NoError(t, p.Apply(&evtv1.Event{
 		Id: "E2",
@@ -303,6 +399,8 @@ func TestUserProjectionContentSnapshotDefersHydrationAndKeepsCapturedGeneration(
 	require.NoError(t, err)
 	unwrapCalls := 0
 	p := NewUserProjection(staticProjectionKeyWrapper{key: key, unwrapCalls: &unwrapCalls}, staticProjectionDEKStore{})
+	// Count each resolution: without the process cache, only the request cache reuses a key.
+	p.dekResolver.processCache = nil
 	require.NoError(t, p.Apply(&evtv1.Event{
 		Id: "K1",
 		Event: &evtv1.Event_UserDekGenerated{UserDekGenerated: &evtv1.UserDEKGeneratedEvent{
@@ -331,7 +429,7 @@ func TestUserProjectionContentSnapshotDefersHydrationAndKeepsCapturedGeneration(
 func TestUserProjection_ReadErrorsDoNotBecomeAbsenceOrTombstones(t *testing.T) {
 	p, contentKey := newEncryptedUserProjection(t, "U1")
 	require.NoError(t, p.Apply(userEvent("E1", time.Now(), accountCreated(t, contentKey, "E1", "U1", "Alice", "Alice A.")), 2))
-	encryptedEmail, err := encryptUserPIIStringWithContentKey(contentKey, "E2", "U1", evtstream.EventUserVerifiedEmailAdded, "email", "alice@example.com")
+	encryptedEmail, err := encryptUserPIIStringWithDEK(contentKey, "E2", "U1", evtstream.EventUserVerifiedEmailAdded, "email", "alice@example.com")
 	require.NoError(t, err)
 	require.NoError(t, p.Apply(&evtv1.Event{
 		Id: "E2",
@@ -351,6 +449,8 @@ func TestUserProjection_ReadErrorsDoNotBecomeAbsenceOrTombstones(t *testing.T) {
 	}, 4))
 
 	p.dekResolver.keyWrapper = staticProjectionKeyWrapper{unwrapErr: errors.New("KMS unavailable")}
+	// The process cache still has the key. Drop it, as its lifetime does.
+	p.dekResolver.ForgetUser("U1")
 	changed := loginChanged(t, contentKey, "E4", "U1", "Alice2")
 	err = p.Apply(userEvent("E4", time.Now(), changed), 5)
 	require.ErrorContains(t, err, "KMS unavailable")
@@ -461,7 +561,7 @@ func TestUserProjection_VerifiedEmailAvatarOIDCAndDelete(t *testing.T) {
 	verifiedAt := createdAt.Add(time.Hour)
 
 	require.NoError(t, p.Apply(userEvent("E1", createdAt, accountCreated(t, contentKey, "E1", "U1", "Alice", "Alice A.")), 2))
-	encryptedEmail, err := encryptUserPIIStringWithContentKey(contentKey, "E3", "U1", evtstream.EventUserVerifiedEmailAdded, "email", "Alice@Example.com")
+	encryptedEmail, err := encryptUserPIIStringWithDEK(contentKey, "E3", "U1", evtstream.EventUserVerifiedEmailAdded, "email", "Alice@Example.com")
 	require.NoError(t, err)
 	require.NoError(t, p.Apply(&evtv1.Event{
 		Id:        "E3",

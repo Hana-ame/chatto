@@ -14,6 +14,8 @@ test.describe('Remote bearer renewal', () => {
     remote = await startServer(testInfo, {
       instanceId: 'remote-renewal',
       portOffset: 5,
+      // The tests add the server with this address; see startSecondServer.
+      hostname: '127.0.0.1',
       env: { CHATTO_AUTH_ACCESS_TOKEN_TTL: '5s' }
     });
   });
@@ -217,9 +219,7 @@ test.describe('Remote bearer renewal', () => {
     await icon.click();
     const signedOutView = page.getByTestId('server-signed-out');
     await expect(signedOutView).toBeVisible();
-    await expect(
-      signedOutView.getByRole('button', { name: 'Log in to this server' })
-    ).toBeVisible();
+    await expect(signedOutView.getByRole('button', { name: 'Continue on server' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Reconnect', exact: true })).toHaveCount(0);
   });
 });

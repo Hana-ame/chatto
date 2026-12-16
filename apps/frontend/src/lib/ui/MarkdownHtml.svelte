@@ -8,22 +8,39 @@ The markdown renderer disables source HTML and owns every tag/attribute it emits
 Keep all rendered markdown HTML flowing through this component so raw HTML usage
 does not spread into feature components. Callers may pass only markdown renderer
 output, plus the mention and edited-marker post-processing in the message path.
-This component also owns the copy action for rendered code blocks and the
-attachment-style lightbox viewer for rendered inline Markdown images.
+This component also owns link navigation, code copy actions, and footnote navigation. Footnote
+targets are unique to each component, including when callers reuse rendered HTML.
+【本地改动 2026-10-19】此外还负责内联 Markdown 图片的附件式灯箱大图查看器
+（AttachmentModal + ZoomableImage，按需懒加载）。
 -->
 <script lang="ts">
   import { m } from '$lib/i18n/messages';
-  import { trustedMarkdownHtml } from '$lib/security/trustedHtml';
+  import { trustedMarkdownHtml, parseTrustedMarkdownHtml } from '$lib/security/trustedHtml';
+  import { renderArtifactFallback } from '$lib/markdown';
   import { toast } from '$lib/ui/toast';
+  import { handleRenderedLinkClick } from '$lib/navigation/renderedLink';
+  import { attachCodeFrames } from '$lib/markdownArtifacts';
+  import { attachCodeScrollFades } from '$lib/markdownCodeScroll';
+  import type { Attachment } from 'svelte/attachments';
+  import { CopyFeedback } from '$lib/dom/actionFeedback';
+  // 【本地改动 2026-12-13 合并上游】灯箱失败重试与内联图集滚动边缘仍需 fork 侧依赖。
   import LoadRetry from './LoadRetry.svelte';
   import { trackScrollEdges } from './scrollEdges';
+  const feedback = new CopyFeedback();
 
   let {
-    html
+    html,
+    artifactOwner,
+    enhanceLink
   }: {
     html: string;
+    /** Loaded message identity; images and layouts can survive virtualized row remounts. */
+    artifactOwner?: object;
+    /** Optional message-owned enhancement; its lifetime follows this rendered HTML. */
+    enhanceLink?: Attachment<HTMLAnchorElement>;
   } = $props();
 
+  // 【本地改动 2026-10-19】灯箱条目：src 走图片代理，originalUrl 为未代理的原图地址。
   type MarkdownLightboxItem = {
     src: string;
     originalUrl: string;
@@ -32,7 +49,13 @@ attachment-style lightbox viewer for rendered inline Markdown images.
     contentType: string;
   };
 
-  const trusted = $derived(trustedMarkdownHtml(html));
+  const footnoteScope = $props.id();
+  // Parent metadata updates can invalidate prop getters while their values stay
+  // equal. Compare the values before creating another artifact attachment.
+  const markup = $derived(html);
+  const previewOwner = $derived(artifactOwner);
+  const trusted = $derived(trustedMarkdownHtml(scopeFootnotes(markup)));
+
   // 【本地改动 2026-10-19】对齐附件图片「点击大图」交互：记录当前打开的 Markdown 内联图集
   // 与选中索引，复用 AttachmentModal (imageViewer) + ZoomableImage 渲染可缩放/平移/翻页的大图灯箱。
   let lightbox = $state<{ items: MarkdownLightboxItem[]; index: number } | null>(null);
@@ -70,25 +93,45 @@ attachment-style lightbox viewer for rendered inline Markdown images.
     }
   }
 
+  /** Keep failure markup in the same audited sink as the initial Markdown. */
+  function showArtifactSource(frame: HTMLElement, source: string, language: string) {
+    const fallback = renderArtifactFallback(source, language);
+    frame.replaceChildren(...parseTrustedMarkdownHtml(fallback).body.childNodes);
+    frame.dataset.presentation = 'code';
+    delete frame.dataset.artifactSource;
+    return attachCodeScrollFades(markup)(frame);
+  }
+
+  /** Qualifies only the numeric footnote attributes emitted by markdown-it. */
+  function scopeFootnotes(value: string): string {
+    return value.replace(
+      /\b(id|href)="(#?)(fn(?:ref)?\d+(?::\d+)?)"/g,
+      (_match, attribute: string, fragment: string, id: string) =>
+        `${attribute}="${fragment}${footnoteScope}-${id}"`
+    );
+  }
+
   async function handleClick(event: MouseEvent) {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    const button = target.closest<HTMLButtonElement>('button[data-markdown-copy]');
-    if (button) {
+
+    const footnote = target.closest<HTMLAnchorElement>('.footnote-ref > a, a.footnote-backref');
+    if (footnote) {
+      // Handle this before message links or SvelteKit can navigate the route.
       event.preventDefault();
       event.stopPropagation();
-      const code = button.closest('pre')?.getAttribute('data-copy-source');
-      if (code === null || code === undefined) return;
-
-      try {
-        await navigator.clipboard.writeText(code);
-        toast.success(m('common.copied_to_clipboard'));
-      } catch {
-        toast.error(m('room.message.actions.copy_text_failed'));
-      }
+      const href = footnote.getAttribute('href');
+      const root = event.currentTarget;
+      if (!href?.startsWith('#') || !(root instanceof HTMLDivElement)) return;
+      const destination = root.querySelector<HTMLElement>(`#${CSS.escape(href.slice(1))}`);
+      destination?.focus({ preventScroll: true });
+      destination?.scrollIntoView({ block: 'nearest' });
       return;
     }
 
+    // 【本地改动 2026-12-13 合并上游】内联图片灯箱拦截必须排在通用链接处理之前：
+    // a.markdown-image-link 自身就是一个外链 <a>，若落到下面的 handleRenderedLinkClick
+    // 分支会直接打开原图而非弹灯箱。
     // 【本地改动 2026-10-19】拦截对内联图片（a.markdown-image-link）的普通左键点击，
     // 阻止 MessageContent 跳新标签页，改为弹出与附件一致的灯箱大图查看器（支持缩放与多图翻页）。
     const imageLink = target.closest<HTMLAnchorElement>('a.markdown-image-link');
@@ -130,16 +173,61 @@ attachment-style lightbox viewer for rendered inline Markdown images.
         if (items.length > 0) {
           lightbox = { items, index: selectedIndex };
         }
+        return;
       }
+    }
+
+    const button = target.closest<HTMLButtonElement>('button[data-markdown-copy]');
+    if (!button) {
+      const anchor = target.closest('a');
+      if (anchor?.href) handleRenderedLinkClick(event, anchor.dataset.contentHref ?? anchor.href);
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    const code = button
+      .closest('.markdown-code-frame')
+      ?.querySelector('[data-copy-source]')
+      ?.getAttribute('data-copy-source');
+    if (code === null || code === undefined) return;
+
+    try {
+      await navigator.clipboard.writeText(code);
+      if (button.isConnected) feedback.show(button, m('common.copied_to_clipboard'));
+      toast.success(m('common.copied_to_clipboard'));
+    } catch {
+      toast.error(m('room.message.actions.copy_text_failed'));
     }
   }
 
-  // Markdown buttons and inline image galleries come from the audited HTML renderer,
-  // so they use delegated listeners and scroll-edge observers on this component's DOM root.
-  function attachCopyHandler(element: HTMLDivElement) {
+  // Markdown actions come from the audited HTML renderer, so they use one
+  // delegated listener on this component's DOM root.
+  function attachMarkdownActions(element: HTMLDivElement) {
     // Reference trusted so scroll-edge observers re-bind when rendered HTML updates.
     void trusted;
+    // Rerun after the HTML changes, and dispose mounted link content before replacement.
+    const linkCleanups =
+      enhanceLink && markup.includes('data-content-href=')
+        ? Array.from(
+            element.querySelectorAll<HTMLAnchorElement>('a[data-content-href]'),
+            enhanceLink
+          )
+        : [];
     element.addEventListener('click', handleClick);
+    // Block the message row's long-press/selection gestures, while letting
+    // pointer events reach document-level outside-press dismissal handlers.
+    const gestures = ['mousedown', 'mouseup', 'touchstart', 'touchend'] as const;
+    const consumeControlGesture = (event: Event) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest('.markdown-code-frame .preview-actions button')
+      ) {
+        event.stopPropagation();
+      }
+    };
+    for (const type of gestures) element.addEventListener(type, consumeControlGesture);
+    // 【本地改动 2026-12-13 合并上游】内联图集（连续多张 ![]()）的左右边缘渐隐指示。
     const cleanups: (() => void)[] = [];
     const tracks = element.querySelectorAll<HTMLElement>('.markdown-image-gallery-track');
     for (const track of tracks) {
@@ -157,8 +245,11 @@ attachment-style lightbox viewer for rendered inline Markdown images.
       if (typeof cleanup === 'function') cleanups.push(cleanup);
     }
     return () => {
-      element.removeEventListener('click', handleClick);
+      for (const cleanup of linkCleanups) cleanup?.();
       for (const cleanup of cleanups) cleanup();
+      feedback.dispose();
+      element.removeEventListener('click', handleClick);
+      for (const type of gestures) element.removeEventListener(type, consumeControlGesture);
     };
   }
 
@@ -172,7 +263,12 @@ attachment-style lightbox viewer for rendered inline Markdown images.
   }
 </script>
 
-<div class="markdown-html contents" {@attach attachCopyHandler}>
+<div
+  class="markdown-html contents"
+  {@attach attachMarkdownActions}
+  {@attach attachCodeFrames(markup, footnoteScope, showArtifactSource, previewOwner)}
+  {@attach attachCodeScrollFades(markup)}
+>
   <!-- eslint-disable-next-line svelte/no-at-html-tags -- rendered markdown from `$lib/markdown`; see component docs above -->
   {@html trusted}
 </div>

@@ -1,6 +1,7 @@
 package http_server
 
 import (
+	"github.com/chattocorp/chatto/cli/internal/core"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -8,7 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"hmans.de/chatto/internal/config"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/chattocorp/chatto/cli/internal/config"
+	searchbleve "github.com/chattocorp/chatto/cli/internal/search/bleve"
 )
 
 func TestMetricsServerExposesPrometheusMetrics(t *testing.T) {
@@ -154,8 +158,20 @@ func TestMetricsServerUsesProjectionAndModelKeys(t *testing.T) {
 	}
 	text := string(body)
 
+	if !strings.Contains(text, `chatto_projection_snapshot_restore_info{projection="server_content_view",reason="disabled",source="cold"} 1`) {
+		t.Fatalf("missing restore metric: %s", text)
+	}
 	if !strings.Contains(text, `chatto_projection_lag_events{projection="server_content_view"}`) {
 		t.Fatalf("metrics body missing server_content_view projection label\n%s", text)
+	}
+	for _, want := range []string{
+		`chatto_projection_stalled{projection="server_content_view"} 0`,
+		`chatto_projection_pending_seconds{projection="server_content_view"}`,
+		`chatto_projection_last_commit_duration_seconds{projection="server_content_view"}`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("metrics body missing %q\n%s", want, text)
+		}
 	}
 	if !strings.Contains(text, `chatto_projection_startup_duration_seconds{projection="server_content_view"}`) {
 		t.Fatalf("metrics body missing server_content_view startup duration metric\n%s", text)
@@ -238,4 +254,73 @@ func scrapeMetricsText(t *testing.T, url string) string {
 		t.Fatalf("read metrics body: %v", err)
 	}
 	return string(body)
+}
+
+// The embedded search provider's health metrics appear on the server
+// metrics listener, so each replica reports its own provider.
+func TestMetricsServerServesEmbeddedSearchHealth(t *testing.T) {
+	s := &HTTPServer{
+		config:       config.ChattoConfig{Metrics: config.MetricsConfig{Enabled: true}},
+		metrics:      newProcessMetrics(),
+		metricsExtra: []prometheus.Collector{searchbleve.NewHealth().Collector()},
+	}
+	metricsServer, err := s.newMetricsServer()
+	if err != nil {
+		t.Fatalf("newMetricsServer() error = %v", err)
+	}
+	ts := httptest.NewServer(metricsServer.Handler)
+	t.Cleanup(ts.Close)
+
+	resp, err := http.Get(ts.URL + s.config.Metrics.PathOrDefault())
+	if err != nil {
+		t.Fatalf("GET metrics error = %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read metrics body: %v", err)
+	}
+	if want := "chatto_search_provider_serving 0\n"; !strings.Contains(string(body), want) {
+		t.Fatalf("metrics body missing %q\n%s", want, body)
+	}
+}
+
+// The auth generation check counters of ADR-127 carry only the kind and the
+// reason, no user data.
+func TestMetricsServerCountsAuthGenerationChecks(t *testing.T) {
+	env := setupWebSocketTestServer(t)
+	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "metrics-auth-checks", "Metrics Auth Checks", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, _, err := env.core.CreateCookieSession(env.ctx, user.Id, "password_login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.core.ValidateCookieCredential(env.ctx, cookie); err != nil {
+		t.Fatal(err)
+	}
+	metricsServer, err := env.httpServer.newMetricsServer()
+	if err != nil {
+		t.Fatalf("newMetricsServer() error = %v", err)
+	}
+	ts := httptest.NewServer(metricsServer.Handler)
+	t.Cleanup(ts.Close)
+
+	text := scrapeMetricsText(t, ts.URL+"/metrics")
+	for _, want := range []string{
+		`chatto_auth_generation_checks_total{kind="fast"}`,
+		`chatto_auth_generation_checks_total{kind="strict"}`,
+		`chatto_auth_generation_strict_checks_total{reason="path"}`,
+		`chatto_auth_generation_strict_checks_total{reason="window"}`,
+		`chatto_auth_generation_strict_checks_total{reason="gate"}`,
+		`chatto_auth_generation_strict_checks_total{reason="mismatch"}`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("metrics body missing %q\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, user.Id) {
+		t.Fatal("metrics body contains a user ID")
+	}
 }

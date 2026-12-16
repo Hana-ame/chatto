@@ -1,39 +1,21 @@
 # Events
 
-`hmans.de/chatto/pkg/events` supplies the core reusable mechanics for the
-repository-wide [Loom Architecture](../../docs/adr/ADR-073-define-the-loom-architecture.md).
-It is an envelope-neutral event-sourcing framework for NATS JetStream,
-providing optimistic-concurrency-controlled publication, ordered projection
-replay, startup and read-your-writes barriers, optional snapshot or checkpoint
-restore, exact stream-message reads with optional process-local caching,
-consistent key-value reads, bounded subject reads, and bounded durable
-pull-worker execution.
+`github.com/chattocorp/chatto/pkg/events` supplies the core reusable mechanics
+for the repository-wide
+[Loom Architecture](../../docs/adr/ADR-073-define-the-loom-architecture.md). It
+is an envelope-neutral event-sourcing framework for NATS JetStream, providing
+optimistic-concurrency-controlled publication, ordered projection replay,
+startup and read-your-writes barriers, optional snapshot or checkpoint restore,
+exact stream-message reads with optional process-local caching, bounded subject
+reads, and bounded durable pull-worker execution. Key-value reads through the
+stream leader and retried resource provisioning are in
+[`pkg/jetstreamutil`](../jetstreamutil/README.md).
 
 The intended reader is an application integrator. This module owns ordering,
 OCC, replay, and delivery mechanics; the application owns event codecs,
 subjects, authorization, stream identity, consumer configuration, and domain
 completion rules. The package must not import an application's envelope or
 domain types.
-
-## Provision JetStream resources
-
-`CreateJetStreamResourceWithRetry` runs a repeatable resource callback with a
-bounded `JetStreamResourceRetryPolicy`. Applications choose `MaxAttempts`
-(including the first call) and `RetryDelay`. After failed attempt N, the helper
-waits for N times `RetryDelay`. The helper rejects invalid policy values.
-
-The helper retries request deadline errors only while the parent context is
-active. It also retries the specific JetStream store-creation and stream-name
-conflict errors used during concurrent provisioning. Parent cancellation or
-expiry stops the operation and takes precedence over the callback result.
-Other errors and retry exhaustion remain fatal to the caller.
-
-Callbacks must honor the context and be safe to repeat when the server has
-already committed an operation but its response was lost. Use this helper for
-streams, KV buckets, and Object Stores, not event writes. Applications retain
-resource names, configuration, identity metadata, and timeout policy. With
-nats.go, the default request timeout applies only when the supplied context
-has no deadline; an expired parent deadline cannot be retried.
 
 ## Read exact stream messages
 
@@ -56,7 +38,7 @@ counts, LRU evictions, and read durations. They do not include subjects or
 payloads.
 
 ```go
-reader, err := events.NewStreamMessageReader(stream, events.StreamMessageReaderConfig{
+reader, err := events.NewStreamMessageReader(stream, events.StreamMessageReaderOptions{
 	CacheIdleTTL:  15 * time.Minute,
 	CacheMaxBytes: 256 << 20,
 	Logger:        logger,
@@ -72,62 +54,16 @@ records, err := reader.Messages(ctx, sequences)
 The cache is a disposable read accelerator. EVT or another application-owned
 stream remains the source of truth.
 
-## Read key-value buckets consistently
-
-JetStream serves `jetstream.KeyValue.Get` through DirectGet when a bucket
-allows it, and buckets that nats.go creates allow it. Any replica can then
-answer. A follower that lags behind a committed write returns an older
-revision or no entry. A read that must see a preceding write, or that decides
-an OCC update, a claim, or a revocation, then works from stale state.
-
-`KeyValue` wraps a bucket handle and keeps its complete
-`jetstream.KeyValue` interface. It supports only the default JetStream API:
-`NewKeyValue` rejects a context with a domain or a different API prefix. `Get` and `GetRevision` read through the
-stream leader and keep the semantics of the bucket's own methods. `Latest`
-returns the newest entry for a key or wildcard filter, including delete,
-purge, and expiry markers. `UpdateWithTTL` replaces a revision and sets a new
-per-message TTL, which the bucket API supports only on `Create`.
-
-`GetAnyReplica` is the bucket's own read, for hot paths. Any replica can
-answer, so the result can be an older revision, or a miss for an entry that
-the replica has not applied yet. Accept a result from `GetAnyReplica`, but
-decide a negative result again with `Get`: a missing entry, or an entry that
-causes a rejection. Skip that second read only where a wrong negative result
-is harmless. Use `GetAnyReplica` only where an older revision that the caller
-accepts cannot cause a wrong decision.
-
-```go
-bucket, err := js.CreateOrUpdateKeyValue(ctx, config)
-if err != nil {
-	return err
-}
-kv, err := events.NewKeyValue(js, bucket)
-if err != nil {
-	return err
-}
-
-entry, err := kv.Get(ctx, key) // sees every committed write
-
-cached, err := kv.GetAnyReplica(ctx, key) // hot path; can be an older revision
-if errors.Is(err, jetstream.ErrKeyNotFound) {
-	cached, err = kv.Get(ctx, key) // decide the miss through the leader
-}
-```
-
-Bind every bucket handle that the application reads through `NewKeyValue`, so
-that code that receives a `jetstream.KeyValue` also gets the leader-routed
-`Get`. Watchers, key listings, and history remain the bucket's own. The
-bucket's `Create` also reads a delete marker through a direct get. It can thus
-return `jetstream.ErrKeyExists` for a key that a lagging replica still shows.
-
 ## Publish opaque events
 
 Mutation callbacks choose their consistency boundary explicitly:
 
 - `AtSubject(filter)` reruns a decision when that subject or aggregate filter
-  changes; and
+  changes;
 - `AtStreamTail()` reruns a decision after any intervening stream event, for
-  invariants that span the complete stream.
+  invariants that span the complete stream; and
+- `Unguarded()` runs the decision once and commits without a guard, for facts
+  that do not depend on state.
 
 `ExecuteMutation` invokes the application decision, atomically commits opaque
 records with OCC, and reruns the complete decision after conflicts. Logical
@@ -136,6 +72,28 @@ the bound stream to enable JetStream `AllowAtomicPublish`.
 For a single-record decision, `MutationResult.Committed` is false when
 JetStream acknowledges the stable message ID as a duplicate; callers can
 therefore distinguish a newly committed fact from an idempotent retry.
+
+A write whose records or permission depend on state carries an OCC guard. An
+`Expectation` names the tail that must still have its expected last sequence:
+
+- `ExpectSubjectSeq(seq)` guards the record's own subject;
+- `ExpectFilterSeq(filter, seq)` guards an exact subject or a wildcard filter,
+  for example an aggregate's all-events filter; and
+- `ExpectStreamSeq(seq)` guards the complete stream.
+
+`AndStreamSeq` adds a stream guard to a subject guard. Pass the guard to
+`AppendAt`, or set it as `Expect` on an `EncodedBatchEntry`. Only the first
+batch entry can carry a stream guard, and at least one entry must carry a
+guard. A filter guard on exactly the record's subject sends the shorter
+own-subject header.
+
+A fact whose records and permission do not depend on state that a concurrent
+write can change does not need a guard. `AppendEventually` publishes one such
+record, and `ExecuteMutation` with the `Unguarded` boundary publishes one or
+more records atomically. A guard could not change their outcome, but NATS
+stores the guard headers with every message, and a guard on a shared subject
+serializes unrelated writers. Stable record IDs keep retries idempotent
+within the stream's de-duplication window.
 
 `EncodedRecord.TTL` optionally requests broker-side expiry for one record when
 the application-owned stream enables JetStream `AllowMsgTTL`. A zero value uses
@@ -152,14 +110,23 @@ result, err := log.ExecuteMutation(ctx, events.AtSubject(aggregateFilter),
 
 ## Build a projection
 
+The optional [`intern`](intern/README.md) subpackage provides local and
+concurrent ID tables and compact string arenas for projection storage.
+Applications own their lifetime and sharing. The projector does not require
+interning, and handles never enter snapshot or event formats.
+
 Projection implementations must be non-nil pointers. The pointer is an
 ownership invariant: the projector and the application's read side must share
 one mutable state object.
 
 ```go
 projection := &MyProjection{}
-projector := events.NewDecodedProjector(js, stream, projection, decodeEvent, logger)
-if err := projector.ConfigureConsumerIdentity("my_projection", "Application read model"); err != nil {
+projector, err := events.NewDecodedProjector(js, stream, projection, decodeEvent, events.ProjectorOptions{
+	Logger:              logger,
+	ConsumerName:        "my_projection",
+	ConsumerDescription: "Application read model",
+})
+if err != nil {
 	return err
 }
 
@@ -170,16 +137,76 @@ if err := projector.WaitForStartup(ctx); err != nil {
 ```
 
 `Run` is single-use. After cancellation or failure, construct a new projector.
-The optional consumer identity gives each consumer a readable name and
-description metadata. Use static labels without personal data or secrets.
-The framework adds a random suffix to separate replicas and the SDK adds a
-generation number for recovery. Labels do not change snapshot contracts.
-On exit, `Run` stops consumption and attempts to delete its current ephemeral
-consumer with an independent two-second request timeout. Deletion failure does
+`ProjectorOptions` configures the projector at construction. Invalid options
+make the constructor return an error. The optional consumer identity gives
+each consumer a readable name and description metadata. Use static labels
+without personal data or secrets. The framework adds a random suffix to
+separate replicas and the SDK adds a generation number for recovery. Labels do
+not change snapshot contracts.
+
+Projections can implement `StartupBatchEventProjection` to commit replay events
+in groups. `LiveBatchEventProjection` separately enables batches after the
+captured startup target. Set a positive event count and maximum buffer delay.
+The timer runs only while a batch is pending. Each batch must apply atomically:
+on error, leave the projection unchanged. The projector advances sequence
+waiters only after success and reports a failed batch from its first sequence.
+Shutdown can discard pending events. Replay starts from committed restore state,
+or from retained history when the projection has no restore capability. Other
+projections continue to receive individual `Apply` calls.
+
+The projector reads its ordered consumer with one goroutine. It handles each
+message completely before it reads the next one. The ordered consumer resets
+itself between two reads, for example after a reconnect, missed heartbeats, or
+a deleted consumer, and continues after the last message that it returned.
+Thus the projector applies events in stream order and exactly once, also
+across a reset, and `LastSeq`, waiters, startup, snapshot cutoffs, and
+checkpoints never pass an event that is not applied. The projector ignores a
+message with a sequence that it already handled. When the consumer stops for
+a reason other than the end of `Run`, for example a closed connection, the
+projector fails.
+
+On exit, `Run` stops consumption, waits until the current message is handled,
+and attempts to delete its current ephemeral consumer with an independent
+two-second request timeout. Deletion failure does
 not replace the run error. Five-minute inactivity expiry remains the fallback
 after a crash or a failed cleanup request. Durable workers keep their consumers.
 Use `WaitFor`, `WaitForCurrent`, or a subject-aware `StreamPosition` when a
 caller needs read-your-writes visibility.
+
+`WaitFor` returns without a stream read when `LastSeq` already covers the
+position. Otherwise it waits. When the wait has not ended after 100 ms (at
+once when the context has less than 200 ms left), `WaitFor` reads the message at the position from the stream leader once, in
+parallel with the wait. It returns an error when that message does not exist,
+does not match the position's subject filter, or has a subject that the
+projection does not consume, because the projector cannot reach such a
+position. When the projector reaches the position, fails, or the context ends
+first, `WaitFor` returns at once and cancels the read.
+
+`WaitFor` always rejects a subject filter that cannot match a consumed
+subject: an exact subject that the projection does not consume, or a wildcard
+filter that has no subject in common with the projection's subject filters.
+It needs no stream read for this check. It rejects the other wrong positions
+only while the projector has not reached them: a sequence whose subject does
+not match the filter, a sequence on a subject that the projection does not
+consume, and a sequence that does not exist. When `LastSeq` is already past
+such a position, `WaitFor` returns nil. The projection then shows every
+consumed event through that sequence, so the result is not stale, but the
+caller's mistake is not reported.
+
+### Freshness and stalls
+
+`Status` returns at once, also while a commit blocks: it does not take the
+apply barrier. It reports the committed sequence (`LastSeq`), the highest known
+matching sequence (`ObservedSeq`), the last commit time and duration, and the
+current operation and its duration. `Run` refreshes `ObservedSeq` from the
+stream every 30 seconds, so pending work is visible also when delivery stops.
+
+`Stalled` is true when events wait (`ObservedSeq > LastSeq`) and the projector
+commits no progress for `ProjectorOptions.StallAfter` (default five minutes).
+Each commit restarts `PendingFor`. Thus an idle, caught-up projector and a slow
+replay that still commits are not stalled. Set `StallAfter` longer than the
+live batch delay and the slowest expected commit. The projector logs each stall
+state change. It does not restart itself; the application decides what to do.
 
 ### Build a componentized projection
 
@@ -205,26 +232,29 @@ stable component generation and its exact applied sequence.
 ## Snapshots and checkpoints
 
 Snapshots are disposable replay accelerators, not authoritative event data.
-Configure `ConfigureSnapshots`, `ConfigureSnapshotCohorts`, or
-`ConfigureCheckpoint` before `Run`. Select only one restore mechanism.
+Set `ProjectorOptions.Snapshots` or `ProjectorOptions.Checkpoint` to select
+one restore mechanism. The constructor rejects options that set both.
+
+A `ProjectionSnapshot` contains one or more components, and each component
+contains one or more parts. A projection that implements `SnapshotProjection`
+has one component with exactly one part. The component key and the part key
+are both `SnapshotStatePartKey`. A `ComponentizedProjection` has one component
+for each registered model, and each component has exactly one
+`SnapshotStatePartKey` part.
+
 Snapshot sources must return the requested contract ID, stream name, stream
-incarnation, and a cutoff no newer than the startup target. The projector
-validates those bindings again and cold-replays retained events when a snapshot
-is unavailable or invalid. Stream identity changes during restore fail the run
-rather than applying state across stream incarnations.
+incarnation, components, and a cutoff no newer than the startup target. The
+load request lists the exact component contracts. The projector validates the
+bindings again. It restores all components as one transaction, or it resets all
+components and replays the retained events. Stream identity changes during
+restore fail the run rather than applying state across stream incarnations.
 
-`CaptureSnapshot` takes an apply barrier and includes the applied cutoff and
-stream identity. Publication remains application-owned and must use its own
-cross-replica OCC. Checkpoint implementations must atomically commit their
-derived state and cutoff, and must implement reset/rebuild behavior for an
-invalid checkpoint.
-
-`CaptureSnapshotCohort` takes the same barrier but captures each registered
-component as a separate payload. A projection snapshot source must return one
-complete cohort with the requested componentized-projection and component
-contracts. The projector restores the cohort as one transaction or resets all
-components and cold-replays. Storage, encryption, manifests, size limits,
-publication OCC, and cleanup remain application-owned.
+`CaptureSnapshot` takes an apply barrier and captures every component with the
+applied cutoff and stream identity. Storage, encryption, manifests, size
+limits, publication OCC, and cleanup remain application-owned. An application
+can keep a different storage format for single-payload projections. Checkpoint
+implementations must atomically commit their derived state and cutoff, and
+must implement reset/rebuild behavior for an invalid checkpoint.
 
 ## Read in bounded pages
 
@@ -248,15 +278,18 @@ for {
 }
 ```
 
-`SubjectRecordsAfter` remains as a compatibility convenience for callers that
-explicitly need one materialized result. New code should use pages or process
-each page before requesting the next one.
-
 ## Run durable work
 
 `DurableWorker` runs an already configured JetStream pull consumer with bounded
 concurrency, progress heartbeats, confirmed acknowledgements, delayed retry,
-poison-delivery termination, and reconnect-safe fetch retries. It never
+poison-delivery termination, and reconnect-safe fetch retries. A worker pulls
+for up to `FetchMaxWait`, which also sets the shutdown handoff delay. After a
+pull expires empty while no delivery is active, the worker is idle and holds
+one pull request for up to 30 seconds, or for the consumer's shorter
+`MaxRequestExpires`. A backlog uses only short pulls. A replica that disappears
+without closing its connection can keep its idle pull for up to about 29
+seconds; work assigned to it in that time waits for the consumer's `AckWait`.
+It never
 creates, deletes, or retires the consumer; those are application-owned
 resource migrations. A worker is single-use, and handlers must honor context
 cancellation and be safe under at-least-once delivery.
@@ -273,12 +306,21 @@ return worker.Run(ctx)
 
 ## Logging and data safety
 
-The framework accepts a nil `Logger` and replaces it with a no-op logger. When
-a logger is supplied, the framework may emit caller-provided subjects,
-projection keys, event IDs, stream identities, and handler errors as
-diagnostic fields. Callers must ensure those values are opaque operational
-identifiers and contain no personal data, credentials, tokens, raw request
-values, or secrets. The framework does not redact caller-provided metadata.
+The framework logs through a `*slog.Logger`. A nil logger discards all
+records. An application with a different logger can wrap it in a
+`slog.Handler`. When a logger is supplied, the framework may emit
+caller-provided subjects, projection keys, event IDs, stream identities, and
+handler errors as diagnostic fields. Callers must ensure those values are
+opaque operational identifiers and contain no personal data, credentials,
+tokens, raw request values, or secrets. The framework does not redact caller-provided metadata.
+
+## Constructors
+
+Constructors panic when a required argument is missing or malformed, for
+example a nil stream, a projection that is not a pointer, or an empty
+component key. These are wiring errors. Constructors return an error when
+options are invalid or when a check at construction fails, for example when a
+snapshot stream identity cannot be resolved.
 
 ## Status
 
@@ -301,7 +343,7 @@ GOWORK=off go test ./...
 ```
 
 The package-level API documentation is available through `go doc
-hmans.de/chatto/pkg/events`.
+github.com/chattocorp/chatto/pkg/events`.
 
 ## License
 

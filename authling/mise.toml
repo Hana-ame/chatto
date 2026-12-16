@@ -4,10 +4,10 @@
 min_version = "2026.8.9"
 
 [tools]
-buf = "latest"
-go = "1.27.1"
-node = "22"
-"aqua:axllent/mailpit" = "latest"
+buf = "1.75.0"
+go = "1.27.3"
+node = "22.23.4"
+"aqua:axllent/mailpit" = "1.30.6"
 
 # Run these tasks from the Authling directory. Authling owns this task catalog
 # so it can move to its own repository without extracting product-specific
@@ -22,6 +22,8 @@ sources = ["go.mod", "go.sum"]
 description = "Install browser asset dependencies"
 run = "pnpm install"
 sources = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", "web/package.json"]
+# Check local install outputs so a cached task cannot skip missing dependencies.
+outputs = ["node_modules/.modules.yaml", "web/node_modules/.bin/vite"]
 
 [tasks.deps-playwright]
 description = "Install the Chromium browser used by Authling E2E tests"
@@ -36,9 +38,14 @@ depends = ["deps-go", "deps-playwright"]
 description = "Install all Authling dependencies"
 depends = ["deps-go", "deps-web"]
 
+[tasks.build-proto-generators]
+description = "Build the pinned protobuf generator before Buf runs"
+depends = ["deps-go"]
+run = "GOWORK=off go build -o bin/proto/ google.golang.org/protobuf/cmd/protoc-gen-go"
+
 [tasks.codegen-proto]
 description = "Generate Authling Go code from protobuf schemas"
-depends = ["deps-go"]
+depends = ["build-proto-generators"]
 run = "GOWORK=off buf generate"
 
 [tasks.codegen-templates]
@@ -83,10 +90,27 @@ depends = ["deps-go", "codegen-templates", "build-web"]
 run = "go build -trimpath -o bin/authling ./cmd/authling"
 sources = [
     "go.mod",
+    "go.sum",
     "**/*.go",
+    "internal/web/fonts/*.ttf",
     "!**/*_test.go",
+    "internal/web/assets/**/*",
+    "../pkg/**/*.go",
+    "!../pkg/**/*_test.go",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
+    "../go.work",
+    "../go.work.sum",
 ]
 outputs = ["bin/authling"]
+
+[tasks.build-dev]
+description = "Build Authling with development-only account bootstrap"
+depends = ["deps-go", "codegen-templates", "build-web"]
+# Keep tagged and release binaries separate, including their source caches.
+run = "go build -trimpath -tags bootstrap -o bin/authling-dev ./cmd/authling"
+sources = ["go.mod", "go.sum", "**/*.go", "internal/web/fonts/*.ttf", "internal/web/assets/**/*", "../pkg/**/*.go", "../pkg/*/go.mod", "../pkg/*/go.sum", "../go.work", "../go.work.sum"]
+outputs = ["bin/authling-dev"]
 
 [tasks.test]
 description = "Run Authling tests standalone and in the repository workspace"
@@ -94,8 +118,20 @@ depends = ["deps-go", "codegen-templates", "build-web"]
 run = [
     "GOWORK=off go test -trimpath ./...",
     "go test -trimpath ./...",
+    "GOWORK=off go test -trimpath -tags bootstrap ./...",
+    "go test -trimpath -tags bootstrap ./...",
 ]
-sources = ["go.mod", "go.sum", "**/*.go"]
+sources = [
+    "go.mod",
+    "go.sum",
+    "**/*.go",
+    "internal/web/fonts/*.ttf",
+    "../pkg/**/*.go",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
+    "../go.work",
+    "../go.work.sum",
+]
 
 [tasks.lint]
 description = "Vet Authling standalone and in the repository workspace"
@@ -103,6 +139,8 @@ depends = ["deps-go", "codegen-templates", "build-web"]
 run = [
     "GOWORK=off go vet ./...",
     "go vet ./...",
+    "GOWORK=off go vet -tags bootstrap ./...",
+    "go vet -tags bootstrap ./...",
 ]
 
 [tasks.test-e2e]
@@ -145,7 +183,19 @@ run = "exec mailpit --smtp \"127.0.0.1:$AUTHLING_DEV_MAILPIT_SMTP_PORT\" --liste
 
 [tasks.dev]
 description = "Run Authling and its local Mailpit dependency"
-run = { tasks = ["mailpit", "authling run"] }
+run = { tasks = ["mailpit", "dev-server"] }
+
+[tasks.dev-server]
+description = "Run Authling with Alice and Bob development accounts"
+depends = ["build-dev"]
+env = {
+  AUTHLING_BOOTSTRAP_ENABLED = "true",
+  AUTHLING_ADMIN_EMAILS = "{{env.AUTHLING_ADMIN_EMAILS | default(value='alice@alice.com')}}",
+  AUTHLING_HTTP_BIND_ADDRESS = "127.0.0.1:{{env.CONDUCTOR_PORT | default(value='8080')}}",
+  AUTHLING_HTTP_PUBLIC_URL = "http://localhost:{{env.CONDUCTOR_PORT | default(value='8080')}}",
+  AUTHLING_SMTP_PORT = "{% if env.CONDUCTOR_PORT is defined and env.CONDUCTOR_PORT != '' %}{{env.CONDUCTOR_PORT | int + 8}}{% else %}1025{% endif %}",
+}
+run = "exec bin/authling-dev run"
 
 [tasks.clean]
 description = "Clean Authling build artifacts"

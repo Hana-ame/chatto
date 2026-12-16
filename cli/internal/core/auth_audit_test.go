@@ -11,8 +11,9 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/protobuf/encoding/protojson"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 )
 
 func countTestKVKeys(ctx context.Context, kv jetstream.KeyValue, filters ...string) (int, error) {
@@ -379,7 +380,7 @@ func TestChattoCore_AuthCodeAuditEvents(t *testing.T) {
 	}
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	redirectURI := "https://example.com/callback"
 
 	code, err := core.CreateAuthCode(ctx, user.Id, redirectURI, challenge, "S256")
@@ -452,7 +453,7 @@ func TestChattoCore_AuthCodeExchangeFailureAuditEvents(t *testing.T) {
 	}
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	redirectURI := "https://example.com/callback"
 
 	code, err := core.CreateAuthCode(ctx, user.Id, redirectURI, challenge, "S256")
@@ -544,7 +545,7 @@ func TestChattoCore_AuditAppendFailureCleansNewAuthRuntimeTokens(t *testing.T) {
 	}
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	if code, err := core.CreateAuthCode(ctx, user.Id, "https://example.com/callback", challenge, "S256"); err == nil {
 		t.Fatalf("expected auth code audit append failure")
 	} else if code != "" {

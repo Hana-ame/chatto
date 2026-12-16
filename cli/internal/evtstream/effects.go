@@ -10,11 +10,15 @@ package evtstream
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
+
+	"github.com/charmbracelet/log"
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/logbridge"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // EffectConsumerConfig describes one durable effect consumer's persisted
@@ -47,10 +51,8 @@ func (c EffectConsumerConfig) validate() error {
 	if len(c.FilterSubjects) == 0 {
 		return fmt.Errorf("effect consumer %s needs at least one filter subject", c.Name)
 	}
-	for _, subject := range c.FilterSubjects {
-		if subject == "" {
-			return fmt.Errorf("effect consumer %s has an empty filter subject", c.Name)
-		}
+	if slices.Contains(c.FilterSubjects, "") {
+		return fmt.Errorf("effect consumer %s has an empty filter subject", c.Name)
 	}
 	if c.AckWait <= 0 {
 		return fmt.Errorf("effect consumer %s ack wait must be positive", c.Name)
@@ -61,17 +63,18 @@ func (c EffectConsumerConfig) validate() error {
 	return nil
 }
 
-// CreateEffectConsumer creates or updates one durable effect consumer with
+// ConsumerConfig returns the JetStream configuration of the consumer with
 // Chatto's standard effect policies: explicit acknowledgement, unlimited
 // redelivery, instant replay, and request batches bounded by MaxAckPending.
 //
 // A single filter subject is persisted via the singular Config.FilterSubject
 // field so the stored consumer config stays byte-compatible with consumers
 // that predate this helper; multi-subject consumers use FilterSubjects.
-func CreateEffectConsumer(ctx context.Context, stream jetstream.Stream, config EffectConsumerConfig) (jetstream.Consumer, error) {
-	if err := config.validate(); err != nil {
-		return nil, err
+func (c EffectConsumerConfig) ConsumerConfig() (jetstream.ConsumerConfig, error) {
+	if err := c.validate(); err != nil {
+		return jetstream.ConsumerConfig{}, err
 	}
+	config := c
 	consumerConfig := jetstream.ConsumerConfig{
 		Name:            config.Name,
 		Durable:         config.Name,
@@ -88,6 +91,16 @@ func CreateEffectConsumer(ctx context.Context, stream jetstream.Stream, config E
 		consumerConfig.FilterSubject = config.FilterSubjects[0]
 	} else {
 		consumerConfig.FilterSubjects = config.FilterSubjects
+	}
+	return consumerConfig, nil
+}
+
+// CreateEffectConsumer creates or updates one durable effect consumer with
+// the configuration of EffectConsumerConfig.ConsumerConfig.
+func CreateEffectConsumer(ctx context.Context, stream jetstream.Stream, config EffectConsumerConfig) (jetstream.Consumer, error) {
+	consumerConfig, err := config.ConsumerConfig()
+	if err != nil {
+		return nil, err
 	}
 	consumer, err := stream.CreateOrUpdateConsumer(ctx, consumerConfig)
 	if err != nil {
@@ -111,7 +124,7 @@ type EffectWorkerOptions struct {
 	// HeartbeatInterval bounds progress heartbeats to JetStream during pulls.
 	HeartbeatInterval time.Duration
 	// Logger receives delivery-failure diagnostics; errors must stay PII-free.
-	Logger events.Logger
+	Logger *log.Logger
 }
 
 // NewEffectWorker builds a durable worker over an application-owned effect
@@ -122,6 +135,6 @@ func NewEffectWorker(consumer jetstream.Consumer, handle events.DurableDeliveryH
 		RetryDelay:        options.RetryDelay,
 		AckTimeout:        options.AckTimeout,
 		HeartbeatInterval: options.HeartbeatInterval,
-		Logger:            options.Logger,
+		Logger:            logbridge.Slog(options.Logger),
 	})
 }

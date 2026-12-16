@@ -11,20 +11,29 @@
 import { parseServerUrl } from './util/serverUrl.js';
 import type { ConnectOptions, Server } from './server/server.js';
 import { EventBusManager, type LiveServers } from './server/realtimeTransport.js';
-import { ServerRegistry } from './server/registry.js';
+import { ServerRegistry, type ServerRegistryPersistence } from './server/registry.js';
 import { ServerConnectionManager } from './server/serverConnection.js';
 import { startClientRuntime, type ClientRuntime } from './server/runtime.js';
 import { emptyServerSession } from './server/sessions.js';
+import { keepRecentLimits, type KeepRecent } from './server/roomStores.js';
+import { KnownServers } from './server/knownServers.js';
+import type { UserDirectoryStorage } from './storage/userDirectoryStorage.js';
 
 /** Settings for {@link createClient}. */
 export interface ClientOptions {
   /**
-   * Where the client keeps its server catalogue and renewable sessions.
+   * Where the client keeps registrations, known discovery sources, and renewable sessions.
    * `memory` (the default) keeps nothing between runs. `device` uses the
    * browser's local storage and restores the servers at creation; a process
    * can have one such client.
    */
   storage?: 'memory' | 'device';
+  /**
+   * Durable native-host storage, used instead of browser device storage.
+   * The host owns encryption and exclusive process access. Synchronous writes
+   * must be durable before returning so refresh request IDs survive a crash.
+   */
+  persistence?: ServerRegistryPersistence;
   /**
    * Treat a server on the page's own origin as the origin server, which uses
    * the browser's cookie session. Default: false. A process can have one
@@ -34,9 +43,47 @@ export interface ClientOptions {
   /**
    * Which servers keep a persistent WebSocket: `all` (the default), or only
    * the server that {@link ChattoClient.setActiveServer} selects. The others
-   * catch up by polling.
+   * catch up by polling. Polling does not keep their presence current; it
+   * becomes current when the server becomes active.
    */
   liveServers?: LiveServers;
+  /**
+   * How many recently used rooms and threads each server keeps live stores
+   * for: by default 10 rooms and 20 threads. The client disposes the stores of
+   * older ones. A host that uses more rooms or threads at the same time, such
+   * as a bot that answers in many threads at once, sets higher values.
+   */
+  keepRecent?: KeepRecent;
+  /**
+   * Read the public feature catalog with server discovery. Default: false.
+   * Enable this for hosts that offer actions gated by server capabilities.
+   * Catalog failures leave those actions unavailable and do not block sign-in.
+   */
+  discoverFeatures?: boolean;
+  /**
+   * Load the complete user directory of each live server after it connects,
+   * so that names, avatars, and user search do not wait for requests. Default:
+   * false. The load reads every public profile on the server, in pages of 500
+   * users, and repeats after each projection reset. Enable it for a host that
+   * shows or searches many users, such as a chat frontend. A bot usually
+   * needs only the users that it meets, which the client reads on demand.
+   *
+   * On a server that has the sync read (`UserService.SyncUsers`), a later
+   * load in the same client asks only for the users that changed. A server
+   * without the sync read is not loaded when it has more than 20,000 users;
+   * see `Server.userDirectory`.
+   */
+  loadUserDirectory?: boolean;
+  /**
+   * Device storage for the user directory, used with `loadUserDirectory`.
+   * With it, the client keeps the public user profiles of each server on the
+   * device and, after a start, asks the server only for the users that
+   * changed. The client deletes the copy of a server when the account signs
+   * out or the server is removed. Default: none, the users stay in memory
+   * only. The host supplies the implementation; the bundled frontend uses
+   * IndexedDB.
+   */
+  userDirectoryStorage?: UserDirectoryStorage | null;
 }
 
 /** Clients that use device storage or the origin server; a process can have one of each. */
@@ -46,6 +93,8 @@ let connectionCount = 0;
 
 /** An isolated Chatto client; see the module documentation. */
 export class ChattoClient {
+  /** Explicit discovery sources, independent from registered servers and their sessions. */
+  readonly knownServers: KnownServers;
   /** The client's servers, sessions, and stores. */
   readonly registry: ServerRegistry;
   /** The client's server connections: endpoints, tokens, and status. */
@@ -68,11 +117,31 @@ export class ChattoClient {
     if (options.originServer && exclusiveClients.has('originServer')) {
       throw new Error('A process can have one Chatto client for the origin server');
     }
+    const keepRecent = keepRecentLimits(options.keepRecent);
+    let discoveryStorage: Storage | undefined;
+    try {
+      if (options.storage === 'device' && typeof localStorage !== 'undefined')
+        discoveryStorage = localStorage;
+    } catch {
+      // Some browser hosts deny access to local storage.
+    }
+    this.knownServers = new KnownServers(discoveryStorage);
     this.realtime = new EventBusManager({ liveServers: options.liveServers ?? 'all' });
     this.connections = new ServerConnectionManager(() => this.registry);
     this.registry = new ServerRegistry(
-      { connections: this.connections, realtime: this.realtime },
-      { deviceStorage: options.storage === 'device', originServer: options.originServer ?? false }
+      {
+        connections: this.connections,
+        realtime: this.realtime,
+        keepRecent,
+        discoverFeatures: options.discoverFeatures,
+        loadUserDirectory: options.loadUserDirectory,
+        userDirectoryStorage: options.userDirectoryStorage
+      },
+      {
+        deviceStorage: options.storage === 'device',
+        originServer: options.originServer ?? false,
+        persistence: options.persistence
+      }
     );
     if (options.storage === 'device') exclusiveClients.set('deviceStorage', this);
     if (options.originServer) exclusiveClients.set('originServer', this);

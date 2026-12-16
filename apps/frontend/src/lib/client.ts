@@ -7,13 +7,17 @@
  */
 
 import { createClient } from '@chatto/client';
+import { createIndexedDbUserDirectoryStorage } from '$lib/storage/userDirectoryStorage';
 import { connectQueryCaches } from '$lib/query/cacheRegistry';
 import { serverUi } from '$lib/state/server/serverUi';
 
 export const client = createClient({
   storage: 'device',
   originServer: true,
-  liveServers: 'selected'
+  liveServers: 'selected',
+  discoverFeatures: true,
+  loadUserDirectory: true,
+  userDirectoryStorage: createIndexedDbUserDirectoryStorage()
 });
 
 // Create each store's UI state when the registry creates the store, outside
@@ -30,6 +34,8 @@ if (import.meta.hot) import.meta.hot.dispose(() => client.close());
 
 /** The client's servers, sessions, and stores. */
 export const serverRegistry = client.registry;
+/** Explicit discovery sources, without sidebar registration or authentication. */
+export const knownServers = client.knownServers;
 /** The client's server connections. */
 export const serverConnectionManager = client.connections;
 /** The client's event buses and realtime transports. */

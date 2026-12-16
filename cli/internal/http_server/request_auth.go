@@ -8,11 +8,12 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/core"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/core"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 type authenticationValidationErrorKey struct{}
@@ -162,6 +163,7 @@ func (s *HTTPServer) bearerPresentedCredential(ctx context.Context, token string
 			OAuthClientID:           oauthClientIDForRuntimeCredential(credential),
 			ExpiresAt:               credential.ExpiresAt,
 			PrivilegedModeExpiresAt: credential.PrivilegedModeExpiresAt,
+			PrivilegedRoles:         credential.PrivilegedRoles,
 		},
 	}, true, nil
 }
@@ -174,7 +176,7 @@ func (s *HTTPServer) bearerPresentedCredential(ctx context.Context, token string
 // temporarily unavailable instead of unauthenticated. A client that cannot
 // renew its credential, such as a cookie session, would otherwise ask the
 // user to sign in again.
-func (s *HTTPServer) credentialUser(ctx context.Context, userID string) (*evtv1.User, error) {
+func (s *HTTPServer) credentialUser(ctx context.Context, userID string) (*readmodel.User, error) {
 	lookup := s.core.GetUser
 	if s.credentialUserLookup != nil {
 		lookup = s.credentialUserLookup

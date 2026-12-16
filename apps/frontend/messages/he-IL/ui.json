@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "עזרה",
     "toggle_sidebar": "החלף את סרגל הצד",
     "notifications": "התראות",
     "open_quick_switcher": "פתח את המחליף המהיר",
-    "quick_switcher_shortcut": "מחליף מהיר (Cmd+K)",
     "realtime_paused": "עדכונים בזמן אמת הושהו. מתחבר מחדש...",
     "update_available": "זמינה גרסה חדשה",
     "reload": "טען מחדש",
-    "sign_out": "צא",
     "close": "סגירה",
     "auth_status": {
       "origin_title": "פג תוקף ההפעלה",
@@ -66,12 +65,14 @@
       "loading": "טוען..."
     },
     "image_modal": {
+      "open_larger": "פתח בתצוגה גדולה",
       "previous": "תמונה קודמת",
       "next": "התמונה הבאה",
       "fallback_alt": "תמונה",
       "zoom_in": "הגדלה",
       "zoom_out": "הקטנה",
       "fit": "התאמה",
+      "pause_animation": "השהה הנפשה",
       "details": "פרטים",
       "file_type": "סוג קובץ"
     },
@@ -81,7 +82,8 @@
     "combobox": {
       "loading": "טוען...",
       "empty": "אין התאמות",
-      "clear": "ברור"
+      "clear": "ברור",
+      "remove": "הסר את {label}"
     },
     "expiry": {
       "24h": "24 שעות",
@@ -94,8 +96,7 @@
       "error_future": "זמן התפוגה חייב להיות בעתיד."
     },
     "form": {
-      "required": "נדרש",
-      "max_bytes": "מקסימום {max} בתים; תווים מסוימים משתמשים ביותר מבייט אחד."
+      "required": "נדרש"
     },
     "dates": {
       "today": "היום",

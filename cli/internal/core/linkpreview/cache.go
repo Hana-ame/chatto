@@ -6,14 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"time"
+
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/jetstreamutil"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 // ErrCachedFailure is returned by Cache.Get when the URL was previously fetched
@@ -141,7 +142,7 @@ func (c *Cache) SetFailure(ctx context.Context, url string, reason string) error
 
 func (c *Cache) setWithTTL(ctx context.Context, key string, data []byte, ttl time.Duration) error {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for range 3 {
 		if _, err := c.kv.Create(ctx, key, data, jetstream.KeyTTL(ttl)); err == nil {
 			return nil
 		} else if !jetstreamutil.IsSequenceConflict(err) {

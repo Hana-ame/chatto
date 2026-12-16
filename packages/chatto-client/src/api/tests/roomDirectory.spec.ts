@@ -6,12 +6,14 @@ import { createRoomDirectoryAPI } from '../roomDirectory.js';
 import { RoomDirectoryService } from '@chatto/api-types/api/v1/room_directory_connect';
 import { fakeServer, mockService, receivedRequest } from '../../testing/fakeServer.js';
 import { RoomThreadingMode } from '../../util/roomThreading.js';
+import { Timestamp } from '@bufbuild/protobuf';
 
 const Permission = {
   Attach: 'message.attach',
   BanMember: 'room.remove-member',
   CreateRoom: 'room.create',
   EchoMessage: 'message.echo',
+  PinMessages: 'message.pin',
   JoinRoom: 'room.join',
   ManageMessage: 'message.manage',
   ManageRoom: 'room.manage',
@@ -33,6 +35,63 @@ function directoryAPI() {
 describe('createRoomDirectoryAPI', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+  });
+
+  it('maps creation time and accepts older servers without it', async () => {
+    mocks.getRoom.mockReturnValueOnce({
+      room: {
+        room: {
+          id: 'room',
+          createdAt: Timestamp.fromDate(new Date('2026-01-02T03:04:05Z'))
+        }
+      }
+    });
+    mocks.getRoom.mockReturnValueOnce({ room: { room: { id: 'legacy' } } });
+    const api = directoryAPI();
+    expect(await api.getRoom('room')).toMatchObject({
+      createdAt: '2026-01-02T03:04:05.000Z'
+    });
+    expect(await api.getRoom('legacy')).toMatchObject({ createdAt: null });
+  });
+
+  it.each([true, false, undefined])(
+    'preserves rejoin authority %s independently of membership',
+    async (canRejoin) => {
+      mocks.getRoom.mockReturnValue({
+        room: {
+          room: { id: 'joined', kind: RoomKind.CHANNEL },
+          viewerState: {
+            isMember: true,
+            canRejoin,
+            permissions: [{ permission: 'room.join', granted: false }]
+          }
+        }
+      });
+      const room = await directoryAPI().getRoom('joined');
+      expect(room?.canRejoin).toBe(canRejoin);
+      expect(room?.canJoinRoom).toBe(false);
+    }
+  );
+
+  it('maps DM posting timestamps through list, get, and batch reads', async () => {
+    const lastMessageAt = Timestamp.fromDate(new Date('2026-10-20T12:00:00Z'));
+    const lastRootMessageAt = Timestamp.fromDate(new Date('2026-10-10T12:00:00Z'));
+    const entry = {
+      room: { id: 'dm', kind: RoomKind.DM },
+      lastMessageAt,
+      lastRootMessageAt
+    };
+    mocks.listRooms.mockReturnValue({ rooms: [entry] });
+    mocks.getRoom.mockReturnValue({ room: entry });
+    mocks.batchGetRooms.mockReturnValue({ rooms: [entry] });
+    const api = directoryAPI();
+    const expected = {
+      lastMessageAt: '2026-10-20T12:00:00.000Z',
+      lastRootMessageAt: '2026-10-10T12:00:00.000Z'
+    };
+    expect(await api.listRooms(RoomDirectoryScope.DMS)).toMatchObject([expected]);
+    expect(await api.getRoom('dm')).toMatchObject(expected);
+    expect(await api.batchGetRooms(['dm'])).toMatchObject([expected]);
   });
 
   it('collects all directory pages with the same scope and cancels with the caller signal', async () => {
@@ -99,41 +158,57 @@ describe('createRoomDirectoryAPI', () => {
     });
     expect(rooms).toEqual([
       {
+        createdAt: null,
         id: 'room-1',
         name: 'general',
         description: 'Lobby channel',
         kind: RoomKind.CHANNEL,
         archived: false,
         isUniversal: true,
+        isPrivate: false,
         slowModeSeconds: 0,
         threadingMode: RoomThreadingMode.ENABLED,
         slowModeNextPostAt: null,
+        lastMessageAt: null,
+        lastRootMessageAt: null,
         isMember: true,
         hasUnread: true,
         canReadMessages: null,
+        canInvite: false,
+        canShareHistory: false,
+        invitation: undefined,
         canJoinRoom: false,
-        canManageRoom: false
+        canManageRoom: false,
+        canManageNotice: false
       },
       {
         id: 'room-2',
         name: 'random',
         description: null,
+        createdAt: null,
         kind: RoomKind.DM,
         archived: true,
         isUniversal: false,
+        isPrivate: false,
         slowModeSeconds: 0,
         threadingMode: RoomThreadingMode.ENABLED,
         slowModeNextPostAt: null,
+        lastMessageAt: null,
+        lastRootMessageAt: null,
         isMember: true,
         hasUnread: false,
         canReadMessages: null,
+        canInvite: false,
+        canShareHistory: false,
+        invitation: undefined,
         canJoinRoom: true,
-        canManageRoom: false
+        canManageRoom: false,
+        canManageNotice: false
       }
     ]);
   });
 
-  it('gets one room and maps viewer permissions', async () => {
+  it('gets one private room and maps viewer permissions', async () => {
     mocks.getRoom.mockReturnValue({
       room: {
         room: {
@@ -142,22 +217,26 @@ describe('createRoomDirectoryAPI', () => {
           description: 'Lobby channel',
           kind: RoomKind.CHANNEL,
           archived: false,
-          universal: true
+          universal: false,
+          private: true
         },
-        viewerState: roomViewerState({
-          isMember: true,
-          hasUnread: true,
-          [Permission.JoinRoom]: false,
-          [Permission.PostMessage]: true,
-          [Permission.ReadMessages]: true,
-          [Permission.PostInThread]: true,
-          [Permission.Attach]: false,
-          [Permission.React]: true,
-          [Permission.EchoMessage]: true,
-          [Permission.ManageMessage]: false,
-          [Permission.ManageRoom]: true,
-          [Permission.BanMember]: false
-        })
+        viewerState: {
+          ...roomViewerState({
+            isMember: true,
+            hasUnread: true,
+            [Permission.JoinRoom]: false,
+            [Permission.PostMessage]: true,
+            [Permission.ReadMessages]: true,
+            [Permission.PostInThread]: true,
+            [Permission.Attach]: false,
+            [Permission.React]: true,
+            [Permission.EchoMessage]: true,
+            [Permission.ManageMessage]: false,
+            [Permission.ManageRoom]: true,
+            [Permission.BanMember]: false
+          }),
+          canShareHistory: true
+        }
       }
     });
 
@@ -166,28 +245,55 @@ describe('createRoomDirectoryAPI', () => {
 
     expect(receivedRequest(mocks.getRoom)).toMatchObject({ roomId: 'room-1' });
     expect(room).toEqual({
+      createdAt: null,
       id: 'room-1',
       name: 'general',
       description: 'Lobby channel',
       hasLimitedMessageAccess: false,
       kind: RoomKind.CHANNEL,
       archived: false,
-      isUniversal: true,
+      isUniversal: false,
+      isPrivate: true,
       slowModeSeconds: 0,
       threadingMode: RoomThreadingMode.ENABLED,
       slowModeNextPostAt: null,
+      lastMessageAt: null,
+      lastRootMessageAt: null,
       isMember: true,
       hasUnread: true,
       canReadMessages: true,
+      canInvite: false,
+      canShareHistory: true,
+      invitation: undefined,
       canJoinRoom: false,
       canPostMessage: true,
       canPostInThread: true,
       canAttach: false,
       canReact: true,
       canEchoMessage: true,
+      canPinMessages: false,
       canManageOthersMessage: false,
       canManageRoom: true,
+      canManageNotice: false,
       canBanRoomMembers: false
+    });
+  });
+
+  it('maps pin permission independently of room management', async () => {
+    mocks.getRoom.mockReturnValue({
+      room: {
+        room: { id: 'room-1', kind: RoomKind.CHANNEL },
+        viewerState: roomViewerState({
+          isMember: true,
+          [Permission.PinMessages]: true,
+          hasUnread: false,
+          [Permission.ManageRoom]: false
+        })
+      }
+    });
+    expect(await directoryAPI().getRoom('room-1')).toMatchObject({
+      canPinMessages: true,
+      canManageRoom: false
     });
   });
 

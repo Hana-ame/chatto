@@ -10,16 +10,53 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/email"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/email"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
+
+// BenchmarkGetViewer measures the authenticated handler with a warm core and embedded NATS.
+// Credential validation, transport encoding, and fixture setup are outside the timed loop.
+func BenchmarkGetViewer(b *testing.B) {
+	for _, role := range []string{"member", core.RoleModerator, core.RoleOwner} {
+		b.Run(role, func(b *testing.B) {
+			env := newConnectAPITestEnvWithTimeout(b, 10*time.Minute)
+			if role != "member" {
+				require.NoError(b, env.core.AssignServerRole(env.ctx, core.SystemActorID, env.viewer.Id, role))
+			}
+			ctx := authctx.WithCredential(withCaller(env.ctx, env.viewer), authctx.RuntimeCredential{
+				UserID: env.viewer.Id, Kind: authctx.RuntimeCredentialKindCookieSession,
+			})
+			measure := func(b *testing.B, ctx context.Context) {
+				req := connect.NewRequest(&apiv1.GetViewerRequest{})
+				_, err := env.viewerService.GetViewer(ctx, req)
+				require.NoError(b, err)
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := env.viewerService.GetViewer(ctx, req); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			b.Run("inactive", func(b *testing.B) { measure(b, ctx) })
+			if role != "member" {
+				b.Run("active", func(b *testing.B) {
+					measure(b, privilegedModeContext(ctx, time.Now().Add(core.PrivilegedModeWindow), role))
+				})
+			}
+		})
+	}
+}
 
 func TestViewerServicePrivilegedModeLifecycle(t *testing.T) {
 	env := newConnectAPITestEnv(t)
@@ -46,9 +83,14 @@ func TestViewerServicePrivilegedModeLifecycle(t *testing.T) {
 			Handle:                  credentials.AccessToken,
 			ExpiresAt:               validated.ExpiresAt,
 			PrivilegedModeExpiresAt: validated.PrivilegedModeExpiresAt,
+			PrivilegedRoles:         validated.PrivilegedRoles,
 		})
 	}
 
+	// The same owner can activate a moderation role without activating owner.
+	if err := env.core.AssignServerRole(env.ctx, core.SystemActorID, owner.Id, core.RoleModerator); err != nil {
+		t.Fatal(err)
+	}
 	unarmed, err := env.viewerService.GetViewer(requestContext(), connect.NewRequest(&apiv1.GetViewerRequest{}))
 	if err != nil {
 		t.Fatalf("GetViewer unarmed: %v", err)
@@ -60,10 +102,46 @@ func TestViewerServicePrivilegedModeLifecycle(t *testing.T) {
 		t.Fatal("unarmed owner has effective system capability")
 	}
 
+	preview := unarmed.Msg.PrivilegedMode.GetRoleSelection().GetPermissionPreview()
+	require.Equal(t, apiv1.PrivilegedPermissionPreview_BASIS_ALL_PROTECTED_ROLES_ACTIVE, preview.GetBasis())
+	require.True(t, apiCapabilityGranted(preview.GetGrants(), viewerCapabilityAdminViewSystem))
+	if roles := unarmed.Msg.PrivilegedMode.GetRoleSelection().GetAvailableRoles(); !slices.Equal(roles, []string{core.RoleModerator, core.RoleOwner}) {
+		t.Fatalf("selectable roles = %v", roles)
+	}
+	activateRoles := func(names ...string) (*connect.Response[apiv1.ActivatePrivilegedRolesResponse], error) {
+		return env.viewerService.ActivatePrivilegedRoles(requestContext(), connect.NewRequest(&apiv1.ActivatePrivilegedRolesRequest{RoleNames: names}))
+	}
+	if _, err := activateRoles(core.RoleAdmin); errorCode(err) != connect.CodePermissionDenied {
+		t.Fatalf("unassigned role error = %v", err)
+	}
+	if _, err := activateRoles(); errorCode(err) != connect.CodeInvalidArgument {
+		t.Fatalf("empty role selection error = %v", err)
+	}
+	moderator, err := activateRoles(core.RoleModerator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apiCapabilityGranted(moderator.Msg.Capabilities.Grants, viewerCapabilityAdminViewSystem) {
+		t.Fatal("moderator selection activated the owner override")
+	}
+	if can, err := env.core.HasServerPermission(requestContext(), owner.Id, core.PermRoomMemberRemove); err != nil || !can {
+		t.Fatalf("selected moderator grant = %t, %v", can, err)
+	}
+	if can, err := env.core.CanAdminSystemView(requestContext(), owner.Id); err != nil || can {
+		t.Fatalf("persisted owner override = %t, %v", can, err)
+	}
+	if _, err := env.viewerService.DeactivatePrivilegedMode(requestContext(), connect.NewRequest(&apiv1.DeactivatePrivilegedModeRequest{})); err != nil {
+		t.Fatal(err)
+	}
 	activated, err := env.viewerService.ActivatePrivilegedMode(requestContext(), connect.NewRequest(&apiv1.ActivatePrivilegedModeRequest{}))
 	if err != nil {
 		t.Fatalf("ActivatePrivilegedMode: %v", err)
 	}
+	require.True(t, proto.Equal(preview.GetViewerPermissions(), activated.Msg.ViewerPermissions))
+	ordinary := activated.Msg.PrivilegedMode.RoleSelection.PermissionPreview
+	require.Equal(t, apiv1.PrivilegedPermissionPreview_BASIS_NO_PROTECTED_ROLES_ACTIVE, ordinary.GetBasis())
+	require.True(t, proto.Equal(ordinary.ViewerPermissions, unarmed.Msg.ViewerPermissions))
+	require.False(t, apiCapabilityGranted(ordinary.Grants, viewerCapabilityAdminViewSystem))
 	if !activated.Msg.GetPrivilegedMode().GetActive() || activated.Msg.GetPrivilegedMode().GetExpiresAt() == nil {
 		t.Fatalf("activated privileged mode = %+v, want active deadline", activated.Msg.GetPrivilegedMode())
 	}
@@ -80,14 +158,26 @@ func TestViewerServicePrivilegedModeLifecycle(t *testing.T) {
 	if !apiCapabilityGranted(armed.Msg.GetCapabilities().GetGrants(), viewerCapabilityAdminViewSystem) {
 		t.Fatal("armed owner lacks effective system capability")
 	}
+	if !proto.Equal(activated.Msg.GetCapabilities(), armed.Msg.GetCapabilities()) ||
+		!proto.Equal(activated.Msg.GetViewerPermissions(), armed.Msg.GetViewerPermissions()) {
+		t.Fatal("activation authorization differs from GetViewer")
+	}
 	activationLog, err := env.core.ListEventLog(requestContext(), owner.Id, core.EventLogQuery{
 		Filter: core.EventLogFilter{EventType: "PrivilegedModeActivatedEvent", ActorID: owner.Id},
 	})
 	if err != nil {
 		t.Fatalf("ListEventLog activation: %v", err)
 	}
-	if len(activationLog.Entries) != 1 {
-		t.Fatalf("privileged-mode activation audit entries = %d, want 1", len(activationLog.Entries))
+	if len(activationLog.Entries) != 2 {
+		t.Fatalf("privileged-mode activation audit entries = %d, want 2", len(activationLog.Entries))
+	}
+
+	// The event log is newest first. The legacy request selected both assigned
+	// roles, while the earlier picker request selected only moderator.
+	for i, want := range [][]string{{core.RoleModerator, core.RoleOwner}, {core.RoleModerator}} {
+		var event evtv1.Event
+		require.NoError(t, protojson.Unmarshal([]byte(activationLog.Entries[i].PayloadJSON), &event))
+		require.Equal(t, want, event.GetPrivilegedModeActivated().GetRoleNames())
 	}
 
 	armedContext := requestContext()
@@ -107,16 +197,186 @@ func TestViewerServicePrivilegedModeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEventLog deactivation: %v", err)
 	}
-	if len(deactivationLog.Entries) != 1 {
-		t.Fatalf("privileged-mode deactivation audit entries = %d, want 1", len(deactivationLog.Entries))
+	if len(deactivationLog.Entries) != 2 {
+		t.Fatalf("privileged-mode deactivation audit entries = %d, want 2", len(deactivationLog.Entries))
 	}
 	disarmed, err := env.viewerService.GetViewer(requestContext(), connect.NewRequest(&apiv1.GetViewerRequest{}))
 	if err != nil {
 		t.Fatalf("GetViewer disarmed: %v", err)
 	}
+	require.True(t, proto.Equal(preview, deactivated.Msg.PrivilegedMode.RoleSelection.PermissionPreview))
 	if disarmed.Msg.GetPrivilegedMode().GetActive() {
 		t.Fatal("deactivated privileged mode remains active")
 	}
+	if !proto.Equal(deactivated.Msg.GetCapabilities(), disarmed.Msg.GetCapabilities()) ||
+		!proto.Equal(deactivated.Msg.GetViewerPermissions(), disarmed.Msg.GetViewerPermissions()) {
+		t.Fatal("deactivation authorization differs from GetViewer")
+	}
+}
+
+func TestViewerCookieActivationAuditsExplicitRoleSelection(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	user := env.viewer
+	require.NoError(t, env.core.AssignOwnerRole(env.ctx, user.Id))
+	require.NoError(t, env.core.AssignServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleModerator))
+	require.NoError(t, env.core.GrantUserPermission(env.ctx, core.SystemActorID, user.Id, core.PermAdminAuditView))
+	handle, _, err := env.core.CreateCookieSession(env.ctx, user.Id, "password_login")
+	require.NoError(t, err)
+	ctx := authctx.WithCredential(withCaller(env.ctx, user), authctx.RuntimeCredential{
+		Kind: authctx.RuntimeCredentialKindCookieSession, UserID: user.Id, Handle: handle,
+	})
+
+	response, err := env.viewerService.ActivatePrivilegedRoles(ctx, connect.NewRequest(&apiv1.ActivatePrivilegedRolesRequest{
+		RoleNames: []string{core.RoleModerator},
+	}))
+	require.NoError(t, err)
+	log, err := env.core.ListEventLog(ctx, user.Id, core.EventLogQuery{
+		Filter: core.EventLogFilter{EventType: "PrivilegedModeActivatedEvent", ActorID: user.Id},
+	})
+	require.NoError(t, err)
+	require.Len(t, log.Entries, 1)
+	var event evtv1.Event
+	require.NoError(t, protojson.Unmarshal([]byte(log.Entries[0].PayloadJSON), &event))
+	activation := event.GetPrivilegedModeActivated()
+	require.Equal(t, []string{core.RoleModerator}, activation.GetRoleNames())
+	require.True(t, proto.Equal(response.Msg.PrivilegedMode.ExpiresAt, activation.GetExpiresAt()))
+}
+
+func TestViewerLegacyActivationRetryKeepsStoredSelection(t *testing.T) {
+	for _, kind := range []authctx.RuntimeCredentialKind{authctx.RuntimeCredentialKindBearerToken, authctx.RuntimeCredentialKindCookieSession} {
+		t.Run(string(kind), func(t *testing.T) {
+			env := newConnectAPITestEnv(t)
+			user := env.viewer
+			require.NoError(t, env.core.AssignServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleModerator))
+			var handle string
+			if kind == authctx.RuntimeCredentialKindCookieSession {
+				id, _, err := env.core.CreateCookieSession(env.ctx, user.Id, "password_login")
+				require.NoError(t, err)
+				handle = id
+			} else {
+				tokens, err := env.core.CreateBearerSessionWithSource(env.ctx, user.Id, "password_login")
+				require.NoError(t, err)
+				handle = tokens.AccessToken
+			}
+			// Reuse the request credential to exercise a retry even when authentication
+			// preceded the first activation. The persisted session owns the selection.
+			ctx := authctx.WithCredential(withCaller(env.ctx, user), authctx.RuntimeCredential{UserID: user.Id, Handle: handle, Kind: kind})
+			activate := func() *apiv1.ActivatePrivilegedModeResponse {
+				t.Helper()
+				res, err := env.viewerService.ActivatePrivilegedMode(ctx, connect.NewRequest(&apiv1.ActivatePrivilegedModeRequest{}))
+				require.NoError(t, err)
+				return res.Msg
+			}
+			require.NoError(t, env.core.GrantUserPermission(env.ctx, core.SystemActorID, user.Id, core.PermAdminAuditView))
+			first := activate()
+			require.False(t, apiCapabilityGranted(first.Capabilities.Grants, viewerCapabilityAdminViewSystem))
+			require.NoError(t, env.core.RevokeServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleModerator))
+			retry := activate()
+			require.False(t, retry.PrivilegedMode.Available)
+			require.True(t, proto.Equal(first.PrivilegedMode.ExpiresAt, retry.PrivilegedMode.ExpiresAt))
+			require.NoError(t, env.core.AssignOwnerRole(env.ctx, user.Id))
+			retry = activate()
+			require.Equal(t, []string{core.RoleOwner}, retry.PrivilegedMode.RoleSelection.AvailableRoles)
+			require.True(t, proto.Equal(first.PrivilegedMode.ExpiresAt, retry.PrivilegedMode.ExpiresAt))
+			require.False(t, apiCapabilityGranted(retry.Capabilities.Grants, viewerCapabilityAdminViewSystem))
+			_, err := env.viewerService.ActivatePrivilegedRoles(ctx, connect.NewRequest(&apiv1.ActivatePrivilegedRolesRequest{RoleNames: []string{core.RoleOwner}}))
+			require.Equal(t, connect.CodeInvalidArgument, errorCode(err))
+			log, err := env.core.ListEventLog(ctx, user.Id, core.EventLogQuery{
+				Filter: core.EventLogFilter{EventType: "PrivilegedModeActivatedEvent", ActorID: user.Id},
+			})
+			require.NoError(t, err)
+			require.Len(t, log.Entries, 1)
+			var event evtv1.Event
+			require.NoError(t, protojson.Unmarshal([]byte(log.Entries[0].PayloadJSON), &event))
+			require.Equal(t, []string{core.RoleModerator}, event.GetPrivilegedModeActivated().GetRoleNames())
+			if kind == authctx.RuntimeCredentialKindCookieSession {
+				session, err := env.core.ValidateCookieCredential(ctx, handle)
+				require.NoError(t, err)
+				require.Equal(t, []string{core.RoleModerator}, session.PrivilegedRoles)
+			} else {
+				session, err := env.core.ValidatePublicBearerCredential(ctx, handle)
+				require.NoError(t, err)
+				require.Equal(t, []string{core.RoleModerator}, session.PrivilegedRoles)
+			}
+		})
+	}
+}
+
+func TestViewerCanEndShieldModeAfterLastProtectedRoleIsRevoked(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "shield-moderator", "Moderator", "password")
+	require.NoError(t, err)
+	require.NoError(t, env.core.AssignServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleModerator))
+	tokens, err := env.core.CreateBearerSessionWithSource(env.ctx, user.Id, "password_login")
+	require.NoError(t, err)
+	request := func() context.Context {
+		validated, err := env.core.ValidatePublicBearerCredential(env.ctx, tokens.AccessToken)
+		require.NoError(t, err)
+		return authctx.WithCredential(withCaller(env.ctx, user), authctx.RuntimeCredential{UserID: user.Id, Handle: tokens.AccessToken, Kind: authctx.RuntimeCredentialKindBearerToken, PrivilegedModeExpiresAt: validated.PrivilegedModeExpiresAt, PrivilegedRoles: validated.PrivilegedRoles})
+	}
+	active, err := env.viewerService.ActivatePrivilegedRoles(request(), connect.NewRequest(&apiv1.ActivatePrivilegedRolesRequest{RoleNames: []string{core.RoleModerator}}))
+	require.NoError(t, err)
+	require.NoError(t, env.core.RevokeServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleModerator))
+	retry := func(want connect.Code) {
+		t.Helper()
+		_, err := env.viewerService.ActivatePrivilegedRoles(request(), connect.NewRequest(&apiv1.ActivatePrivilegedRolesRequest{RoleNames: []string{core.RoleModerator}}))
+		require.Equal(t, want, errorCode(err))
+		credential, ok := authctx.CredentialForContext(request())
+		require.True(t, ok)
+		require.Equal(t, []string{core.RoleModerator}, credential.PrivilegedRoles)
+		require.True(t, credential.PrivilegedModeExpiresAt.Equal(active.Msg.PrivilegedMode.ExpiresAt.AsTime()))
+		allowed, err := env.core.HasServerPermission(request(), user.Id, core.PermRoomMemberRemove)
+		require.NoError(t, err)
+		require.False(t, allowed)
+	}
+	retry(connect.CodeFailedPrecondition)
+	viewer, err := env.viewerService.GetViewer(request(), connect.NewRequest(&apiv1.GetViewerRequest{}))
+	require.NoError(t, err)
+	state := viewer.Msg.PrivilegedMode
+	require.False(t, state.Available)
+	require.True(t, state.Active)
+	require.True(t, proto.Equal(active.Msg.PrivilegedMode.ExpiresAt, state.ExpiresAt))
+	require.NoError(t, env.core.AssignServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleAdmin))
+	retry(connect.CodePermissionDenied)
+	require.NoError(t, env.core.RevokeServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleAdmin))
+	_, err = env.viewerService.DeactivatePrivilegedMode(request(), connect.NewRequest(&apiv1.DeactivatePrivilegedModeRequest{}))
+	require.NoError(t, err)
+	require.NoError(t, env.core.AssignServerRole(env.ctx, core.SystemActorID, user.Id, core.RoleModerator))
+	viewer, err = env.viewerService.GetViewer(request(), connect.NewRequest(&apiv1.GetViewerRequest{}))
+	require.NoError(t, err)
+	require.False(t, viewer.Msg.PrivilegedMode.Active)
+}
+
+// A preview uses the same server scope as an active selection.
+func TestViewerPreviewsCustomProtectedRole(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	const helper = "room-helper"
+	require.NoError(t, env.core.GrantUserPermission(env.ctx, core.SystemActorID, env.viewer.Id, core.PermRoleManage))
+	_, err := env.core.AdminCreateServerRole(env.ctx, env.viewer.Id, core.AdminRoleInput{
+		Name: helper, DisplayName: "Room helper", RequiresShieldMode: true,
+	})
+	require.NoError(t, err)
+	user := env.viewer
+	require.NoError(t, env.core.AssignServerRole(env.ctx, core.SystemActorID, user.Id, helper))
+	require.NoError(t, env.core.GrantServerPermission(env.ctx, core.SystemActorID, helper, core.PermRoleAssign))
+	groups, err := env.core.ListRoomGroupsOrdered(env.ctx, core.KindChannel)
+	require.NoError(t, err)
+	room, err := env.core.CreateRoom(env.ctx, core.SystemActorID, core.KindChannel, groups[0].GetId(), "preview-room", "")
+	require.NoError(t, err)
+	require.NoError(t, env.core.GrantRoomPermission(env.ctx, core.SystemActorID, room.Id, helper, core.PermRoomMemberRemove))
+	handle, _, err := env.core.CreateCookieSession(env.ctx, user.Id, "password_login")
+	require.NoError(t, err)
+	ctx := authctx.WithCredential(withCaller(env.ctx, user), authctx.RuntimeCredential{
+		Kind: authctx.RuntimeCredentialKindCookieSession, UserID: user.Id, Handle: handle,
+	})
+	viewer, err := env.viewerService.GetViewer(ctx, connect.NewRequest(&apiv1.GetViewerRequest{}))
+	require.NoError(t, err)
+	preview := viewer.Msg.PrivilegedMode.GetRoleSelection().GetPermissionPreview()
+	require.Equal(t, apiv1.PrivilegedPermissionPreview_BASIS_ALL_PROTECTED_ROLES_ACTIVE, preview.GetBasis())
+	require.True(t, apiCapabilityGranted(preview.GetGrants(), viewerCapabilityAssignRoles))
+	require.False(t, apiCapabilityGranted(viewer.Msg.Capabilities.Grants, viewerCapabilityAssignRoles))
+	require.False(t, apiCapabilityGranted(preview.GetGrants(), viewerCapabilityAdminViewSystem))
+	require.False(t, apiPermissionGranted(preview.GetViewerPermissions().GetPermissions(), string(core.PermRoomMemberRemove)))
 }
 
 func TestViewerServicePrivilegedModeRejectsIneligibleCallers(t *testing.T) {
@@ -124,6 +384,9 @@ func TestViewerServicePrivilegedModeRejectsIneligibleCallers(t *testing.T) {
 	credentials, err := env.core.CreateBearerSessionWithSource(env.ctx, env.viewer.Id, "password_login")
 	if err != nil {
 		t.Fatalf("CreateBearerSessionWithSource: %v", err)
+	}
+	if err := env.core.GrantUserPermission(env.ctx, core.SystemActorID, env.viewer.Id, core.PermRoleManage); err != nil {
+		t.Fatal(err)
 	}
 	humanContext := withBearerCredential(env.ctx, env.viewer, credentials.AccessToken)
 	if _, err := env.viewerService.ActivatePrivilegedMode(humanContext, connect.NewRequest(&apiv1.ActivatePrivilegedModeRequest{})); errorCode(err) != connect.CodeFailedPrecondition {
@@ -137,6 +400,7 @@ func TestViewerServicePrivilegedModeRejectsIneligibleCallers(t *testing.T) {
 		t.Fatalf("unentitled activation wrote deadline %v", validated.PrivilegedModeExpiresAt)
 	}
 
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	bot, err := env.core.CreateBot(env.ctx, env.viewer.Id, "privileged_mode_bot", "Privileged Mode Bot")
 	if err != nil {
 		t.Fatalf("CreateBot: %v", err)
@@ -255,7 +519,7 @@ func TestMyAccountServiceUpdatesSelfProfileAndSettings(t *testing.T) {
 
 	if _, err := env.users.UpdateUserProfile(env.ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      env.viewer.Id,
-		DisplayName: stringPtr("No Auth"),
+		DisplayName: new("No Auth"),
 	})); errorCode(err) != connect.CodeUnauthenticated {
 		t.Fatalf("unauthenticated UpdateUserProfile code = %v, want unauthenticated", errorCode(err))
 	}
@@ -265,9 +529,9 @@ func TestMyAccountServiceUpdatesSelfProfileAndSettings(t *testing.T) {
 
 	profileResp, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      env.viewer.Id,
-		DisplayName: stringPtr("Connect Profile"),
-		Login:       stringPtr("connect-profile"),
-		Bio:         stringPtr("Connect profile bio"),
+		DisplayName: new("Connect Profile"),
+		Login:       new("connect-profile"),
+		Bio:         new("Connect profile bio"),
 	}))
 	if err != nil {
 		t.Fatalf("UpdateUserProfile: %v", err)
@@ -284,7 +548,7 @@ func TestMyAccountServiceUpdatesSelfProfileAndSettings(t *testing.T) {
 	}
 	if _, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId: env.viewer.Id,
-		Login:  stringPtr("connect-profile-blocked"),
+		Login:  new("connect-profile-blocked"),
 	})); errorCode(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("UpdateUserProfile during cooldown code = %v, want failed precondition (err=%v)", errorCode(err), err)
 	}
@@ -293,7 +557,7 @@ func TestMyAccountServiceUpdatesSelfProfileAndSettings(t *testing.T) {
 	}
 	bypassResp, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId: env.viewer.Id,
-		Login:  stringPtr("connect-profile-bypass"),
+		Login:  new("connect-profile-bypass"),
 	}))
 	if err != nil {
 		t.Fatalf("UpdateUserProfile with own cooldown bypass: %v", err)
@@ -356,6 +620,72 @@ func TestMyAccountServiceUpdatesSelfProfileAndSettings(t *testing.T) {
 	}
 }
 
+func TestMyAccountServiceRejectsPasswordChangesWhenDirectLoginDisabled(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	env.api.config.Auth.DirectLogin = new(false)
+	for _, tc := range []struct{ login, password string }{
+		{"sso-passwordless", ""},
+		{"sso-with-password", "oldpassword123"},
+	} {
+		user, err := env.core.CreateUser(env.ctx, core.SystemActorID, tc.login, "SSO User", tc.password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An invalid body must still hit the policy gate before validation.
+		_, err = env.account.ChangePassword(withCaller(env.ctx, user), connect.NewRequest(&apiv1.ChangePasswordRequest{}))
+		if errorCode(err) != connect.CodePermissionDenied {
+			t.Fatalf("ChangePassword code = %v, want permission_denied", errorCode(err))
+		}
+		hasPassword, err := env.core.HasPassword(env.ctx, user.Id)
+		if err != nil || hasPassword != (tc.password != "") {
+			t.Fatalf("stored password changed: hasPassword=%v, err=%v", hasPassword, err)
+		}
+	}
+}
+
+func TestSSOOnlyFreshAuthentication(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	env.api.config.Auth.DirectLogin = new(false)
+	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "sso-fresh-user", "SSO User", "oldpassword123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshToken, err := env.core.CreateAuthTokenWithSource(env.ctx, user.Id, "oidc_login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshCtx := withBearerCredential(env.ctx, user, freshToken)
+	caller, err := requireCaller(freshCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.api.requireFreshCredential(freshCtx, caller, ""); err != nil {
+		t.Fatalf("fresh SSO credential rejected: %v", err)
+	}
+	sessionID, _, err := env.core.CreateCookieSession(env.ctx, user.Id, "oidc_login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookieCtx := authctx.WithCredential(withCaller(env.ctx, user), authctx.RuntimeCredential{
+		Kind: authctx.RuntimeCredentialKindCookieSession, UserID: user.Id, Handle: sessionID,
+	})
+	if err := env.api.requireFreshCredential(cookieCtx, caller, ""); err != nil {
+		t.Fatalf("fresh SSO cookie rejected: %v", err)
+	}
+	delegatedToken, err := env.core.CreateAuthTokenWithSource(env.ctx, user.Id, "oauth_code_exchange")
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegatedCtx := withBearerCredential(env.ctx, user, delegatedToken)
+	if err := env.api.requireFreshCredentialOrPassword(delegatedCtx, caller, "oldpassword123"); !errors.Is(err, core.ErrFreshAuthRequired) {
+		t.Fatalf("password proof on SSO-only server = %v, want fresh auth required", err)
+	}
+	env.api.config.Auth.DirectLogin = new(true)
+	if err := env.api.requireFreshCredentialOrPassword(delegatedCtx, caller, "oldpassword123"); err != nil {
+		t.Fatalf("password proof with direct login enabled: %v", err)
+	}
+}
+
 func TestMyAccountServiceSetsPassword(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	passwordless, err := env.core.CreateUser(env.ctx, core.SystemActorID, "connect-passwordless", "Connect Passwordless", "")
@@ -378,6 +708,11 @@ func TestMyAccountServiceSetsPassword(t *testing.T) {
 		Password: "newpassword456",
 	})); errorCode(err) != connect.CodeUnauthenticated {
 		t.Fatalf("unauthenticated ChangePassword code = %v, want unauthenticated", errorCode(err))
+	}
+	for _, password := range []string{strings.Repeat("a", 73), strings.Repeat("a", 128), strings.Repeat("😀", 18) + "a", strings.Repeat("😀", 32)} {
+		if _, err := env.account.ChangePassword(ctx, connect.NewRequest(&apiv1.ChangePasswordRequest{Password: password})); errorCode(err) != connect.CodeInvalidArgument || !errors.Is(err, core.ErrPasswordTooLong) {
+			t.Fatalf("overlength ChangePassword = %v", err)
+		}
 	}
 	if _, err := env.account.ChangePassword(ctx, connect.NewRequest(&apiv1.ChangePasswordRequest{})); errorCode(err) != connect.CodeInvalidArgument {
 		t.Fatalf("empty ChangePassword code = %v, want invalid_argument", errorCode(err))
@@ -432,7 +767,7 @@ func TestMyAccountServiceManagesVerifiedEmails(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	ctx := withCaller(env.ctx, env.viewer)
 	mailer := email.NewMockSender(true)
-	env.api.emailSender = mailer
+	env.api.emailQueue = mailer
 
 	// The account requests a code through the authenticated API. The address is
 	// not verified until the code delivered by the configured sender is confirmed.
@@ -501,7 +836,7 @@ func TestMyAccountServiceBindsVerifiedEmailRequestsToExpectedUser(t *testing.T) 
 	env := newConnectAPITestEnv(t)
 	ctx := withCaller(env.ctx, env.viewer)
 	mailer := email.NewMockSender(true)
-	env.api.emailSender = mailer
+	env.api.emailQueue = mailer
 	otherUserID := "U-another-account"
 
 	if _, err := env.account.ListVerifiedEmails(ctx, connect.NewRequest(&apiv1.ListVerifiedEmailsRequest{
@@ -591,6 +926,55 @@ func TestUserServiceAvatarAndMyAccountServiceDeletion(t *testing.T) {
 	}
 	if user := uploadAvatarResp.Msg.GetUser(); user.GetId() != env.viewer.Id || user.GetAvatarUrl() == "" {
 		t.Fatalf("UploadAvatar user = %+v, want viewer with avatar URL", user)
+	}
+	// Responses send resized avatars, never the stored image.
+	// 【本地改动 2026-12-13 合并上游】上游断言头像 URL 带 `/t/`（请求期 transform）。
+	// fork 的 GetTransformedServerAssetURL 忽略 width/height/fit（见
+	// core/attachments.go 的【本地改动 2026-09-13】注释：头像在上传期就已缩放并压成
+	// 有损 WebP，请求期没有第二份更小的字节），URL 形如 /assets/server/{key}。
+	if got := uploadAvatarResp.Msg.GetUser().GetAvatarUrl(); !strings.Contains(got, "/assets/server/") {
+		t.Fatalf("UploadAvatar avatar URL = %q, want a server asset URL", got)
+	}
+	batchResp, err := env.users.BatchGetUsers(ctx, connect.NewRequest(&apiv1.BatchGetUsersRequest{UserIds: []string{env.viewer.Id}}))
+	if err != nil {
+		t.Fatalf("BatchGetUsers: %v", err)
+	}
+	if len(batchResp.Msg.GetUsers()) != 1 {
+		t.Fatalf("BatchGetUsers returned %d users, want 1", len(batchResp.Msg.GetUsers()))
+	}
+	directoryUser := batchResp.Msg.GetUsers()[0].GetUser()
+	// 【本地改动 2026-12-13 合并上游】上游断言 large 带 `/t/` 且与 small 不同。
+	// fork 不产服务端资产衍生图，两个 URL 都指向同一份存储的 WebP（见
+	// core/attachments.go 的【本地改动 2026-09-13】），因此这里只校验形态。
+	if small, large := directoryUser.GetAvatarUrl(), directoryUser.GetAvatarUrlLarge(); !strings.Contains(large, "/assets/server/") {
+		t.Fatalf("BatchGetUsers avatar URLs = %q / %q, want server asset URLs", small, large)
+	}
+	// The admin member and realtime snapshot users follow the same contract.
+	adminMember, err := (&adminUserManagementService{api: env.api}).adminMember(ctx, core.AdminMember{ID: env.viewer.Id})
+	if err != nil {
+		t.Fatalf("adminMember: %v", err)
+	}
+	if small, large := adminMember.GetUser().GetAvatarUrl(), adminMember.GetUser().GetAvatarUrlLarge(); !strings.Contains(small, "/assets/server/") || !strings.Contains(large, "/assets/server/") {
+		t.Fatalf("admin member avatar URLs = %q / %q, want server asset URLs", small, large)
+	}
+	avatarRecord, err := env.core.GetUserAvatar(ctx, env.viewer.Id)
+	if err != nil {
+		t.Fatalf("GetUserAvatar: %v", err)
+	}
+	viewerUser, err := env.core.GetUser(ctx, env.viewer.Id)
+	if err != nil {
+		t.Fatalf("GetUser: %v", err)
+	}
+	snapshotUser, err := env.api.realtimeSnapshotUser(ctx, &core.HydratedUserContent{User: viewerUser, Avatar: avatarRecord})
+	if err != nil {
+		t.Fatalf("realtimeSnapshotUser: %v", err)
+	}
+	// 【本地改动 2026-12-13 合并上游】上游断言 large 带 `/t/` 且与 small 不同。
+	// fork 不做服务端资产衍生图（见 core/attachments.go 的
+	// 【本地改动 2026-09-13】注释），两个 URL 都指回同一份存储的 WebP，
+	// 形态是 /assets/server/{key}。
+	if large := snapshotUser.GetAvatarUrlLarge(); !strings.Contains(large, "/assets/server/") {
+		t.Fatalf("snapshot large avatar URL = %q, want a server asset URL", large)
 	}
 
 	deleteAvatarResp, err := env.users.DeleteAvatar(ctx, connect.NewRequest(&apiv1.DeleteAvatarRequest{UserId: env.viewer.Id}))
@@ -695,7 +1079,7 @@ func TestAdminUserServiceManagesOwnUsernameCooldown(t *testing.T) {
 			ctx := withArmedBearerCredential(env.ctx, user, token)
 			resp, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 				UserId: user.Id,
-				Login:  stringPtr("self-manager-second"),
+				Login:  new("self-manager-second"),
 			}))
 			if err != nil {
 				t.Fatalf("admin self rename during cooldown: %v", err)
@@ -723,13 +1107,13 @@ func TestAdminUserServiceManagesOwnUsernameCooldown(t *testing.T) {
 			// self-service cooldown rules again.
 			if _, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 				UserId: user.Id,
-				Login:  stringPtr("self-manager-third"),
+				Login:  new("self-manager-third"),
 			})); err != nil {
 				t.Fatalf("self rename after permission denial: %v", err)
 			}
 			if _, err := env.users.UpdateUserProfile(ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 				UserId: user.Id,
-				Login:  stringPtr("self-manager-denied"),
+				Login:  new("self-manager-denied"),
 			})); errorCode(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("second self rename after permission denial = %v, want failed_precondition", err)
 			}
@@ -755,7 +1139,7 @@ func TestAdminUserServiceUpdatesUsersAndClearsCooldown(t *testing.T) {
 
 	if _, err := env.users.UpdateUserProfile(env.ctx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      target.Id,
-		DisplayName: stringPtr("No Auth"),
+		DisplayName: new("No Auth"),
 	})); errorCode(err) != connect.CodeUnauthenticated {
 		t.Fatalf("unauthenticated UpdateUserProfile code = %v, want unauthenticated", errorCode(err))
 	}
@@ -772,7 +1156,7 @@ func TestAdminUserServiceUpdatesUsersAndClearsCooldown(t *testing.T) {
 	}
 	if _, err := env.users.UpdateUserProfile(withCaller(env.ctx, regular), connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      target.Id,
-		DisplayName: stringPtr("Denied"),
+		DisplayName: new("Denied"),
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("regular UpdateUserProfile code = %v, want permission_denied", errorCode(err))
 	}
@@ -792,7 +1176,7 @@ func TestAdminUserServiceUpdatesUsersAndClearsCooldown(t *testing.T) {
 	}
 	if _, err := env.users.UpdateUserProfile(withCaller(env.ctx, regular), connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId: regular.Id,
-		Login:  stringPtr("admin-user-regular-bypass"),
+		Login:  new("admin-user-regular-bypass"),
 	})); errorCode(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("regular self UpdateUserProfile during cooldown code = %v, want failed_precondition", errorCode(err))
 	}
@@ -836,7 +1220,7 @@ func TestAdminUserServiceUpdatesUsersAndClearsCooldown(t *testing.T) {
 	}
 	accountUpdateResp, err := env.users.UpdateUserProfile(withCaller(env.ctx, accountManager), connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      target.Id,
-		DisplayName: stringPtr("Account Managed Target"),
+		DisplayName: new("Account Managed Target"),
 	}))
 	if err != nil {
 		t.Fatalf("account manager UpdateUserProfile: %v", err)
@@ -886,6 +1270,19 @@ func TestAdminUserServiceUpdatesUsersAndClearsCooldown(t *testing.T) {
 	})); errorCode(err) != connect.CodeInvalidArgument {
 		t.Fatalf("empty UpdateUserProfile code = %v, want invalid_argument", errorCode(err))
 	}
+	for _, password := range []string{strings.Repeat("a", 72), strings.Repeat("😀", 18)} {
+		if _, err := env.adminUsers.ChangeUserPassword(adminCtx, connect.NewRequest(&adminv1.ChangeUserPasswordRequest{UserId: target.Id, Password: password})); err != nil {
+			t.Fatalf("72-byte ChangeUserPassword = %v", err)
+		}
+		if err := env.core.VerifyUserPassword(env.ctx, target.Id, password); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, password := range []string{strings.Repeat("a", 73), strings.Repeat("a", 128), strings.Repeat("😀", 18) + "a", strings.Repeat("😀", 32)} {
+		if _, err := env.adminUsers.ChangeUserPassword(adminCtx, connect.NewRequest(&adminv1.ChangeUserPasswordRequest{UserId: target.Id, Password: password})); errorCode(err) != connect.CodeInvalidArgument || !errors.Is(err, core.ErrPasswordTooLong) {
+			t.Fatalf("overlength ChangeUserPassword = %v", err)
+		}
+	}
 	if _, err := env.adminUsers.ChangeUserPassword(adminCtx, connect.NewRequest(&adminv1.ChangeUserPasswordRequest{
 		UserId: target.Id,
 	})); errorCode(err) != connect.CodeInvalidArgument {
@@ -908,8 +1305,8 @@ func TestAdminUserServiceUpdatesUsersAndClearsCooldown(t *testing.T) {
 	}
 	resp, err := env.users.UpdateUserProfile(adminCtx, connect.NewRequest(&apiv1.UpdateUserProfileRequest{
 		UserId:      target.Id,
-		DisplayName: stringPtr("Managed Target"),
-		Login:       stringPtr("managed-target"),
+		DisplayName: new("Managed Target"),
+		Login:       new("managed-target"),
 	}))
 	if err != nil {
 		t.Fatalf("UpdateUserProfile: %v", err)
@@ -1186,6 +1583,9 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 	if err := env.core.GrantUserPermission(env.ctx, core.SystemActorID, roleAssigner.Id, core.PermRoomMemberRemove); err != nil {
 		t.Fatalf("GrantUserPermission room.remove-member: %v", err)
 	}
+	if err := env.core.GrantUserPermission(env.ctx, core.SystemActorID, roleAssigner.Id, core.PermMessagePin); err != nil {
+		t.Fatalf("GrantUserPermission message.pin: %v", err)
+	}
 	roleAssignerCtx := withCaller(env.ctx, roleAssigner)
 	if _, err := env.adminUsers.GetMember(roleAssignerCtx, connect.NewRequest(&adminv1.GetMemberRequest{
 		Target: &adminv1.GetMemberRequest_UserId{UserId: target.Id},
@@ -1199,7 +1599,7 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("role.assign-only AssignRole: %v", err)
 	}
-	if !stringSliceContains(roleAssignerResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
+	if !slices.Contains(roleAssignerResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
 		t.Fatalf("role.assign-only AssignRole response = %+v, want assigned moderator", roleAssignerResp.Msg)
 	}
 	if roleAssignerResp.Msg.GetMember().GetHasVerifiedEmail() || len(roleAssignerResp.Msg.GetMember().GetVerifiedEmails()) != 0 || roleAssignerResp.Msg.GetMember().PrimaryVerifiedEmail != nil {
@@ -1212,7 +1612,7 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("role.assign-only RevokeRole: %v", err)
 	}
-	if stringSliceContains(roleAssignerRevokeResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
+	if slices.Contains(roleAssignerRevokeResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
 		t.Fatalf("role.assign-only RevokeRole response = %+v, want revoked moderator", roleAssignerRevokeResp.Msg)
 	}
 	if _, err := env.adminUsers.AssignRole(roleAssignerCtx, connect.NewRequest(&adminv1.AssignRoleRequest{
@@ -1228,7 +1628,7 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMember assignment limits: %v", err)
 	}
-	if !memberDetails.Msg.GetRoleAssignmentLimitsEnforced() || !stringSliceContains(memberDetails.Msg.GetAssignableRoleNames(), core.RoleModerator) || stringSliceContains(memberDetails.Msg.GetAssignableRoleNames(), core.RoleOwner) || stringSliceContains(memberDetails.Msg.GetAssignableRoleNames(), core.RoleEveryone) || stringSliceContains(memberDetails.Msg.GetRevocableRoleNames(), core.RoleEveryone) {
+	if !memberDetails.Msg.GetRoleAssignmentLimitsEnforced() || !slices.Contains(memberDetails.Msg.GetAssignableRoleNames(), core.RoleModerator) || slices.Contains(memberDetails.Msg.GetAssignableRoleNames(), core.RoleOwner) || slices.Contains(memberDetails.Msg.GetAssignableRoleNames(), core.RoleEveryone) || slices.Contains(memberDetails.Msg.GetRevocableRoleNames(), core.RoleEveryone) {
 		t.Fatalf("assignment limits = enforced:%v assignable:%v revocable:%v, want moderator but neither owner nor everyone", memberDetails.Msg.GetRoleAssignmentLimitsEnforced(), memberDetails.Msg.GetAssignableRoleNames(), memberDetails.Msg.GetRevocableRoleNames())
 	}
 
@@ -1239,7 +1639,7 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AssignRole: %v", err)
 	}
-	if !stringSliceContains(assignResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
+	if !slices.Contains(assignResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
 		t.Fatalf("AssignRole response = %+v, want assigned moderator", assignResp.Msg)
 	}
 	roles, err := env.core.GetUserRoles(env.ctx, target.Id)
@@ -1257,7 +1657,7 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RevokeRole: %v", err)
 	}
-	if stringSliceContains(revokeResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
+	if slices.Contains(revokeResp.Msg.GetMember().GetRoles(), core.RoleModerator) {
 		t.Fatalf("RevokeRole response = %+v, want revoked moderator", revokeResp.Msg)
 	}
 	roles, err = env.core.GetUserRoles(env.ctx, target.Id)
@@ -1279,7 +1679,7 @@ func TestAdminUserServiceAssignsAndRevokesRoles(t *testing.T) {
 func TestServerServiceGetMotdAndRuntimeConfig(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	env.api.config = config.ChattoConfig{
-		Auth: config.AuthConfig{DirectRegistration: boolPtr(false)},
+		Auth: config.AuthConfig{DirectRegistration: new(false)},
 		Push: config.PushConfig{
 			Enabled:         true,
 			VAPIDPublicKey:  "test-public-key",
@@ -1339,8 +1739,8 @@ func TestServerServiceGetMotdAndRuntimeConfig(t *testing.T) {
 	if runtime.GetLivekitUrl() != "wss://livekit.example.test" {
 		t.Fatalf("LivekitUrl = %q, want configured URL", runtime.GetLivekitUrl())
 	}
-	if runtime.GetMaxUploadSize() <= 0 || runtime.GetMaxVideoUploadSize() <= 0 {
-		t.Fatalf("upload sizes = %d/%d, want positive values", runtime.GetMaxUploadSize(), runtime.GetMaxVideoUploadSize())
+	if runtime.GetMaxUploadSize() <= 0 || runtime.GetMaxVideoUploadSize() != runtime.GetMaxUploadSize() {
+		t.Fatalf("upload sizes = %d/%d, want equal positive values", runtime.GetMaxUploadSize(), runtime.GetMaxVideoUploadSize())
 	}
 	if runtime.GetMessageEditWindowSeconds() != int32(core.MessageEditWindow/time.Second) {
 		t.Fatalf("MessageEditWindowSeconds = %d, want %d", runtime.GetMessageEditWindowSeconds(), int32(core.MessageEditWindow/time.Second))
@@ -1352,7 +1752,7 @@ func TestAdminServerServiceUpdateServerConfig(t *testing.T) {
 	ctx := withCaller(env.ctx, env.viewer)
 
 	if _, err := env.serverState.UpdateServerConfig(env.ctx, connect.NewRequest(&adminv1.UpdateServerConfigRequest{
-		ServerName: stringPtr("Nope"),
+		ServerName: new("Nope"),
 	})); errorCode(err) != connect.CodeUnauthenticated {
 		t.Fatalf("unauthenticated UpdateServerConfig code = %v, want unauthenticated", errorCode(err))
 	}
@@ -1361,7 +1761,7 @@ func TestAdminServerServiceUpdateServerConfig(t *testing.T) {
 	}
 
 	if _, err := env.serverState.UpdateServerConfig(ctx, connect.NewRequest(&adminv1.UpdateServerConfigRequest{
-		ServerName: stringPtr("Nope"),
+		ServerName: new("Nope"),
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("UpdateServerConfig without permission code = %v, want permission denied", errorCode(err))
 	}
@@ -1382,10 +1782,10 @@ func TestAdminServerServiceUpdateServerConfig(t *testing.T) {
 	}
 
 	resp, err := env.serverState.UpdateServerConfig(ctx, connect.NewRequest(&adminv1.UpdateServerConfigRequest{
-		ServerName:     stringPtr("Connect Settings"),
-		Description:    stringPtr("Description from Connect"),
-		Motd:           stringPtr("MOTD from Connect"),
-		WelcomeMessage: stringPtr("Welcome from Connect"),
+		ServerName:     new("Connect Settings"),
+		Description:    new("Description from Connect"),
+		Motd:           new("MOTD from Connect"),
+		WelcomeMessage: new("Welcome from Connect"),
 	}))
 	if err != nil {
 		t.Fatalf("UpdateServerConfig: %v", err)
@@ -1412,7 +1812,7 @@ func TestAdminServerServiceUpdateServerConfig(t *testing.T) {
 	}
 
 	if _, err := env.serverState.UpdateServerConfig(ctx, connect.NewRequest(&adminv1.UpdateServerConfigRequest{
-		Description: stringPtr("Updated description only"),
+		Description: new("Updated description only"),
 	})); err != nil {
 		t.Fatalf("partial UpdateServerConfig: %v", err)
 	}
@@ -1593,5 +1993,86 @@ func TestMyAccountServiceSettingsPatchPresence(t *testing.T) {
 	}
 	if got := response.Msg.GetSettings(); got.Timezone == nil || got.GetTimezone() != "" || got.GetTimeFormat() != apiv1.TimeFormat_TIME_FORMAT_AUTO {
 		t.Fatalf("explicit defaults must clear overrides: %+v", got)
+	}
+}
+
+func TestGetUserVerifiedIdentities(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	directory := identity.NewMockDirectory()
+	env.api.atprotoDirectory = func() identity.Directory { return directory }
+	target, err := env.core.CreateUser(env.ctx, core.SystemActorID, "handle-member", "Member", "password")
+	require.NoError(t, err)
+	ctx := withCaller(env.ctx, env.viewer)
+	link := func(providerType, subject string) core.ExternalIdentity {
+		id, err := env.core.LinkExternalIdentityAs(ctx, target.Id, providerType, providerType, providerType, subject, target.Id)
+		require.NoError(t, err)
+		return id
+	}
+	linked := link("atproto", "did:plc:member")
+	link("atproto", "did:plc:missing")
+	link("oidc", "did:plc:private")
+	directory.Insert(identity.Identity{DID: "did:plc:member", Handle: "alice.example"})
+	directory.Insert(identity.Identity{DID: "did:plc:private", Handle: "private.example"})
+	read := func(include bool) []*apiv1.VerifiedIdentity {
+		response, err := env.users.GetUser(ctx, connect.NewRequest(&apiv1.GetUserRequest{
+			Target: &apiv1.GetUserRequest_UserId{UserId: target.Id}, IncludeVerifiedIdentities: include,
+		}))
+		require.NoError(t, err)
+		return response.Msg.VerifiedIdentities
+	}
+	require.Empty(t, read(false))
+	require.Equal(t, []*apiv1.VerifiedIdentity{{Method: "atproto", MethodLabel: "AT Protocol", Value: "alice.example"}}, read(true))
+	directory.Insert(identity.Identity{DID: "did:plc:member", Handle: "new.example"})
+	require.Equal(t, []*apiv1.VerifiedIdentity{{Method: "atproto", MethodLabel: "AT Protocol", Value: "new.example"}}, read(true))
+	require.NoError(t, env.core.DisconnectExternalIdentityAs(ctx, target.Id, target.Id, linked.SubjectHash, core.ExternalIdentitySignInPolicy{PasswordLoginEnabled: true}))
+	require.Empty(t, read(true))
+}
+
+func TestListExternalIdentitiesAccountLabels(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	directory := identity.NewMockDirectory()
+	env.api.atprotoDirectory = func() identity.Directory { return directory }
+	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "label-member", "Member", "password")
+	require.NoError(t, err)
+	ctx := withCaller(env.ctx, user)
+	link := func(providerType, subject string) string {
+		id, err := env.core.LinkExternalIdentityAs(ctx, user.Id, providerType, providerType, providerType, subject, user.Id)
+		require.NoError(t, err)
+		return id.SubjectHash
+	}
+	atproto := link("atproto", "did:plc:member")
+	oidc := link("oidc", "did:plc:private")
+	directory.Insert(identity.Identity{DID: "did:plc:member", Handle: "alice.example"})
+	directory.Insert(identity.Identity{DID: "did:plc:private", Handle: "private.example"})
+	read := func() map[string]string {
+		list, err := env.account.ListExternalIdentities(ctx, connect.NewRequest(&apiv1.ListExternalIdentitiesRequest{}))
+		require.NoError(t, err)
+		labels := map[string]string{}
+		for _, row := range list.Msg.LinkedIdentities {
+			labels[row.SubjectHash] = row.GetAccountLabel()
+		}
+		return labels
+	}
+	// Only AT Protocol links resolve a public handle; OIDC subjects stay private.
+	require.Equal(t, map[string]string{atproto: "alice.example", oidc: ""}, read())
+	directory.Insert(identity.Identity{DID: "did:plc:member", Handle: "new.example"})
+	require.Equal(t, map[string]string{atproto: "new.example", oidc: ""}, read())
+}
+
+// The verification email uses the language of the request's Accept-Language
+// header, which @chatto/client sets from its locale option.
+func TestMyAccountServiceVerificationEmailFollowsAcceptLanguage(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	ctx := withCaller(env.ctx, env.viewer)
+	mailer := email.NewMockSender(true)
+	env.api.emailQueue = mailer
+
+	req := connect.NewRequest(&apiv1.RequestEmailVerificationRequest{Email: "polski@example.com", ExpectedUserId: env.viewer.Id})
+	req.Header().Set("Accept-Language", "pl-PL")
+	if _, err := env.account.RequestEmailVerification(ctx, req); err != nil {
+		t.Fatalf("RequestEmailVerification: %v", err)
+	}
+	if message := mailer.LastMessage(); message == nil || !strings.Contains(message.Subject, "to Twój kod do") {
+		t.Fatalf("verification message = %+v, want Polish", message)
 	}
 }

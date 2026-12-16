@@ -6,6 +6,7 @@ import { isBackendCapableOrigin } from '@chatto/client/util/runtimeOrigin';
 import { serverRegistry } from '$lib/client';
 import { registerOriginServer } from '$lib/serverCatalogue';
 import { deleteLegacySavedViews } from '$lib/storage/legacySavedViews';
+import { confirmPendingAtprotoHandle } from '$lib/atproto/rememberedHandle';
 import type { LayoutLoad } from './$types';
 
 // SPA mode - no server-side rendering
@@ -13,7 +14,8 @@ export const ssr = false;
 
 let initialLoad = true;
 
-export const load: LayoutLoad = async ({ url }) => {
+export const load: LayoutLoad = async ({ url, depends }) => {
+  depends('chatto:origin-session');
   if (initialLoad) {
     initialLoad = false;
     deleteLegacySavedViews();
@@ -22,8 +24,14 @@ export const load: LayoutLoad = async ({ url }) => {
   // Initialise persisted remote sessions before child route loads read them.
   // This is idempotent across SPA navigations.
   serverRegistry.init();
+  const origin = serverRegistry.originServer;
+  const originInfo = origin ? serverRegistry.getStore(origin.id).serverInfo : null;
+  // Registry startup owns discovery for an existing origin. New origins need
+  // discovery before registration; registration adopts that same result.
   const serverInfoPromise = originHasBackend
-    ? getPublicServerInfo(url.origin).catch(() => null)
+    ? originInfo
+      ? originInfo.init().then(() => originInfo.discovery)
+      : getPublicServerInfo(url.origin).catch(() => null)
     : Promise.resolve(null);
   const userPromise = originHasBackend
     ? (async () => {
@@ -40,6 +48,9 @@ export const load: LayoutLoad = async ({ url }) => {
     serverInfoPromise,
     userPromise
   ]);
+
+  // A provider sign-in in this window ends with an origin session.
+  if (user) confirmPendingAtprotoHandle();
 
   // Child route loads need a settled origin registry to resolve the "-" URL
   // segment and make authentication decisions before components render.

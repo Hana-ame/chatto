@@ -1,3 +1,4 @@
+import type { RoomKind } from '@chatto/api-types/api/v1/rooms_pb';
 import { Empty } from '@bufbuild/protobuf';
 import { createChattoClient, type ConnectAPIConfig } from './connect.js';
 import {
@@ -36,12 +37,17 @@ export type NotificationOccurrenceItem = {
   signalKind: NotificationSignalKind;
   /** Whether this client understands the signal well enough to navigate it. */
   targetSupported: boolean;
-  room: { id: string; name: string } | null;
+  room: { id: string; name: string; kind?: RoomKind } | null;
+  /** Empty for room-only signals such as invitations. */
   eventId: string;
   threadRootId: string | null;
   attentionLevel: NotificationAttentionLevel;
   unread: boolean;
   reactionEmoji?: string | null;
+  /** Invitation identity for the invitation-only room access boundary. */
+  invitationId?: string;
+  /** Exact active call identified by a call-start notification. */
+  call?: { id: string };
   expiresAt?: string;
 };
 
@@ -81,6 +87,8 @@ export const NotificationSignalKind = {
   FOLLOWED_THREAD: 'followedThreadActivity',
   FOLLOWED_ROOM: 'followedRoomActivity',
   REACTION: 'reactionReceived',
+  ROOM_INVITATION: 'roomInvitationReceived',
+  INCOMING_CALL: 'incomingCall',
   UNSUPPORTED: 'unsupported'
 } as const;
 
@@ -89,6 +97,8 @@ export type NotificationSignalKind =
 
 type NotificationPolicyShape<Value> = {
   directMessages: Value;
+  directCalls: Value;
+  roomCalls: Value;
   roomMessages: Value;
   directMentions: Value;
   replies: Value;
@@ -98,6 +108,7 @@ type NotificationPolicyShape<Value> = {
   followedThreads: Value;
   followedRooms: Value;
   reactions: Value;
+  roomInvitations: Value;
 };
 
 export type NotificationPolicyModes = NotificationPolicyShape<NotificationDeliveryMode>;
@@ -105,7 +116,14 @@ export type NotificationPolicyOverrides = NotificationPolicyShape<NotificationDe
 export type NotificationPolicyField = keyof NotificationPolicyOverrides;
 export type NotificationPolicyPatch = Partial<NotificationPolicyOverrides>;
 
+/** Calls have no message to mark unread. All other policy fields support badge-only delivery. */
+export function notificationPolicySupportsUnreadBadge(field: NotificationPolicyField): boolean {
+  return field !== 'directCalls' && field !== 'roomCalls';
+}
+
 export type NotificationPolicy = {
+  /** False when connected to a server that predates call notification policies. */
+  supportsCallPolicy?: boolean;
   overrides: NotificationPolicyOverrides;
   effective: NotificationPolicyModes;
 };
@@ -226,7 +244,11 @@ export type NotificationAPI = ReturnType<typeof createNotificationAPI>;
 
 function notificationPolicy(policy: APINotificationPolicy | undefined): NotificationPolicy {
   return {
+    supportsCallPolicy:
+      policy?.effective?.directCalls !== undefined && policy?.effective?.roomCalls !== undefined,
     overrides: {
+      directCalls: policy?.overrides?.directCalls ?? null,
+      roomCalls: policy?.overrides?.roomCalls ?? null,
       directMessages: policy?.overrides?.directMessages ?? null,
       roomMessages: policy?.overrides?.roomMessages ?? null,
       directMentions: policy?.overrides?.directMentions ?? null,
@@ -236,9 +258,18 @@ function notificationPolicy(policy: APINotificationPolicy | undefined): Notifica
       allMentions: policy?.overrides?.allMentions ?? null,
       followedThreads: policy?.overrides?.followedThreads ?? null,
       followedRooms: policy?.overrides?.followedRooms ?? null,
-      reactions: policy?.overrides?.reactions ?? null
+      reactions: policy?.overrides?.reactions ?? null,
+      roomInvitations: policy?.overrides?.roomInvitations ?? null
     },
     effective: {
+      directCalls: requiredNotificationDeliveryMode(
+        policy?.effective?.directCalls ?? NotificationDeliveryMode.PUSH_NOTIFICATION,
+        'direct_calls'
+      ),
+      roomCalls: requiredNotificationDeliveryMode(
+        policy?.effective?.roomCalls ?? NotificationDeliveryMode.OFF,
+        'room_calls'
+      ),
       directMessages: requiredNotificationDeliveryMode(
         policy?.effective?.directMessages,
         'direct_messages'
@@ -269,7 +300,13 @@ function notificationPolicy(policy: APINotificationPolicy | undefined): Notifica
         policy?.effective?.followedRooms,
         'followed_rooms'
       ),
-      reactions: requiredNotificationDeliveryMode(policy?.effective?.reactions, 'reactions')
+      reactions: requiredNotificationDeliveryMode(policy?.effective?.reactions, 'reactions'),
+      // Older servers do not expose invitation policy; retain its default without
+      // rejecting the other effective notification preferences.
+      roomInvitations: requiredNotificationDeliveryMode(
+        policy?.effective?.roomInvitations ?? NotificationDeliveryMode.PUSH_NOTIFICATION,
+        'room_invitations'
+      )
     }
   };
 }
@@ -329,6 +366,8 @@ function notificationPolicyUpdate(patch: NotificationPolicyPatch): {
 
   addNotificationPolicyUpdate(patch, overrides, paths, 'directMessages', 'direct_messages');
   addNotificationPolicyUpdate(patch, overrides, paths, 'roomMessages', 'room_messages');
+  addNotificationPolicyUpdate(patch, overrides, paths, 'directCalls', 'direct_calls');
+  addNotificationPolicyUpdate(patch, overrides, paths, 'roomCalls', 'room_calls');
   addNotificationPolicyUpdate(patch, overrides, paths, 'directMentions', 'direct_mentions');
   addNotificationPolicyUpdate(patch, overrides, paths, 'replies', 'replies');
   addNotificationPolicyUpdate(patch, overrides, paths, 'roleMentions', 'role_mentions');
@@ -337,6 +376,7 @@ function notificationPolicyUpdate(patch: NotificationPolicyPatch): {
   addNotificationPolicyUpdate(patch, overrides, paths, 'followedThreads', 'followed_threads');
   addNotificationPolicyUpdate(patch, overrides, paths, 'followedRooms', 'followed_rooms');
   addNotificationPolicyUpdate(patch, overrides, paths, 'reactions', 'reactions');
+  addNotificationPolicyUpdate(patch, overrides, paths, 'roomInvitations', 'room_invitations');
 
   return { overrides, paths };
 }
@@ -351,6 +391,12 @@ function addNotificationPolicyUpdate(
   if (!Object.hasOwn(patch, field)) return;
   paths.push(path);
   const mode = patch[field];
+  if (
+    mode === NotificationDeliveryMode.UNREAD_BADGE &&
+    !notificationPolicySupportsUnreadBadge(field)
+  ) {
+    throw new Error(`Unread badge delivery is not supported for ${field}`);
+  }
   if (mode !== null && mode !== undefined) overrides[field] = mode;
 }
 
@@ -386,12 +432,14 @@ export function notificationOccurrence(
     actor,
     signalKind: mapped.kind,
     targetSupported: mapped.supported,
-    room: target?.room ? { id: target.room.id, name: target.room.name } : null,
+    room: mapped.room ?? (target?.room ? { id: target.room.id, name: target.room.name } : null),
     eventId: target?.eventId ?? '',
     threadRootId: target?.threadRootEventId ?? null,
     attentionLevel: notificationAttentionLevel(item.attentionLevel),
     unread: item.unread,
     reactionEmoji: mapped.reactionEmoji,
+    invitationId: mapped.invitationId,
+    call: mapped.call,
     expiresAt: item.expiresAt?.toDate().toISOString() ?? new Date(0).toISOString()
   };
 }
@@ -408,10 +456,34 @@ function notificationSignal(item: APINotificationOccurrence): {
   supported: boolean;
   kind: NotificationSignalKind;
   message: NotificationMessageReference | null;
+  /** Room-only signals never fabricate a message reference. */
+  room?: NotificationOccurrenceItem['room'];
+  invitationId?: string;
+  call?: NotificationOccurrenceItem['call'];
   reactionEmoji: string | null;
 } {
   const kind = item.signal?.kind;
   switch (kind?.case) {
+    case 'incomingCall':
+      return {
+        supported: !!kind.value.room?.id && !!kind.value.callId,
+        kind: NotificationSignalKind.INCOMING_CALL,
+        call: { id: kind.value.callId },
+        message: null,
+        room: kind.value.room
+          ? { id: kind.value.room.id, name: kind.value.room.name, kind: kind.value.room.kind }
+          : null,
+        reactionEmoji: null
+      };
+    case 'roomInvitationReceived':
+      return {
+        supported: true,
+        kind: NotificationSignalKind.ROOM_INVITATION,
+        invitationId: kind.value.invitationId,
+        message: null,
+        room: kind.value.room ? { id: kind.value.room.id, name: kind.value.room.name } : null,
+        reactionEmoji: null
+      };
     case 'directMessageReceived':
       return {
         supported: true,

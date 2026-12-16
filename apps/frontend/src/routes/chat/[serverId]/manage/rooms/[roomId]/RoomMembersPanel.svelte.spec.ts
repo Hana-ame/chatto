@@ -1,3 +1,9 @@
+import { beforeAll } from 'vitest';
+import { loadLocaleMessages } from '$lib/i18n/messages';
+
+// Standalone management components do not run the route catalog loader.
+beforeAll(() => loadLocaleMessages('en-GB'));
+
 import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
 import { RealtimeProjectionUpdate } from '@chatto/client/realtime/eventBus';
 import {
@@ -33,7 +39,9 @@ const mocks = vi.hoisted(() => ({
   commandAPI: null as RoomCommandAPI | null,
   serverId: 'server-1',
   queryScope: 'session-1',
-  scopeCurrent: true
+  scopeCurrent: true,
+  canViewAccounts: true,
+  canShareHistory: false
 }));
 
 vi.mock('$lib/state/userProfiles.svelte', () => ({
@@ -41,11 +49,24 @@ vi.mock('$lib/state/userProfiles.svelte', () => ({
   getLiveBio: () => null,
   getLiveTimezone: () => null,
   getLiveAvatarUrl: (_userId: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_userId: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
   getLiveCustomStatus: (_userId: string, fallback: unknown) => fallback
 }));
 
 vi.mock('$lib/state/server/scope.svelte', () => ({
   useServerScope: () => ({
+    store: {
+      projection: { users: { get: () => undefined } },
+      accountId: 'viewer',
+      serverInfo: { supportsPrivateRoomHistory: true },
+      roomList: { rooms: [{ id: 'room-1', viewerCanShareHistory: mocks.canShareHistory }] },
+      permissions: {
+        canAdminViewUsers: mocks.canViewAccounts,
+        canManageBots: mocks.canViewAccounts,
+        canAdminManageAccounts: false
+      }
+    },
     get serverId() {
       return mocks.serverId;
     },
@@ -148,6 +169,7 @@ function renderPanel(
     serverId: string;
     roomId: string;
     isUniversal: boolean;
+    isPrivate: boolean;
     archived: boolean;
     canManageMembers: boolean;
   }> = {}
@@ -158,6 +180,7 @@ function renderPanel(
       roomId: overrides.roomId ?? 'room-1',
       roomName: 'general',
       isUniversal: overrides.isUniversal ?? false,
+      isPrivate: overrides.isPrivate ?? false,
       archived: overrides.archived ?? false,
       canManageMembers: overrides.canManageMembers ?? true
     }
@@ -227,6 +250,8 @@ describe('RoomMembersPanel', () => {
     mocks.commandAPI = null;
     mocks.queryScope = 'session-1';
     mocks.scopeCurrent = true;
+    mocks.canViewAccounts = true;
+    mocks.canShareHistory = false;
   });
 
   it('searches the directory, excludes existing members, and successfully adds a user', async () => {
@@ -266,14 +291,51 @@ describe('RoomMembersPanel', () => {
     );
   });
 
+  it('clears private-room history sharing when the manager changes the recipient', async () => {
+    mocks.canShareHistory = true;
+    const { addMember } = setup({
+      directoryUsers: [member('bob', 'Bob'), member('carol', 'Carol')]
+    });
+    const { container } = renderPanel({ isPrivate: true });
+    await settle();
+
+    const picker = container.querySelector<HTMLInputElement>('#room-member-picker')!;
+    async function selectRecipient(name: string) {
+      picker.value = name;
+      picker.dispatchEvent(new Event('input', { bubbles: true }));
+      await settleDirectorySearch();
+      const option = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(
+        (candidate) => candidate.textContent?.includes(name)
+      );
+      expect(option).toBeDefined();
+      option!.click();
+      flushSync();
+    }
+
+    await selectRecipient('Bob');
+    const history = container.querySelector<HTMLInputElement>('#room-add-member-history')!;
+    expect(history.checked).toBe(false);
+    history.click();
+    flushSync();
+    expect(history.checked).toBe(true);
+    await selectRecipient('Carol');
+    buttonByText(container, 'Add member').click();
+    await settle();
+    expect(addMember).toHaveBeenCalledWith({ roomId: 'room-1', userId: 'carol' });
+  });
+
   it('requires confirmation before removing a member', async () => {
     const { removeMember } = setup();
     const { container } = renderPanel();
     await settle();
 
+    const navigate = vi.fn((event: Event) => event.preventDefault());
+    container.querySelector('a.data-table-row-link')!.addEventListener('click', navigate);
+
     buttonByText(container, 'Remove member').click();
     flushSync();
     expect(removeMember).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
     expect(document.querySelector('dialog')?.textContent).toContain('Remove Alice from #general?');
 
     buttonByText(document.querySelector('dialog')!, 'Remove member').click();
@@ -296,6 +358,33 @@ describe('RoomMembersPanel', () => {
     await settle();
 
     expect(container.querySelector('[data-testid="bot-badge"]')).not.toBeNull();
+    expect(container.querySelector('a.data-table-row-link')?.getAttribute('href')).toContain(
+      '/manage/server/bots/helper_bot'
+    );
+  });
+
+  it('opens the user link when a passive row cell is clicked', async () => {
+    setup();
+    const { container } = renderPanel();
+    await settle();
+    const link = container.querySelector<HTMLAnchorElement>('a.data-table-row-link')!;
+    expect(link.getAttribute('href')).toContain('/manage/server/members/alice');
+    const navigate = vi.fn((event: Event) => event.preventDefault());
+    link.addEventListener('click', navigate);
+    container.querySelector<HTMLTableCellElement>('tbody td:nth-child(2)')!.click();
+    expect(navigate).toHaveBeenCalledOnce();
+    link.focus();
+    expect(document.activeElement).toBe(link);
+  });
+
+  it('keeps inaccessible accounts as plain text without disabling room management', async () => {
+    mocks.canViewAccounts = false;
+    setup({ members: [member('alice', 'Alice'), { ...member('bot'), isBot: true }] });
+    const { container } = renderPanel();
+    await settle();
+    expect(container.querySelector('a.data-table-row-link')).toBeNull();
+    expect(container.textContent).toContain('Alice');
+    expect(buttonByText(container, 'Remove member')).not.toBeNull();
   });
 
   it('hides editing controls without room.manage permission', async () => {

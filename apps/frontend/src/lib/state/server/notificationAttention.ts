@@ -14,6 +14,7 @@ import {
 } from '@chatto/client/api/notifications';
 import {
   isDMNotification,
+  isNewMessageNotification,
   matchesRoomNotification,
   notificationTarget,
   type NotificationStore,
@@ -81,7 +82,11 @@ export class NotificationAttention {
   /** Whether an occurrence needs attention: unread and not viewed. Also decides in-app sounds. */
   needsAttention(occurrence: NotificationOccurrenceItem): boolean {
     const target = notificationTarget(occurrence);
-    return occurrence.unread && !this.#readViews.covers(target.roomId, target.threadRootId);
+    // Reading a conversation does not answer its incoming call.
+    return (
+      occurrence.unread &&
+      (!!occurrence.call || !this.#readViews.covers(target.roomId, target.threadRootId))
+    );
   }
 
   /** Loaded unread occurrences that need attention, newest first. Reactive. */
@@ -94,9 +99,11 @@ export class NotificationAttention {
     return this.#counts.get();
   }
 
-  /** Whether a thread has an occurrence that needs attention. */
+  /** Whether a thread has a new-message notification that needs attention. */
   hasThreadNotification(threadRootId: string): boolean {
-    return this.occurrences.some((n) => notificationTarget(n).threadRootId === threadRootId);
+    return this.occurrences.some(
+      (n) => isNewMessageNotification(n) && notificationTarget(n).threadRootId === threadRootId
+    );
   }
 
   /** Whether a room outside direct messages has an occurrence that needs attention. */

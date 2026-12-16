@@ -3,9 +3,10 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
-	"hmans.de/chatto/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
 )
 
 // PermissionResolver handles permission resolution using a deliberately small
@@ -31,13 +32,20 @@ import (
 // deny from another named role (for example suspended) still blocks the action.
 // Scope specificity is evaluated independently for each subject, so a room
 // decision replaces that subject's group/server decision for the room.
+//
+// One resolution runs inside one ServerContentView read transaction, so
+// account, room, membership, Room Group, and RBAC state come from one applied
+// EVT position.
 type PermissionResolver struct {
-	core *ChattoCore
+	rooms *RoomModel
+	users *UserModel
+	rbac  *RBACModel
+	view  *ServerContentView
 }
 
 // NewPermissionResolver creates a new permission resolver.
-func NewPermissionResolver(core *ChattoCore) *PermissionResolver {
-	return &PermissionResolver{core: core}
+func NewPermissionResolver(rooms *RoomModel, users *UserModel, rbac *RBACModel, view *ServerContentView) *PermissionResolver {
+	return &PermissionResolver{rooms: rooms, users: users, rbac: rbac, view: view}
 }
 
 // PermissionLevel identifies the level at which a permission decision was reached.
@@ -99,11 +107,11 @@ func (r *PermissionResolver) ResolveGroup(ctx context.Context, userID string, ki
 }
 
 func (r *PermissionResolver) resolveInContentView(ctx context.Context, resolve func(context.Context) (DecisionKind, error)) (DecisionKind, error) {
-	if r.core.contentView == nil {
+	if r.view == nil {
 		return resolve(ctx)
 	}
 	decision := DecisionNone
-	err := r.core.ReadServerContentView(ctx, func(readCtx context.Context, _ uint64) error {
+	err := r.view.ReadContext(ctx, func(readCtx context.Context, _ uint64) error {
 		var resolveErr error
 		decision, resolveErr = resolve(readCtx)
 		return resolveErr
@@ -112,27 +120,14 @@ func (r *PermissionResolver) resolveInContentView(ctx context.Context, resolve f
 }
 
 // resolveWithGroup resolves effective authorization. For humans, privileged
-// mode gates both elevation-required permissions and the effective-owner
-// override. An owner without active privileged mode resolves through direct
+// mode gates selected role grants and the owner override. An owner without active privileged mode resolves through direct
 // grants, named roles, and the everyone baseline like any other human.
 func (r *PermissionResolver) resolveWithGroup(ctx context.Context, userID string, kind RoomKind, roomID, explicitGroupID string, perm Permission) (DecisionKind, error) {
 	// A bot subject has no human session to arm, including during inspection.
-	if isBot, ownerUserID, exists := r.core.userModel.isBotAndOwner(userID); exists && isBot {
+	if isBot, ownerUserID, exists := r.users.isBotAndOwner(userID); exists && isBot {
 		return r.resolveBotWithGroup(ctx, userID, ownerUserID, kind, roomID, explicitGroupID, perm)
 	}
-	privileged := privilegedModeAllows(ctx, userID, time.Now())
-	decision, err := r.resolveHumanWithGroup(ctx, userID, kind, roomID, explicitGroupID, perm, privileged)
-	if err != nil || decision != DecisionAllow {
-		return decision, err
-	}
-	metadata, known := GetPermissionMetadata(perm)
-	if !known || !metadata.RequiresPrivilegedMode {
-		return decision, nil
-	}
-	if !privileged {
-		return DecisionDeny, nil
-	}
-	return decision, nil
+	return r.resolveHumanWithGroup(ctx, userID, kind, roomID, explicitGroupID, perm, privilegedRoleAllows(ctx, userID, RoleOwner))
 }
 
 // privilegedModeEvaluationKey carries a fixed privileged-mode state for work
@@ -142,29 +137,23 @@ type privilegedModeEvaluationKey struct{}
 // privilegedModeEvaluation is the fixed privileged-mode state of one human.
 // Checks for any other user resolve as inactive.
 type privilegedModeEvaluation struct {
-	userID string
-	active bool
+	userID   string
+	active   bool
+	roles    []string
+	allRoles bool
 }
 
 // withPrivilegedModeEvaluation fixes the privileged-mode state that effective
 // authorization uses for userID. Realtime fan-out uses it to evaluate one
 // class of sessions with the same state as their request credentials. It
 // takes precedence over a request credential in ctx.
-func withPrivilegedModeEvaluation(ctx context.Context, userID string, active bool) context.Context {
-	return context.WithValue(ctx, privilegedModeEvaluationKey{}, privilegedModeEvaluation{userID: userID, active: active})
+func withPrivilegedModeEvaluation(ctx context.Context, userID string, active bool, roles ...string) context.Context {
+	return context.WithValue(ctx, privilegedModeEvaluationKey{}, privilegedModeEvaluation{userID: userID, active: active, roles: roles})
 }
 
-// PrivilegedModeDeadline returns the end of the active privileged mode of the
-// human credential in ctx when it authenticates userID. It returns zero when
-// the mode is inactive, ctx has no human credential, or the credential belongs
-// to another user. Work that outlives the request, such as a call connection,
-// stores this deadline to keep the same state.
-func PrivilegedModeDeadline(ctx context.Context, userID string) time.Time {
-	credential, ok := authctx.CredentialForContext(ctx)
-	if !ok || credential.Kind == authctx.RuntimeCredentialKindBotAPIKey || credential.UserID != userID || !time.Now().Before(credential.PrivilegedModeExpiresAt) {
-		return time.Time{}
-	}
-	return credential.PrivilegedModeExpiresAt
+// withRoleEntitlement evaluates durable grants independent of a session.
+func withRoleEntitlement(ctx context.Context, userID string) context.Context {
+	return context.WithValue(ctx, privilegedModeEvaluationKey{}, privilegedModeEvaluation{userID: userID, active: true, allRoles: true})
 }
 
 // privilegedModeAllows reports whether privileged mode is active for userID.
@@ -189,34 +178,44 @@ func privilegedModeAllows(ctx context.Context, userID string, now time.Time) boo
 	return now.Before(credential.PrivilegedModeExpiresAt)
 }
 
-// resolveEntitlement reads assigned authority in a consistent content view,
-// without applying the inspecting human's session activation state.
-func (r *PermissionResolver) resolveEntitlement(ctx context.Context, userID string, kind RoomKind, roomID, groupID string, perm Permission) (DecisionKind, error) {
-	return r.resolveInContentView(ctx, func(readCtx context.Context) (DecisionKind, error) {
-		return r.resolveEntitlementWithGroup(readCtx, userID, kind, roomID, groupID, perm)
-	})
+// privilegedRoleAllows checks the selected roles for a human session. Internal
+// entitlement checks explicitly evaluate all currently assigned roles.
+func privilegedRoleAllows(ctx context.Context, userID, role string) bool {
+	if !privilegedModeAllows(ctx, userID, time.Now()) {
+		return false
+	}
+	if evaluation, ok := ctx.Value(privilegedModeEvaluationKey{}).(privilegedModeEvaluation); ok {
+		return evaluation.allRoles || slices.Contains(evaluation.roles, role)
+	}
+	credential, ok := authctx.CredentialForContext(ctx)
+	return !ok || slices.Contains(credential.PrivilegedRoles, role)
 }
 
 // resolveEntitlementWithGroup resolves durable RBAC entitlement without the
 // human-session privileged-mode gate. Use it only for permission discovery,
 // delegation ceilings, and other checks that must describe assigned authority.
 func (r *PermissionResolver) resolveEntitlementWithGroup(ctx context.Context, userID string, kind RoomKind, roomID, explicitGroupID string, perm Permission) (DecisionKind, error) {
-	isBot, ownerUserID, accountExists := r.core.userModel.isBotAndOwner(userID)
+	isBot, ownerUserID, accountExists := r.users.isBotAndOwner(userID)
 	if accountExists && isBot {
 		return r.resolveBotWithGroup(ctx, userID, ownerUserID, kind, roomID, explicitGroupID, perm)
 	}
-	return r.resolveHumanWithGroup(ctx, userID, kind, roomID, explicitGroupID, perm, true)
+	return r.resolveHumanWithGroup(withRoleEntitlement(ctx, userID), userID, kind, roomID, explicitGroupID, perm, true)
 }
 
 // resolveHumanWithGroup resolves a human's decision. ownerOverride selects
 // whether an effective owner is allowed every known permission or resolves
 // through ordinary RBAC decisions.
 func (r *PermissionResolver) resolveHumanWithGroup(ctx context.Context, userID string, kind RoomKind, roomID, explicitGroupID string, perm Permission, ownerOverride bool) (DecisionKind, error) {
+	// Retain assigned roles while denying use, including background call
+	// reconciliation and the authority ceiling for this human's bots.
+	if r.users.deactivated(userID) {
+		return DecisionDeny, nil
+	}
 	if _, known := GetPermissionMetadata(perm); known {
 		if kind == KindDM && !PermissionAppliesAtScope(perm, ScopeDM) {
 			return DecisionDeny, nil
 		}
-		if ownerOverride && r.core.isServerOwner(userID) {
+		if ownerOverride && r.rbac.hasRole(userID, RoleOwner) {
 			return DecisionAllow, nil
 		}
 	}
@@ -225,36 +224,41 @@ func (r *PermissionResolver) resolveHumanWithGroup(ctx context.Context, userID s
 	// once so the decision collector can include group-scope decisions.
 	groupID := explicitGroupID
 	if kind == KindChannel && roomID != "" && PermissionAppliesAtScope(perm, ScopeRoom) && groupID == "" {
-		if room, err := r.core.GetRoom(ctx, KindChannel, roomID); err == nil && room != nil {
+		if room, err := r.rooms.GetRoom(ctx, KindChannel, roomID); err == nil && room != nil {
 			groupID = room.GroupId
 		}
 	}
 
-	return resolvePermissionWithInclusions(perm, func(candidate Permission) (DecisionKind, error) {
+	gatedInclusion := false
+	decision, err := resolvePermissionWithInclusions(perm, func(candidate Permission) (DecisionKind, error) {
 		decisions, err := r.applicableDecisions(ctx, userID, kind, roomID, groupID, candidate)
 		if err != nil {
 			return DecisionNone, err
 		}
-		result, _, _ := resolveApplicablePermissionDecisions(decisions)
+		result, winner, _ := resolveApplicablePermissionDecisions(decisions)
+		if winner.RoleName == "@privileged-mode" {
+			gatedInclusion = true
+		}
 		return result, nil
 	})
+	if decision == DecisionNone && gatedInclusion {
+		return DecisionDeny, err
+	}
+	return decision, err
 }
 
 func (r *PermissionResolver) resolveBotWithGroup(ctx context.Context, botUserID, ownerUserID string, kind RoomKind, roomID, explicitGroupID string, perm Permission) (DecisionKind, error) {
-	if perm == PermBotCreate || perm == PermBotManage {
-		return DecisionDeny, nil
-	}
 	if kind == KindDM && !PermissionAppliesAtScope(perm, ScopeDM) {
 		return DecisionDeny, nil
 	}
-	ownerIsBot, _, ownerExists := r.core.userModel.isBotAndOwner(ownerUserID)
+	ownerIsBot, _, ownerExists := r.users.isBotAndOwner(ownerUserID)
 	if !ownerExists || ownerIsBot {
 		return DecisionDeny, nil
 	}
 
 	groupID := explicitGroupID
 	if kind == KindChannel && roomID != "" && PermissionAppliesAtScope(perm, ScopeRoom) && groupID == "" {
-		if room, err := r.core.GetRoom(ctx, KindChannel, roomID); err == nil && room != nil {
+		if room, err := r.rooms.GetRoom(ctx, KindChannel, roomID); err == nil && room != nil {
 			groupID = room.GroupId
 		}
 	}
@@ -320,9 +324,9 @@ func (r *PermissionResolver) HasServerPermission(ctx context.Context, userID str
 	return decision == DecisionAllow, err
 }
 
-// HasSpacePermission is a kind-aware singleton-scope check. KindDM resolves
+// HasKindPermission is a kind-aware singleton-scope check. KindDM resolves
 // the direct-message scope before the inherited server scope.
-func (r *PermissionResolver) HasSpacePermission(ctx context.Context, userID string, kind RoomKind, perm Permission) (bool, error) {
+func (r *PermissionResolver) HasKindPermission(ctx context.Context, userID string, kind RoomKind, perm Permission) (bool, error) {
 	if meta, known := GetPermissionMetadata(perm); known {
 		if kind != KindDM && !permissionMetadataHasScope(meta, ScopeServer) {
 			return false, fmt.Errorf("permission %s does not apply at server scope", perm)
@@ -344,12 +348,7 @@ func (r *PermissionResolver) HasRoomPermission(ctx context.Context, userID strin
 
 // permissionMetadataHasScope checks if a permission applies at the given scope.
 func permissionMetadataHasScope(meta PermissionMetadata, scope PermissionScope) bool {
-	for _, s := range meta.Scopes {
-		if s == scope {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(meta.Scopes, scope)
 }
 
 // ============================================================================
@@ -363,6 +362,7 @@ type permissionScopeTarget struct {
 }
 
 type applicablePermissionDecisions struct {
+	gated    []TraceEntry
 	named    []TraceEntry
 	everyone *TraceEntry
 }
@@ -376,7 +376,8 @@ func (r *PermissionResolver) applicableDecisions(
 	ctx context.Context, userID string, kind RoomKind, roomID, groupID string, perm Permission,
 ) (applicablePermissionDecisions, error) {
 	var out applicablePermissionDecisions
-	if _, known := GetPermissionMetadata(perm); !known {
+	_, known := GetPermissionMetadata(perm)
+	if !known {
 		return out, nil
 	}
 
@@ -384,15 +385,25 @@ func (r *PermissionResolver) applicableDecisions(
 	if len(scopes) == 0 {
 		return out, nil
 	}
-	roles, err := r.core.GetUserRoles(ctx, userID)
+	roles, err := r.rbac.GetUserRoles(ctx, userID)
 	if err != nil {
 		return out, fmt.Errorf("failed to get user roles: %w", err)
 	}
 	subjects := append([]string{userID}, roles...)
 
 	for _, subject := range subjects {
-		if entry, ok := r.nearestDecision(subject, perm, scopes); ok {
+		allows := true
+		if subject != userID && r.rbac.roleRequiresShieldMode(subject) {
+			allows = privilegedRoleAllows(ctx, userID, subject)
+		}
+		entry, gated := nearestSubjectDecision(scopes, subject, allows, func(target permissionScopeTarget) DecisionKind {
+			return r.decisionFor(target.scope, target.id, subject, perm)
+		})
+		if entry.Decision != "" {
 			out.named = append(out.named, entry)
+		}
+		if gated.Decision != "" {
+			out.gated = append(out.gated, gated)
 		}
 	}
 
@@ -403,19 +414,30 @@ func (r *PermissionResolver) applicableDecisions(
 }
 
 func (r *PermissionResolver) nearestDecision(subject string, perm Permission, scopes []permissionScopeTarget) (TraceEntry, bool) {
+	entry, _ := nearestSubjectDecision(scopes, subject, true, func(target permissionScopeTarget) DecisionKind {
+		return r.decisionFor(target.scope, target.id, subject, perm)
+	})
+	return entry, entry.Decision != ""
+}
+
+// nearestSubjectDecision skips inactive grants before resolving scope precedence.
+// A room grant on an inactive role cannot mask the same role's server deny.
+func nearestSubjectDecision(scopes []permissionScopeTarget, subject string, allows bool, read func(permissionScopeTarget) DecisionKind) (effective, gated TraceEntry) {
 	for _, target := range scopes {
-		decision := r.decisionFor(target.scope, target.id, subject, perm)
+		decision := read(target)
 		if decision == DecisionNone {
 			continue
 		}
-		return TraceEntry{
-			Level:    target.level,
-			RoleName: subject,
-			Decision: decision,
-			ObjectID: target.objectID(),
-		}, true
+		entry := TraceEntry{Level: target.level, RoleName: subject, Decision: decision, ObjectID: target.objectID()}
+		if decision == DecisionAllow && !allows {
+			if gated.Decision == "" {
+				gated = entry
+			}
+			continue
+		}
+		return entry, gated
 	}
-	return TraceEntry{}, false
+	return effective, gated
 }
 
 // resolveDecisionEntries applies deny-wins across direct-user and named-role
@@ -446,6 +468,9 @@ func resolveApplicablePermissionDecisions(decisions applicablePermissionDecision
 	state, winner, decided := resolveDecisionEntries(decisions.named)
 	if state == DecisionDeny {
 		return state, winner, decided
+	}
+	if state == DecisionNone && decisions.everyone == nil && len(decisions.gated) > 0 {
+		return DecisionDeny, TraceEntry{Level: LevelServer, RoleName: "@privileged-mode", Decision: DecisionDeny, ObjectID: ObjectIdAny}, true
 	}
 	if decisions.everyone == nil {
 		return state, winner, decided
@@ -514,5 +539,5 @@ func (r *PermissionResolver) decisionFor(scope PermissionScope, scopeID, subject
 	if _, known := GetPermissionMetadata(perm); !known {
 		return DecisionNone
 	}
-	return r.core.rbacModel.decision(scope, scopeID, subject, perm)
+	return r.rbac.decision(scope, scopeID, subject, perm)
 }

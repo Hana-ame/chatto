@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type assetService struct {
@@ -116,6 +116,10 @@ func apiAsset(ctx context.Context, api *API, attachment *evtv1.Attachment, viewe
 	}
 	// 【本地改动 2026-08-18】入口选择公开版 URL 生成（无 ticket、带 {fn.ext}，
 	// 长期可缓存）；HLS 仍走 ticket 版（GetStableHLSMasterPlaylistAssetURL）。
+	// 【本地改动 2026-12-13 合并上游】上游把 video 提前求值并新增
+	// apiAttachmentThumbnail（GIF 走视频缩略图）。两条上游结构都保留，
+	// 只把其中的 ticket URL 换回 fork 的公开 URL。
+	video := apiVideoProcessing(ctx, api, viewerID, attachment)
 	return &apiv1.Asset{
 		Id:                attachment.Id,
 		Filename:          attachment.Filename,
@@ -124,9 +128,28 @@ func apiAsset(ctx context.Context, api *API, attachment *evtv1.Attachment, viewe
 		Width:             attachment.Width,
 		Height:            attachment.Height,
 		AssetUrl:          assetURLView(api, ctx, api.core.GetPublicStableAttachmentAssetURL(attachment)),
-		ThumbnailAssetUrl: assetURLView(api, ctx, api.core.GetPublicStableTransformedAttachmentAssetURL(attachment, thumbnail.width, thumbnail.height, thumbnail.fit)),
-		VideoProcessing:   apiVideoProcessing(ctx, api, viewerID, attachment),
+		ThumbnailAssetUrl: apiAttachmentThumbnail(ctx, api, attachment, viewerID, thumbnail, video),
+		VideoProcessing:   video,
 	}
+}
+
+// apiAttachmentThumbnail never advertises an image transform for a GIF routed
+// to video processing: its frames can exceed image-decoder limits. Such GIFs
+// use the generated video thumbnail, or no thumbnail until one is available.
+// The creation hint covers completed uploads before their message is posted;
+// the manifest also covers historical GIFs without that hint.
+func apiAttachmentThumbnail(ctx context.Context, api *API, attachment *evtv1.Attachment, viewerID string, thumbnail attachmentThumbnailRequest, video *apiv1.MessageVideoProcessing) *apiv1.MessageAssetUrl {
+	if attachment.GetContentType() == "image/gif" {
+		created := api.core.GetAssetState(attachment.GetId()).Creation
+		if video != nil || created.GetNeedsVideoProcessing() {
+			return video.GetThumbnailAssetUrl()
+		}
+	}
+	// 【本地改动 2026-12-13 合并上游】上游的 api.assetURLView 方法在 fork 里是
+	// 包级函数 assetURLView(a, ctx, url)（见 room_timeline_assembler.go，且
+	// message_services_test.go 按包级函数调用）；同时 URL 换回 fork 的公开版，
+	// 不签 ticket。apiAttachmentThumbnail 的 GIF→视频缩略图分支保留上游行为。
+	return assetURLView(api, ctx, api.core.GetPublicStableTransformedAttachmentAssetURL(attachment, thumbnail.width, thumbnail.height, thumbnail.fit))
 }
 
 func apiVideoProcessing(ctx context.Context, api *API, viewerID string, attachment *evtv1.Attachment) *apiv1.MessageVideoProcessing {

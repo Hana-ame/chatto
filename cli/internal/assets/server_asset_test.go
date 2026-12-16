@@ -106,9 +106,9 @@ func createAnimatedPNG(width, height, frames int) []byte {
 
 	var raw bytes.Buffer
 	row := make([]byte, 1+width*4)
-	for i := 0; i < height; i++ {
+	for i := range height {
 		row[0] = 0 // filter: none
-		for x := 0; x < width; x++ {
+		for x := range width {
 			p := 1 + x*4
 			row[p] = uint8(x)
 			row[p+1] = uint8(i)

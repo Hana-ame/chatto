@@ -9,14 +9,16 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // UserAuthProjection retains credential and external-identity state. It is a
 // separate cold-replay projection so profile snapshots can never serialize
-// authentication material by construction.
+// authentication material by construction. It keeps only credential
+// verifiers; a raw bot API key or incoming webhook credential is never a
+// projection value.
 type UserAuthProjection struct {
 	events.MemoryProjection
 	users                   map[string]*projectedUserAuth
@@ -24,6 +26,7 @@ type UserAuthProjection struct {
 	replayGuard             projectionReplayGuard
 	nextBotAPIKeyWatcherID  uint64
 	botAPIKeyWatchersByUser map[string]map[uint64]botAPIKeyWatcher
+	accountAccessWatchers   map[string]map[chan struct{}]struct{}
 }
 
 type botAPIKeyWatcher struct {
@@ -33,6 +36,7 @@ type botAPIKeyWatcher struct {
 
 type projectedUserAuth struct {
 	deleted             bool
+	deactivated         bool
 	isBot               bool
 	botOwnerUserID      string
 	botAPIKeys          map[string]projectedBotAPIKey
@@ -70,12 +74,14 @@ func (p *UserAuthProjection) Subjects() []string {
 	return []string{
 		evtstream.UserEventTypeFilter(evtstream.EventUserAccountCreated),
 		evtstream.UserEventTypeFilter(evtstream.EventUserPasswordHashChanged),
+		evtstream.UserEventTypeFilter(evtstream.EventUserSessionsRevoked),
 		evtstream.UserEventTypeFilter(evtstream.EventUserOIDCSubjectLinked),
 		evtstream.UserEventTypeFilter(evtstream.EventUserExternalIdentityLinked),
 		evtstream.UserEventTypeFilter(evtstream.EventUserExternalIdentityUnlinked),
 		evtstream.UserEventTypeFilter(evtstream.EventOAuthConsentGranted),
 		evtstream.UserEventTypeFilter(evtstream.EventOAuthScopedConsentGranted),
 		evtstream.UserEventTypeFilter(evtstream.EventUserAccountDeleted),
+		evtstream.UserEventTypeFilter(evtstream.EventUserAccountDeactivationChanged),
 		evtstream.UserEventTypeFilter(evtstream.EventUserKeyShreddingRequested),
 		evtstream.UserEventTypeFilter(evtstream.EventUserKeyShredded),
 		evtstream.UserEventTypeFilter(evtstream.EventBotAPIKeyCreated),
@@ -126,6 +132,13 @@ func (p *UserAuthProjection) Apply(event *evtv1.Event, seq uint64) error {
 		p.applyBotIncomingWebhookRotated(e.BotIncomingWebhookRotated)
 	case *evtv1.Event_BotIncomingWebhookRevoked:
 		p.applyBotIncomingWebhookRevoked(e.BotIncomingWebhookRevoked)
+	case *evtv1.Event_UserSessionsRevoked:
+		if id := e.UserSessionsRevoked.GetUserId(); id != "" {
+			u := p.ensureUserLocked(id)
+			if !u.deleted {
+				u.authGeneration = seq
+			}
+		}
 	case *evtv1.Event_UserPasswordHashChanged:
 		p.applyPasswordHashChanged(e.UserPasswordHashChanged, seq)
 	case *evtv1.Event_UserOidcSubjectLinked:
@@ -140,6 +153,27 @@ func (p *UserAuthProjection) Apply(event *evtv1.Event, seq uint64) error {
 		p.applyOAuthScopedConsentGranted(e.OauthScopedConsentGranted)
 	case *evtv1.Event_UserAccountDeleted:
 		p.applyAccountDeleted(e.UserAccountDeleted, seq)
+	case *evtv1.Event_UserAccountDeactivationChanged:
+		if value := e.UserAccountDeactivationChanged; value != nil && value.GetUserId() != "" {
+			u := p.ensureUserLocked(value.GetUserId())
+			u.deactivated = value.GetDeactivated()
+			// Both transitions invalidate proofs issued before the transition.
+			u.authGeneration = seq
+			for watcher := range p.accountAccessWatchers[value.GetUserId()] {
+				close(watcher)
+			}
+			delete(p.accountAccessWatchers, value.GetUserId())
+			if value.GetDeactivated() {
+				p.closeBotAPIKeyWatchersLocked(value.GetUserId())
+				// Resolve current ownership at the transition. A bot can have
+				// changed owners since its realtime connection opened.
+				for botID, bot := range p.users {
+					if bot.isBot && bot.botOwnerUserID == value.GetUserId() {
+						p.closeBotAPIKeyWatchersLocked(botID)
+					}
+				}
+			}
+		}
 	case *evtv1.Event_UserKeyShreddingRequested:
 		p.applyKeyShredded(e.UserKeyShreddingRequested.GetUserId(), seq)
 	case *evtv1.Event_UserKeyShredded:
@@ -189,6 +223,9 @@ func (p *UserAuthProjection) applyPasswordHashChanged(e *evtv1.UserPasswordHashC
 	}
 }
 
+// applyOIDCSubjectLinked replays the legacy OIDC link fact of older history.
+// Current servers write UserExternalIdentityLinkedEvent and do not write this
+// fact.
 func (p *UserAuthProjection) applyOIDCSubjectLinked(e *evtv1.UserOIDCSubjectLinkedEvent) {
 	if e == nil || e.GetUserId() == "" {
 		return
@@ -583,10 +620,9 @@ func (p *UserAuthProjection) BotIncomingWebhookCredentials(userID string) []BotI
 func (p *UserAuthProjection) watchBotAPIKeyInvalidated(userID string, verifier []byte) (<-chan struct{}, func()) {
 	invalidated := make(chan struct{})
 	p.Lock()
-	u := p.users[userID]
 	active := false
-	if u != nil && !u.deleted && u.isBot {
-		for _, credential := range u.botAPIKeys {
+	if _, ok := p.botAPIKeyAccessLocked(userID); ok {
+		for _, credential := range p.users[userID].botAPIKeys {
 			if bytes.Equal(credential.verifier, verifier) {
 				active = true
 				break
@@ -624,6 +660,25 @@ func (p *UserAuthProjection) watchBotAPIKeyInvalidated(userID string, verifier [
 			p.Unlock()
 		})
 	}
+}
+
+// BotAPIKeyAccess returns the owner of a bot and reports whether the bot and
+// its owner can use the bot's API keys in this projection state: the bot is a
+// projected, active bot, and its owner is projected and active.
+// watchBotAPIKeyInvalidated uses the same rule.
+func (p *UserAuthProjection) BotAPIKeyAccess(botID string) (ownerID string, active bool) {
+	p.RLock()
+	defer p.RUnlock()
+	return p.botAPIKeyAccessLocked(botID)
+}
+
+func (p *UserAuthProjection) botAPIKeyAccessLocked(botID string) (string, bool) {
+	u := p.users[botID]
+	if u == nil || u.deleted || u.deactivated || !u.isBot {
+		return "", false
+	}
+	owner := p.users[u.botOwnerUserID]
+	return u.botOwnerUserID, owner != nil && !owner.deactivated
 }
 
 func (p *UserAuthProjection) closeBotAPIKeyWatchersLocked(userID string) {
@@ -697,7 +752,7 @@ func (p *UserAuthProjection) AuthGeneration(userID string) (uint64, bool) {
 	p.RLock()
 	defer p.RUnlock()
 	u := p.users[userID]
-	if u == nil || u.deleted {
+	if u == nil || u.deleted || u.deactivated {
 		return 0, false
 	}
 	return u.authGeneration, true

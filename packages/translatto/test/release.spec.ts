@@ -1,0 +1,71 @@
+import { expect, test, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { assertRelease, assertUnusedVersion, checkRelease } from '../scripts/check-release.mjs';
+
+const manifest = { name: '@chatto/translatto', version: '0.1.0' };
+
+test('rejects invalid package identities', () => {
+  expect(() => assertRelease(manifest)).not.toThrow();
+  expect(() => assertRelease({ ...manifest, name: 'translatto' })).toThrow('Expected a stable');
+  expect(() => assertRelease({ ...manifest, version: '0.1.0-alpha.1' })).toThrow(
+    'Expected a stable'
+  );
+});
+
+test('rejects both published and historical versions', async () => {
+  const request: typeof fetch = async () =>
+    Response.json({
+      versions: { '0.2.0': {} },
+      time: { '0.1.0': '2026-01-01' }
+    });
+  await expect(assertUnusedVersion('0.1.0', request)).rejects.toThrow('already been published');
+  await expect(assertUnusedVersion('0.2.0', request)).rejects.toThrow('already been published');
+  await expect(assertUnusedVersion('0.3.0', request)).resolves.toBeUndefined();
+});
+
+test('allows an initial package but rejects registry failures', async () => {
+  await expect(
+    assertUnusedVersion('0.1.0', async () => new Response(null, { status: 404 }))
+  ).resolves.toBeUndefined();
+  for (const status of [401, 403, 429, 500]) {
+    await expect(
+      assertUnusedVersion('0.1.0', async () => new Response(null, { status }))
+    ).rejects.toThrow(`HTTP ${status}`);
+  }
+  await expect(
+    assertUnusedVersion('0.1.0', async () => {
+      throw new Error('network failure');
+    })
+  ).rejects.toThrow('network failure');
+  await expect(assertUnusedVersion('0.1.0', async () => Response.json({}))).rejects.toThrow(
+    'Invalid npm'
+  );
+});
+
+test('keeps the release independent and the workspace exports on source', async () => {
+  const readJson = async (path: string) =>
+    JSON.parse(await readFile(new URL(path, import.meta.url), 'utf8'));
+  const release = await readFile(new URL('../.sweet.yml', import.meta.url), 'utf8');
+  const pkg = await readJson('../package.json');
+  expect(release).toMatch(/^tag-prefix: translatto\/v\r?$/m);
+  expect(release.match(/^version: (.+?)\r?$/m)?.[1]).toBe(pkg.version);
+  expect(release).toMatch(/path: package\.json\r?\n\s+format: json\r?\n\s+key: version/);
+  expect(release).toMatch(/path: version\.txt\r?\n\s+format: text/);
+  expect(pkg.exports['.']).toBe('./src/index.ts');
+  expect((await readFile(new URL('../version.txt', import.meta.url), 'utf8')).trim()).toBe(
+    pkg.version
+  );
+});
+
+test('verification does not query the registry for an already published package', async () => {
+  const request = vi.fn<typeof fetch>(async () => {
+    throw new Error('Registry must not be needed');
+  });
+  await expect(checkRelease(manifest, { verifyOnly: true }, request)).resolves.toBeUndefined();
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('publication still rejects an already published version', async () => {
+  const request: typeof fetch = async () => Response.json({ versions: { '0.1.0': {} }, time: {} });
+  await expect(checkRelease(manifest, {}, request)).rejects.toThrow('already been published');
+});

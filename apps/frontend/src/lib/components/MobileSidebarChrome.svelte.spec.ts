@@ -6,6 +6,7 @@ import { sidebarNav } from '$lib/state/globals.svelte';
 import MobileSidebarChrome from './MobileSidebarChrome.svelte';
 import ServerSidebar from './ServerSidebar.svelte';
 import { cdp, page } from 'vitest/browser';
+import { applyAnimationPreference, watchMotionPreference } from '$lib/dom/motionPreference';
 import '../../app.css';
 
 function resetSidebar() {
@@ -43,16 +44,21 @@ function translation(element: HTMLElement) {
 }
 
 describe('MobileSidebarChrome', () => {
+  let stopMotionWatch: (() => void) | void;
   beforeEach(async () => {
     await page.viewport(390, 844);
     vi.clearAllMocks();
     document.documentElement.dir = 'ltr';
     resetSidebar();
+    applyAnimationPreference('automatic');
+    stopMotionWatch = watchMotionPreference(document.documentElement);
   });
 
   afterEach(async () => {
+    stopMotionWatch?.();
     await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await cdp().send('Emulation.setEmulatedMedia', { features: [] });
+    applyAnimationPreference('automatic');
     document.documentElement.dir = 'ltr';
     await page.viewport(1280, 720);
   });
@@ -95,6 +101,7 @@ describe('MobileSidebarChrome', () => {
         features: [{ name: 'prefers-reduced-motion', value: 'reduce' }]
       });
       expect(matchMedia('(prefers-reduced-motion: reduce)').matches).toBe(true);
+      await expect.poll(() => document.documentElement.dataset.motion).toBe('reduced');
       const { panels } = renderDrawer();
       for (const open of [true, false, true, false]) {
         if (open) sidebarNav.toggle();
@@ -172,7 +179,7 @@ describe('MobileSidebarChrome', () => {
   });
 
   it.each(['ltr', 'rtl'])(
-    'fills the mobile viewport and follows resizing in %s',
+    'leaves a 3rem backdrop strip and follows resizing in %s',
     async (direction) => {
       document.documentElement.dir = direction;
       await page.viewport(390, 844);
@@ -185,6 +192,12 @@ describe('MobileSidebarChrome', () => {
       flushSync();
       const gutter = q(container, '[data-testid="mobile-sidebar-panel"]')!;
       const pane = q(navigation, '[data-testid="server-sidebar"]')!;
+      const underlyingAction = document.createElement('button');
+      underlyingAction.textContent = 'Underlying action';
+      underlyingAction.style.cssText = 'position: fixed; inset: 0';
+      const onUnderlyingClick = vi.fn();
+      underlyingAction.addEventListener('click', onUnderlyingClick);
+      q(container, '[data-testid="sidebar-child"]')!.append(underlyingAction);
       // Disable transitions so assertions measure the settled drawer geometry.
       gutter.style.transition = 'none';
       pane.style.transition = 'none';
@@ -193,16 +206,23 @@ describe('MobileSidebarChrome', () => {
           await page.viewport(width, 844);
           await expect.poll(() => sidebarNav.panelWidth).toBe(width);
           expect(gutter.getBoundingClientRect().width + pane.getBoundingClientRect().width).toBe(
-            width
+            width - 48
           );
           expect(
             Math.min(gutter.getBoundingClientRect().left, pane.getBoundingClientRect().left)
-          ).toBe(0);
+          ).toBe(direction === 'ltr' ? 0 : 48);
           expect(
             Math.max(gutter.getBoundingClientRect().right, pane.getBoundingClientRect().right)
-          ).toBe(width);
+          ).toBe(direction === 'ltr' ? width - 48 : width);
         }
-        sidebarNav.close();
+        // A real pointer click must hit the exposed backdrop, not the client below it.
+        const x = direction === 'ltr' ? 743 : 24;
+        expect(document.elementFromPoint(x, 200)).toBe(
+          q(container, '[data-testid="mobile-sidebar-backdrop"]')
+        );
+        await page.getByTestId('mobile-sidebar-backdrop').click({ position: { x, y: 100 } });
+        expect(sidebarNav.isOpen).toBe(false);
+        expect(onUnderlyingClick).not.toHaveBeenCalled();
         flushSync();
         // Mouse drawers fade after a short slide rather than crossing the full window.
         expect(getComputedStyle(pane).opacity).toBe('0');

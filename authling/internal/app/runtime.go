@@ -11,28 +11,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/authentication"
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/email"
+	"github.com/chattocorp/chatto/authling/internal/emailchange"
+	"github.com/chattocorp/chatto/authling/internal/erasure"
+	"github.com/chattocorp/chatto/authling/internal/evtstream"
+	"github.com/chattocorp/chatto/authling/internal/issuer"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/natsruntime"
+	"github.com/chattocorp/chatto/authling/internal/oidcprovider"
+	"github.com/chattocorp/chatto/authling/internal/passwordreset"
+	"github.com/chattocorp/chatto/authling/internal/pictures"
+	"github.com/chattocorp/chatto/authling/internal/registration"
+	"github.com/chattocorp/chatto/authling/internal/sessions"
+	"github.com/chattocorp/chatto/authling/internal/sitesettings"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/authling/internal/web"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/jobs"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/sync/errgroup"
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/authentication"
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/email"
-	"hmans.de/authling/internal/emailchange"
-	"hmans.de/authling/internal/erasure"
-	"hmans.de/authling/internal/evtstream"
-	"hmans.de/authling/internal/issuer"
-	"hmans.de/authling/internal/keyvault"
-	"hmans.de/authling/internal/logging"
-	"hmans.de/authling/internal/natsruntime"
-	"hmans.de/authling/internal/oidcprovider"
-	"hmans.de/authling/internal/passwordreset"
-	"hmans.de/authling/internal/registration"
-	"hmans.de/authling/internal/sessions"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/authling/internal/web"
-	"hmans.de/chatto/pkg/events"
 )
 
 // Runtime owns Authling's NATS connection, event stream, projections, and
@@ -42,11 +44,21 @@ type Runtime struct {
 	projectors       []*events.Projector
 	issuer           *issuer.Service
 	erasureProjector *events.Projector
+	jobs             *jobs.Queue
+	jobsConsumer     jetstream.Consumer
+	mailConsumer     jetstream.Consumer
+	mailSender       *email.QueueSender
+	mailQueue        *jobs.Queue
+	pictureCleanup   *pictures.Cleanup
 	// Erasure resumes durable account key destruction.
 	Erasure *erasure.Service
 
+	// Pictures accepts profile-picture uploads.
+	Pictures *pictures.Service
 	// Accounts is Authling's account command and read boundary.
 	Accounts *accounts.Service
+	// SiteSettings owns live public presentation configuration.
+	SiteSettings *sitesettings.Service
 	// Registration owns the verified-email signup workflow.
 	Registration *registration.Service
 	// PasswordReset owns verified-email password recovery.
@@ -68,24 +80,24 @@ type Runtime struct {
 func New(
 	ctx context.Context,
 	cfg config.Config,
-	logger events.Logger,
+	logger *slog.Logger,
 ) (*Runtime, error) {
 	return newRuntime(ctx, cfg, logger, email.NewMailer(cfg.SMTP))
 }
 
-func newRuntime(ctx context.Context, cfg config.Config, logger events.Logger, sender email.Sender) (*Runtime, error) {
+func newRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger, sender email.Sender) (*Runtime, error) {
 	return newRuntimeWithEmailChangeOptions(ctx, cfg, logger, sender)
 }
 
-func newRuntimeWithEmailChangeOptions(ctx context.Context, cfg config.Config, logger events.Logger, sender email.Sender, emailChangeOptions ...emailchange.Option) (*Runtime, error) {
+func newRuntimeWithEmailChangeOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, sender email.Sender, emailChangeOptions ...emailchange.Option) (*Runtime, error) {
 	return newRuntimeWithOptions(ctx, cfg, logger, sender, emailChangeOptions, nil)
 }
 
-func newRuntimeWithIssuerOptions(ctx context.Context, cfg config.Config, logger events.Logger, sender email.Sender, issuerOptions ...issuer.Option) (*Runtime, error) {
+func newRuntimeWithIssuerOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, sender email.Sender, issuerOptions ...issuer.Option) (*Runtime, error) {
 	return newRuntimeWithOptions(ctx, cfg, logger, sender, nil, issuerOptions)
 }
 
-func newRuntimeWithOptions(ctx context.Context, cfg config.Config, logger events.Logger, sender email.Sender, emailChangeOptions []emailchange.Option, issuerOptions []issuer.Option) (*Runtime, error) {
+func newRuntimeWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger, sender email.Sender, emailChangeOptions []emailchange.Option, issuerOptions []issuer.Option) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -115,38 +127,84 @@ func newRuntimeWithOptions(ctx context.Context, cfg config.Config, logger events
 	if err != nil {
 		return closeOnError(err)
 	}
+	jobStream, err := storage.OpenJobs(ctx, js, cfg.NATS.ReplicasOrDefault())
+	if err != nil {
+		return closeOnError(err)
+	}
+	jobQueue, err := jobs.New(js, jobStream, jobs.Options{SubjectPrefix: storage.JobSubjectPrefix, SucceededRetention: storage.JobSucceededRetention, Logger: logger})
+	if err != nil {
+		return closeOnError(fmt.Errorf("open job queue: %w", err))
+	}
+	jobsConsumer, err := jobStream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		Name: storage.JobsConsumerName, Durable: storage.JobsConsumerName, Description: "Authling background jobs",
+		FilterSubjects: jobQueue.FilterSubjects(erasure.JobType, pictures.CleanupJobType), AckPolicy: jetstream.AckExplicitPolicy,
+		// A job that waits for a retry holds a delivery, so pending
+		// acknowledgements have no limit.
+		AckWait: 2 * time.Minute, MaxAckPending: -1, MaxDeliver: -1, DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		return closeOnError(fmt.Errorf("ensure job consumer: %w", err))
+	}
+	mailConsumer, err := jobStream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		Name: storage.MailJobsConsumerName, Durable: storage.MailJobsConsumerName, Description: "Authling email jobs",
+		FilterSubjects: jobQueue.FilterSubjects(email.JobType), AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: time.Minute, MaxAckPending: -1, MaxDeliver: -1, DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	if err != nil {
+		return closeOnError(fmt.Errorf("ensure email job consumer: %w", err))
+	}
+	pictureStore, err := storage.OpenProfilePictures(ctx, js, cfg.NATS.ReplicasOrDefault(), cfg.ProfilePictures.StoreMaxBytes)
+	if err != nil {
+		return closeOnError(err)
+	}
+	pictureObjects := pictures.NewObjects(pictureStore, storage.ProfilePictureStore)
 	vault := keyvault.New(stores.Keys)
 	workflowKey, err := vault.WorkflowKey(ctx)
 	if err != nil {
 		return closeOnError(fmt.Errorf("open workflow key: %w", err))
 	}
+	// Mail has an expiry and no operator retry UI. Bound its failure history;
+	// account erasure keeps its existing indefinite retention on the same stream.
+	mailQueue, err := jobs.New(js, jobStream, jobs.Options{SubjectPrefix: storage.JobSubjectPrefix, SucceededRetention: storage.JobSucceededRetention, FailedRetention: storage.JobSucceededRetention, Logger: logger})
+	if err != nil {
+		return closeOnError(fmt.Errorf("open mail queue: %w", err))
+	}
+	mailSender := email.NewQueueSender(stores.RuntimeState, workflowKey, mailQueue, sender)
+	sender = mailSender
 	publisher := evtstream.NewPublisher(eventLog)
-	erasureHandle := events.NewDecodedProjectionHandle(js, stream, erasure.NewProjection(), evtstream.Decode, logger)
+	projectorOptions := events.ProjectorOptions{Logger: logger}
+	erasureHandle, err := events.NewDecodedProjectionHandle(js, stream, erasure.NewProjection(), evtstream.Decode, projectorOptions)
+	if err != nil {
+		return closeOnError(fmt.Errorf("construct erasure projector: %w", err))
+	}
 	erasureService := erasure.New(publisher, erasureHandle, vault)
 	projection := accounts.NewProjection(vault, workflowKey)
 	projection.SetErasureChecker(erasureService.IsRequested)
-	handle := events.NewDecodedProjectionHandle(
-		js,
-		stream,
-		projection,
-		evtstream.Decode,
-		logger,
-	)
-	accountService, err := accounts.NewService(ctx, publisher, handle, vault, cfg.Authentication.PasswordMinimumLengthOrDefault())
+	handle, err := events.NewDecodedProjectionHandle(js, stream, projection, evtstream.Decode, projectorOptions)
+	if err != nil {
+		return closeOnError(fmt.Errorf("construct account projector: %w", err))
+	}
+	accountService, err := accounts.NewService(ctx, publisher, handle, vault, cfg.Authentication.PasswordMinimumLengthOrDefault(), pictureObjects)
 	if err != nil {
 		return closeOnError(fmt.Errorf("open account service: %w", err))
 	}
-	sessionService := sessions.New(stores.RuntimeState, js, workflowKey, accountService.AuthenticationVersion)
+	sessionService := sessions.New(stores.RuntimeState, workflowKey, accountService.AuthenticationVersion)
 	issuerProjection := issuer.NewProjection()
-	issuerHandle := events.NewDecodedProjectionHandle(js, stream, issuerProjection, evtstream.Decode, logger)
+	issuerHandle, err := events.NewDecodedProjectionHandle(js, stream, issuerProjection, evtstream.Decode, projectorOptions)
+	if err != nil {
+		return closeOnError(fmt.Errorf("construct issuer projector: %w", err))
+	}
 	issuerService := issuer.NewService(publisher, issuerHandle, vault, cfg.HTTP.PublicURLOrDefault(), cfg.OIDC.SigningKeyRotationInterval(), issuerOptions...)
 	authorizationProjection := authorizations.NewProjection()
-	authorizationHandle := events.NewDecodedProjectionHandle(js, stream, authorizationProjection, evtstream.Decode, logger)
+	authorizationHandle, err := events.NewDecodedProjectionHandle(js, stream, authorizationProjection, evtstream.Decode, projectorOptions)
+	if err != nil {
+		return closeOnError(fmt.Errorf("construct authorization projector: %w", err))
+	}
 	authorizationService, err := authorizations.NewService(publisher, authorizationHandle, workflowKey, vault)
 	if err != nil {
 		return closeOnError(fmt.Errorf("open authorization grant service: %w", err))
 	}
-	if err := erasureService.ConfigureWorker(ctx, stream, logger, func(ctx context.Context, state erasure.State) error {
+	if err := erasureService.ConfigureWorker(ctx, stream, jobQueue, logger, func(ctx context.Context, state erasure.State) error {
 		if err := handle.Projector().WaitFor(ctx, events.SubjectPosition(evtstream.AccountRegistrySubject(), state.ReleaseSequence)); err != nil {
 			return err
 		}
@@ -157,6 +215,10 @@ func newRuntimeWithOptions(ctx context.Context, cfg config.Config, logger events
 		return authorizationHandle.Projector().WaitFor(ctx, events.SubjectPosition(subject, state.RequestSequence))
 	}); err != nil {
 		return closeOnError(fmt.Errorf("configure account erasure: %w", err))
+	}
+	pictureCleanup, err := pictures.ConfigureCleanup(ctx, stream, jobQueue, pictureObjects, logger)
+	if err != nil {
+		return closeOnError(fmt.Errorf("configure profile picture cleanup: %w", err))
 	}
 	var cimd *oidcprovider.CIMDResolver
 	if cfg.OIDC.AllowUnregisteredClients {
@@ -170,23 +232,51 @@ func newRuntimeWithOptions(ctx context.Context, cfg config.Config, logger events
 			return closeOnError(fmt.Errorf("construct CIMD resolver: %w", err))
 		}
 	}
+	if err := oidcprovider.CheckGrantCapacity(cfg); err != nil {
+		return closeOnError(err)
+	}
 	clients := oidcprovider.NewResolver(cfg, cimd)
-	oidcStorage := oidcprovider.NewStorage(stores.RuntimeState, js, workflowKey, clients, issuerService, func(ctx context.Context, accountID string) (string, string, error) {
+	oidcStorage := oidcprovider.NewStorage(stores.RuntimeState, workflowKey, clients, issuerService, func(ctx context.Context, accountID string) (oidcprovider.ProfileClaims, error) {
 		profile, err := accountService.Profile(ctx, accountID)
-		return profile.PreferredUsername, profile.FullName, err
+		return oidcprovider.ProfileClaims{
+			PreferredUsername: profile.PreferredUsername, Name: profile.FullName,
+			Picture: pictures.URL(cfg.HTTP.PublicURLOrDefault(), profile.PictureID),
+		}, err
 	}, accountService.RequireActive, accountService.EmailAddress)
 	oidcService := oidcprovider.New(cfg, issuerService, oidcStorage, authorizationService, vault)
-	authenticationService := authentication.New(stores.RuntimeState, js, workflowKey, accountService)
+	authenticationService := authentication.New(stores.RuntimeState, workflowKey, accountService)
+	siteHandle, err := events.NewDecodedProjectionHandle(js, stream, sitesettings.NewProjection(), evtstream.Decode, projectorOptions)
+	if err != nil {
+		return closeOnError(fmt.Errorf("construct site settings projector: %w", err))
+	}
+	siteService := sitesettings.New(publisher, siteHandle, cfg.Site.Resolve(cfg.HTTP.PublicURLOrDefault()), func(ctx context.Context, actor string) error {
+		access, err := accountService.Administrator(ctx, actor, cfg.Administration.AdminEmails)
+		if err != nil {
+			return err
+		}
+		if !access.Allowed() {
+			return sitesettings.ErrForbidden
+		}
+		return nil
+	})
 	return &Runtime{
 		connection:       connection,
 		erasureProjector: erasureHandle.Projector(),
+		jobs:             jobQueue,
+		jobsConsumer:     jobsConsumer,
+		mailConsumer:     mailConsumer,
+		mailSender:       mailSender,
+		mailQueue:        mailQueue,
+		pictureCleanup:   pictureCleanup,
+		Pictures:         pictures.NewService(accountService, stores.RuntimeState, workflowKey),
 		Erasure:          erasureService,
-		projectors:       []*events.Projector{handle.Projector(), issuerHandle.Projector(), authorizationHandle.Projector()},
+		projectors:       []*events.Projector{handle.Projector(), issuerHandle.Projector(), authorizationHandle.Projector(), siteHandle.Projector()},
 		issuer:           issuerService,
 		Accounts:         accountService,
-		Registration:     registration.New(stores.RuntimeState, js, workflowKey, sender, accountService, cfg.Site.Resolve(cfg.HTTP.PublicURLOrDefault()).Name),
-		PasswordReset:    passwordreset.New(stores.RuntimeState, js, workflowKey, sender, accountService, cfg.Site.Resolve(cfg.HTTP.PublicURLOrDefault()).Name),
-		EmailChange:      emailchange.New(stores.RuntimeState, js, workflowKey, sender, accountService, authenticationService, cfg.Site.Resolve(cfg.HTTP.PublicURLOrDefault()).Name, emailChangeOptions...),
+		SiteSettings:     siteService,
+		Registration:     registration.New(stores.RuntimeState, workflowKey, sender, accountService, siteService),
+		PasswordReset:    passwordreset.New(stores.RuntimeState, workflowKey, sender, accountService, siteService),
+		EmailChange:      emailchange.New(stores.RuntimeState, workflowKey, sender, accountService, authenticationService, siteService, emailChangeOptions...),
 		Authentication:   authenticationService,
 		Sessions:         sessionService,
 		Authorizations:   authorizationService,
@@ -199,7 +289,19 @@ func newRuntimeWithOptions(ctx context.Context, cfg config.Config, logger events
 func (r *Runtime) Run(ctx context.Context) error {
 	group, groupContext := errgroup.WithContext(ctx)
 	group.Go(func() error { return r.erasureProjector.Run(groupContext) })
+	group.Go(func() error { return r.mailQueue.Work(groupContext, r.mailConsumer, r.mailSender.Deliver, 8) })
 	group.Go(func() error { return r.Erasure.Run(groupContext) })
+	group.Go(func() error {
+		// Erasure jobs ran one at a time before the queue existed; keep that.
+		// Authling shows no jobs, so it does not run the job view.
+		return r.jobs.Work(groupContext, r.jobsConsumer, func(ctx context.Context, job jobs.Job) error {
+			if job.Type == pictures.CleanupJobType {
+				return r.pictureCleanup.Effect().Handle(ctx, job)
+			}
+			return r.Erasure.Effect().Handle(ctx, job)
+		}, 1)
+	})
+	group.Go(func() error { return r.pictureCleanup.Run(groupContext) })
 	for _, projector := range r.projectors {
 		projector := projector
 		group.Go(func() error {
@@ -210,7 +312,6 @@ func (r *Runtime) Run(ctx context.Context) error {
 		})
 	}
 	group.Go(func() error { return r.issuer.Run(groupContext) })
-	group.Go(func() error { return r.Sessions.RunInventory(groupContext) })
 	return group.Wait()
 }
 
@@ -224,9 +325,6 @@ func (r *Runtime) WaitReady(ctx context.Context) error {
 		if err := projector.WaitForStartup(ctx); err != nil {
 			return err
 		}
-	}
-	if err := r.Sessions.WaitForInventoryStartup(ctx); err != nil {
-		return err
 	}
 	if err := r.issuer.Initialize(ctx); err != nil {
 		return err
@@ -245,8 +343,7 @@ func Serve(ctx context.Context, cfg config.Config, logger *slog.Logger) (serveEr
 	if logger == nil {
 		return fmt.Errorf("logger is required")
 	}
-	eventLogger := logging.Events{Logger: logger}
-	runtime, err := New(ctx, cfg, eventLogger)
+	runtime, err := New(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -283,6 +380,11 @@ func serveRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger, r
 		}
 		return fmt.Errorf("wait for Authling readiness: %w", startupErr)
 	}
+	if err := bootstrapDevelopment(runContext, cfg, runtime); err != nil {
+		cancel()
+		<-runErrors
+		return fmt.Errorf("bootstrap development data: %w", err)
+	}
 	listener, err := net.Listen("tcp", cfg.HTTP.BindAddressOrDefault())
 	if err != nil {
 		cancel()
@@ -291,8 +393,12 @@ func serveRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger, r
 	}
 	httpServer := &http.Server{
 		Handler: web.Handler(web.Dependencies{
+			Administration:    cfg.Administration,
 			Site:              cfg.Site.Resolve(cfg.HTTP.PublicURLOrDefault()),
+			SiteSettings:      runtime.SiteSettings,
 			Accounts:          runtime.Accounts,
+			Pictures:          runtime.Pictures,
+			MaxPictureBytes:   cfg.ProfilePictures.MaxUploadBytesOrDefault(),
 			Authentication:    runtime.Authentication,
 			Registration:      runtime.Registration,
 			PasswordReset:     runtime.PasswordReset,

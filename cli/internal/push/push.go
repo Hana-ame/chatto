@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"io"
 	"net"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +25,9 @@ import (
 	"github.com/charmbracelet/log"
 	"golang.org/x/net/idna"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/pushendpoint"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/messagemarkdown"
+	"github.com/chattocorp/chatto/cli/internal/pushendpoint"
 )
 
 // Sender sends Web Push notifications.
@@ -67,9 +70,11 @@ func NewSender(cfg config.PushConfig, logger *log.Logger) *Sender {
 
 // Payload represents the data sent in a push notification.
 type Payload struct {
-	Title          string `json:"title,omitempty"`
-	Body           string `json:"body,omitempty"`
-	Icon           string `json:"icon,omitempty"`
+	Title string `json:"title,omitempty"`
+	Body  string `json:"body,omitempty"`
+	// Icon is the colour image displayed beside the notification content.
+	Icon string `json:"icon,omitempty"`
+	// Badge is the transparent monochrome image masked by Android's status bar.
 	Badge          string `json:"badge,omitempty"`
 	Tag            string `json:"tag,omitempty"`
 	NotificationID string `json:"notificationId,omitempty"`
@@ -200,8 +205,13 @@ func (p Payload) deliveryTTL(now time.Time) (int, bool) {
 
 // PayloadContext provides optional context for building push payloads.
 type PayloadContext struct {
-	// MessagePreview is a truncated preview of the message body
+	// MessagePreview is the raw message text to format and truncate.
 	MessagePreview string
+	// PreviewTimezone is the recipient's saved IANA time zone. If the server
+	// cannot use it, it formats the timestamp in UTC.
+	PreviewTimezone string
+	// PreviewHour12 requests a 12-hour clock. The default is 24-hour time.
+	PreviewHour12 bool
 	// RoomName is the name of the room (for mentions)
 	RoomName string
 }
@@ -209,6 +219,77 @@ type PayloadContext struct {
 // maxPreviewLength is the maximum number of Unicode code points in a message
 // preview, including the ellipsis added when truncating.
 const maxPreviewLength = 100
+
+// Match the supported timestamp token syntax from FDR-030 and the Chatto client.
+var messageTimestampToken = regexp.MustCompile(`<t:[0-9]{1,12}:F>`)
+
+// Match each backslash run together with the character that follows it.
+var previewBackslashRun = regexp.MustCompile(`\\+[^\\]?`)
+
+// previewLocation uses UTC for browser default, a zone the server cannot
+// load, or Go's "Local" alias, which refers to the server's own time zone.
+func previewLocation(zone string) *time.Location {
+	if zone != "" && zone != "Local" {
+		if location, err := time.LoadLocation(zone); err == nil {
+			return location
+		}
+	}
+	return time.UTC
+}
+
+// formatPreviewTimestamps changes only tokens in plain Markdown text. The
+// time uses the UTC offset at each instant so a browser can display it without
+// access to the recipient's settings or a running service worker.
+func formatPreviewTimestamps(body, zone string, hour12 bool) string {
+	if !messageTimestampToken.MatchString(body) {
+		return body
+	}
+	source := []byte(replacePreviewBackslashes(body, `\`, `\\`))
+	location := previewLocation(zone)
+	layout := "2006-01-02 15:04 UTC"
+	if hour12 {
+		layout = "2006-01-02 3:04 PM UTC"
+	}
+	var formatted strings.Builder
+	last := 0
+	messagemarkdown.WalkPlainText(source, func(start, stop int) {
+		for _, match := range messageTimestampToken.FindAllIndex(source[start:stop], -1) {
+			tokenStart, tokenEnd := start+match[0], start+match[1]
+			formatted.Write(source[last:tokenStart])
+			digits := source[tokenStart+len("<t:") : tokenEnd-len(":F>")]
+			// The pattern limits the match to at most 12 decimal digits.
+			seconds, _ := strconv.ParseInt(string(digits), 10, 64)
+			date := time.Unix(seconds, 0).In(location)
+			formatted.WriteString(date.Format(layout))
+			if _, offset := date.Zone(); offset != 0 {
+				formatted.WriteString(date.Format("-07:00"))
+			}
+			last = tokenEnd
+		}
+	})
+	if last == 0 {
+		return body
+	}
+	formatted.Write(source[last:])
+	// The formatted timestamps do not add backslashes or change which runs
+	// precede quotes or parentheses, so the preview can restore each run.
+	return replacePreviewBackslashes(formatted.String(), `\\`, `\`)
+}
+
+// replacePreviewBackslashes doubles backslashes before parsing and restores
+// them after formatting. It preserves escapes before quotes and parentheses
+// so the parser can recognize link titles and destinations.
+func replacePreviewBackslashes(body, old, replacement string) string {
+	if !strings.Contains(body, old) {
+		return body
+	}
+	return previewBackslashRun.ReplaceAllStringFunc(body, func(run string) string {
+		if strings.IndexByte(`"'()`, run[len(run)-1]) >= 0 {
+			return run
+		}
+		return strings.ReplaceAll(run, old, replacement)
+	})
+}
 
 // truncatePreview truncates a message to maxPreviewLength Unicode code points,
 // preferring a nearby whitespace boundary and including the ellipsis in the
@@ -231,9 +312,11 @@ func truncatePreview(text string) string {
 
 // SendResult contains the result of a push notification send attempt.
 type SendResult struct {
-	Endpoint string
-	Success  bool
-	Error    error
+	// HTTPStatus is zero when the push service returned no HTTP response.
+	HTTPStatus int
+	Endpoint   string
+	Success    bool
+	Error      error
 	// Gone indicates the subscription is no longer valid and should be deleted
 	Gone bool
 }
@@ -309,6 +392,8 @@ func (s *Sender) Send(ctx context.Context, sub *runtimestatev1.PushSubscription,
 		return result
 	}
 	defer resp.Body.Close()
+
+	result.HTTPStatus = resp.StatusCode
 
 	// Check response status
 	switch resp.StatusCode {
@@ -430,19 +515,6 @@ func buildNotificationURL(baseURL, roomID, threadRootID, highlightEventID string
 		segments = append(segments, threadRootID)
 	}
 	return buildAppURL(baseURL, segments, "highlight", highlightEventID)
-}
-
-// BuildPayloadFromOccurrence creates a push payload from a notification occurrence.
-// The baseURL is used to build navigation URLs (e.g., "https://chatto.example.com").
-// The optional payloadCtx provides message preview and room name for richer notifications.
-func BuildPayloadFromOccurrence(occurrence *notificationv1.NotificationOccurrence, actorDisplayName, baseURL string, payloadCtx *PayloadContext) *Payload {
-	return buildPayloadFromOccurrence(
-		occurrence,
-		actorDisplayName,
-		baseURL,
-		buildAppURL(baseURL, []string{"chat", "-"}, "", ""),
-		payloadCtx,
-	)
 }
 
 // BuildPayloadFromOccurrenceForSubscription creates a payload whose click
@@ -588,7 +660,7 @@ func buildPayloadFromOccurrence(
 		NotificationID: occurrence.GetId(),
 		RecipientID:    occurrence.GetRecipientId(),
 		Icon:           buildAppURL(serverBaseURL, []string{"icons", "icon-192.png"}, "", ""),
-		Badge:          buildAppURL(serverBaseURL, []string{"icons", "icon-192.png"}, "", ""), // Badge should be monochrome, but use same for now
+		Badge:          buildAppURL(serverBaseURL, []string{"icons", "notification-badge.png"}, "", ""),
 	}
 	switch occurrence.GetAttentionLevel() {
 	case notificationv1.NotificationAttentionLevel_NOTIFICATION_ATTENTION_LEVEL_IMPORTANT:
@@ -602,12 +674,29 @@ func buildPayloadFromOccurrence(
 		payload.ServerOrigin = serverURL.Scheme + "://" + serverURL.Host
 	}
 
-	// Get preview from context, truncate if needed
 	preview := ""
 	roomName := ""
 	if payloadCtx != nil {
-		preview = truncatePreview(payloadCtx.MessagePreview)
+		preview = truncatePreview(formatPreviewTimestamps(payloadCtx.MessagePreview, payloadCtx.PreviewTimezone, payloadCtx.PreviewHour12))
 		roomName = payloadCtx.RoomName
+	}
+
+	if call := occurrence.GetSignal().GetIncomingCall(); call != nil {
+		payload.Title = "Incoming call"
+		payload.Body = fmt.Sprintf("%s started a call.", actorDisplayName)
+		payload.Tag = OccurrenceTag(occurrence)
+		payload.URL = buildNotificationURL(navigationBaseURL, call.GetRoomId(), "", "")
+		return payload
+	}
+	if invitation := occurrence.GetSignal().GetRoomInvitationReceived(); invitation != nil {
+		payload.Title = fmt.Sprintf("%s invited you to a room", actorDisplayName)
+		if roomName != "" {
+			payload.Title = fmt.Sprintf("%s invited you to #%s", actorDisplayName, roomName)
+		}
+		payload.Body = "Open the room to accept or decline the invitation."
+		payload.Tag = OccurrenceTag(occurrence)
+		payload.URL = buildNotificationURL(navigationBaseURL, invitation.GetRoomId(), "", "")
+		return payload
 	}
 
 	target := occurrenceMessageReference(occurrence)
@@ -676,6 +765,12 @@ func buildPayloadFromOccurrence(
 
 // OccurrenceTag returns the stable native-notification tag for an occurrence.
 func OccurrenceTag(occurrence *notificationv1.NotificationOccurrence) string {
+	if call := occurrence.GetSignal().GetIncomingCall(); call != nil {
+		return "call-" + call.GetCallId()
+	}
+	if invitation := occurrence.GetSignal().GetRoomInvitationReceived(); invitation != nil {
+		return "invitation-" + invitation.GetInvitationId()
+	}
 	target := occurrenceMessageReference(occurrence)
 	if target == nil {
 		return ""

@@ -1,5 +1,6 @@
 {
   "voice": {
+    "participant_actions": "Aktionen für {name}",
     "picture_in_picture": "Bild-in-Bild",
     "picture_in_picture_failed": "Der Bild-in-Bild-Modus konnte nicht geändert werden.",
     "connection_lost": "Verbindung verloren",
@@ -8,10 +9,16 @@
     "starting": "Anruf wird gestartet...",
     "already_in_another_call": "Bereits in einem anderen Anruf",
     "join": "Sprachanruf beitreten",
+    "in_this_call": "Du bist im Anruf",
+    "open_call": "Anruf öffnen",
+    "switch_call": "Anruf wechseln",
+    "switch_call_confirm": "Den aktuellen Anruf verlassen und diesem beitreten?",
     "join_call": "Anruf beitreten",
     "start_call": "Anruf starten",
     "leave": "Anruf verlassen",
+    "open_room": "Raum öffnen",
     "open_call_room": "{room} öffnen",
+    "open_call_room_on_server": "{room} auf {server} öffnen",
     "share_screen": "Bildschirm teilen",
     "stop_share_screen": "Bildschirmfreigabe beenden",
     "applications": "Anwendungen",
@@ -30,19 +37,19 @@
     "screen_share": "Bildschirmfreigabe",
     "screen_title": "Bildschirm von {name}",
     "devices": "Geräte",
-    "turn_off_camera": "Kamera ausschalten",
-    "turn_on_camera": "Kamera einschalten",
     "mute": "Stummschalten",
     "microphone": "Mikrofon",
     "speaker": "Lautsprecher",
     "camera": "Kamera",
-    "fullscreen_feed": "Feed im Vollbild",
     "fullscreen_call": "Anruf im Vollbild",
     "exit_fullscreen_call": "Anruf-Vollbild verlassen",
+    "pin_to_stage": "{name} auf der Bühne anheften",
+    "unpin_from_stage": "Von der Bühne lösen",
     "locally_mute_participant": "Lokal stummschalten",
     "locally_muted": "Lokal stummgeschaltet",
     "unknown_device": "Unbekanntes Gerät",
     "participants": "Anrufteilnehmende",
+    "participant_limit": "Auf diesem Server ist die Höchstzahl der Anrufteilnehmer erreicht. Versuche es später erneut.",
     "join_failed": "Sprachanruf konnte nicht beigetreten werden",
     "encrypted_unsupported": "Dieser Browser unterstützt verschlüsselte Sprachanrufe noch nicht. Versuche es mit der aktuellen Version von Firefox, Chrome oder Edge.",
     "signaling_failed": "Der Sprachserver ist nicht erreichbar. Prüfe deine Netzwerkverbindung und versuche es erneut.",
@@ -80,7 +87,7 @@
       "output_unsupported": "Dieser Browser verwendet den Systemlautsprecher. Eine Lautsprecherauswahl ist nicht verfügbar.",
       "sensitivity": "Noise-Gate-Schwelle",
       "gate_off": "Aus",
-      "gate_unavailable": "Mikrofonverarbeitung nicht verfügbar. Normales Audio wird verwendet.",
+      "gate_unavailable": "Mikrofonverarbeitung fehlgeschlagen. Deaktiviere die Sprachverbesserung und stelle die Noise-Gate-Schwelle auf Aus oder tritt dem Anruf erneut bei.",
       "call_settings": "Anrufeinstellungen",
       "join_muted": "Anrufen mit stummgeschaltetem Mikrofon beitreten",
       "input_level": "Mikrofonpegel",
@@ -96,7 +103,7 @@
       "test_in_call": "Verlasse deinen Anruf, bevor du das Mikrofon testest.",
       "processing": "Mikrofonverarbeitung",
       "voice_boosting": "Sprachverbesserung",
-      "voice_boosting_description": "Verbessere den Klang deines Mikrofons. Schalte diese Funktion aus, wenn sie Audioprobleme verursacht."
+      "voice_boosting_description": "Verbessere deinen Mikrofonklang. Standardmäßig aus. Die Noise-Gate-Schwelle funktioniert unabhängig davon."
     },
     "participant_audio": {
       "title": "Teilnehmeraudio",
@@ -104,7 +111,7 @@
       "voice": "Sprachlautstärke",
       "stream": "Stream-Lautstärke",
       "reset": "Lautstärke zurücksetzen",
-      "boost_unavailable": "Die Lautstärkeverstärkung ist in diesem Browser nicht verfügbar.",
+      "boost_unavailable": "Die Anrufwiedergabe ist auf 100 % Lautstärke begrenzt.",
       "enable_audio": "Anrufton aktivieren"
     }
   }

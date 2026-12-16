@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 
 	"github.com/charmbracelet/log"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
 )
 
 // applyBootstrap applies the [bootstrap] section from chatto.toml to an empty
@@ -29,6 +29,9 @@ func applyBootstrap(ctx context.Context, c *core.ChattoCore, cfg config.Bootstra
 
 	serverConfig := cfg.ServerOrDefault()
 	hasServer := serverConfig != nil
+	// The fixture checks its own marker, so it also seeds existing servers once.
+	defer applyBootstrapFixture(ctx, logger, c, cfg.Fixture)
+
 	if len(cfg.Users) == 0 && len(cfg.Bots) == 0 && !hasServer {
 		// Always log something so operators can confirm the bootstrap path ran.
 		// At debug level so a config without a [bootstrap] section doesn't add
@@ -37,8 +40,6 @@ func applyBootstrap(ctx context.Context, c *core.ChattoCore, cfg config.Bootstra
 		return
 	}
 
-	logger.Info("Applying [bootstrap] section", "users", len(cfg.Users), "bots", len(cfg.Bots), "server", hasServer)
-
 	if empty, err := serverDataEmptyForBootstrap(ctx, c); err != nil {
 		logger.Warn("Could not determine whether server is empty; skipping [bootstrap]", "error", err)
 		return
@@ -46,6 +47,8 @@ func applyBootstrap(ctx context.Context, c *core.ChattoCore, cfg config.Bootstra
 		logger.Debug("Server already has data; skipping [bootstrap]")
 		return
 	}
+
+	logger.Debug("Applying [bootstrap] section", "users", len(cfg.Users), "bots", len(cfg.Bots), "server", hasServer)
 
 	ownerID := ""
 	firstUserID := ""
@@ -143,7 +146,7 @@ func applyBootstrapBot(ctx context.Context, logger *log.Logger, c *core.ChattoCo
 
 	displayName := spec.DisplayName
 	if displayName == "" {
-		displayName = spec.Login
+		displayName = core.LoginDisplayName(spec.Login)
 	}
 	bot, err := c.CreateBotWithAPIKeyName(ctx, owner.GetId(), spec.Login, displayName, spec.APIKeyName)
 	if err != nil {
@@ -165,7 +168,8 @@ func applyBootstrapBot(ctx context.Context, logger *log.Logger, c *core.ChattoCo
 		}
 	}
 	for _, roomName := range spec.Rooms {
-		if _, err := c.JoinRoom(ctx, bot.User.GetId(), core.KindChannel, bot.User.GetId(), roomsByName[roomName]); err != nil {
+		// The owner adds the bot so configured membership needs no self-join grant.
+		if _, err := c.AddMember(ctx, owner.GetId(), core.KindChannel, roomsByName[roomName], bot.User.GetId()); err != nil {
 			configured = false
 			logger.Error("Failed to join [bootstrap] bot to room", "user_id", bot.User.GetId(), "room", roomName, "error", err)
 		}
@@ -290,7 +294,7 @@ func applyBootstrapUser(ctx context.Context, logger *log.Logger, c *core.ChattoC
 
 	displayName := u.DisplayName
 	if displayName == "" {
-		displayName = u.Login
+		displayName = core.LoginDisplayName(u.Login)
 	}
 
 	user, err := c.CreateUser(ctx, "system", u.Login, displayName, u.Password)
@@ -340,12 +344,9 @@ func assignBootstrapRole(ctx context.Context, logger *log.Logger, c *core.Chatto
 }
 
 // applyBootstrapServer seeds the server's user-visible config (name)
-// and ensures the deployment's primary room group exists. The underlying
-// primary-space record is a transitional storage detail (per ADR-027 the
-// data model still routes through a Space until PR(c) collapses the RBAC
-// engines) — operators don't configure or see it directly. Returns true if
-// a primary space was newly created, false otherwise (already-existing or
-// skipped).
+// creates the configured rooms, and joins the bootstrap users to the channel
+// rooms. Returns false when the section has no name and is skipped, and true
+// otherwise.
 func applyBootstrapServer(ctx context.Context, logger *log.Logger, c *core.ChattoCore, inst config.BootstrapServer, ownerID string, bootstrapUserIDs []string) bool {
 	if inst.Name == "" {
 		logger.Error("Skipping [bootstrap.server] with empty name")

@@ -8,15 +8,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core/subjects"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	realtimev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core/subjects"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	realtimev1 "hmans.de/chatto/internal/pb/chatto/realtime/v1"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
 )
 
 // ============================================================================
@@ -33,9 +34,9 @@ func testContext(t *testing.T) context.Context {
 }
 
 // bindTestKeyValue binds leader-routed reads to a test bucket or bucket double.
-func bindTestKeyValue(t *testing.T, js jetstream.JetStream, bucket jetstream.KeyValue) *events.KeyValue {
+func bindTestKeyValue(t *testing.T, js jetstream.JetStream, bucket jetstream.KeyValue) *jetstreamutil.KeyValue {
 	t.Helper()
-	kv, err := events.NewKeyValue(js, bucket)
+	kv, err := jetstreamutil.NewKeyValue(js, bucket)
 	if err != nil {
 		t.Fatalf("NewKeyValue: %v", err)
 	}
@@ -90,15 +91,7 @@ func newTestCore(t *testing.T) (*ChattoCore, *nats.Conn) {
 
 	ctx := testContext(t)
 
-	// Create ChattoCore
-	cfg := config.CoreConfig{
-		SkipSetupWizard: true,
-		SecretKey:       "test-core-secret",
-		Assets: config.AssetsConfig{
-			SigningSecret: "test-signing-secret",
-		},
-	}
-	core, err := NewChattoCore(ctx, nc, cfg)
+	core, err := NewChattoCore(ctx, nc, testCoreConfig())
 	if err != nil {
 		t.Fatalf("Failed to create ChattoCore: %v", err)
 	}
@@ -106,42 +99,56 @@ func newTestCore(t *testing.T) (*ChattoCore, *nats.Conn) {
 	return core, nc
 }
 
-// startCoreServices runs ChattoCore's background services (PresenceHub +
-// projectors) for the duration of a test. Required because membership
-// mutations call WaitFor, and StreamMyEvents depends on PresenceHub —
-// neither works without the corresponding loop running.
+// testCoreConfig returns the configuration of the cores that newTestCore
+// creates. Tests that build their own cores, for example simulated replicas,
+// use it to get the same configuration.
+func testCoreConfig() config.CoreConfig {
+	return config.CoreConfig{
+		SkipSetupWizard: true,
+		SecretKey:       "test-core-secret",
+		Assets: config.AssetsConfig{
+			SigningSecret: "test-signing-secret",
+		},
+	}
+}
+
+// newReplicaConn opens a new connection to ns for one simulated replica. The
+// test cleanup closes it.
 //
-// Once `core.Run` owns the lifecycle of every background service, new
-// projectors (ADR-035) get picked up here automatically.
+// Give each simulated replica its own connection, as in production. Replicas
+// that share one connection get EVT messages through one read loop, so they
+// seldom lag each other. This can hide a read that does not wait for the
+// projection. Also, a pull request of a stopped core can stay open on a shared
+// connection for a short time. A test that stops a replica can close its
+// connection, as a process exit does.
+func newReplicaConn(t testing.TB, ns *server.Server) *nats.Conn {
+	t.Helper()
+	nc, err := nats.Connect(nats.DefaultURL, nats.InProcessServer(ns))
+	if err != nil {
+		t.Fatalf("connect replica to NATS: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	return nc
+}
+
+// startReplica creates a core with cfg on a new connection to ns (see
+// newReplicaConn) and runs its services until the test ends.
+func startReplica(t *testing.T, ns *server.Server, cfg config.CoreConfig) *ChattoCore {
+	t.Helper()
+	replica, err := NewChattoCore(testContext(t), newReplicaConn(t, ns), cfg)
+	if err != nil {
+		t.Fatalf("create replica: %v", err)
+	}
+	startCoreServices(t, replica)
+	return replica
+}
+
+// startCoreServices runs the complete core until test cleanup. It waits for
+// boot readiness, reports service failures, and joins the core before NATS
+// cleanup. Configure test dependencies before calling this helper.
 func startCoreServices(t testing.TB, core *ChattoCore) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- core.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("core.Run did not stop within timeout")
-		}
-	})
-	// Block until Run's boot phase is complete — projectors started
-	// AND ensureChannelRoomsAreInAGroup has run. Without this the
-	// test thread races ahead and issues reads against an empty
-	// projection (RoomCatalog returns "not found" for rooms whose
-	// RoomCreated hasn't been applied yet), and SeedDefaultRooms
-	// calls would seed rooms without a group assignment.
-	bootCtx, bootCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer bootCancel()
-	select {
-	case err := <-done:
-		done <- err
-		t.Fatalf("core.Run stopped before boot completed: %v", err)
-	case <-core.bootDone:
-	case <-bootCtx.Done():
-		t.Fatalf("WaitForBoot: %v", bootCtx.Err())
-	}
+	testutil.StartService(t, "ChattoCore", core.Run, core.WaitForBoot)
 }
 
 func TestNewChattoCoreInitializesOperationModels(t *testing.T) {
@@ -479,8 +486,6 @@ func TestChattoCore_FullWorkflow(t *testing.T) {
 		t.Errorf("Expected 2 rooms, got %d", len(rooms))
 	}
 
-	// Join the space first (required for room membership)
-
 	// Join the rooms (required for posting messages)
 	_, err = core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room1.Id)
 	if err != nil {
@@ -554,7 +559,7 @@ func TestPubSubSubjectPayloadScope(t *testing.T) {
 // newEvent Tests
 // ============================================================================
 
-func TestNewSpaceEvent_PopulatesId(t *testing.T) {
+func TestNewEvent_PopulatesId(t *testing.T) {
 	event := newEvent("test-actor", &evtv1.Event{
 		Event: &evtv1.Event_RoomCreated{
 			RoomCreated: &evtv1.RoomCreatedEvent{
@@ -577,7 +582,7 @@ func TestNewSpaceEvent_PopulatesId(t *testing.T) {
 	}
 }
 
-func TestNewSpaceEvent_DoesNotOverwriteExistingId(t *testing.T) {
+func TestNewEvent_DoesNotOverwriteExistingId(t *testing.T) {
 	existingId := "E12345678901234"
 	event := newEvent("test-actor", &evtv1.Event{
 		Id: existingId,
@@ -594,7 +599,7 @@ func TestNewSpaceEvent_DoesNotOverwriteExistingId(t *testing.T) {
 	}
 }
 
-func TestNewSpaceEvent_PopulatesActorId(t *testing.T) {
+func TestNewEvent_PopulatesActorId(t *testing.T) {
 	event := newEvent("test-actor", &evtv1.Event{
 		Event: &evtv1.Event_RoomCreated{
 			RoomCreated: &evtv1.RoomCreatedEvent{},
@@ -606,7 +611,7 @@ func TestNewSpaceEvent_PopulatesActorId(t *testing.T) {
 	}
 }
 
-func TestNewSpaceEvent_PopulatesCreatedAt(t *testing.T) {
+func TestNewEvent_PopulatesCreatedAt(t *testing.T) {
 	event := newEvent("test-actor", &evtv1.Event{
 		Event: &evtv1.Event_RoomCreated{
 			RoomCreated: &evtv1.RoomCreatedEvent{},
@@ -625,7 +630,7 @@ func TestStreamMyEvents_ClosesOnSessionTerminated(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	user, _ := core.CreateUser(ctx, "system", "sessionterm1", "Session Term User", "")
+	user := mustCreateUser(t, ctx, core, "system", "sessionterm1", "Session Term User", "")
 
 	// Start streaming server events
 	subCtx, cancel := context.WithCancel(ctx)
@@ -687,8 +692,8 @@ func TestStreamMyEvents_FiltersOwnTypingEvents(t *testing.T) {
 	ctx := testContext(t)
 
 	// Create two users
-	user1, _ := core.CreateUser(ctx, "system", "typing1", "Typing User 1", "")
-	user2, _ := core.CreateUser(ctx, "system", "typing2", "Typing User 2", "")
+	user1 := mustCreateUser(t, ctx, core, "system", "typing1", "Typing User 1", "")
+	user2 := mustCreateUser(t, ctx, core, "system", "typing2", "Typing User 2", "")
 
 	// Create a space and room
 
@@ -708,7 +713,7 @@ func TestStreamMyEvents_FiltersOwnTypingEvents(t *testing.T) {
 		t.Fatalf("JoinRoom (user2) failed: %v", err)
 	}
 
-	// Start streaming space events for user1 (the one who will type)
+	// Start streaming events for user1 (the one who will type)
 	subCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -729,7 +734,7 @@ func TestStreamMyEvents_FiltersOwnTypingEvents(t *testing.T) {
 	// user1 should NOT receive their own typing event
 	select {
 	case event := <-eventChan:
-		if EventUserTyping(event) != nil {
+		if event.PubSubEvent().GetUserTyping() != nil {
 			t.Error("User received their own typing event — should be filtered server-side")
 		}
 	case <-time.After(500 * time.Millisecond):
@@ -747,7 +752,7 @@ func TestStreamMyEvents_FiltersOwnTypingEvents(t *testing.T) {
 	for {
 		select {
 		case event := <-eventChan:
-			if typing := EventUserTyping(event); typing != nil {
+			if typing := event.PubSubEvent().GetUserTyping(); typing != nil {
 				if event.ActorID() != user2.Id {
 					t.Errorf("Expected typing event from user2 (%s), got %s", user2.Id, event.ActorID())
 				}
@@ -897,5 +902,14 @@ func TestFilterPubSubEventDeliversDMTypingWithoutMessageRead(t *testing.T) {
 	}, pubsub)
 	if !ok || event == nil {
 		t.Fatalf("DM typing event = %+v, delivered=%v; want delivered", event, ok)
+	}
+}
+
+// allowBotCreation grants bot.create to one human account. Fresh servers grant
+// it only to admin, so tests that create bots as ordinary members call this.
+func allowBotCreation(t testing.TB, ctx context.Context, c *ChattoCore, userID string) {
+	t.Helper()
+	if err := c.GrantUserPermission(ctx, SystemActorID, userID, PermBotCreate); err != nil {
+		t.Fatalf("grant bot.create: %v", err)
 	}
 }

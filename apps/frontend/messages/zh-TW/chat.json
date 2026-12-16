@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "選擇要開啟草稿的對話",
+      "title": "分享到 Chatto",
+      "unavailable": "這個分享內容無法使用。請從其他應用程式重新分享。",
+      "no_rooms": "沒有可用的房間。請登入有你可以發言的房間的伺服器。"
+    },
     "privileged_mode": {
       "enable": "啟用特權模式",
       "disable": "停用特權模式",
+      "select_roles": "選擇要啟用 15 分鐘的角色。",
       "confirmation": "這會在 15 分鐘內啟用你在此伺服器上獲得的額外權限。"
     },
     "notifications": {
+      "all_notifications": "所有通知",
+      "all_types": "所有類型",
+      "filter_status": "狀態",
+      "filter_type": "類型",
+      "reactions": "表情回應",
+      "replies": "回覆",
+      "mentions": "提及",
+      "next_unread_source": "前往下一個未讀通知來源",
+      "no_unread": "沒有未讀通知",
       "title": "通知",
       "subtitle": "最新消息",
-      "list_title": "最近動態",
       "clear_read": "清除已讀",
       "empty_title": "沒有通知",
       "empty_body": "所有通知都已查看！",
@@ -19,24 +34,42 @@
       "unread": "未讀",
       "activity": "新動態",
       "summary": {
-        "direct_message": "{actor} 傳送了一則私人訊息給你。",
-        "reaction": "{actor} 在 {channel} 中以「{emoji}」回應了你的訊息。",
-        "reaction_group": "{actor} 和其他使用者在 {channel} 中以「{emoji}」回應了你的訊息。",
-        "reply": "{actor} 回覆了你的訊息。",
-        "mention": "{actor} 提及了你。",
-        "followed_thread": "{actor} 回覆了你追蹤的討論串。",
-        "new_message": "{actor} 發布了一則新訊息。",
-        "activity": "{actor} 傳送了一則通知給你。"
+        "direct_message": "{actor} 傳送了一則私人訊息給你",
+        "reaction": "{actor} 以 {emoji} 回應了你的訊息",
+        "reaction_group": "{actor} 和其他使用者以 {emoji} 回應了你的訊息",
+        "reply": "{actor} 回覆了你的訊息",
+        "mention": "{actor} 提及了你",
+        "followed_thread": "{actor} 回覆了你追蹤的討論串",
+        "new_message": "{actor} 發布了一則新訊息",
+        "activity": "{actor} 傳送了一則通知給你",
+        "incoming_call": "{actor} 發起了通話",
+        "room_invitation": "{actor} 邀請你加入房間"
       }
     },
-    "sign_out": {
-      "title": "登出",
-      "current_server": "目前的伺服器",
-      "all_servers": "所有伺服器",
-      "description": "僅登出所選伺服器，或中斷此用戶端與所有伺服器的連線。"
-    },
     "overview": {
-      "title": "總覽"
+      "title": "總覽",
+      "welcome_title": "歡迎",
+      "happening_now": "正在進行",
+      "call_participants_count": {
+        "other": "通話中有 {count} 人"
+      },
+      "catch_up": "待查看",
+      "catch_up_unread": "未讀訊息",
+      "neighbors": "鄰居",
+      "open_neighbor": "開啟 {server}",
+      "view_neighbor": "在伺服器目錄中尋找 {server}",
+      "setup": {
+        "title": "完成伺服器設定",
+        "missing": "仍未設定：{items}。",
+        "edit_profile": "編輯伺服器資料",
+        "hide": "隱藏設定提醒",
+        "items": {
+          "logo": "標誌",
+          "banner": "橫幅",
+          "description": "描述",
+          "welcome_message": "歡迎訊息"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "返回伺服器",
@@ -44,22 +77,50 @@
       "administration": "伺服器管理"
     },
     "user_menu": {
+      "edit_profile": "編輯個人資料",
       "profile": "使用者個人檔案",
-      "send_message": "傳送訊息",
+      "send_message": "開啟對話",
       "view_profile": "查看個人資料",
       "profile_requires_direct_message": "需要有私訊對話才能查看此個人資料。",
       "manage_bot": "管理機器人",
       "view_in_admin": "在伺服器管理中檢視",
       "copy_user_id": "複製使用者 ID"
     },
+    "server_info": {
+      "title": "伺服器資訊",
+      "details": "伺服器詳細資料"
+    },
+    "compatibility": {
+      "older_frontend": "你的應用程式不支援此伺服器的所有功能",
+      "frontend_upgrade": "你目前使用應用程式版本 {version}。請更新應用程式，或請提供應用程式的伺服器管理員更新。功能的使用也取決於伺服器設定和你的權限。",
+      "frontend_requires": "需要應用程式版本 {version} 或更新版本",
+      "title": "相容性",
+      "view": "檢視相容性",
+      "limited": "較舊的伺服器版本",
+      "supported": "沒有已知的相容性問題",
+      "affected": "受影響的功能",
+      "requires": "需要 {version} 或更新版本",
+      "thread_views_title": "討論串檢視的支援有限",
+      "thread_views_description": "此伺服器可能無法分別列出你追蹤的討論串和你發起的討論串。",
+      "independent_slow_mode_title": "無法使用獨立慢速模式",
+      "independent_slow_mode_description": "此伺服器對頻道訊息和討論串回覆使用共用的冷卻時間。",
+      "upgrade": "如需完整支援，請要求伺服器管理員升級至 {version} 或更新版本。",
+      "background_jobs_title": "無法使用背景工作",
+      "background_jobs_description": "此伺服器無法在伺服器設定中顯示或重試背景工作。",
+      "shield_role_selection_title": "特權模式角色選擇",
+      "shield_role_selection_description": "此伺服器會同時啟用所有可用權限。"
+    },
     "server_gutter": {
+      "move_up": "向上移動",
+      "move_down": "向下移動",
       "add_server": "新增伺服器",
-      "log_in": "登入此伺服器",
-      "sign_out": "登出此伺服器",
+      "log_in": "登入伺服器",
+      "sign_out": "登出伺服器",
       "version": "版本 {version}",
       "unreachable": "無法連線至伺服器",
       "connection_unavailable": "連線無法使用",
-      "compatibility_server_too_old": "此伺服器必須升級至 Chatto 0.5 或更新版本，此應用程式才能連線。",
+      "protocol_unsupported": "此伺服器不支援此應用程式使用的即時通訊協定。",
+      "compatibility_server_too_old": "此伺服器必須升級至 Chatto {version} 或更新版本，此應用程式才能連線。",
       "compatibility_unknown": "此應用程式無法根據伺服器版本判斷相容性。",
       "go_to_notifications_count": {
         "one": "前往 {count} 則通知",
@@ -70,7 +131,13 @@
       "notifications_count": {
         "one": "{count} 則通知",
         "other": "{count} 則通知"
-      }
+      },
+      "sign_out_this_device": "此裝置",
+      "sign_out_all_devices": "所有裝置和應用程式",
+      "sign_out_this_prompt": "僅結束此工作階段。你的其他裝置和應用程式將保持登入狀態。",
+      "sign_out_failed": "無法登出此伺服器。請再試一次。",
+      "sign_out_all_auth_required": "請重新登入，以登出其他裝置和應用程式。",
+      "sign_out_all_prompt": "你將在此裝置以及所有其他裝置和應用程式上登出此伺服器。"
     },
     "server_unavailable": {
       "too_old_title": "需要升級伺服器",
@@ -88,9 +155,16 @@
       "body": "登入後即可在此伺服器上閱讀和傳送訊息。"
     },
     "threads": {
-      "title": "我的討論串",
-      "subtitle": "你追蹤的討論串",
-      "list_title": "追蹤的討論串",
+      "sort_label": "討論串排序",
+      "sort_activity": "活動",
+      "sort_created": "建立時間",
+      "tab_started": "我的",
+      "tab_followed": "已追蹤",
+      "tab_label": "討論串檢視",
+      "empty_mine_title": "你尚未發起討論串",
+      "empty_mine_body": "你發起並追蹤的討論串將顯示在這裡。",
+      "title": "討論串",
+      "subtitle": "你的討論串中的新動態",
       "filter_label": "篩選討論串",
       "filter_all": "全部",
       "filter_unread": "未讀",
@@ -109,11 +183,12 @@
       }
     },
     "profile": {
+      "verified_identities": "已驗證的身分",
       "title": "個人資料",
       "fallback_title": "個人資料",
       "not_found": "找不到該使用者",
       "bot": "機器人",
-      "local_time": "當地時間 {time}（{zone}）",
+      "local_time": "當地時間 {time}",
       "permissions": {
         "title": "它能做什麼",
         "empty": "沒有對你可見的有效權限。",
@@ -138,7 +213,40 @@
         "manage_messages": "管理訊息"
       },
       "owned_by": "擁有者",
-      "open_card": "開啟 {name} 的個人資料卡"
+      "time_offset": {
+        "ahead": "比你快{offset}",
+        "behind": "比你慢{offset}",
+        "same": "與你的時間相同"
+      },
+      "member_since": "加入時間：{date}",
+      "roles": "角色",
+      "details": "詳細資料",
+      "actions": "操作"
+    },
+    "management_nav": {
+      "general": "一般",
+      "neighbors": "鄰居",
+      "members": "成員",
+      "rooms": "聊天室",
+      "moderation": "內容管理",
+      "roles": "角色",
+      "permissions": "權限",
+      "security": "安全性",
+      "event_log": "事件記錄",
+      "system": "系統",
+      "back_to_server": "返回伺服器",
+      "invites": "邀請",
+      "registration": "註冊",
+      "jobs": "工作"
+    },
+    "owner_welcome": {
+      "title": "你的伺服器已準備就緒",
+      "intro": "你是此伺服器的擁有者。為保護你的帳號，日常使用時擁有者權限會保持關閉。",
+      "shield_active": "特權模式將在接下來的 15 分鐘內保持開啟，你現在就可以設定伺服器。之後要再次開啟，請使用名稱旁的盾牌按鈕。",
+      "shield_inactive": "若要設定伺服器，請使用名稱旁的盾牌按鈕啟用特權模式。它會保持開啟 15 分鐘。",
+      "shield_failed": "無法啟用特權模式。",
+      "next_steps": "後續步驟",
+      "continue_setup": "繼續設定"
     }
   }
 }

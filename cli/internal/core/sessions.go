@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"time"
+
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -136,7 +139,7 @@ func (c *ChattoCore) LoadCookieSessionValue(ctx context.Context, sessionID strin
 	// The returned revision fences later saves and deletes, so read the latest.
 	entry, err := c.storage.runtimeStateKV.Get(ctx, key)
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return CookieSessionStoreEntry{}, ErrCookieSessionNotFound
 		}
 		return CookieSessionStoreEntry{}, fmt.Errorf("failed to load cookie session: %w", err)
@@ -148,89 +151,14 @@ func (c *ChattoCore) LoadCookieSessionValue(ctx context.Context, sessionID strin
 	return CookieSessionStoreEntry{Value: append([]byte(nil), entry.Value()...), Revision: entry.Revision()}, nil
 }
 
-// MigrateLegacyCookieSession adds the explicit expiry required by 0.5 to the
-// typed cookie-session record written by 0.4. The opaque handle and authority
-// stay unchanged. The expected revision makes concurrent upgrade requests
-// converge on one record, and a completed migration is returned without
-// extending its expiry again.
-//
-// Deprecated: remove this 0.4-to-0.5 compatibility bridge in 0.6.
-func (c *ChattoCore) MigrateLegacyCookieSession(ctx context.Context, sessionID string, now time.Time) (*runtimestatev1.CookieSession, error) {
-	if sessionID == "" {
-		return nil, ErrCookieSessionNotFound
-	}
-	ttl := c.cookieSessionTTL()
-	if ttl <= 0 {
-		return nil, fmt.Errorf("cookie session TTL must be positive")
-	}
-
-	key := c.authTokenKey(sessionID)
-	for attempt := 0; attempt < 8; attempt++ {
-		entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
-				return nil, ErrCookieSessionNotFound
-			}
-			return nil, fmt.Errorf("failed to get legacy cookie session: %w", err)
-		}
-
-		var tokenData AuthTokenData
-		if err := json.Unmarshal(entry.Value(), &tokenData); err != nil ||
-			tokenData.UserID == "" ||
-			tokenData.kindOrDefault() != AuthTokenKindFirstPartySession ||
-			tokenData.presentationOrDefault() != AuthTokenPresentationCookie ||
-			tokenData.CreatedAt.IsZero() {
-			_ = c.deleteRuntimeStateKey(ctx, key, jetstream.LastRevision(entry.Revision()))
-			return nil, ErrCookieSessionNotFound
-		}
-		if !tokenData.ExpiresAt.IsZero() && !now.Before(tokenData.ExpiresAt) {
-			_ = c.deleteRuntimeStateKey(ctx, key, jetstream.LastRevision(entry.Revision()))
-			return nil, ErrCookieSessionNotFound
-		}
-		if err := c.requireHumanUser(ctx, tokenData.UserID); err != nil {
-			if errors.Is(err, ErrHumanAccountRequired) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotAuthenticated) {
-				_ = c.deleteRuntimeStateKey(ctx, key, jetstream.LastRevision(entry.Revision()))
-				return nil, ErrCookieSessionNotFound
-			}
-			return nil, err
-		}
-
-		if err := c.RequireAuthenticationAllowed(ctx, tokenData.UserID, tokenData.AuthGeneration); err != nil {
-			if errors.Is(err, ErrAuthenticationRevoked) {
-				_ = c.deleteRuntimeStateKey(ctx, key, jetstream.LastRevision(entry.Revision()))
-				return nil, ErrCookieSessionNotFound
-			}
-			return nil, err
-		}
-
-		if !tokenData.ExpiresAt.IsZero() {
-			return c.cookieSessionRecordFromAuthTokenData(tokenData), nil
-		}
-		tokenData.ExpiresAt = now.Add(ttl)
-
-		value, err := json.Marshal(tokenData)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal migrated cookie session: %w", err)
-		}
-		if _, err := c.updateRuntimeStateUntil(ctx, key, value, entry.Revision(), tokenData.ExpiresAt, now); err != nil {
-			if isRuntimeStateRevisionConflict(err) {
-				continue
-			}
-			return nil, fmt.Errorf("failed to migrate legacy cookie session: %w", err)
-		}
-		return c.cookieSessionRecordFromAuthTokenData(tokenData), nil
-	}
-	return nil, fmt.Errorf("migrate legacy cookie session: too much contention")
-}
-
 // CreateCookieSessionValue commits a new opaque cookie session with physical
-// retention bounded by the record's authoritative expiry.
+// retention through the record's authoritative expiry.
 func (c *ChattoCore) CreateCookieSessionValue(ctx context.Context, sessionID string, value []byte, now time.Time) error {
 	tokenData, err := decodeCookieSessionValue(value, now)
 	if err != nil {
 		return err
 	}
-	if _, err := c.storage.runtimeStateKV.Create(ctx, c.authTokenKey(sessionID), value, jetstream.KeyTTL(tokenData.ExpiresAt.Sub(now))); err != nil {
+	if _, err := c.storage.runtimeStateKV.Create(ctx, c.authTokenKey(sessionID), value, jetstream.KeyTTL(runtimeStateRetention(tokenData.ExpiresAt.Sub(now)))); err != nil {
 		return fmt.Errorf("failed to store cookie session: %w", err)
 	}
 	return nil
@@ -238,7 +166,7 @@ func (c *ChattoCore) CreateCookieSessionValue(ctx context.Context, sessionID str
 
 // UpdateCookieSessionValue changes one cookie session only when the caller
 // still owns the revision it loaded. The updated message receives a fresh
-// per-message TTL that matches the authoritative expiry in the value.
+// per-message TTL rounded up to cover the authoritative expiry in the value.
 func (c *ChattoCore) UpdateCookieSessionValue(ctx context.Context, sessionID string, value []byte, revision uint64, now time.Time) error {
 	tokenData, err := decodeCookieSessionValue(value, now)
 	if err != nil {
@@ -310,10 +238,10 @@ func (c *ChattoCore) RenewCookieSession(ctx context.Context, sessionID string, n
 	}
 
 	key := c.authTokenKey(sessionID)
-	for attempt := 0; attempt < 8; attempt++ {
+	for range 8 {
 		entry, err := c.storage.runtimeStateKV.Get(ctx, key)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
 				return nil, false, ErrCookieSessionNotFound
 			}
 			return nil, false, fmt.Errorf("failed to get cookie session for renewal: %w", err)
@@ -352,7 +280,7 @@ func (c *ChattoCore) RenewCookieSession(ctx context.Context, sessionID string, n
 			return nil, false, fmt.Errorf("failed to marshal renewed cookie session: %w", err)
 		}
 		if _, err := c.updateRuntimeStateUntil(ctx, key, value, entry.Revision(), tokenData.ExpiresAt, now); err != nil {
-			if isRuntimeStateRevisionConflict(err) {
+			if jetstreamutil.IsSequenceConflict(err) {
 				continue
 			}
 			return nil, false, fmt.Errorf("failed to renew cookie session: %w", err)
@@ -381,6 +309,7 @@ func (c *ChattoCore) cookieSessionRecordFromValidatedCredential(credential Valid
 		record.FreshAuthSource = credential.FreshAuthSource
 	}
 	if !credential.PrivilegedModeExpiresAt.IsZero() {
+		record.PrivilegedRoles = credential.PrivilegedRoles
 		record.PrivilegedModeExpiresAt = timestamppb.New(credential.PrivilegedModeExpiresAt)
 	}
 	return record
@@ -397,8 +326,7 @@ func (c *ChattoCore) RevokeCookieSession(ctx context.Context, sessionID string) 
 	return nil
 }
 
-// RevokeCookieSessionsForUser deletes all cookie sessions for a user. Account
-// deletion uses it to erase stored session records. The scan reads every
+// RevokeCookieSessionsForUser deletes all cookie sessions for a user. The scan reads every
 // `session.*` record on the server, including bearer access records, so do not
 // call it on latency-sensitive paths. Password changes and resets revoke
 // sessions through the auth generation.
@@ -450,7 +378,8 @@ func (c *ChattoCore) RevokeCookieSessionsForUser(ctx context.Context, userID str
 // their session has been terminated. The subscription handler closes the stream
 // after forwarding this event, tearing down the WebSocket connection server-side.
 //
-// Reasons: "logout", "admin_boot", "account_deleted"
+// Reasons include "logout_all", "password_changed", "password_reset", and
+// "account_deleted". Ordinary session-scoped logout must not publish this event.
 func (c *ChattoCore) PublishSessionTerminated(ctx context.Context, userID, reason string) error {
 	event := newPubSubEvent(userID, &pubsubv1.PubSubEvent{
 		Event: &pubsubv1.PubSubEvent_SessionTerminated{
@@ -460,4 +389,54 @@ func (c *ChattoCore) PublishSessionTerminated(ctx context.Context, userID, reaso
 		},
 	})
 	return c.publishUserPubSubEvent(ctx, userID, event)
+}
+
+// RevokeUserSessions starts a new auth generation after the caller has proved
+// a valid session for userID. It waits for local projection application before
+// returning. Other replicas use the same ADR-127 bound as password changes.
+// An older replica that does not know this fact keeps accepting old sessions
+// until upgraded. Bot API keys belong to separate bot accounts and are unchanged.
+func (c *ChattoCore) RevokeUserSessions(ctx context.Context, userID string) error {
+	event := newEvent(userID, &evtv1.Event{Event: &evtv1.Event_UserSessionsRevoked{
+		UserSessionsRevoked: &evtv1.UserSessionsRevokedEvent{UserId: userID},
+	}})
+	_, err := c.appendUserEvent(ctx, userID, event, "", nil)
+	return err
+}
+
+// ValidateLogoutCredential checks current authority without deleting it. Global
+// logout must keep this proof available until its durable fact commits, so an
+// append failure can be retried. Invalid credentials return no user ID.
+func (c *ChattoCore) ValidateLogoutCredential(ctx context.Context, token string, presentation AuthTokenPresentation) (string, bool, error) {
+	credential, err := c.validateRuntimeCredential(ctx, token, presentation, authoritativeCredentialRead)
+	if errors.Is(err, ErrAuthTokenNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return credential.UserID, true, nil
+}
+
+// ValidateLogoutRefreshToken checks the signed refresh proof, current authority,
+// expiry, client policy, and strict auth generation without rotating or deleting
+// a valid session. Superseded or resource-scoped proofs cannot authorize
+// user-wide revocation; a scoped grant can revoke only its own session.
+func (c *ChattoCore) ValidateLogoutRefreshToken(ctx context.Context, token string) (string, bool, error) {
+	id, generation, resourceBound, ok := c.parseRefreshTokenDetails(token)
+	if !ok || resourceBound {
+		return "", false, nil
+	}
+	session, _, err := c.validateRenewableSession(ctx, id, time.Now())
+	if errors.Is(err, ErrRefreshTokenNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	valid := generation == session.CurrentGeneration || (generation < session.CurrentGeneration && session.UsedGeneration != nil && *session.UsedGeneration <= generation)
+	if !valid || renewableSessionIsResourceBound(session) {
+		return "", false, nil
+	}
+	return session.UserID, true, nil
 }

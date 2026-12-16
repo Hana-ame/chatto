@@ -18,7 +18,12 @@ export const clientMockDefaults = {
     stop: () => {},
     setActiveServer: () => {}
   },
-  serverRegistry: {},
+  serverRegistry: {
+    servers: [],
+    getServer: () => undefined,
+    tryGetStore: () => undefined
+  },
+  knownServers: { servers: [] },
   serverConnectionManager: {},
   eventBusManager: {
     getBus: () => undefined

@@ -153,7 +153,7 @@ export class MessageComponent {
    */
   async toggleReaction(emoji: string): Promise<void> {
     const reactionButton = this.locator.getByRole('button', {
-      name: new RegExp(`${emoji} reaction`)
+      name: new RegExp(`${emoji} \\d+$`)
     });
     await reactionButton.click();
   }
@@ -214,9 +214,7 @@ export class MessageComponent {
       .click({ timeout: TIMEOUTS.REALTIME_EVENT });
   }
 
-  /**
-   * Open the thread pane without leaving a reply target in its composer.
-   */
+  /** Open the thread pane without leaving a reply target in its composer. */
   async openThread(): Promise<void> {
     await this.openContextMenu();
     const openThread = this.contextMenu.getByRole('menuitem', {
@@ -230,13 +228,9 @@ export class MessageComponent {
     await this.contextMenu
       .getByRole('menuitem', { name: 'Reply in thread', exact: true })
       .click({ timeout: TIMEOUTS.REALTIME_EVENT });
-    const replyIndicator = this.page.getByTestId('thread-pane').getByTestId('reply-indicator');
-    await expect(replyIndicator).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
-    await replyIndicator.locator('button:visible').click();
-    await expect(replyIndicator).not.toBeVisible();
   }
 
-  /** Start an attributed reply to this message in its thread. */
+  /** Open this message's thread and focus its composer. */
   async replyInThread(): Promise<void> {
     await this.openContextMenu();
     await this.contextMenu
@@ -389,7 +383,8 @@ export class MessageComponent {
    */
   async expectReaction(emoji: string, count: number): Promise<void> {
     const reactionButton = this.locator.getByRole('button', {
-      name: new RegExp(`${emoji} reaction \\(${count}\\)`)
+      name: `${emoji} ${count}`,
+      exact: true
     });
     await expect(reactionButton).toBeVisible();
   }
@@ -399,13 +394,13 @@ export class MessageComponent {
    */
   async expectNoReaction(emoji: string): Promise<void> {
     const reactionButton = this.locator.getByRole('button', {
-      name: new RegExp(`${emoji} reaction`)
+      name: new RegExp(`${emoji} \\d+$`)
     });
     await expect(reactionButton).not.toBeVisible({ timeout: TIMEOUTS.UI_FAST });
   }
 
   private getReactionButton(emoji: string): Locator {
-    return this.locator.getByRole('button', { name: new RegExp(`${emoji} reaction`) });
+    return this.locator.getByRole('button', { name: new RegExp(`${emoji} \\d+$`) });
   }
 
   /**

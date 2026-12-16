@@ -8,6 +8,51 @@ import { Message, proto3 } from "@bufbuild/protobuf";
 import { ProviderMetadata } from "./common_pb.js";
 
 /**
+ * State of disconnecting a linked identity. Only ALLOWED enables the action.
+ * UNSPECIFIED means not evaluated; older-server fallbacks may use account state.
+ * Unknown future states remain disabled.
+ * This does not replace fresh authentication or the mutation's eligibility check.
+ *
+ * @generated from enum chatto.api.v1.DisconnectEligibility
+ */
+export enum DisconnectEligibility {
+  /**
+   * Eligibility was not evaluated, including responses from older servers.
+   *
+   * @generated from enum value: DISCONNECT_ELIGIBILITY_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Another enabled sign-in method would remain.
+   *
+   * @generated from enum value: DISCONNECT_ELIGIBILITY_ALLOWED = 1;
+   */
+  ALLOWED = 1,
+
+  /**
+   * Disconnecting would leave no enabled sign-in method.
+   *
+   * @generated from enum value: DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD = 2;
+   */
+  LAST_ENABLED_SIGN_IN_METHOD = 2,
+
+  /**
+   * The operator disabled user-initiated unlinking for this provider.
+   *
+   * @generated from enum value: DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR = 3;
+   */
+  DISABLED_BY_OPERATOR = 3,
+}
+// Retrieve enum metadata with: proto3.getEnumType(DisconnectEligibility)
+proto3.util.setEnumType(DisconnectEligibility, "chatto.api.v1.DisconnectEligibility", [
+  { no: 0, name: "DISCONNECT_ELIGIBILITY_UNSPECIFIED" },
+  { no: 1, name: "DISCONNECT_ELIGIBILITY_ALLOWED" },
+  { no: 2, name: "DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD" },
+  { no: 3, name: "DISCONNECT_ELIGIBILITY_DISABLED_BY_OPERATOR" },
+]);
+
+/**
  * Public metadata for a configured external login provider.
  *
  * @generated from message chatto.api.v1.ExternalIdentityProvider
@@ -42,6 +87,19 @@ export class ExternalIdentityProvider extends Message<ExternalIdentityProvider> 
    */
   provider?: ProviderMetadata;
 
+  /**
+   * True when the signed-in browser can confirm a recent sign-in through this
+   * provider by opening `/auth/providers/{id}/reverify` with a `redirect`
+   * path. The provider must be an OpenID Connect provider linked to the user,
+   * and the request must use a browser cookie session. A successful
+   * re-verification marks the current session fresh for 30 minutes and returns
+   * with `reverified=1`; a failure returns with an `error` code. Always false
+   * for bearer credentials.
+   *
+   * @generated from field: bool reverification_available = 9;
+   */
+  reverificationAvailable = false;
+
   constructor(data?: PartialMessage<ExternalIdentityProvider>) {
     super();
     proto3.util.initPartial(data, this);
@@ -54,6 +112,7 @@ export class ExternalIdentityProvider extends Message<ExternalIdentityProvider> 
     { no: 6, name: "linked", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
     { no: 7, name: "linked_identity_subject_hash", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 8, name: "provider", kind: "message", T: ProviderMetadata },
+    { no: 9, name: "reverification_available", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ExternalIdentityProvider {
@@ -107,6 +166,22 @@ export class LinkedExternalIdentity extends Message<LinkedExternalIdentity> {
    */
   subjectHash = "";
 
+  /**
+   * Disconnect eligibility evaluated by ListExternalIdentities.
+   *
+   * @generated from field: chatto.api.v1.DisconnectEligibility disconnect_eligibility = 5;
+   */
+  disconnectEligibility = DisconnectEligibility.UNSPECIFIED;
+
+  /**
+   * Human-readable name of the linked account at the provider, for example an
+   * AT Protocol handle without @. Empty when the server cannot resolve one,
+   * including for provider types that do not supply a public account name.
+   *
+   * @generated from field: string account_label = 6;
+   */
+  accountLabel = "";
+
   constructor(data?: PartialMessage<LinkedExternalIdentity>) {
     super();
     proto3.util.initPartial(data, this);
@@ -119,6 +194,8 @@ export class LinkedExternalIdentity extends Message<LinkedExternalIdentity> {
     { no: 2, name: "provider_type", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 3, name: "provider_label", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 4, name: "subject_hash", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "disconnect_eligibility", kind: "enum", T: proto3.getEnumType(DisconnectEligibility) },
+    { no: 6, name: "account_label", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): LinkedExternalIdentity {

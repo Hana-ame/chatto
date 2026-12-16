@@ -9,22 +9,28 @@
  *
  * Camera/video tests require an actual LiveKit connection (participant mode)
  * which is not available in CI. Camera toggle, video thumbnails, and device
- * menu camera section can only be tested manually with `mise dev`.
+ * menu camera section can only be tested manually with `mise dev-full`.
  */
 
+import { roomHeaderAction } from './pages/RoomPage';
+import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
 import type { Page } from '@playwright/test';
 import { test, expect } from './setup';
 import { createAndLoginTestUser } from './fixtures/testUser';
+import { withBootstrapAdminRequest } from './fixtures/adminRequest';
 import { withServerUser } from './fixtures/serverUser';
+import { waitForRoomReady } from './fixtures/realtimeSync';
 import {
   connectPost,
   connectPostResponse,
+  getDefaultRoomGroupIdViaConnect,
   getIdsFromUrlViaConnect,
   getRoomIdByNameViaConnect,
   joinRoomViaConnect
 } from './fixtures/connectHelpers';
 import { DMPage } from './pages/DMPage';
 import { TIMEOUTS } from './constants';
+import * as routes from './routes';
 
 // Configure the test server with LiveKit credentials via the server fixture.
 // This scopes the env vars to the spawned server process without polluting
@@ -123,11 +129,17 @@ async function listCallParticipantsViaConnect(
   return data.participants ?? [];
 }
 
+/**
+ * Wait for the join request that a click on a call indicator sends. The test
+ * server has no LiveKit, so the join then fails and the viewer stays an
+ * observer of the call.
+ */
+function waitForJoinRequest(page: Page) {
+  return page.waitForRequest((request) => request.url().endsWith('VoiceCallService/JoinCall'));
+}
+
 async function openCallTab(page: Page) {
-  await page
-    .locator('[data-testid="room-sidebar-toggle"]:visible')
-    .getByLabel('Call', { exact: true })
-    .click();
+  await (await roomHeaderAction(page, 'Call')).click();
 }
 
 test.describe('Voice calls', () => {
@@ -136,10 +148,52 @@ test.describe('Voice calls', () => {
     await chatPage.goto();
     await chatPage.enterRoom('general');
 
-    const callTab = page
-      .locator('[data-testid="room-sidebar-toggle"]:visible')
-      .getByLabel('Call', { exact: true });
+    const callTab = await roomHeaderAction(page, 'Call');
     await expect(callTab).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
+  });
+
+  test('a Call room opens wide and its chat view uses the call sidebar', async ({
+    page,
+    serverURL
+  }) => {
+    await createAndLoginTestUser(page);
+    const { room } = await withBootstrapAdminRequest(serverURL, async (admin) =>
+      connectPost<{ room: { id: string } }>(admin, 'chatto.api.v1.RoomService/CreateRoom', {
+        name: 'voice-lounge',
+        groupId: await getDefaultRoomGroupIdViaConnect(admin),
+        format: RoomFormat.CALL
+      })
+    );
+    await joinRoomViaConnect(page, room.id);
+    const roomPath = routes.room(room.id);
+    const widePane = page.locator('[data-room-call-wide]');
+    const roomPane = page.getByTestId('room-main-pane');
+    const header = roomPane.locator('[data-page-reveal]').first();
+
+    for (const [width, sidebar] of [
+      [1440, 'room-sidebar-desktop-pane'],
+      [390, 'room-sidebar-mobile-pane']
+    ] as const) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(roomPath);
+      await expect(widePane.getByRole('heading', { name: 'Call', exact: true })).toBeVisible();
+      await expect(widePane.getByTestId('call-join-button')).toHaveText('Start call');
+      await widePane.getByRole('button', { name: 'Hide room extras', exact: true }).click();
+      await expect(page.getByTestId(sidebar)).toHaveCount(0);
+
+      const callTab = await roomHeaderAction(page, 'Call');
+      await expect(header.locator('button:visible:has([class~="icon-[uil--phone]"])')).toHaveCount(
+        1
+      );
+      await expect(callTab).toHaveAttribute('aria-pressed', 'false');
+      await callTab.click();
+      await expect(page.getByTestId(sidebar).getByTestId('call-join-button')).toHaveText(
+        'Start call'
+      );
+      await expect(roomPane).toBeVisible();
+      await expect(page).toHaveURL(roomPath + '?view=chat');
+      await expect(widePane).toHaveCount(0);
+    }
   });
 
   test('call tab appears in DM rooms', async ({ page, browser, serverURL }) => {
@@ -152,10 +206,49 @@ test.describe('Voice calls', () => {
       await dmPage.startConversation(userB.login);
 
       // Call tab should be visible in the DM room sidebar toggle
-      const callTab = page
-        .locator('[data-testid="room-sidebar-toggle"]:visible')
-        .getByLabel('Call', { exact: true });
+      const callTab = await roomHeaderAction(page, 'Call');
       await expect(callTab).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
+    });
+  });
+
+  test('an incoming DM call alert opens the room without joining', async ({
+    page,
+    chatPage,
+    browser,
+    serverURL
+  }) => {
+    const recipient = await createAndLoginTestUser(page);
+    await chatPage.goto();
+    await chatPage.enterRoom('general');
+    await waitForRoomReady(page);
+
+    const admissions: string[] = [];
+    page.on('request', (request) => {
+      if (/VoiceCallService\/(JoinCall|CreateCallToken)$/.test(request.url())) {
+        admissions.push(request.url());
+      }
+    });
+
+    await withServerUser(browser!, serverURL, async ({ page: caller, user: callerUser }) => {
+      await new DMPage(caller).startConversation(recipient.login);
+      const { roomId } = await getIdsFromUrlViaConnect(caller);
+      await joinCallViaConnect(caller, roomId);
+
+      const banner = page
+        .getByRole('status')
+        .filter({ has: page.getByRole('button', { name: 'Open room', exact: true }) });
+      await expect(banner).toBeVisible();
+      await banner.getByRole('button', { name: 'Open room' }).click();
+      await expect(page).toHaveURL(new RegExp(`/chat/-/user/${callerUser.id}$`));
+      await expect(banner).toBeHidden();
+      const callHeader = page.getByTestId('room-call-header');
+      await expect(
+        callHeader.getByRole('button', { name: 'Join call', exact: true })
+      ).toBeVisible();
+      expect(await listCallParticipantsViaConnect(caller, roomId)).toHaveLength(1);
+      expect(admissions).toEqual([]);
+      await leaveCallViaConnect(caller, roomId);
+      await expect(callHeader).toBeHidden();
     });
   });
 
@@ -278,9 +371,11 @@ test.describe('Voice calls', () => {
         .locator('[data-event-id]')
         .filter({ hasText: `${alice.displayName} started a call in this room` });
       await expect(startedRow).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
+      const joinRequest = waitForJoinRequest(page2);
       await startedRow.getByRole('button', { name: 'Join call' }).click();
+      await joinRequest;
       await expect(page2.getByTestId('call-observer-panel')).toBeVisible({
-        timeout: TIMEOUTS.UI_STANDARD
+        timeout: TIMEOUTS.REALTIME_EVENT
       });
 
       await expect(leaveCallViaConnect(page, roomId)).resolves.toBe(true);
@@ -504,8 +599,12 @@ test.describe('Voice calls', () => {
       await expect(callIcon.locator('[class~="icon-[uil--phone]"]').first()).toBeVisible();
       await expect(callIcon.getByTestId('active-call-pulse-icon')).toBeVisible();
 
+      const joinRequest = waitForJoinRequest(page);
       await callIcon.click();
-      await expect(page.getByTestId('call-observer-panel')).toBeVisible();
+      await joinRequest;
+      await expect(page.getByTestId('call-observer-panel')).toBeVisible({
+        timeout: TIMEOUTS.REALTIME_EVENT
+      });
 
       // Simulate User B leaving — active-call icon should disappear
       await page.request.post('/webhooks/test/call-leave', {
@@ -516,7 +615,7 @@ test.describe('Voice calls', () => {
     });
   });
 
-  test('active call becomes visible when the viewer joins its room', async ({
+  test('a newly registered user sees an existing call after joining its room', async ({
     page,
     chatPage,
     browser,
@@ -528,12 +627,27 @@ test.describe('Voice calls', () => {
     await chatPage.createRoom(roomName);
     const { roomId } = await getIdsFromUrlViaConnect(page);
 
+    // Start the call before the second account exists, so it cannot receive
+    // the call-start event as a live update after joining the room.
+    await expect(joinCallViaConnect(page, roomId)).resolves.toBe(true);
+
     await withServerUser(browser!, serverURL, async ({ page: page2, chatPage: chatPage2 }) => {
+      // Complete the initial snapshot while still outside the call's room.
+      // Otherwise a late snapshot can include the call and mask a missing
+      // membership-triggered refresh.
+      await chatPage2.enterRoom('general');
+      await waitForRoomReady(page2);
+      let reconnects = 0;
+      let reloads = 0;
+      const errors: string[] = [];
+      page2.on('websocket', () => reconnects++);
+      page2.on('load', () => reloads++);
+      page2.on('pageerror', (error) => errors.push(error.message));
+
       const room = chatPage2.roomList.getByRole('link', { name: `# ${roomName}` });
       const callIcon = room.getByTestId('room-call-icon');
       await expect(callIcon).not.toBeVisible();
 
-      await expect(joinCallViaConnect(page, roomId)).resolves.toBe(true);
       await expect(listActiveCallRoomIdsViaConnect(page2)).resolves.toEqual([]);
 
       await joinRoomViaConnect(page2, roomId);
@@ -543,13 +657,18 @@ test.describe('Voice calls', () => {
       await expect(callIcon.getByTestId('active-call-pulse-icon')).toBeVisible();
 
       await chatPage2.enterRoom(roomName);
-      const callTab = page2
-        .locator('[data-testid="room-sidebar-toggle"]:visible')
-        .getByLabel('Call', { exact: true });
+      const callTab = await roomHeaderAction(page2, 'Call');
       await expect(callTab.getByTestId('active-call-pulse-icon')).toBeVisible({
         timeout: TIMEOUTS.REALTIME_EVENT
       });
+      // The click below joins the call, which opens a LiveKit socket.
+      expect(reconnects).toBe(0);
+      expect(reloads).toBe(0);
+      expect(errors).toEqual([]);
+
+      const joinRequest = waitForJoinRequest(page2);
       await callTab.click();
+      await joinRequest;
 
       const observerPanel = page2.getByTestId('call-observer-panel');
       await expect(observerPanel).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });

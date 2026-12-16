@@ -3,7 +3,7 @@
 
 Renders a compact user identity with the shared avatar and display name. Native
 right-click and stationary touch long-press open the shared user profile menu.
-With openOnClick, a keyboard-accessible button also opens it on click or tap.
+A keyboard-accessible button also opens it on click or tap by default.
 -->
 <script lang="ts">
   import AccountName from './AccountName.svelte';
@@ -12,7 +12,6 @@ With openOnClick, a keyboard-accessible button also opens it on click or tap.
   import { m } from '$lib/i18n/messages';
   import UserAvatar from '$lib/components/UserAvatar.svelte';
   import type { UserAvatarUserView } from '@chatto/client/timeline/users';
-  import type { ViewerTimeSettings } from '$lib/utils/formatTime';
   import UserMenu, { type UserContextMenuLoader } from './UserMenu.svelte';
   import { UserMenuState } from './UserMenuState.svelte';
 
@@ -26,9 +25,8 @@ With openOnClick, a keyboard-accessible button also opens it on click or tap.
   let {
     user,
     size = 'sm',
-    openOnClick = false,
+    openOnClick = true,
     class: className,
-    viewerSettings,
     onSendMessage,
     onOpenProfile,
     userContextMenuLoader
@@ -38,7 +36,6 @@ With openOnClick, a keyboard-accessible button also opens it on click or tap.
     /** Render a button that opens the shared profile card on click or tap. */
     openOnClick?: boolean;
     class?: string;
-    viewerSettings?: ViewerTimeSettings | null;
     /** Host-provided room actions; absent when unavailable in this surface. */
     onSendMessage?: (userId: string) => void;
     onOpenProfile?: (userId: string) => void;
@@ -76,7 +73,7 @@ With openOnClick, a keyboard-accessible button also opens it on click or tap.
     ]}
     data-testid="user-identity"
     aria-haspopup="dialog"
-    aria-label={m('room.sidebar.view_profile', {
+    title={m('room.sidebar.view_profile', {
       name: formatAccountName(profileUser.displayName || profileUser.login, profileUser)
     })}
     onclick={(event) => profileMenu.open(user.id, event)}
@@ -98,7 +95,6 @@ With openOnClick, a keyboard-accessible button also opens it on click or tap.
   state={profileMenu}
   user={profileUser}
   loader={userContextMenuLoader}
-  {viewerSettings}
   canSendMessage={!!onSendMessage}
   onSendMessage={() => onSendMessage?.(user.id)}
   {onOpenProfile}

@@ -7,17 +7,9 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 )
-
-// nopLogger satisfies events.Logger for worker-construction tests.
-type nopLogger struct{}
-
-func (nopLogger) Debug(interface{}, ...interface{}) {}
-func (nopLogger) Info(interface{}, ...interface{})  {}
-func (nopLogger) Warn(interface{}, ...interface{})  {}
-func (nopLogger) Error(interface{}, ...interface{}) {}
 
 func newEffectTestStream(t *testing.T) (context.Context, jetstream.Stream) {
 	t.Helper()
@@ -133,7 +125,7 @@ func TestCreateEffectConsumerUpdatePathStable(t *testing.T) {
 	if _, err := CreateEffectConsumer(ctx, stream, singular); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		consumer, err := stream.Consumer(ctx, "update-singular")
 		if err != nil {
 			t.Fatal(err)
@@ -161,7 +153,7 @@ func TestCreateEffectConsumerUpdatePathStable(t *testing.T) {
 	if _, err := CreateEffectConsumer(ctx, stream, plural); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		consumer, err := stream.Consumer(ctx, "update-plural")
 		if err != nil {
 			t.Fatal(err)
@@ -236,7 +228,7 @@ func TestEffectWorkerOptionsPreserveDeliveryKnobs(t *testing.T) {
 		RetryDelay:        30 * time.Second,
 		AckTimeout:        5 * time.Second,
 		HeartbeatInterval: 30 * time.Second,
-		Logger:            nopLogger{},
+		Logger:            nil,
 	})
 	if err != nil {
 		t.Fatal(err)

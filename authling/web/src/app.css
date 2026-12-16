@@ -9,133 +9,690 @@
 
 @theme {
   --font-sans: 'IBM Plex Sans Variable', ui-sans-serif, system-ui, sans-serif;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --radius-control: 0.625rem;
+  --radius-surface: 1rem;
+}
+
+/* Semantic colors are the only palette used by shared components. */
+@theme inline {
+  --color-canvas: var(--ui-canvas);
+  --color-surface: var(--ui-surface);
+  --color-raised: var(--ui-raised);
+  --color-subtle: var(--ui-subtle);
+  --color-subtle-strong: var(--ui-subtle-strong);
+  --color-ink: var(--ui-ink);
+  --color-muted: var(--ui-muted);
+  --color-line: var(--ui-line);
+  --color-control-line: var(--ui-control-line);
+  --color-action: var(--ui-action);
+  --color-accent-text: var(--ui-accent-text);
+  --color-action-hover: var(--ui-action-hover);
+  --color-on-action: var(--ui-on-action);
+  --color-focus: var(--ui-focus);
+  --color-danger: var(--ui-danger);
+  --color-danger-surface: var(--ui-danger-surface);
+  --color-success: var(--ui-success);
+  --color-success-surface: var(--ui-success-surface);
+  --color-warning: var(--ui-warning);
+  --color-warning-surface: var(--ui-warning-surface);
 }
 
 @layer base {
   html {
     color-scheme: light dark;
+    background-color: var(--ui-canvas);
+    --ui-canvas: #f6f6f8;
+    --ui-surface: #ffffff;
+    --ui-raised: #ffffff;
+    --ui-raised-border: #e8e8ec;
+    --ui-raised-shadow: 0 1px 2px rgb(20 20 40 / 4%), 0 8px 24px rgb(20 20 40 / 5%);
+    --ui-subtle: #f1f1f4;
+    --ui-subtle-strong: #e5e5ea;
+    --ui-segment: #ffffff;
+    --ui-ink: #1d1d22;
+    --ui-muted: #64646f;
+    --ui-line: #ececf0;
+    --ui-control-line: #8e8e9a;
+    --ui-action: #5753c6;
+    --ui-action-hover: #4a46b3;
+    --ui-accent-text: #5753c6;
+    --ui-on-action: #ffffff;
+    --ui-focus: #5753c6;
+    --ui-danger: #b42318;
+    --ui-danger-surface: #fdf0ee;
+    --ui-success: #166534;
+    --ui-success-surface: #ecf7ef;
+    --ui-warning: #854d0e;
+    --ui-warning-surface: #fdf6e3;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    html {
+      --ui-canvas: #17171a;
+      --ui-surface: #1b1b1f;
+      --ui-raised: #202024;
+      --ui-raised-border: #2b2b31;
+      --ui-raised-shadow: 0 1px 2px rgb(0 0 0 / 20%), 0 8px 24px rgb(0 0 0 / 20%);
+      --ui-subtle: #2a2a30;
+      --ui-subtle-strong: #35353c;
+      --ui-segment: #3a3a42;
+      --ui-ink: #ececf1;
+      --ui-muted: #a3a3ae;
+      --ui-line: #2d2d33;
+      --ui-control-line: #6c6c78;
+      --ui-action: #6a66d9;
+      --ui-action-hover: #7773e0;
+      --ui-accent-text: #aeacf5;
+      --ui-on-action: #ffffff;
+      --ui-focus: #9d9af0;
+      --ui-danger: #f0a39b;
+      --ui-danger-surface: #36201f;
+      --ui-success: #9fd3ac;
+      --ui-success-surface: #1d3024;
+      --ui-warning: #e3c27f;
+      --ui-warning-surface: #352c1b;
+    }
   }
 
   input[type='checkbox'], input[type='radio'] {
-    @apply text-neutral-700 focus:ring-neutral-500 dark:text-neutral-300 dark:focus:ring-neutral-400;
+    @apply rounded border-control-line bg-surface text-action focus:ring-focus;
   }
 
   body {
-    @apply bg-neutral-50 text-neutral-900 antialiased dark:bg-neutral-950 dark:text-neutral-100;
+    @apply bg-canvas text-ink text-base leading-6 antialiased;
   }
 }
 
 @layer components {
+  /* These limits include the horizontal gutters, so the focused cards
+     themselves stay 28 or 32rem wide. The header shares them on narrow screens. */
+  .page-width {
+    @apply mx-auto w-full max-w-[30rem] px-4;
+  }
+
+  .page-width-wide {
+    @apply max-w-5xl sm:px-8;
+  }
+
+  .page-width-consent {
+    @apply max-w-[34rem];
+  }
+
   .site-header {
-    @apply border-b border-neutral-200 dark:border-neutral-800;
+    @apply shrink-0 sm:mt-3;
+  }
+
+  .site-header-row {
+    @apply min-h-15 sm:max-w-none sm:px-8;
+  }
+
+  .site-footer {
+    @apply mt-auto shrink-0 text-xs text-muted/70 sm:mb-3 sm:text-sm;
+  }
+
+  .site-footer-row {
+    @apply flex min-h-15 flex-wrap items-center justify-center gap-x-3 gap-y-1 py-2 sm:gap-x-4;
+  }
+
+  /* Footer links stay quiet: no underline until hover. */
+  .site-footer-link {
+    @apply rounded-sm underline-offset-4 hover:text-muted hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
   }
 
   .site-brand {
-    @apply flex min-w-0 items-center gap-2.5 rounded-sm text-lg font-semibold tracking-tight hover:text-neutral-600 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-neutral-500 dark:focus-visible:outline-neutral-400 dark:hover:text-neutral-200;
+    @apply flex min-w-0 items-center gap-2.5 rounded-sm text-lg font-semibold tracking-tight hover:opacity-80 sm:text-xl focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-focus;
   }
 
-  .account-link {
-    @apply flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm text-neutral-600 hover:bg-neutral-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 dark:focus-visible:outline-neutral-400 dark:text-neutral-300 dark:hover:bg-neutral-800;
+  /* The signed-in account in the header. Narrow screens show only the
+     picture; the email stays available to assistive technology. */
+  .account-identity {
+    @apply flex min-h-11 shrink-0 items-center gap-2 pl-3 text-muted;
   }
 
   .skip-link {
-    @apply sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-white focus:p-3 focus:text-neutral-900 focus:outline-2 focus:outline-neutral-500;
+    @apply sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-control focus:bg-surface focus:p-3 focus:text-ink focus:outline-2 focus:outline-focus;
+  }
+
+  /* Scripts focus <main> after each page navigation, and the skip link
+     focuses it too. It is a reading position for assistive technology,
+     not a control, so it has no focus ring. */
+  #main-content:focus {
+    @apply outline-none;
   }
 
   .page-main {
-    @apply mx-auto max-w-lg px-5 pt-10 pb-16 sm:pt-16;
+    @apply pt-6 pb-12 sm:pt-8;
   }
 
-  .page-main-wide {
-    @apply max-w-3xl;
+  /* A segmented control: the current section is a raised pill on a soft track. */
+  .account-tabs {
+    @apply grid grid-cols-2 gap-1 rounded-surface bg-subtle p-1;
   }
 
-  .page-surface {
-    @apply min-w-0 rounded-xl border border-neutral-200 bg-white p-6 sm:p-8 dark:border-neutral-800 dark:bg-neutral-900;
-    @apply wrap-anywhere bg-linear-to-b from-transparent to-black/1 shadow-lg shadow-black/4 inset-shadow-2xs inset-shadow-white/90 dark:from-white/3 dark:to-transparent dark:to-50% dark:shadow-black/20 dark:inset-shadow-white/6;
+  .account-tab {
+    @apply relative flex min-h-11 min-w-0 items-center justify-center whitespace-nowrap rounded-control px-1 py-2 text-sm font-medium text-muted hover:text-ink motion-safe:transition-colors focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus sm:px-4 sm:text-base;
   }
 
-  .page-surface-wide {
-    @apply sm:p-10;
+  .administration-tabs {
+    @apply sm:max-w-sm;
   }
 
-  .settings-section {
-    @apply mt-8 border-t border-neutral-200 pt-6 dark:border-neutral-800;
+  .account-tab[aria-current='page'] {
+    @apply text-ink;
+    background: var(--ui-segment);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 8%), 0 1px 3px rgb(0 0 0 / 4%);
   }
 
+  .account-section {
+    @apply space-y-4;
+  }
+
+  .account-task > form,
+  .account-task > p,
+  .account-task > .notice,
+  .account-task .page-description {
+    @apply max-w-2xl;
+  }
+
+  .account-task button[type='submit'] {
+    @apply sm:w-auto;
+  }
+
+  /* The account overview opens with the picture and name, as connected apps
+     show them. */
+  .identity-summary {
+    @apply flex items-center gap-5;
+  }
+
+  .identity-summary-name {
+    @apply text-lg font-semibold break-words;
+  }
+
+  /* An account's history on the administration account page: one line per
+     entry, the label on the left and the time on the right. */
+  .timeline {
+    @apply mt-5 divide-y divide-line;
+  }
+
+  .timeline-entry {
+    @apply flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3;
+  }
+
+  /* The email address or app name that an entry is about. */
+  .timeline-detail {
+    @apply ml-2 font-medium break-all;
+  }
+
+  /* A directory row's avatar and name, one link to the account page. */
+  .directory-user {
+    @apply inline-flex items-center gap-2.5 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
+  }
+
+  .identity-details {
+    @apply mt-5 divide-y divide-line;
+  }
+
+  .identity-details > div {
+    @apply grid gap-1 py-4 sm:grid-cols-[12rem_minmax(0,1fr)] sm:gap-6;
+  }
+
+  .identity-details dt {
+    @apply text-muted;
+  }
+
+  .identity-details dd {
+    @apply min-w-0 break-words;
+  }
+
+  .focus-main {
+    @apply flex flex-1 flex-col py-6 sm:py-8;
+  }
+
+  /* The form always sits in a raised card. Narrow screens use compact
+     padding. Auto margins center the card and collapse for safely scrollable
+     tall ones. Short screens top-align the card and use compact spacing; see
+     the end of this layer. */
+  .focus-card {
+    @apply w-full min-w-0 rounded-surface border p-6;
+    background-color: var(--ui-raised);
+    border-color: var(--ui-raised-border);
+    box-shadow: var(--ui-raised-shadow);
+  }
+
+  /* From 36rem tall, auto margins center the card in the available space. */
+  @media (height >= 36rem) {
+    .focus-card {
+      @apply my-auto;
+    }
+  }
+
+  @media (height < 36rem) {
+    .focus-card {
+      @apply p-5;
+    }
+
+    /* The form keeps priority: in a small sign-in popup, scroll to reach the
+       footer. */
+    .site-footer-row {
+      @apply min-h-0;
+    }
+  }
+
+  @media (width >= 40rem) and (height >= 36rem) {
+    .focus-card {
+      @apply p-10;
+    }
+  }
+
+  /* Center consent whenever it fits. Auto margins collapse when a long
+     disclosure needs to scroll. */
+  .consent-card {
+    @apply my-auto max-sm:p-4;
+  }
+
+  .consent-client {
+    @apply grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 sm:gap-x-4;
+  }
+
+  .consent-client-icon {
+    @apply flex size-12 shrink-0 items-center justify-center rounded-surface border text-2xl text-muted;
+    border-color: var(--ui-raised-border);
+    background: var(--ui-surface);
+  }
+
+  .consent-scopes {
+    @apply mt-2 divide-y divide-line overflow-hidden rounded-surface border;
+    border-color: var(--ui-raised-border);
+    background: var(--ui-surface);
+  }
+
+  .consent-scope {
+    @apply flex items-start gap-3 px-4 py-2;
+  }
+
+  .consent-scope-icon {
+    @apply mt-0.5 shrink-0 text-xl text-muted;
+  }
+
+  .consent-scope-row {
+    @apply flex min-w-0 flex-1 flex-wrap justify-between gap-x-4;
+  }
+
+  .consent-disclosure {
+    @apply min-w-0 flex-1;
+  }
+
+  .consent-disclosure > summary {
+    @apply cursor-pointer list-none rounded-sm hover:text-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
+  }
+
+  .consent-disclosure > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .consent-disclosure[open] .consent-scope-value {
+    @apply hidden;
+  }
+
+  .consent-scope-value {
+    @apply min-w-0 break-all text-muted;
+  }
+
+  .panel {
+    @apply w-full min-w-0 rounded-surface border p-5 sm:p-8;
+    background-color: var(--ui-raised);
+    border-color: var(--ui-raised-border);
+    box-shadow: var(--ui-raised-shadow);
+  }
+
+  .page-title {
+    @apply text-lg/6 font-semibold tracking-tight text-balance;
+  }
+
+  h1.page-title {
+    @apply text-2xl/8;
+  }
+
+  /* Sign-in and other single-card pages center their heading. */
+  .focus-card > .page-heading {
+    @apply text-center;
+  }
+
+  .page-description {
+    @apply mt-1.5 text-muted empty:hidden;
+  }
+
+  .form-stack {
+    @apply mt-6 space-y-4;
+  }
+
+  .field {
+    @apply block min-w-0;
+  }
+
+  .field-label {
+    @apply block text-sm/5 font-medium;
+  }
+
+  .field-hint {
+    @apply mt-1.5 text-sm/5 text-muted;
+  }
+
+  .data-table-scroll {
+    @apply max-w-full overflow-x-auto rounded-surface border border-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
+  }
+
+  .data-table {
+    @apply w-full min-w-[36rem] border-collapse bg-surface text-left;
+  }
+
+  .data-table thead th {
+    @apply px-4 py-3 text-sm font-medium text-muted;
+  }
+
+  .table-sort {
+    @apply -mx-1 inline-flex items-center gap-1.5 rounded-sm px-1 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
+  }
+
+  /* A fixed box keeps column widths stable: arrow glyphs differ in width. */
+  .table-sort-indicator {
+    @apply inline-flex w-3 justify-center text-xs opacity-50;
+  }
+
+  .data-table th[aria-sort] .table-sort {
+    @apply text-ink;
+  }
+
+  .data-table th[aria-sort] .table-sort-indicator {
+    @apply opacity-100;
+  }
+
+  .data-table tbody th,
+  .data-table tbody td {
+    @apply border-t border-line px-4 py-3 align-middle;
+  }
+
+  .data-table tbody tr:hover {
+    @apply bg-subtle/50;
+  }
+
+  /* Badges keep their padding without making their row taller than text rows,
+     so rows keep their height when the sort order changes. */
+  .data-table .badge {
+    @apply -my-0.5;
+  }
+
+  .data-table .data-table-more td {
+    @apply py-3 text-center;
+  }
+
+  .data-table .data-table-empty {
+    @apply py-10 text-center text-muted;
+  }
+
+  .table-details {
+    @apply mt-1 font-normal text-muted;
+  }
+
+  .disclosure summary {
+    @apply w-fit cursor-pointer rounded-sm font-medium hover:text-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
+  }
+
+  .table-details summary {
+    @apply w-fit cursor-pointer rounded-sm hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
+  }
+
+  .table-details code {
+    @apply mt-2 block break-all text-muted;
+  }
+
+  .badge {
+    @apply inline-flex items-center whitespace-nowrap rounded-full bg-subtle px-2.5 py-0.5 text-sm font-medium text-ink;
+  }
+
+  /* A round profile picture, or a neutral placeholder without one. */
+  .avatar {
+    @apply inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-subtle object-cover text-muted;
+  }
+  .avatar-small {
+    @apply size-6 align-middle text-sm;
+  }
+  .avatar-large {
+    @apply size-24 text-4xl;
+  }
+  /* Replaces the generic user icon in the site header. */
+  .avatar-header {
+    @apply size-7;
+  }
+  .avatar-empty {
+    @apply bg-subtle-strong;
+  }
+
+  .profile-picture-actions {
+    @apply mt-4 flex flex-wrap gap-3;
+  }
+
+  /* The picture zone of the profile form: the avatar, short instructions, and
+     buttons. With JavaScript, choosing or dropping a file, also anywhere on
+     the page, stages a preview; Save profile applies it. Without JavaScript,
+     the native file input and a Remove checkbox remain. */
+  .picture-upload {
+    @apply mt-4 flex flex-col items-center gap-5 rounded-surface bg-subtle/60 p-5 text-center motion-safe:transition-colors sm:flex-row sm:items-center sm:p-6 sm:text-left;
+  }
+
+  .picture-upload.is-dragging {
+    @apply bg-action/20;
+  }
+
+  .picture-upload.is-dragging .picture-upload-badge {
+    @apply motion-safe:scale-110;
+  }
+
+  /* Buttons sit on the card surface so they stand out from the zone. */
+  .picture-upload .button-secondary {
+    @apply bg-raised hover:bg-subtle-strong;
+  }
+
+  .picture-upload-avatar {
+    @apply relative shrink-0;
+  }
+
+  .picture-upload-badge {
+    @apply absolute right-0 bottom-0 flex size-8 items-center justify-center rounded-full bg-action text-base text-on-action motion-safe:transition-transform;
+    box-shadow: 0 0 0 3px var(--ui-raised);
+  }
+
+  .picture-upload-body {
+    @apply min-w-0 grow;
+  }
+
+  .picture-upload-title {
+    @apply font-medium;
+  }
+
+  /* Touch screens cannot drop files, so they get different instructions. */
+  .picture-upload-touch-hint {
+    @apply hidden;
+  }
+
+  @media (pointer: coarse) {
+    .picture-upload-drop-hint {
+      @apply hidden;
+    }
+
+    .picture-upload-touch-hint {
+      @apply inline;
+    }
+  }
+
+  .picture-upload-error {
+    @apply mt-2 text-sm/5 font-medium text-danger;
+  }
+
+  /* A staged change that Save profile has not applied yet. */
+  .picture-upload-status {
+    @apply mt-2 text-sm/5 font-medium text-accent-text;
+  }
+
+  .picture-remove-option {
+    @apply flex min-h-11 items-center gap-2 font-medium;
+  }
+
+  .picture-upload .js-only {
+    @apply hidden;
+  }
+
+  @media (scripting: enabled) {
+    .picture-upload .js-only {
+      @apply block;
+    }
+
+    .picture-upload button.js-only {
+      @apply inline-flex;
+    }
+
+    .picture-upload .no-js {
+      @apply hidden;
+    }
+
+    /* The input stays in the form for the submission and for assistive
+       technology; the Choose button opens it. */
+    .picture-upload input[type='file'] {
+      @apply sr-only;
+    }
+
+    .picture-upload-avatar {
+      @apply cursor-pointer;
+    }
+
+    .picture-upload .profile-picture-actions {
+      @apply justify-center sm:justify-start;
+    }
+  }
+
+  /* A native file input whose button matches button-secondary. */
+  .file-control {
+    @apply mt-1.5 block w-full cursor-pointer rounded-control text-sm text-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-50 file:mr-3 file:min-h-11 file:cursor-pointer file:rounded-control file:border-0 file:bg-subtle file:px-4 file:py-2 file:font-medium file:text-ink hover:file:bg-subtle-strong motion-safe:file:transition-colors;
+  }
+
+  /* Inline actions in one data-table cell. */
+  .table-actions {
+    @apply flex items-center gap-3;
+  }
+
+  .pagination {
+    @apply mt-4 flex flex-wrap items-center justify-between gap-3;
+  }
+
+  /* Panel headings use a tight line height, so the text sits at the panel's
+     padding instead of floating below it. */
   .settings-heading {
-    @apply text-lg font-semibold tracking-tight;
+    @apply text-lg/6 font-semibold tracking-tight;
   }
 
   .settings-description {
-    @apply mt-2 text-sm leading-6 text-neutral-600 dark:text-neutral-300;
+    @apply mt-1 text-muted;
   }
 
+  /* The row of buttons that ends a panel. Every panel uses the same gap and
+     the same button size. */
   .settings-actions {
-    @apply mt-4 divide-y divide-neutral-200 dark:divide-neutral-800;
+    @apply mt-5 flex flex-wrap gap-3;
   }
 
   .settings-link {
-    @apply flex items-center justify-between gap-4 rounded-md py-3 font-medium text-neutral-600 hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 dark:focus-visible:outline-neutral-400 dark:text-neutral-200 dark:hover:bg-neutral-800;
+    @apply flex min-h-11 items-center justify-between gap-4 rounded-control py-2 font-medium text-ink hover:bg-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
   }
 
   .settings-item {
-    @apply rounded-lg border border-neutral-200 p-4 dark:border-neutral-700;
+    @apply rounded-control bg-subtle/60 p-4;
   }
 
   .button {
-    @apply inline-flex cursor-pointer items-center justify-center rounded-lg px-5 py-3 font-semibold motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 dark:focus-visible:outline-neutral-400 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-control px-4 py-2 font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .button-primary {
-    @apply bg-neutral-900 text-white hover:bg-neutral-700 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-white;
-    @apply bg-linear-to-b from-white/8 to-transparent shadow-xs shadow-black/10 inset-shadow-2xs inset-shadow-white/12 dark:from-white/45 dark:to-black/3 dark:shadow-black/20 dark:inset-shadow-white/80;
+    @apply bg-action text-on-action hover:bg-action-hover disabled:hover:bg-action;
   }
 
   .button-secondary {
-    @apply border border-neutral-300 hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800;
-    @apply bg-linear-to-b from-white/40 to-transparent shadow-2xs shadow-black/3 inset-shadow-2xs inset-shadow-white/60 dark:from-white/3 dark:shadow-black/12 dark:inset-shadow-white/4;
+    @apply bg-subtle text-ink hover:bg-subtle-strong disabled:hover:bg-subtle;
+  }
+
+  .button-quiet {
+    @apply font-medium text-muted hover:bg-subtle hover:text-ink active:bg-surface disabled:hover:bg-transparent disabled:hover:text-muted;
+  }
+
+  /* Secondary links below a sign-in form share one row. They have no
+     horizontal padding and no hover fill, so both the text and the 44px
+     target stay inside the form edges. An underline shows hover. */
+  .form-links {
+    @apply mt-2 flex flex-wrap items-center justify-between;
+  }
+
+  .form-links > .button {
+    @apply px-0 underline-offset-4 hover:bg-transparent hover:underline active:bg-transparent;
   }
 
   .button-primary:active:not(:disabled),
   .button-secondary:active:not(:disabled) {
-    @apply bg-none shadow-none inset-shadow-xs inset-shadow-black/10;
+    @apply opacity-80;
   }
 
   .button-danger {
-    @apply border border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950;
+    @apply bg-danger/10 text-danger hover:bg-danger/15 disabled:hover:bg-danger/10;
   }
 
   .button-compact {
-    @apply px-3 py-2 text-sm;
+    @apply px-3 py-1.5;
   }
 
   .text-link {
-    @apply cursor-pointer font-semibold text-neutral-600 underline decoration-neutral-500/40 underline-offset-2 hover:text-neutral-500 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 dark:focus-visible:outline-neutral-400 dark:text-neutral-200 dark:hover:text-neutral-50;
+    @apply cursor-pointer font-medium text-ink underline decoration-muted/50 underline-offset-4 hover:decoration-ink focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus;
   }
 
   .form-control {
-    @apply mt-2 w-full rounded-lg border border-neutral-300 bg-transparent px-4 py-3 focus:border-neutral-500 focus:ring-neutral-500 dark:border-neutral-600 dark:focus:border-neutral-400 dark:focus:ring-neutral-400;
+    @apply mt-1.5 min-h-11 w-full rounded-control border border-control-line bg-surface px-3 py-2 text-base text-ink placeholder:text-muted motion-safe:transition-shadow focus:border-focus focus:ring-3 focus:ring-focus/25 disabled:cursor-not-allowed disabled:bg-subtle disabled:text-muted aria-invalid:border-danger aria-invalid:focus:ring-danger;
   }
 
   .notice {
-    @apply mt-5 rounded-lg p-4;
+    @apply mt-4 rounded-control px-4 py-3;
+  }
+
+  .toast-region {
+    @apply fixed inset-x-4 bottom-4 z-50 flex max-h-[calc(100dvh-2rem)] flex-col gap-3 overflow-y-auto pointer-events-none sm:left-auto sm:right-6 sm:bottom-6 sm:w-96;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .toast {
+    @apply relative shrink-0 pointer-events-auto rounded-surface border border-line bg-raised text-ink shadow-lg;
+  }
+
+  .toast > .notice {
+    @apply m-0 rounded-surface border-0 bg-transparent py-4 pl-4 pr-14;
+  }
+
+  .toast-close {
+    @apply absolute right-1 top-1 flex size-11 cursor-pointer items-center justify-center rounded-control text-muted hover:bg-subtle hover:text-ink focus-visible:outline-2 focus-visible:outline-focus;
   }
 
   .notice-error {
-    @apply bg-red-50 text-red-800 dark:bg-red-950 dark:text-red-100;
+    @apply bg-danger-surface text-danger;
   }
 
   .notice-success {
-    @apply bg-green-50 text-green-900 dark:bg-green-950 dark:text-green-100;
+    @apply bg-success-surface text-success;
   }
 
   .notice-warning {
-    @apply bg-amber-50 text-amber-900 dark:bg-amber-950 dark:text-amber-100;
+    @apply bg-warning-surface text-warning;
   }
 
   .notice-neutral {
-    @apply bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100;
+    @apply bg-subtle text-ink;
   }
 
   .otp-code {
@@ -154,20 +711,19 @@
   }
 
   .otp-code-boxes > span {
-    @apply border border-neutral-300 bg-transparent motion-safe:transition-colors dark:border-neutral-700;
-    border-radius: clamp(0.5rem, 2vw, 0.75rem);
+    @apply rounded-control border border-control-line bg-surface motion-safe:transition-colors;
   }
 
   .otp-code:focus-within .otp-code-boxes > span {
-    @apply border-neutral-500 ring-2 ring-neutral-500/25 dark:border-neutral-400 dark:ring-neutral-400/30;
+    @apply border-focus ring-3 ring-focus/25;
   }
 
   .otp-code-input {
-    @apply absolute inset-0 h-full border-0 bg-transparent font-mono font-semibold text-neutral-900 shadow-none outline-none dark:text-neutral-100;
+    @apply absolute inset-0 h-full border-0 bg-transparent font-mono font-semibold text-ink shadow-none outline-none;
     box-sizing: border-box;
     width: calc(100% + var(--otp-gap) + (var(--otp-cell-size) - 1ch) / 2);
     padding: 0 0 0 calc((var(--otp-cell-size) - 1ch) / 2);
-    font-size: clamp(1.25rem, 5vw, 1.5rem);
+    font-size: var(--text-base);
     line-height: var(--otp-cell-size);
     letter-spacing: calc(var(--otp-cell-size) + var(--otp-gap) - 1ch);
     clip-path: inset(0 calc(var(--otp-gap) + (var(--otp-cell-size) - 1ch) / 2) 0 0);
@@ -175,5 +731,32 @@
 
   .otp-code-input:focus {
     @apply border-0 ring-0 outline-none;
+  }
+
+  /* Short screens, such as a phone in landscape or a small browser window,
+     tighten the sign-in and signup spacing so the whole form fits. */
+  @media (height < 44rem) {
+    .focus-main {
+      @apply py-4;
+    }
+
+    .focus-card h1.page-title {
+      @apply text-xl/7;
+    }
+
+    .focus-card .form-stack {
+      @apply mt-4 space-y-3;
+    }
+
+    /* Consent opens in small popups; keep the permission list compact. */
+    .consent-scope {
+      @apply py-1;
+    }
+  }
+
+  @media (width >= 40rem) and (36rem <= height < 44rem) {
+    .focus-card {
+      @apply p-7;
+    }
   }
 }

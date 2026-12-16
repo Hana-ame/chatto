@@ -1,6 +1,44 @@
 {
   "room": {
+    "format": {
+      "label": "Room format",
+      "chat": "Chat",
+      "call": "Call",
+      "description": "Choose how the room is organised."
+    },
+    "notice": {
+      "title": "Room notice",
+      "dismiss": "Dismiss",
+      "body": "Notice (Markdown)",
+      "too_long": "Notices can contain at most {max} characters, including whitespace.",
+      "help": "Save corrections without showing the notice again. Announce to show it again to members who dismissed it on their devices.",
+      "conflict": "This notice changed while you were editing. Your draft is still here. Copy it if needed, then load the current notice before saving again.",
+      "reload": "Load current notice",
+      "save": "Update",
+      "republish": "Announce",
+      "clear": "Clear",
+      "clear_confirm_title": "Clear room notice?",
+      "clear_confirm_description": "This immediately removes the active notice for everyone in the room. Your unsaved edits will not be published.",
+      "empty": "No notice has been published.",
+      "load_failed": "Could not load the notice.",
+      "edit": "Edit notice"
+    },
+    "information": {
+      "description": "Description",
+      "created": "Created",
+      "title": "Room information",
+      "basic": "General",
+      "pinned_messages": "Pinned messages",
+      "threads": "Threads",
+      "slow_mode": "Slow Mode",
+      "channel_slow_mode": "Channel Slow Mode",
+      "thread_slow_mode": "Thread Slow Mode",
+      "slow_mode_off": "Off"
+    },
     "create": {
+      "private_permanence": "A private room stays private for its lifetime.",
+      "private_label": "Private room",
+      "private_description": "People can join by invitation or when a room manager adds them.",
       "title": "Create a New Room",
       "description": "Rooms are conversations within your server.",
       "name_placeholder": "Enter room name",
@@ -16,8 +54,8 @@
       "submit_and_configure": "Create and configure"
     },
     "join": {
-      "title": "Join Room",
-      "action": "Join Room",
+      "title": "Join room",
+      "action": "Join room",
       "prompt": "Join #{room} to read and participate in this room.",
       "inline_prompt": "Join this room to read and participate.",
       "group_label": "In {group}",
@@ -33,10 +71,13 @@
       "access_denied": "You do not have permission to join this room."
     },
     "leave": {
-      "title": "Leave Room",
-      "action": "Leave Room",
-      "prompt": "Are you sure you want to leave #{room}? You can rejoin later.",
-      "failed": "Failed to leave room"
+      "title": "Leave room",
+      "action": "Leave room",
+      "prompt": "Are you sure you want to leave #{room}?",
+      "failed": "Failed to leave room",
+      "join_later": "You can rejoin later.",
+      "need_invite": "You will need a new invitation to join this room.",
+      "rejoin_unknown": "You may need a new invitation to rejoin."
     },
     "directory": {
       "universal_title": "Universal rooms are joined automatically",
@@ -59,7 +100,14 @@
       "join_group_failed": "Failed to join group",
       "left": "Left #{room}",
       "left_generic": "Left room",
-      "leave_confirm": "Are you sure you want to leave #{room}?"
+      "leave_confirm": "Are you sure you want to leave #{room}?",
+      "invited": "Invited",
+      "filter_label": "Show rooms",
+      "filter_all": "All",
+      "filter_not_joined": "Not joined",
+      "empty_joined": "You haven't joined any rooms yet.",
+      "empty_not_joined": "You've joined every room you can join.",
+      "new": "New"
     },
     "server": {
       "remove_title": "Remove Server",
@@ -73,7 +121,8 @@
       "beginning": "This is the beginning of this conversation.",
       "read_denied": "You do not have permission to read messages in this room.",
       "limited_empty": "No conversations you can read yet.",
-      "loading": "Loading messages..."
+      "loading": "Loading messages...",
+      "load_failed": "Could not load messages."
     },
     "message": {
       "empty": "No messages yet",
@@ -97,7 +146,8 @@
         "edit": "Edit message",
         "more": "More actions",
         "edit_short": "Edit",
-        "copy_text": "Copy text",
+        "copy_text": "Copy message text",
+        "copy_selected_text": "Copy selected text",
         "copy_text_failed": "Failed to copy text",
         "copy_link": "Copy link",
         "copy_message_link": "Copy message link",
@@ -106,7 +156,8 @@
         "message_link_copied": "Message link copied",
         "copy_link_failed": "Failed to copy link",
         "image_copied": "Image copied",
-        "copy_image_failed": "Failed to copy image"
+        "copy_image_failed": "Failed to copy image",
+        "view_reactions": "View reactions"
       },
       "meta": {
         "echo": "Echo",
@@ -124,6 +175,7 @@
         "reaction_users_more": "+ {count} more",
         "copy_link_title": "Click to copy link to this message",
         "in_reply_to": "in reply to",
+        "from_thread": "From thread",
         "reply_preview_fallback": "Message",
         "deleted": "This message has been deleted."
       },
@@ -146,7 +198,7 @@
       "unarchived": "unarchived the room",
       "call_started": "started a call in this room",
       "call_ended": "The active call has ended",
-      "threading_mode_changed": "changed threading mode to {mode}",
+      "threading_mode_changed": "changed Threading Mode to {mode}",
       "and": "and",
       "other_people_count": {
         "one": "other",
@@ -168,6 +220,7 @@
       "delete_label": "Delete attachment",
       "delete_failed": "Failed to delete attachment",
       "view_label": "View {filename}",
+      "save_or_share": "Save or share…",
       "download_label": "Download {filename}",
       "image_refresh_failed": "Could not refresh image link",
       "download_refresh_failed": "Could not refresh download link",
@@ -235,7 +288,7 @@
       "unpin_prompt": "Are you sure you want to remove this pin?",
       "loading": "Loading pinned messages...",
       "empty_title": "No pinned messages",
-      "empty_description": "Room managers can pin important messages here.",
+      "empty_description": "Pinned messages appear here.",
       "error_title": "Pinned messages unavailable",
       "error_description": "Pinned messages could not be loaded. Try again in a moment.",
       "update_failed": "Failed to update pinned message"
@@ -246,6 +299,7 @@
     "thread": {
       "title": "Thread in #{room}",
       "back_to_room": "Back to room",
+      "participants": "Thread participants ({count})",
       "follow": "Follow thread",
       "unfollow": "Unfollow thread",
       "close": "Close thread",
@@ -255,6 +309,89 @@
     "jump_to_present": "Jump to Present",
     "jump_failed": "Could not jump to that message.",
     "unread_separator": "New messages",
-    "close_extras": "Close room extras"
+    "close_extras": "Close room extras",
+    "dm": {
+      "deactivated_user_notice": "This account is deactivated. They cannot read or reply to messages.",
+      "deleted_user_notice": "The other user has been deleted."
+    },
+    "management": {
+      "room_name_too_long": "Room name cannot exceed 30 characters",
+      "room_name_invalid": "Room name cannot contain line breaks or control characters",
+      "create_room": "Create room",
+      "reorder_groups_failed": "Failed to reorder groups: {error}",
+      "room_created": "Room created",
+      "link_updated": "Link updated",
+      "link_created": "Link created",
+      "save_link_failed": "Failed to save link: {error}",
+      "group_deleted": "Group deleted",
+      "delete_group_failed": "Failed to delete group: {error}",
+      "link_deleted": "Link deleted",
+      "delete_link_failed": "Failed to delete link: {error}",
+      "room_archived": "Room archived",
+      "archive_room_failed": "Failed to archive room: {error}",
+      "drag_room": "Drag to reorder room",
+      "drag_link": "Drag to reorder link",
+      "drag_group": "Drag to reorder group",
+      "new_room": "Create room",
+      "new_link": "Create link",
+      "delete_group": "Delete group",
+      "edit_link": "Edit link",
+      "delete_link": "Delete link",
+      "create_link": "Create link",
+      "label": "Label",
+      "url": "URL",
+      "link_url_placeholder": "https://docs.example.com or /docs",
+      "delete_group_prompt": "Are you sure you want to delete the set {name}?",
+      "delete_link_prompt": "Are you sure you want to delete {label}?",
+      "archive_room": "Archive room",
+      "archive_room_prompt": "Are you sure you want to archive #{room}? Members will no longer be able to access this room.",
+      "group_created": "Group created",
+      "create_group_failed": "Failed to create group: {error}",
+      "group_name": "Group name",
+      "group_name_placeholder": "e.g., General, Projects, Teams",
+      "create_group": "Create Group",
+      "new_group": "New Group",
+      "threading_mode_required": "Required",
+      "threading_mode_encouraged": "Encouraged",
+      "threading_mode_enabled": "Enabled",
+      "threading_mode_disabled": "Disabled"
+    },
+    "moderation": {
+      "removing": "Removing...",
+      "remove_action": "Remove from room",
+      "lift_title": "Lift suspension for {user}",
+      "lift": "Lift suspension",
+      "lifting": "Lifting...",
+      "no_suspension": "No suspension — can rejoin",
+      "indefinite": "Indefinite",
+      "remove_title": "Remove {user} from room",
+      "suspension_period": "Suspension period"
+    },
+    "history": {
+      "include": "Include previous conversations",
+      "include_description": "Leave unchecked to share only conversations started after each person joins.",
+      "new_only": "New members can read conversations started after they join.",
+      "included": "This invitation includes earlier conversations.",
+      "upgrade_required": "Upgrade this server to control private room history."
+    },
+    "invitation": {
+      "invite": "Invite member",
+      "invited": "You have been invited",
+      "sent": "Invitations sent",
+      "expires": "Expires on {date}",
+      "unavailable": "This invitation cannot be accepted at present. You can still decline it.",
+      "accept": "Accept invitation",
+      "decline": "Decline",
+      "title": "Invite members to #{room}",
+      "description": "Choose who you would like to invite. Invited users will receive a notification and have seven days to accept or decline.",
+      "members": "Members",
+      "send": "Send invitations",
+      "failed": "Could not invite {name}: {error}",
+      "already_member": "Already in this room",
+      "invited_by": "You have been invited by",
+      "decline_title": "Decline invitation?",
+      "decline_join_later": "You can join this room later.",
+      "decline_need_invite": "You will need a new invitation to join this room."
+    }
   }
 }

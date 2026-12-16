@@ -2,12 +2,13 @@ package core
 
 import (
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // RoomTimelineProjection holds the visible append-only event log per room.
@@ -36,16 +37,16 @@ type roomTimelineState struct {
 	// rowByEvent maps an eventIDs handle to its one-based row index.
 	rowByEvent handleSlice[uint32]
 	// rooms and users intern the room and user IDs of rows and body states.
-	rooms projectionIDTable
-	users projectionIDTable
+	rooms projectionIDTable[roomIDKind]
+	users projectionIDTable[userIDKind]
 	// byRoom and messagePostsByRoom hold row indexes in stream order.
 	byRoom             map[string][]uint32
 	messagePostsByRoom map[string][]uint32
-	// latestOriginalPostAt retains the newest committed non-echo post
+	// latestRootPostAt retains the newest committed non-echo root post
 	// timestamp per room and actor. Slow mode reads this O(1) index; edits and
 	// retractions intentionally do not change it.
-	latestOriginalPostAt map[roomActorKey]time.Time
-	replayGuard          projectionReplayGuard
+	latestRootPostAt map[roomActorKey]time.Time
+	replayGuard      projectionReplayGuard
 	// bodyStates is a dense array addressed by message rows. Only bodies that
 	// arrive before their post need an event-ID map until that post is indexed.
 	// Complete encrypted bodies remain in EVT.
@@ -124,12 +125,12 @@ type timelineRow struct {
 	createdAt int64
 	// event, threadRoot, and echoOf are eventIDs handles; zero means no
 	// reference. A reference can name an event that has no row.
-	event      uint32
-	threadRoot uint32
-	echoOf     uint32
-	room       uint32
-	actor      uint32
-	author     uint32
+	event      eventHandle
+	threadRoot eventHandle
+	echoOf     eventHandle
+	room       roomHandle
+	actor      userHandle
+	author     userHandle
 	bodyIndex  uint32 // one-based index into bodyStates; zero for non-posts
 	kind       timelineEventKind
 	// reply marks a thread reply. Its in-thread reference is threadRoot.
@@ -263,7 +264,7 @@ type TimelineBodyReference struct {
 type timelineBodyState struct {
 	currentSequence uint64
 	currentEventID  idLocation
-	author          uint32 // index into the shared user table
+	author          userHandle // index into the shared user table
 	// flags holds the active flag in its top bit and the current attachment
 	// count in the other bits.
 	flags uint32
@@ -287,15 +288,15 @@ func (p *RoomTimelineProjection) appendEntryLocked(seq uint64, event *evtv1.Even
 	eventID := event.GetId()
 	entry := timelineRow{
 		streamSeq: seq,
-		event:     p.eventIDs.intern(eventID),
-		room:      p.rooms.intern(roomIDOfEvent(event)),
-		actor:     p.users.intern(event.GetActorId()),
+		event:     p.eventIDs.Intern(eventID),
+		room:      p.rooms.Intern(roomIDOfEvent(event)),
+		actor:     p.users.Intern(event.GetActorId()),
 		createdAt: eventCreatedNanos(event),
 		kind:      timelineKind(evtstream.EventTypeOf(event)),
 	}
 	if posted := event.GetMessagePosted(); posted != nil {
 		entry.bodyIndex = uint32(len(p.bodyStates) + 1)
-		entry.author = p.users.intern(posted.GetAuthorId())
+		entry.author = p.users.Intern(posted.GetAuthorId())
 		entry.historicalImport = posted.GetHistoricalImport()
 		inThreadID := posted.GetInThread()
 		rootID := inThreadID
@@ -305,9 +306,9 @@ func (p *RoomTimelineProjection) appendEntryLocked(seq uint64, event *evtv1.Even
 		if rootID == "" {
 			rootID = eventID
 		}
-		entry.threadRoot = p.eventIDs.intern(rootID)
+		entry.threadRoot = p.eventIDs.Intern(rootID)
 		entry.reply = inThreadID != ""
-		entry.echoOf = p.eventIDs.intern(posted.GetEchoOfEventId())
+		entry.echoOf = p.eventIDs.Intern(posted.GetEchoOfEventId())
 	}
 	p.entries = append(p.entries, entry)
 	if entry.bodyIndex != 0 {
@@ -335,7 +336,7 @@ func (p *RoomTimelineProjection) indexEventLocked(idx int) {
 // rowIndexLocked returns the row index that event-ID lookups resolve for
 // eventID.
 func (p *RoomTimelineProjection) rowIndexLocked(eventID string) (int, bool) {
-	handle, ok := p.eventIDs.lookup(eventID)
+	handle, ok := p.eventIDs.Lookup(eventID)
 	if !ok {
 		return 0, false
 	}
@@ -346,12 +347,12 @@ func (p *RoomTimelineProjection) rowIndexLocked(eventID string) (int, bool) {
 func (p *RoomTimelineProjection) appendRestoredEntryLocked(entry TimelineEntry) int {
 	idx := len(p.entries)
 	row := timelineRow{
-		streamSeq: entry.StreamSeq, event: p.eventIDs.intern(entry.EventID), createdAt: projectionUnixNanos(entry.CreatedAt),
-		threadRoot: p.eventIDs.intern(entry.ThreadRootEventID),
+		streamSeq: entry.StreamSeq, event: p.eventIDs.Intern(entry.EventID), createdAt: projectionUnixNanos(entry.CreatedAt),
+		threadRoot: p.eventIDs.Intern(entry.ThreadRootEventID),
 		reply:      entry.InThreadEventID != "",
-		echoOf:     p.eventIDs.intern(entry.EchoOfEventID),
-		room:       p.rooms.intern(entry.RoomID),
-		actor:      p.users.intern(entry.ActorID), author: p.users.intern(entry.MessageAuthorID),
+		echoOf:     p.eventIDs.Intern(entry.EchoOfEventID),
+		room:       p.rooms.Intern(entry.RoomID),
+		actor:      p.users.Intern(entry.ActorID), author: p.users.Intern(entry.MessageAuthorID),
 		kind: timelineKind(entry.EventType), historicalImport: entry.HistoricalImport,
 	}
 	if row.kind == timelineMessagePosted {
@@ -420,19 +421,57 @@ func (p *RoomTimelineProjection) entryAtLocked(idx int) *TimelineEntry {
 		return nil
 	}
 	row := &p.entries[idx]
-	var inThread uint32
+	var inThread eventHandle
 	if row.reply {
 		inThread = row.threadRoot
 	}
 	return &TimelineEntry{
-		StreamSeq: row.streamSeq, EventID: p.eventIDs.id(row.event), RoomID: p.rooms.id(row.room),
-		ActorID: p.users.id(row.actor), MessageAuthorID: p.users.id(row.author),
+		StreamSeq: row.streamSeq, EventID: p.eventIDs.Resolve(row.event), RoomID: p.rooms.Resolve(row.room),
+		ActorID: p.users.Resolve(row.actor), MessageAuthorID: p.users.Resolve(row.author),
 		CreatedAt: projectionTime(row.createdAt), EventType: row.kind.eventType(),
-		ThreadRootEventID: p.eventIDs.id(row.threadRoot),
-		InThreadEventID:   p.eventIDs.id(inThread),
-		EchoOfEventID:     p.eventIDs.id(row.echoOf),
+		ThreadRootEventID: p.eventIDs.Resolve(row.threadRoot),
+		InThreadEventID:   p.eventIDs.Resolve(inThread),
+		EchoOfEventID:     p.eventIDs.Resolve(row.echoOf),
 		HistoricalImport:  row.historicalImport,
 	}
+}
+
+// threadStartedAfter tests the original root, so a new reply, edit, or
+// channel echo cannot reveal a conversation that began before the cutoff.
+func (p *RoomTimelineProjection) threadStartedAfter(roomID, rootID string, cutoff uint64) bool {
+	p.RLock()
+	defer p.RUnlock()
+	return p.threadStartedAfterLocked(roomID, rootID, cutoff)
+}
+
+func (p *RoomTimelineProjection) threadStartedAfterLocked(roomID, rootID string, cutoff uint64) bool {
+	idx, ok := p.rowIndexLocked(rootID)
+	if !ok {
+		return false
+	}
+	root := &p.entries[idx]
+	return root.kind == timelineMessagePosted && !root.historicalImport && root.streamSeq > cutoff &&
+		p.rooms.Resolve(root.room) == roomID
+}
+
+// matchesVisibility evaluates the same predicate as a timeline scan for a
+// detached entry.
+func (p *RoomTimelineProjection) matchesVisibility(entry *TimelineEntry, visible func(*TimelineEntry) bool) bool {
+	p.RLock()
+	defer p.RUnlock()
+	return visible(entry)
+}
+
+// historyVisibleLocked is called by timeline predicates under the timeline
+// read lock. A non-message row uses its own position in the room history.
+func (p *RoomTimelineProjection) historyVisibleLocked(entry *TimelineEntry, cutoff uint64) bool {
+	if cutoff == 0 {
+		return true
+	}
+	if entry.StreamSeq <= cutoff {
+		return false
+	}
+	return !entry.IsMessagePost() || p.threadStartedAfterLocked(entry.RoomID, entry.ThreadRootEventID, cutoff)
 }
 
 func (p *RoomTimelineProjection) entryByEventIDLocked(eventID string) (*TimelineEntry, bool) {
@@ -445,12 +484,6 @@ func (p *RoomTimelineProjection) entryByEventIDLocked(eventID string) (*Timeline
 		return nil, false
 	}
 	return entry, true
-}
-
-// NewRoomTimelineProjection returns an empty projection with a private event
-// ID table.
-func NewRoomTimelineProjection() *RoomTimelineProjection {
-	return newRoomTimelineProjection(nil)
 }
 
 // newRoomTimelineProjection returns an empty projection that interns event
@@ -466,11 +499,9 @@ func newRoomTimelineProjection(eventIDs *eventIDTable) *RoomTimelineProjection {
 func newRoomTimelineState() roomTimelineState {
 	return roomTimelineState{
 		bodyEventIDs:               new(idArena),
-		rooms:                      newProjectionIDTable(),
-		users:                      newProjectionIDTable(),
 		byRoom:                     make(map[string][]uint32),
 		messagePostsByRoom:         make(map[string][]uint32),
-		latestOriginalPostAt:       make(map[roomActorKey]time.Time),
+		latestRootPostAt:           make(map[roomActorKey]time.Time),
 		replayGuard:                newProjectionReplayGuard(),
 		orphanBodyStates:           make(map[string]timelineBodyState),
 		retractedFlags:             make(map[string]struct{}),
@@ -586,8 +617,8 @@ func (p *RoomTimelineProjection) Apply(event *evtv1.Event, seq uint64) error {
 			entryIdx = p.appendEntryLocked(seq, event)
 		}
 		p.messagePostsByRoom[roomID] = append(p.messagePostsByRoom[roomID], uint32(entryIdx))
-		if event.GetMessagePosted().GetEchoOfEventId() == "" && !event.GetMessagePosted().GetHistoricalImport() && event.GetActorId() != "" {
-			p.latestOriginalPostAt[roomActorKey{roomID: roomID, actorID: event.GetActorId()}] = eventCreatedAt(event)
+		if posted := event.GetMessagePosted(); posted.GetInThread() == "" && posted.GetEchoOfEventId() == "" && !posted.GetHistoricalImport() && event.GetActorId() != "" {
+			p.latestRootPostAt[roomActorKey{roomID: roomID, actorID: event.GetActorId()}] = eventCreatedAt(event)
 		}
 	}
 	if isVisibleRoomTimelineEntry(event) {
@@ -737,7 +768,7 @@ func (p *RoomTimelineProjection) applyUserKeyShreddedLocked(userID string, at ti
 		}
 		at = p.shreddedAt[userID]
 	}
-	user, known := p.users.lookup(userID)
+	user, known := p.users.Lookup(userID)
 	if !known {
 		return
 	}
@@ -760,7 +791,7 @@ func (p *RoomTimelineProjection) applyUserKeyShreddedLocked(userID string, at ti
 		if mapped, ok := p.rowByEvent.get(row.event); !ok || int(mapped) != idx+1 {
 			continue
 		}
-		eventID := p.eventIDs.id(row.event)
+		eventID := p.eventIDs.Resolve(row.event)
 		p.clearCurrentBodyLocked(eventID)
 		p.retractedFlags[eventID] = struct{}{}
 		p.setTombstonedAtLocked(eventID, at)
@@ -774,8 +805,8 @@ func (p *RoomTimelineProjection) setCurrentBodyLocked(eventID, bodyEventID, auth
 		p.putBodyHistoryLocked(eventID, append(p.bodyHistoryLocked(eventID), state.currentSequence))
 	}
 	state.currentSequence = sequence
-	state.currentEventID = p.bodyEventIDs.add(bodyEventID)
-	state.author = p.users.intern(authorID)
+	state.currentEventID = p.bodyEventIDs.Add(bodyEventID)
+	state.author = p.users.Intern(authorID)
 	state.flags = timelineBodyActive | uint32(min(max(attachmentCount, 0), timelineBodyMaxAttachments))
 	p.putBodyStateLocked(eventID, state)
 }
@@ -899,8 +930,8 @@ func (p *RoomTimelineProjection) LastRoomMessageEntry(roomID string) (*TimelineE
 	p.RLock()
 	defer p.RUnlock()
 	entryIndexes := p.messagePostsByRoom[roomID]
-	for i := len(entryIndexes) - 1; i >= 0; i-- {
-		e := p.entryAtLocked(int(entryIndexes[i]))
+	for _, entryIndex := range slices.Backward(entryIndexes) {
+		e := p.entryAtLocked(int(entryIndex))
 		if e == nil {
 			continue
 		}
@@ -915,14 +946,57 @@ func (p *RoomTimelineProjection) LastRoomMessageEntry(roomID string) (*TimelineE
 	return nil, false
 }
 
-// LatestOriginalPostAt returns the latest committed non-echo message time for
-// one actor in one room. The timestamp remains authoritative after edits or
-// retractions so those actions cannot evade slow mode.
-func (p *RoomTimelineProjection) LatestOriginalPostAt(roomID, actorID string) (time.Time, bool) {
+// LastPostedMessageTimes returns the creation times of the latest ordinary
+// message and root message in commit order. It reads retained posting facts:
+// edits, retractions, and hidden echoes do not change activity. Historical
+// imports are excluded. A non-nil visible predicate limits both times to
+// readable threads. It runs under the timeline read lock and must not acquire
+// another projection lock or call back into this projection. Zero means no
+// qualifying post.
+func (p *RoomTimelineProjection) LastPostedMessageTimes(roomID string, visible func(*TimelineEntry) bool) (lastMessage, lastRoot time.Time) {
 	p.RLock()
 	defer p.RUnlock()
-	value, ok := p.latestOriginalPostAt[roomActorKey{roomID: roomID, actorID: actorID}]
+	for _, index := range slices.Backward(p.messagePostsByRoom[roomID]) {
+		entry := p.entryAtLocked(int(index))
+		if !entry.HistoricalImport && (visible == nil || visible(entry)) {
+			lastMessage = entry.CreatedAt
+			break
+		}
+	}
+	for _, index := range slices.Backward(p.byRoom[roomID]) {
+		entry := p.entryAtLocked(int(index))
+		if entry.IsMessagePost() && !entry.HistoricalImport && (visible == nil || visible(entry)) {
+			lastRoot = entry.CreatedAt
+			break
+		}
+	}
+	return
+}
+
+// LatestRootPostAt returns the latest committed non-echo root message time for
+// one actor in one room. The timestamp remains authoritative after edits or
+// retractions so those actions cannot evade slow mode.
+func (p *RoomTimelineProjection) LatestRootPostAt(roomID, actorID string) (time.Time, bool) {
+	p.RLock()
+	defer p.RUnlock()
+	value, ok := p.latestRootPostAt[roomActorKey{roomID: roomID, actorID: actorID}]
 	return value, ok && !value.IsZero()
+}
+
+// originalPostAt reads retained creation facts without hydrating a message.
+// Deletion and edits do not change these facts; echoes and imports are excluded.
+func (p *RoomTimelineProjection) originalPostAt(roomID, eventID, actorID string) (time.Time, bool) {
+	p.RLock()
+	defer p.RUnlock()
+	idx, ok := p.rowIndexLocked(eventID)
+	if !ok || actorID == "" {
+		return time.Time{}, false
+	}
+	row := p.entries[idx]
+	if row.kind != timelineMessagePosted || row.historicalImport || row.echoOf != 0 || p.rooms.Resolve(row.room) != roomID || p.users.Resolve(row.actor) != actorID {
+		return time.Time{}, false
+	}
+	return projectionTime(row.createdAt), true
 }
 
 // LatestBodyReference returns the current MessageBodyEvent reference for a
@@ -944,36 +1018,70 @@ func (p *RoomTimelineProjection) LatestBodyReference(eventID string) (reference 
 func (p *RoomTimelineProjection) ContentEventID(eventID string) (string, bool) {
 	p.RLock()
 	defer p.RUnlock()
-	entry := p.contentEntryLocked(eventID)
-	if entry == nil {
+	row := p.contentRowLocked(eventID)
+	if row == nil {
 		return "", false
 	}
-	return entry.EventID, true
+	return p.eventIDs.Resolve(row.event), true
 }
 
-func (p *RoomTimelineProjection) contentEntryLocked(eventID string) *TimelineEntry {
-	entry, _ := p.entryByEventIDLocked(eventID)
-	if entry == nil || !entry.IsMessagePost() {
+// EventRoomID returns the room of a timeline event of any kind. It copies no
+// entry, so callers that need only the room can check many events cheaply.
+func (p *RoomTimelineProjection) EventRoomID(eventID string) (string, bool) {
+	p.RLock()
+	defer p.RUnlock()
+	row := p.rowLocked(eventID)
+	if row == nil {
+		return "", false
+	}
+	return p.rooms.Resolve(row.room), true
+}
+
+// rowLocked returns the row of eventID, or nil. The pointer is valid only
+// while the caller holds the projection lock.
+func (p *RoomTimelineProjection) rowLocked(eventID string) *timelineRow {
+	idx, ok := p.rowIndexLocked(eventID)
+	if !ok || idx < 0 || idx >= len(p.entries) {
+		return nil
+	}
+	return &p.entries[idx]
+}
+
+// inThreadEventIDLocked is TimelineEntry.InThreadEventID for row.
+func (p *RoomTimelineProjection) inThreadEventIDLocked(row *timelineRow) string {
+	if !row.reply {
+		return ""
+	}
+	return p.eventIDs.Resolve(row.threadRoot)
+}
+
+// contentRowLocked returns the row that owns a visible message's content, or
+// nil. Echo links must point directly to a thread reply in the same room. Like
+// rowLocked, it copies no entry.
+func (p *RoomTimelineProjection) contentRowLocked(eventID string) *timelineRow {
+	row := p.rowLocked(eventID)
+	if row == nil || row.kind != timelineMessagePosted {
 		return nil
 	}
 	if _, hidden := p.hiddenEchoes[eventID]; hidden {
 		return nil
 	}
-	if entry.EchoOfEventID == "" {
-		return entry
+	echoOf := p.eventIDs.Resolve(row.echoOf)
+	if echoOf == "" {
+		return row
 	}
-	original, _ := p.entryByEventIDLocked(entry.EchoOfEventID)
-	if original == nil || !original.IsMessagePost() || original.EchoOfEventID != "" ||
-		original.InThreadEventID == "" || original.RoomID != entry.RoomID ||
-		original.InThreadEventID != entry.ThreadRootEventID {
+	original := p.rowLocked(echoOf)
+	if original == nil || original.kind != timelineMessagePosted || p.eventIDs.Resolve(original.echoOf) != "" ||
+		p.inThreadEventIDLocked(original) == "" || p.rooms.Resolve(original.room) != p.rooms.Resolve(row.room) ||
+		p.inThreadEventIDLocked(original) != p.eventIDs.Resolve(row.threadRoot) {
 		return nil
 	}
 	return original
 }
 
 func (p *RoomTimelineProjection) latestBodyReferenceLocked(eventID string) (TimelineBodyReference, bool, bool) {
-	visible, _ := p.entryByEventIDLocked(eventID)
-	if visible == nil || !visible.IsMessagePost() {
+	visible := p.rowLocked(eventID)
+	if visible == nil || visible.kind != timelineMessagePosted {
 		return TimelineBodyReference{}, false, false
 	}
 	if _, hidden := p.hiddenEchoes[eventID]; hidden {
@@ -982,17 +1090,18 @@ func (p *RoomTimelineProjection) latestBodyReferenceLocked(eventID string) (Time
 	if _, retracted := p.retractedFlags[eventID]; retracted {
 		return TimelineBodyReference{}, true, true
 	}
-	entry := p.contentEntryLocked(eventID)
-	if entry == nil {
+	row := p.contentRowLocked(eventID)
+	if row == nil {
 		return TimelineBodyReference{}, false, true
 	}
-	if _, retracted := p.retractedFlags[entry.EventID]; retracted {
+	contentEventID := p.eventIDs.Resolve(row.event)
+	if _, retracted := p.retractedFlags[contentEventID]; retracted {
 		return TimelineBodyReference{}, true, true
 	}
-	if state, has := p.bodyStateLocked(entry.EventID); has && state.active() {
+	if state, has := p.bodyStateLocked(contentEventID); has && state.active() {
 		return TimelineBodyReference{
-			MessageEventID: entry.EventID, BodyEventID: p.bodyEventIDs.string(state.currentEventID), RoomID: entry.RoomID,
-			AuthorID: p.users.id(state.author), StreamSeq: state.currentSequence, AttachmentCount: int(state.attachmentCount()),
+			MessageEventID: contentEventID, BodyEventID: p.bodyEventIDs.String(state.currentEventID), RoomID: p.rooms.Resolve(row.room),
+			AuthorID: p.users.Resolve(state.author), StreamSeq: state.currentSequence, AttachmentCount: int(state.attachmentCount()),
 		}, false, true
 	}
 	return TimelineBodyReference{}, false, true
@@ -1017,8 +1126,7 @@ func (p *RoomTimelineProjection) CurrentRoomAttachmentMessages(roomID string) []
 	}
 
 	out := make([]projectedRoomAttachmentMessage, 0, len(ids))
-	for i := len(ids) - 1; i >= 0; i-- {
-		eventID := ids[i]
+	for _, eventID := range slices.Backward(ids) {
 		entry, _ := p.entryByEventIDLocked(eventID)
 		if entry == nil || p.isHiddenEchoEntryLocked(entry) {
 			continue
@@ -1181,7 +1289,7 @@ func (p *RoomTimelineProjection) AllObsoleteBodyEventSeqs() []uint64 {
 		if state.currentSequence == 0 {
 			continue
 		}
-		eventID := p.eventIDs.id(row.event)
+		eventID := p.eventIDs.Resolve(row.event)
 		history := p.bodyHistory[row.bodyIndex]
 		if _, retracted := p.retractedFlags[eventID]; retracted {
 			out = appendBodySequences(out, history, state.currentSequence)
@@ -1350,10 +1458,8 @@ func (p *RoomTimelineProjection) messageTombstonedAtLocked(eventID string) (time
 }
 
 func appendIfMissing(values []string, value string) []string {
-	for _, existing := range values {
-		if existing == value {
-			return values
-		}
+	if slices.Contains(values, value) {
+		return values
 	}
 	return append(values, value)
 }
@@ -1402,6 +1508,19 @@ func (p *RoomTimelineProjection) LinkedEventIDs(eventID string) []string {
 	return linked
 }
 
+// entriesAfterLocked skips rows at or before the stream position. Room
+// entries are appended in stream order, including during snapshot restore.
+func (p *RoomTimelineProjection) entriesAfterLocked(roomID string, after uint64) []uint32 {
+	entries := p.byRoom[roomID]
+	if after == 0 {
+		return entries
+	}
+	start := sort.Search(len(entries), func(i int) bool {
+		return p.entries[entries[i]].streamSeq > after
+	})
+	return entries[start:]
+}
+
 // LastVisibleRoomEntry walks the room's timeline newest-first and
 // returns the first entry that passes `visible`. Useful for
 // "last root message", "last activity", and similar single-entry
@@ -1409,13 +1528,14 @@ func (p *RoomTimelineProjection) LinkedEventIDs(eventID string) []string {
 // (nil, false) if no entry matches.
 func (p *RoomTimelineProjection) LastVisibleRoomEntry(
 	roomID string,
+	afterStreamSeq uint64,
 	visible func(*TimelineEntry) bool,
 ) (*TimelineEntry, bool) {
 	p.RLock()
 	defer p.RUnlock()
-	entryIndexes := p.byRoom[roomID]
-	for i := len(entryIndexes) - 1; i >= 0; i-- {
-		e := p.entryAtLocked(int(entryIndexes[i]))
+	entryIndexes := p.entriesAfterLocked(roomID, afterStreamSeq)
+	for _, entryIndex := range slices.Backward(entryIndexes) {
+		e := p.entryAtLocked(int(entryIndex))
 		if e == nil {
 			continue
 		}
@@ -1444,7 +1564,7 @@ func (p *RoomTimelineProjection) LastVisibleRoomEntry(
 func (p *RoomTimelineProjection) VisibleRoomTimeline(
 	roomID string,
 	limit int,
-	beforeStreamSeq uint64,
+	beforeStreamSeq, afterStreamSeq uint64,
 	visible func(*TimelineEntry) bool,
 ) []*TimelineEntry {
 	if limit <= 0 {
@@ -1452,7 +1572,7 @@ func (p *RoomTimelineProjection) VisibleRoomTimeline(
 	}
 	p.RLock()
 	defer p.RUnlock()
-	entryIndexes := p.byRoom[roomID]
+	entryIndexes := p.entriesAfterLocked(roomID, afterStreamSeq)
 	out := make([]*TimelineEntry, 0, limit)
 	for i := len(entryIndexes) - 1; i >= 0 && len(out) < limit; i-- {
 		e := p.entryAtLocked(int(entryIndexes[i]))
@@ -1488,14 +1608,11 @@ func (p *RoomTimelineProjection) VisibleRoomTimelineAfter(
 	}
 	p.RLock()
 	defer p.RUnlock()
-	entryIndexes := p.byRoom[roomID]
+	entryIndexes := p.entriesAfterLocked(roomID, afterStreamSeq)
 	out := make([]*TimelineEntry, 0, limit)
 	for _, idx := range entryIndexes {
 		e := p.entryAtLocked(int(idx))
 		if e == nil {
-			continue
-		}
-		if e.StreamSeq <= afterStreamSeq {
 			continue
 		}
 		if p.isHiddenEchoEntryLocked(e) {
@@ -1520,18 +1637,15 @@ func (p *RoomTimelineProjection) VisibleRoomTimelineAround(
 	roomID string,
 	eventID string,
 	limit int,
-	visibility ...func(*TimelineEntry) bool,
+	afterStreamSeq uint64,
+	visible func(*TimelineEntry) bool,
 ) (entries []*TimelineEntry, targetIndex int, hasOlder bool, hasNewer bool, ok bool) {
 	if limit <= 0 || eventID == "" {
 		return nil, 0, false, false, false
 	}
 	p.RLock()
 	defer p.RUnlock()
-	var visible func(*TimelineEntry) bool
-	if len(visibility) > 0 {
-		visible = visibility[0]
-	}
-	roomEntries := p.byRoom[roomID]
+	roomEntries := p.entriesAfterLocked(roomID, afterStreamSeq)
 	targetVisibleIndex := -1
 	visibleCount := 0
 	for _, idx := range roomEntries {
@@ -1551,17 +1665,11 @@ func (p *RoomTimelineProjection) VisibleRoomTimelineAround(
 		return nil, 0, false, false, false
 	}
 
-	start := targetVisibleIndex - (limit-1)/2
-	if start < 0 {
-		start = 0
-	}
+	start := max(targetVisibleIndex-(limit-1)/2, 0)
 	end := start + limit
 	if end > visibleCount {
 		end = visibleCount
-		start = end - limit
-		if start < 0 {
-			start = 0
-		}
+		start = max(end-limit, 0)
 	}
 
 	out := make([]*TimelineEntry, 0, end-start)

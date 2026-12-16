@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,12 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/accounts"
+	"github.com/chattocorp/chatto/authling/internal/authentication"
+	"github.com/chattocorp/chatto/authling/internal/email"
+	"github.com/chattocorp/chatto/authling/internal/runtimejson"
+	"github.com/chattocorp/chatto/authling/internal/storage"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/accounts"
-	"hmans.de/authling/internal/authentication"
-	"hmans.de/authling/internal/email"
-	"hmans.de/authling/internal/runtimejson"
-	"hmans.de/authling/internal/storage"
 )
 
 const FlowTTL = 15 * time.Minute
@@ -52,8 +51,8 @@ type flowState struct {
 	ExpiresAt            time.Time                  `json:"expires_at"`
 }
 
-// Completion reports a committed identity change and whether the best-effort
-// security notice to the previous address could be delivered.
+// Completion reports a committed identity change and whether the security
+// notice to the previous address could be accepted by the mail queue.
 type Completion struct {
 	Account                      accounts.Account
 	AuthenticationVersion        uint64
@@ -63,11 +62,10 @@ type Completion struct {
 // Service coordinates reauthentication, expiring mailbox verification state,
 // durable address replacement, and the old-address security notification.
 type Service struct {
-	kv              jetstream.KeyValue
-	js              jetstream.JetStream
+	kv              storage.KeyValue
 	key             []byte
 	sender          email.Sender
-	siteName        string // Public service name used only in email copy.
+	site            email.SiteIdentity
 	accounts        *accounts.Service
 	authentication  *authentication.Service
 	deliveryBudget  *storage.DeliveryBudget
@@ -90,16 +88,15 @@ func WithClock(now func() time.Time) Option {
 }
 
 // New constructs the verified email-change workflow.
-func New(kv jetstream.KeyValue, js jetstream.JetStream, key []byte, sender email.Sender, accountService *accounts.Service, authenticationService *authentication.Service, siteName string, options ...Option) *Service {
+func New(kv storage.KeyValue, key []byte, sender email.Sender, accountService *accounts.Service, authenticationService *authentication.Service, site email.SiteIdentity, options ...Option) *Service {
 	service := &Service{
 		kv:             kv,
-		js:             js,
 		key:            append([]byte(nil), key...),
 		sender:         sender,
-		siteName:       siteName,
+		site:           site,
 		accounts:       accountService,
 		authentication: authenticationService,
-		deliveryBudget: storage.NewDeliveryBudget(kv, js, storage.DeliveryPolicy{
+		deliveryBudget: storage.NewDeliveryBudget(kv, storage.DeliveryPolicy{
 			GlobalKey:      "email-change-limit.global",
 			GlobalLimit:    maxGlobalDeliveredCodes,
 			RecipientLimit: maxDeliveredCodes,
@@ -119,6 +116,10 @@ func New(kv jetstream.KeyValue, js jetstream.JetStream, key []byte, sender email
 // six-digit code to the requested address. Claimed and available addresses
 // follow the same delivery path.
 func (s *Service) Start(ctx context.Context, accountID, password, rawNewEmail string) (string, error) {
+	siteName, err := s.site.Name(ctx)
+	if err != nil {
+		return "", err
+	}
 	newEmail, err := normalizeAndValidateEmail(rawNewEmail)
 	if err != nil {
 		return "", err
@@ -150,7 +151,7 @@ func (s *Service) Start(ctx context.Context, accountID, password, rawNewEmail st
 	if err != nil {
 		return "", err
 	}
-	state := flowState{Target: target, NewEmail: newEmail, CodeDigest: keyedDigest(s.key, "code\x00"+token+"\x00"+code), ExpiresAt: s.now().UTC().Add(FlowTTL)}
+	state := flowState{Target: target, NewEmail: newEmail, CodeDigest: storage.KeyedDigest(s.key, "code\x00"+token+"\x00"+code), ExpiresAt: s.now().UTC().Add(FlowTTL)}
 	key := s.flowKey(token)
 	data, err := s.seal(key, state)
 	if err != nil {
@@ -159,8 +160,8 @@ func (s *Service) Start(ctx context.Context, accountID, password, rawNewEmail st
 	if _, err := s.kv.Create(ctx, key, data, jetstream.KeyTTL(FlowTTL)); err != nil {
 		return "", fmt.Errorf("store email change flow: %w", err)
 	}
-	body := fmt.Sprintf("Your %s email change code is %s.\n\nIt expires in 15 minutes. If you did not request this, you can ignore this message.\n", s.siteName, code)
-	if err := s.send(ctx, email.Message{To: newEmail, Subject: "Your " + s.siteName + " email change code", Body: body}); err != nil {
+	body := fmt.Sprintf("Your %s email change code is %s.\n\nIt expires 15 minutes after the request. If you did not request this, you can ignore this message.\n", siteName, code)
+	if err := s.send(ctx, email.Message{ExpiresAt: state.ExpiresAt, To: newEmail, Subject: "Your " + siteName + " email change code", Body: body}); err != nil {
 		_ = s.kv.Delete(ctx, key)
 		return "", fmt.Errorf("deliver email change code: %w", err)
 	}
@@ -175,7 +176,7 @@ func (s *Service) Verify(ctx context.Context, accountID, token, code string) err
 	if err != nil || state.Target.AccountID != accountID || !s.now().Before(state.ExpiresAt) || state.Verified || state.WrongAttempts >= maxWrongAttempts {
 		return ErrInvalidCode
 	}
-	want := keyedDigest(s.key, "code\x00"+token+"\x00"+strings.TrimSpace(code))
+	want := storage.KeyedDigest(s.key, "code\x00"+token+"\x00"+strings.TrimSpace(code))
 	if !hmac.Equal(state.CodeDigest, want) {
 		state.WrongAttempts++
 		if _, updateErr := s.update(ctx, key, entry.Revision(), state); updateErr != nil {
@@ -251,14 +252,18 @@ func (s *Service) Complete(ctx context.Context, accountID, token string) (Comple
 }
 
 func (s *Service) finishCommitted(key string, revision uint64, state flowState, account accounts.Account) (Completion, error) {
-	message := email.Message{
-		To:      state.Target.OldEmail,
-		Subject: "Your " + s.siteName + " email address changed",
-		Body:    fmt.Sprintf("The email address for your %s account was changed. If you did not make this change, contact the operator of this service immediately.\n", s.siteName),
-	}
 	notificationContext, cancel := context.WithTimeout(context.Background(), oldAddressNotificationTimeout)
 	defer cancel()
-	notificationErr := s.send(notificationContext, message)
+	siteName, notificationErr := s.site.Name(notificationContext)
+	message := email.Message{
+		ExpiresAt: time.Now().Add(24 * time.Hour),
+		To:        state.Target.OldEmail,
+		Subject:   "Your " + siteName + " email address changed",
+		Body:      fmt.Sprintf("The email address for your %s account was changed. If you did not make this change, contact the operator of this service immediately.\n", siteName),
+	}
+	if notificationErr == nil {
+		notificationErr = s.send(notificationContext, message)
+	}
 	cleanupContext, cleanupCancel := context.WithTimeout(context.Background(), completionCleanupTimeout)
 	defer cleanupCancel()
 	_ = s.kv.Delete(cleanupContext, key, jetstream.LastRevision(revision))
@@ -266,7 +271,7 @@ func (s *Service) finishCommitted(key string, revision uint64, state flowState, 
 }
 
 func (s *Service) flowKey(token string) string {
-	return "email-change." + base64.RawURLEncoding.EncodeToString(keyedDigest(s.key, "flow\x00"+token))
+	return storage.DigestKey("email-change.", s.key, "flow\x00"+token)
 }
 
 func (s *Service) seal(key string, state flowState) ([]byte, error) {
@@ -294,7 +299,7 @@ func (s *Service) update(ctx context.Context, key string, revision uint64, state
 	if remaining <= 0 {
 		return 0, ErrInvalidFlow
 	}
-	updated, err := storage.UpdateKeyWithTTL(ctx, s.js, storage.RuntimeStateBucket, key, data, revision, remaining)
+	updated, err := s.kv.UpdateWithTTL(ctx, key, data, revision, remaining)
 	if err != nil {
 		return 0, ErrInvalidFlow
 	}
@@ -302,7 +307,7 @@ func (s *Service) update(ctx context.Context, key string, revision uint64, state
 }
 
 func (s *Service) deliveryKey(address string) string {
-	return "email-change-limit." + base64.RawURLEncoding.EncodeToString(keyedDigest(s.key, "delivery\x00"+address))
+	return storage.DigestKey("email-change-limit.", s.key, "delivery\x00"+address)
 }
 
 func (s *Service) send(ctx context.Context, message email.Message) error {
@@ -324,12 +329,6 @@ func normalizeAndValidateEmail(raw string) (string, error) {
 		return "", ErrInvalidEmail
 	}
 	return value, nil
-}
-
-func keyedDigest(key []byte, value string) []byte {
-	h := hmac.New(sha256.New, key)
-	_, _ = h.Write([]byte(value))
-	return h.Sum(nil)
 }
 
 func randomToken(size int) (string, error) {

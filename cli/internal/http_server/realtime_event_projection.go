@@ -6,22 +6,22 @@ package http_server
 import (
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	realtimev1 "hmans.de/chatto/internal/pb/chatto/realtime/v1"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	realtimev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1"
 )
 
 // projectRealtimeEvent explicitly maps one durable EVT event to the independent
 // public catalogue. EVT field numbers and public field numbers need not match.
 func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.RealtimeEvent {
-	if source == nil || source.GetEvent() == nil {
+	if source == nil || source.GetEvent() == nil || source.GetImportContext() != nil {
 		return nil
 	}
 	target := &realtimev1.RealtimeEvent{Id: source.GetId(), CreatedAt: source.GetCreatedAt()}
 	if source.GetActorId() != "" {
-		target.ActorId = proto.String(source.GetActorId())
+		target.ActorId = new(source.GetActorId())
 	}
 	switch e := source.GetEvent().(type) {
 	case *evtv1.Event_RbacRoleCreated:
@@ -30,6 +30,8 @@ func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.Real
 		target.Event = &realtimev1.RealtimeEvent_RoleUpdated{RoleUpdated: &realtimev1.RoleUpdatedEvent{RoleName: e.RbacRoleDisplayNameChanged.GetRoleName()}}
 	case *evtv1.Event_RbacRoleDescriptionChanged:
 		target.Event = &realtimev1.RealtimeEvent_RoleUpdated{RoleUpdated: &realtimev1.RoleUpdatedEvent{RoleName: e.RbacRoleDescriptionChanged.GetRoleName()}}
+	case *evtv1.Event_RbacRoleProtectionChanged:
+		target.Event = &realtimev1.RealtimeEvent_RolePermissionsChanged{RolePermissionsChanged: &realtimev1.RolePermissionsChangedEvent{RoleName: e.RbacRoleProtectionChanged.GetRoleName()}}
 	case *evtv1.Event_RbacRolePingableChanged:
 		target.Event = &realtimev1.RealtimeEvent_RoleUpdated{RoleUpdated: &realtimev1.RoleUpdatedEvent{RoleName: e.RbacRolePingableChanged.GetRoleName()}}
 	case *evtv1.Event_RbacRoleDeleted:
@@ -48,9 +50,18 @@ func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.Real
 		return projectRealtimePermissionChange(target, viewerID, e.RbacPermissionDenied.GetSubject())
 	case *evtv1.Event_RbacPermissionCleared:
 		return projectRealtimePermissionChange(target, viewerID, e.RbacPermissionCleared.GetSubject())
+	case *evtv1.Event_RoomInvitationCreated:
+		v := e.RoomInvitationCreated
+		target.Event = &realtimev1.RealtimeEvent_RoomInvitationCreated{RoomInvitationCreated: &realtimev1.RoomInvitationCreatedEvent{RoomId: v.GetRoomId(), InvitationId: v.GetInvitationId()}}
+	case *evtv1.Event_RoomInvitationAccepted:
+		v := e.RoomInvitationAccepted
+		target.Event = &realtimev1.RealtimeEvent_RoomInvitationAccepted{RoomInvitationAccepted: &realtimev1.RoomInvitationAcceptedEvent{RoomId: v.GetRoomId(), InvitationId: v.GetInvitationId()}}
+	case *evtv1.Event_RoomInvitationDeclined:
+		v := e.RoomInvitationDeclined
+		target.Event = &realtimev1.RealtimeEvent_RoomInvitationDeclined{RoomInvitationDeclined: &realtimev1.RoomInvitationDeclinedEvent{RoomId: v.GetRoomId(), InvitationId: v.GetInvitationId()}}
 	case *evtv1.Event_RoomCreated:
 		v := e.RoomCreated
-		target.Event = &realtimev1.RealtimeEvent_RoomCreated{RoomCreated: &realtimev1.RoomCreatedEvent{RoomId: v.GetRoomId(), Name: v.GetName(), Description: v.GetDescription(), Kind: realtimeRoomKind(v.GetKind()), Universal: v.GetUniversal(), ThreadingMode: realtimeRoomThreadingMode(v.GetThreadingMode())}}
+		target.Event = &realtimev1.RealtimeEvent_RoomCreated{RoomCreated: &realtimev1.RoomCreatedEvent{RoomId: v.GetRoomId(), Name: v.GetName(), Description: v.GetDescription(), Kind: connectapi.APIRoomKind(v.GetKind()), Universal: v.GetUniversal(), ThreadingMode: connectapi.APIRoomThreadingModeValue(v.GetThreadingMode()), Private: v.GetPrivate(), Format: connectapi.APIRoomFormat(v.GetFormat())}}
 	case *evtv1.Event_RoomUpdated:
 		v := e.RoomUpdated
 		target.Event = &realtimev1.RealtimeEvent_RoomUpdated{RoomUpdated: &realtimev1.RoomUpdatedEvent{RoomId: v.GetRoomId(), Name: v.GetName(), Description: v.GetDescription()}}
@@ -65,10 +76,22 @@ func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.Real
 		target.Event = &realtimev1.RealtimeEvent_RoomUniversalChanged{RoomUniversalChanged: &realtimev1.RoomUniversalChangedEvent{RoomId: v.GetRoomId(), Universal: v.GetUniversal()}}
 	case *evtv1.Event_RoomSlowModeChanged:
 		v := e.RoomSlowModeChanged
-		target.Event = &realtimev1.RealtimeEvent_RoomSlowModeChanged{RoomSlowModeChanged: &realtimev1.RoomSlowModeChangedEvent{RoomId: v.GetRoomId(), SlowModeSeconds: v.GetSlowModeSeconds()}}
+		threadSeconds := v.GetSlowModeSeconds()
+		if v.ThreadSlowModeSeconds != nil {
+			threadSeconds = v.GetThreadSlowModeSeconds()
+		}
+		target.Event = &realtimev1.RealtimeEvent_RoomSlowModeChanged{RoomSlowModeChanged: &realtimev1.RoomSlowModeChangedEvent{RoomId: v.GetRoomId(), SlowModeSeconds: v.GetSlowModeSeconds(), ThreadSlowModeSeconds: &threadSeconds}}
+	case *evtv1.Event_RoomNoticeChanged:
+		target.Event = &realtimev1.RealtimeEvent_RoomNoticeChanged{RoomNoticeChanged: &realtimev1.RoomNoticeChangedEvent{RoomId: e.RoomNoticeChanged.GetRoomId()}}
 	case *evtv1.Event_RoomThreadingModeChanged:
 		v := e.RoomThreadingModeChanged
-		target.Event = &realtimev1.RealtimeEvent_RoomThreadingModeChanged{RoomThreadingModeChanged: &realtimev1.RoomThreadingModeChangedEvent{RoomId: v.GetRoomId(), ThreadingMode: realtimeRoomThreadingMode(v.GetThreadingMode())}}
+		target.Event = &realtimev1.RealtimeEvent_RoomThreadingModeChanged{RoomThreadingModeChanged: &realtimev1.RoomThreadingModeChangedEvent{RoomId: v.GetRoomId(), ThreadingMode: connectapi.APIRoomThreadingModeValue(v.GetThreadingMode())}}
+	case *evtv1.Event_RoomFormatChanged:
+		v := e.RoomFormatChanged
+		target.Event = &realtimev1.RealtimeEvent_RoomFormatChanged{RoomFormatChanged: &realtimev1.RoomFormatChangedEvent{RoomId: v.GetRoomId(), Format: connectapi.APIRoomFormat(v.GetFormat())}}
+	case *evtv1.Event_RoomMembershipEventsVisibilityChanged:
+		v := e.RoomMembershipEventsVisibilityChanged
+		target.Event = &realtimev1.RealtimeEvent_RoomMembershipEventsVisibilityChanged{RoomMembershipEventsVisibilityChanged: &realtimev1.RoomMembershipEventsVisibilityChangedEvent{RoomId: v.GetRoomId(), ShowMembershipEvents: v.GetShowMembershipEvents()}}
 	case *evtv1.Event_UserJoinedRoom:
 		target.Event = &realtimev1.RealtimeEvent_UserJoinedRoom{UserJoinedRoom: &realtimev1.UserJoinedRoomEvent{RoomId: e.UserJoinedRoom.GetRoomId()}}
 	case *evtv1.Event_UserLeftRoom:
@@ -117,6 +140,9 @@ func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.Real
 		target.Event = &realtimev1.RealtimeEvent_MessageUnpinned{MessageUnpinned: &realtimev1.MessageUnpinnedEvent{RoomId: v.GetRoomId(), MessageEventId: v.GetMessageEventId()}}
 	case *evtv1.Event_ThreadCreated:
 		v := e.ThreadCreated
+		if v.GetHistoricalImport() {
+			return nil
+		}
 		target.Event = &realtimev1.RealtimeEvent_ThreadCreated{ThreadCreated: &realtimev1.ThreadCreatedEvent{RoomId: v.GetRoomId(), ThreadRootEventId: v.GetThreadRootEventId()}}
 	case *evtv1.Event_AssetProcessingStarted:
 		v := e.AssetProcessingStarted
@@ -153,6 +179,16 @@ func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.Real
 		target.Event = &realtimev1.RealtimeEvent_UserProfileChanged{UserProfileChanged: &realtimev1.UserProfileChangedEvent{UserId: userID}}
 	case *evtv1.Event_UserAccountDeleted:
 		target.Event = &realtimev1.RealtimeEvent_UserAccountDeleted{UserAccountDeleted: &realtimev1.UserAccountDeletedEvent{UserId: e.UserAccountDeleted.GetUserId()}}
+	case *evtv1.Event_UserKeyShreddingRequested:
+		// Account deletion records this request first. From this fact, reads
+		// return the user's profile and messages as deleted, so clients must
+		// discard their copies now. The account-deleted fact follows and maps
+		// to the same public event; clients apply it a second time safely.
+		target.Event = &realtimev1.RealtimeEvent_UserAccountDeleted{UserAccountDeleted: &realtimev1.UserAccountDeletedEvent{UserId: e.UserKeyShreddingRequested.GetUserId()}}
+	case *evtv1.Event_UserAccountDeactivationChanged:
+		v := e.UserAccountDeactivationChanged
+		target.ActorId = nil
+		target.Event = &realtimev1.RealtimeEvent_UserAccountDeactivationChanged{UserAccountDeactivationChanged: &realtimev1.UserAccountDeactivationChangedEvent{UserId: v.GetUserId(), Deactivated: v.GetDeactivated()}}
 	case *evtv1.Event_ThreadFollowed:
 		v := e.ThreadFollowed
 		target.Event = &realtimev1.RealtimeEvent_ThreadViewerStateChanged{ThreadViewerStateChanged: &realtimev1.ThreadViewerStateChangedEvent{RoomId: v.GetRoomId(), ThreadRootEventId: v.GetThreadRootEventId(), IsFollowing: true}}
@@ -161,6 +197,9 @@ func projectRealtimeEvent(viewerID string, source *evtv1.Event) *realtimev1.Real
 		target.Event = &realtimev1.RealtimeEvent_ThreadViewerStateChanged{ThreadViewerStateChanged: &realtimev1.ThreadViewerStateChangedEvent{RoomId: v.GetRoomId(), ThreadRootEventId: v.GetThreadRootEventId(), IsFollowing: false}}
 	case *evtv1.Event_ReactionAdded:
 		v := e.ReactionAdded
+		if v.GetHistoricalImport() {
+			return nil
+		}
 		target.Event = &realtimev1.RealtimeEvent_ReactionAdded{ReactionAdded: &realtimev1.ReactionAddedEvent{RoomId: v.GetRoomId(), MessageEventId: v.GetMessageEventId(), Emoji: v.GetEmoji()}}
 	case *evtv1.Event_ReactionRemoved:
 		v := e.ReactionRemoved
@@ -229,7 +268,7 @@ func projectRealtimePubSubEvent(source *pubsubv1.PubSubEvent) *realtimev1.Realti
 	}
 	target := &realtimev1.RealtimeEvent{Id: source.GetId(), CreatedAt: source.GetCreatedAt()}
 	if source.GetActorId() != "" {
-		target.ActorId = proto.String(source.GetActorId())
+		target.ActorId = new(source.GetActorId())
 	}
 	switch e := source.GetEvent().(type) {
 	case *pubsubv1.PubSubEvent_ThreadViewerStateChanged:
@@ -250,32 +289,6 @@ func projectRealtimePubSubEvent(source *pubsubv1.PubSubEvent) *realtimev1.Realti
 		return nil
 	}
 	return proto.Clone(target).(*realtimev1.RealtimeEvent)
-}
-
-func realtimeRoomKind(value evtv1.RoomKind) apiv1.RoomKind {
-	switch value {
-	case evtv1.RoomKind_ROOM_KIND_CHANNEL:
-		return apiv1.RoomKind_ROOM_KIND_CHANNEL
-	case evtv1.RoomKind_ROOM_KIND_DM:
-		return apiv1.RoomKind_ROOM_KIND_DM
-	default:
-		return apiv1.RoomKind_ROOM_KIND_UNSPECIFIED
-	}
-}
-
-func realtimeRoomThreadingMode(value evtv1.RoomThreadingMode) apiv1.RoomThreadingMode {
-	switch value {
-	case evtv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED:
-		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_REQUIRED
-	case evtv1.RoomThreadingMode_ROOM_THREADING_MODE_ENCOURAGED:
-		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_ENCOURAGED
-	case evtv1.RoomThreadingMode_ROOM_THREADING_MODE_ENABLED:
-		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_ENABLED
-	case evtv1.RoomThreadingMode_ROOM_THREADING_MODE_DISABLED:
-		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_DISABLED
-	default:
-		return apiv1.RoomThreadingMode_ROOM_THREADING_MODE_UNSPECIFIED
-	}
 }
 
 func realtimeAssetProcessingFailureCode(value evtv1.AssetProcessingFailureCode) realtimev1.AssetProcessingFailureCode {

@@ -14,7 +14,7 @@ Names for visible surfaces and component groupings. When a name here disagrees w
 
 **Application Header** — Global bar across the top of the client. Client-wide navigation, notifications, and meta controls live on the left; the active server's message of the day occupies the centre; version and session controls live on the right. Implemented in `apps/frontend/src/lib/ui/AppHeader.svelte`.
 
-**App Preferences** — User choices that the current app applies to every registered server. They include appearance, thread presentation, language, message editor, and send-key behavior. The Application Header gear opens Appearance in unified Settings for the active authenticated server. The App preferences group also contains Language and Composer. A separate App Preferences sidebar remains available when there is no authenticated server. App Preferences do not sync to another browser or device. See [FDR-002](fdr/FDR-002-replies-and-threads.md), [FDR-022](fdr/FDR-022-user-profile.md), and [FDR-032](fdr/FDR-032-message-formatting.md).
+**App Preferences** — User choices that the current app applies to every registered server. They include appearance, thread presentation, language, message editor, and send-key behavior. The Application Header gear opens Overview in unified Settings for the active authenticated server. The App preferences group also contains Language and Composer. With no authenticated server, the same Settings sidebar and Overview show only App preferences that do not need a session. App Preferences do not sync to another browser or device. See [FDR-002](fdr/FDR-002-replies-and-threads.md), [FDR-021](fdr/FDR-021-admin-dashboard.md), [FDR-022](fdr/FDR-022-user-profile.md), and [FDR-032](fdr/FDR-032-message-formatting.md).
 
 **User Preferences** — A user's choices for one server. They include time and region settings and notification behavior. The server can sync a preference, or the app can store it with a key for each server. The term identifies the user and server scope, not the storage method. The unified Settings sidebar puts these pages in the Your account group. See [FDR-012](fdr/FDR-012-notifications.md) and [FDR-022](fdr/FDR-022-user-profile.md).
 
@@ -22,7 +22,11 @@ Names for visible surfaces and component groupings. When a name here disagrees w
 
 **Server Gutter** — Narrow leftmost column listing the user's servers, with the add-server button at the bottom. Metaphor borrowed from the gutter in a text editor: a thin marginal strip. Implemented in `apps/frontend/src/lib/ServerGutter.svelte`.
 
-**Server Sidebar** — The wider sidebar to the right of the Server Gutter. It controls the position, mobile slide, size, and current-user footer of a server pane. App Preferences uses the same shell without the server footer. The sidebar contains the server banner and room list, the unified Settings navigation, or the App Preferences navigation. Implemented in `apps/frontend/src/lib/components/ServerSidebar.svelte`.
+**Server Sidebar** — The wider sidebar to the right of the Server Gutter. It controls the position, mobile slide, size, and current-user footer of a server pane. Settings uses the same shell without the server footer when no server is authenticated. The sidebar contains the server banner and room list or the unified Settings navigation. Implemented in `apps/frontend/src/lib/components/ServerSidebar.svelte`.
+
+**Server Menu** — Menu of actions on one server, such as Server information, Mark as read, and Sign out. Right-click or long-press a Server Gutter icon, or select the server name in the Server Sidebar header, to open it. Implemented in `apps/frontend/src/lib/components/ServerActionsMenu.svelte`.
+
+**Room invitation** — A request for an existing human server member to join a channel room. It appears in the room list and welcome screen, expires after seven days, and grants membership only after acceptance. It is distinct from a server invite link. See [FDR-051](fdr/FDR-051-room-invitations.md).
 
 **Room View** — The main central area showing the current room: message list plus the composer at the bottom. Not "the chat area" — _Room View_ is the canonical name.
 
@@ -30,11 +34,13 @@ Names for visible surfaces and component groupings. When a name here disagrees w
 
 **Message Meta Bar** — Compact row beneath a message showing state and secondary actions such as thread status, reactions, and pin status.
 
-**Room Sidebar** — Right-hand pane scoped to the current room. Hosts room-specific extras such as the member list today and future surfaces like files or calls. Implemented in `apps/frontend/src/routes/chat/[serverId]/[roomId]/RoomSidebar.svelte`.
+**Room Sidebar** — Right-hand pane scoped to the current room. Hosts room-specific extras such as the member list today and future surfaces like files or calls. Implemented in `apps/frontend/src/routes/chat/[serverId]/[roomId]/sidebar/RoomSidebar.svelte`.
 
 **Member List** — Room Sidebar panel that lists and searches the members of the current room.
 
-**Profile View** — Complete public user profile shown in the current Room Sidebar. Context-menu profiles are temporary subviews of the Member List, with a back arrow to return to Members. One-to-one DMs also provide a profile through their header and desktop default view. See [FDR-022](fdr/FDR-022-user-profile.md).
+**User Page** — A user's page at `/chat/<server>/user/<userId>`. It shows their profile and the viewing user's direct conversation with them. See [FDR-007](fdr/FDR-007-direct-messages.md).
+
+**Profile View** — Complete public user profile shown in the current Room Sidebar: the Profile Header, the profile commands, and collapsible sections for the bio and details. Context-menu profiles are temporary subviews of the Member List, with a back arrow to return to Members. One-to-one DMs also provide a profile through their header and desktop default view. See [FDR-022](fdr/FDR-022-user-profile.md).
 
 **Composer** — The message input at the bottom of the Room View. Includes text input, attachment picker, emoji picker, mentions autocomplete.
 
@@ -42,7 +48,13 @@ Names for visible surfaces and component groupings. When a name here disagrees w
 
 **Quick Switcher** — Cmd-K / Ctrl-K palette for jumping between rooms, DMs, servers, and admin pages. Distinct from the Server Gutter — both let you change server, but the Quick Switcher is keyboard-first and searchable. See [FDR-015](fdr/FDR-015-quick-switcher.md).
 
-**Profile Card** — Compact user profile shown in a popover on pointer devices or a bottom sheet on touch devices. It contains public identity details and relevant actions. See [FDR-022](fdr/FDR-022-user-profile.md).
+**About** — Public Markdown text on a human or bot account's profile. The API field is `bio`. See [FDR-022](fdr/FDR-022-user-profile.md).
+
+**Profile Card** — Compact user profile shown in a popover on pointer devices or a bottom sheet on touch devices. It contains the Profile Header and the profile commands. The bio, verified identities, and profile details appear only in the Profile View. See [FDR-022](fdr/FDR-022-user-profile.md).
+
+**Profile Header** — The top of the Profile Card and the Profile View: the avatar on a blurred copy of itself with a presence badge, the display name and login, and one row each for the custom status and the roles. See [FDR-022](fdr/FDR-022-user-profile.md).
+
+**Info Row** — A static row of information with a muted icon or an emoji, shaped like a menu entry so that it aligns with commands. See `InfoRow` in [`apps/frontend/DESIGN_SYSTEM.md`](../apps/frontend/DESIGN_SYSTEM.md).
 
 **Role Badge** — Compact label that identifies one of a user's assigned roles. A server operator selects which roles provide badges. See [FDR-001](fdr/FDR-001-roles-and-permissions.md) and [FDR-022](fdr/FDR-022-user-profile.md).
 
@@ -51,6 +63,12 @@ Names for visible surfaces and component groupings. When a name here disagrees w
 **Hint** — Inline informational callout used in admin/settings panels to introduce or contextualise a control. Use instead of nesting an outer Panel around a self-contained matrix.
 
 **Panel** — Bordered card used across instance-admin (`/chat/[serverId]/admin/*`) and per-server settings pages. Shared visual chrome for administrative interfaces. See [`cli/AGENTS.md`](../cli/AGENTS.md).
+
+**Hover Lift** — Shared motion cue that raises an interactive card or visual choice slightly while the pointer hovers over it. Appearance swatches, server cards, and Settings Overview cards use it. It stays still with reduced motion. See [the design system](../apps/frontend/DESIGN_SYSTEM.md#hover-lift).
+
+**Inset Frame** — Shared visual treatment for context menus, palettes, dialog trays, and previews: a raised outer rim around recessed content. `inset-frame` defines the border, corners, fill, and default rim; `inset-content` defines the inner surface. Consumer variants add layout and elevation. See [the design system](../apps/frontend/DESIGN_SYSTEM.md#inset-frame).
+
+**Preview Actions** — The one place for the actions of a preview, such as an image, file, or link preview: a small pill in the top end corner of its frame. It shows on hover or keyboard focus, and always for touch input. It never covers text. `PreviewToolbar` renders it. See [the design system](../apps/frontend/DESIGN_SYSTEM.md#preview-actions).
 
 ## Product
 
@@ -66,13 +84,17 @@ User-facing concepts. If a user might say the word, it goes here.
 
 **Neighborhood** — Servers that one Chatto server discovers through its Neighbors: each direct Neighbor, plus servers that a mutually advertising Neighbor mutually recommends, to at most two mutual hops. The server discovers its Neighborhood in the background and publishes a cached result. See [FDR-042](fdr/FDR-042-chatto-neighbors.md) and [ADR-106](adr/ADR-106-server-side-neighborhood-discovery.md).
 
-**Server Directory** — Client surface that merges the cached Neighborhoods of all registered servers. The Server Gutter opens it in a history-backed dialog; `/chat/servers` shows it as a page. It contacts only registered servers, accepts a direct server address, keeps registered results visible as joined, and shows recommendation-source attribution on server profile cards. It does not rank its results. See [FDR-042](fdr/FDR-042-chatto-neighbors.md).
+**Known Server** — A server that the user explicitly found by address and that the client remembers on the device as a discovery source. This does not register the server, create a session, or add it to the Server Gutter. See [FDR-042](fdr/FDR-042-chatto-neighbors.md).
+
+**Server Directory** — Client page at `/chat/servers` that shows registered servers, known servers, and their cached Neighborhoods in one grid, in that order. The Server Gutter opens this page. Address lookup adds a known server; modal lookup also registers and opens it when compatible sign-in is available. Only registered and explicitly discovered servers supply discovery results. Selecting a card's recommendation line opens all its sources in a dialog. See [FDR-042](fdr/FDR-042-chatto-neighbors.md).
 
 **Client application** — Browser, desktop, mobile app, or integration that a user authorizes to access a Chatto server; its stable identity comes from CIMD or a built-in registration. A client appears in server administration after completing at least one user-approved authorization. Administrators may label it trusted or block it, but trust never replaces user consent. See [ADR-071](adr/ADR-071-cimd-identified-open-oauth-clients.md) and [FDR-023](fdr/FDR-023-authentication-and-sessions.md).
 
 **MCP server** — Optional Chatto public HTTP integration that lets an agent host discover and call bounded user-scoped tools through the Model Context Protocol. It has no Operator API authority. See [FDR-043](fdr/FDR-043-model-context-protocol-integration.md) and [ADR-085](adr/ADR-085-agent-integration-through-mcp.md).
 
 **MCP scope** — OAuth grant ceiling for one class of MCP tools, such as `chatto:rooms:read` or `chatto:messages:write`. It limits delegated agent authority in addition to normal Chatto permissions and resource visibility. It is not an RBAC permission.
+
+**Deactivated account** — An account that retains its data and assigned roles but cannot use the server. Reactivation permits new sign-ins; old human sessions stay invalid. See [FDR-018](fdr/FDR-018-account-lifecycle.md).
 
 **Bot account** — Passwordless user identity for an integration, explicitly owned by a human and marked as a bot. It receives only directly configured permissions, capped by the owner's current authority. See [FDR-038](fdr/FDR-038-bot-accounts.md).
 
@@ -85,7 +107,9 @@ account-directed email. The first verified email becomes primary, and adding
 another address does not change the selection. See
 [FDR-018](fdr/FDR-018-account-lifecycle.md).
 
-**Invite Link** — Shareable, revocable link that admits one or more new accounts when a server uses invite-only account creation; it may have a use limit or expiry. See [FDR-036](fdr/FDR-036-invite-links.md).
+**Atmosphere account** — An account on an AT Protocol service, such as Bluesky. This is the default label for an `atproto` login provider. Users enter their handle, such as `alice.bsky.social`, to sign in. The server can show a linked handle as a verified identity. See [FDR-058](fdr/FDR-058-atproto-sign-in.md) and [ADR-124](adr/ADR-124-atproto-handle-verification-needs-an-issuer.md).
+
+**Invitation Code** — A code that permits one new account on an invite-only server. Administrators issue and revoke codes, with optional expiry. Validation does not consume the code; successful account creation does. See [FDR-036](fdr/FDR-036-invite-links.md).
 
 **Space** — Legacy tier between server and room. Being consolidated into the server concept; in most deployments there is exactly one space per server (the _primary space_). See [ADR-027](adr/ADR-027-instance-space-server-consolidation.md).
 
@@ -93,7 +117,13 @@ another address does not change the selection. See
 
 **Room** — A channel or DM. Where messages live. Identified by `(serverId, roomId)`.
 
+**Room Format** — The channel setting that determines how Chatto presents the room. Chat opens the timeline. Call opens the wide call pane and keeps the timeline available. See [FDR-019](fdr/FDR-019-room-lifecycle.md).
+
+**Room notice** — One current Markdown notice for a channel room's members. A correction preserves device-local dismissals; explicit republishing makes the notice appear again. See [FDR-054](fdr/FDR-054-room-notices.md).
+
 **Universal room** — Channel room that behaves as joined for every server member currently eligible to join it, without writing per-user membership events. See [FDR-019](fdr/FDR-019-room-lifecycle.md).
+
+**Private room** — Channel room that stays private for its lifetime. A person joins by accepting an invitation or when a manager adds them. Room discovery shows it to members and recipients with a pending invitation. New members can read conversations started after they join unless a current member explicitly shares earlier conversations. See [FDR-019](fdr/FDR-019-room-lifecycle.md).
 
 **Room removal** — A moderator removes a current user from a channel room and records a reason. The user can rejoin when normal room permissions allow it, unless the moderator also applies a suspension. Universal rooms require a suspension. See [FDR-019](fdr/FDR-019-room-lifecycle.md).
 
@@ -123,7 +153,7 @@ another address does not change the selection. See
 
 **Notification Group** — Client-side presentation row that combines related notification occurrences by conversation or target while retaining their exact underlying activity and jump targets. It is not a server-side resource. See [ADR-077](adr/ADR-077-persistent-notification-list.md).
 
-**Notification Delivery Mode** — Per-cause notification preference with one of four effective values: Off, Badge, Notification, or Push notification. Badge adds only a neutral unread dot. Notification creates an in-app item and can play the configured local sound. Push notification also permits push delivery. See [FDR-012](fdr/FDR-012-notifications.md).
+**Notification Delivery Mode** — Per-cause notification preference with one of four effective values: Off, Unread dot, In-app notification, or Push notification. Unread dot adds only a neutral unread dot. In-app notification creates an in-app item and can play the configured local sound. Push notification also permits push delivery. See [FDR-012](fdr/FDR-012-notifications.md).
 
 **Push Subscription** — One browser's Web Push registration for one account on one server, stored by that server. Each server has its own subscription in each browser. A subscription expires 180 days after its most recent save; the client saves it again while the device uses Chatto. See [FDR-013](fdr/FDR-013-web-push-notifications.md).
 
@@ -155,11 +185,13 @@ Chatto's RBAC model. Read top-to-bottom — terms build on each other.
 
 **Permission** — Capability gate with an opaque, stable identifier, for example `message.post` or `role.assign`. Punctuation does not define authority. The catalog in `cli/internal/core/permission.go` defines scope and explicit inclusion.
 
-**Privileged Mode** — Explicit, fixed 15-minute activation of the elevation-required permissions that a human is currently entitled to use on one server session. For an effective owner, it also activates the owner override. It does not grant a role or permission. See [ADR-096](adr/ADR-096-session-scoped-privileged-mode.md), [ADR-105](adr/ADR-105-privileged-mode-gates-owner-override.md), and [FDR-046](fdr/FDR-046-privileged-mode.md).
+**Privileged Mode** — A fixed 15-minute window in which one human session can use grants from selected protected roles. See [ADR-096](adr/ADR-096-session-scoped-privileged-mode.md), [ADR-105](adr/ADR-105-privileged-mode-gates-owner-override.md), and [FDR-046](fdr/FDR-046-privileged-mode.md).
+
+**Shield Mode** — User-facing name for Privileged Mode, controlled by the shield button for the current server. The user chooses which protected roles to activate for the session. See [FDR-046](fdr/FDR-046-privileged-mode.md).
 
 **Position** — Numeric display/order value for a role. `everyone` = 0, `moderator` = 100, `admin` = 900, `owner` = 1000. Custom roles slot in the gaps. Position is not an authorization rank.
 
-**Effective owner** — A user with the durable `owner` role. A verified email listed in `owners.emails` causes Chatto to materialize this role. Effective owners are entitled to every known RBAC permission virtually. This owner override is effective only in privileged mode. Without it, an owner has only the permissions of their other roles, direct grants, and `everyone`. DM contents remain protected by participation checks at the API boundary.
+**Effective owner** — A user with the durable `owner` role. A verified email listed in `owners.emails` causes Chatto to materialize this role. Effective owners are entitled to every known RBAC permission virtually. The owner override is effective only when the user selects `owner` in Shield Mode. Without it, an owner has only the permissions of their other roles, direct grants, and `everyone`. DM contents remain protected by participation checks at the API boundary.
 
 **Owner** — Top system role (position 1000). Conferred through role assignment or through verified `owners.emails` configuration.
 
@@ -190,11 +222,15 @@ person's DM. See
 
 ## Backend
 
+**Background job** — Durable asynchronous work with an identity, execution state, and attempt budget. Failed jobs remain available for inspection and eligible manual retry. See [FDR-056](fdr/FDR-056-background-jobs.md).
+
 Infrastructure jargon. If only contributors say the word, it goes here.
 
 **ChattoCore** — Go package (`cli/internal/core`) that owns domain models, projections, and NATS access. Low-level helpers are not public transport entry points and may assume their caller has already authorized the operation; public ConnectRPC paths should delegate to core operation models that own authorization before domain state changes. See [ADR-044](adr/ADR-044-connectrpc-service-conventions.md).
 
 **System actor** — Synthetic actor ID used when Chatto itself, bootstrap code, or trusted operator automation performs a domain write. It is not a login-capable user account.
+
+**Remote image proxy** — Server route that serves images from other hosts, such as provider avatars and Neighborhood logos, so the browser does not contact those hosts. The server fetches each image and resizes it to a preset (`avatar` or `banner`) with the image transform pipeline, which caches the result in `ASSET_CACHE`. It serves only the combinations of preset and source URL that it signed itself, at `/assets/remote/{preset}/...`. Implemented in `cli/internal/core/remoteimage` and `cli/internal/http_server/remote_images.go`. See [ADR-128](adr/ADR-128-remote-image-proxy.md).
 
 **Admin API** — Public ConnectRPC administrative surface in `chatto.admin.v1`. On the public web listener it uses normal user authentication and RBAC. It is separate from the local Operator API. See [FDR-028](fdr/FDR-028-operator-api-and-cli.md).
 
@@ -212,15 +248,38 @@ Infrastructure jargon. If only contributors say the word, it goes here.
 
 **KV (Key-Value Bucket)** — JetStream-backed key/value store. Chatto uses several current buckets, especially `RUNTIME_STATE`, `MEMORY_CACHE`, and `ENCRYPTION_KEYS`; event-sourced domain state is sourced from `EVT`. See [ADR-033](adr/ADR-033-event-sourced-state-with-projections.md).
 
+**Rate limiter** — The shared `pkg/ratelimit` module. It limits how often one key can do one action, with named rate-limit buckets. Chatto declares its buckets in `cli/internal/core/rate_limits.go`. See [ADR-131](adr/ADR-131-shared-rate-limiter.md).
+
+**Rate-limit bucket** — One named limit of the rate limiter, such as `auth.login_attempt`. It applies one policy, a burst and a refill interval, to each key. It is not a KV bucket: a shared rate-limit bucket keeps its records in the `MEMORY_CACHE` KV bucket. See [ADR-131](adr/ADR-131-shared-rate-limiter.md).
+
+**Local backend / Shared backend** — Where a rate-limit bucket keeps its state. A local bucket keeps it in process memory, so each replica counts on its own; use it for limits that protect capacity. A shared bucket keeps it in a KV bucket, so the limit holds for all replicas and after restarts; use it for limits that protect accounts. See [ADR-131](adr/ADR-131-shared-rate-limiter.md).
+
+**Client network** — The address group that rate limits use for one client: the IPv4 address, or the `/64` prefix of an IPv6 address, after trusted-proxy resolution. Rate-limit keys contain only an HMAC of it. See [FDR-023](fdr/FDR-023-authentication-and-sessions.md).
+
+**Login-attempt limit** — The two rate limits on password logins: a strict limit per submitted identifier and client network, and a looser limit per submitted identifier. Each attempt uses a unit before the password check, also a correct one. See [FDR-023](fdr/FDR-023-authentication-and-sessions.md).
+
 **Subject** — NATS message topic. Current durable facts use `evt.{aggregateType}.{aggregateId}.{eventType}`; pubsub uses `live.sync.…`; committed EVT facts are internally republished on `live.evt.…`. See [`cli/AGENTS.md`](../cli/AGENTS.md) and the [subject and event inventory](architecture/subjects-and-events.md#evt-subject-patterns).
 
 **Event** — `evtv1.Event` envelope and payload that describe one durable Chatto
 domain fact. EVT stores this value. See
 [ADR-094](adr/ADR-094-separate-durable-and-pubsub-event-envelopes.md).
 
+**CHIEF (Chatto Import/Export Format)** — The versioned JSON format for transferring channel history between platforms. See the [v1 specification](interchange/v1.md).
+
+**CHIEF archive** — Portable catalogs, an ordered event file, and local
+asset bytes for transferring supported channel history. Its draft contract is
+separate from EVT and server backups. See [the format specification](interchange/v1.md).
+
+**CHIEF event** — A source historical fact or an explicit final-state
+snapshot in a CHIEF archive. Historical facts retain known occurrence
+times. Snapshots preserve state without inventing timeline activity. They are
+not raw EVT events. See [ADR-119](adr/ADR-119-portable-history-interchange.md).
+
 **Materialization** — Loom term for disposable state derived from the event log; Chatto projections are materializations and may live in RAM, NATS, local storage, or an external store. See [ADR-073](adr/ADR-073-define-the-loom-architecture.md).
 
 **Projection** — Derived read model rebuilt from `EVT` and owned independently by each consuming process. Persistence is optional: a projection may cold-replay every time, use an encrypted snapshot, or checkpoint a disposable local index and EVT cutoff for tail replay. `EVT` remains the source of truth. See [ADR-033](adr/ADR-033-event-sourced-state-with-projections.md) and [ADR-054](adr/ADR-054-optional-projection-persistence.md).
+
+**Search index generation** — One complete Bleve index directory of the bundled search provider, with its own checkpoint. The **serving index** is the generation that answers queries. A **replacement index** is a generation that the provider builds from `EVT` while the serving index continues to answer, then switches to atomically after validation. See [FDR-057](fdr/FDR-057-search-during-index-rebuild.md).
 
 **Projector** — Runtime engine that consumes events and owns replay, readiness, failure, one apply barrier, and the applied sequence frontier for one projection. See [ADR-088](adr/ADR-088-componentized-projections-behind-one-apply-barrier.md).
 
@@ -232,6 +291,8 @@ domain fact. EVT stores this value. See
 
 **Projection snapshot cohort** — Complete persisted snapshot generation whose manifest binds separately stored projection-component payloads to the same event-log identity and cutoff. Chatto restores all required components or cold-replays the complete componentized projection. See [ADR-088](adr/ADR-088-componentized-projections-behind-one-apply-barrier.md).
 
+**Stalled projection** — Projection that has matching events to apply but has committed no progress for its stall threshold (five minutes by default). An idle projection that has applied every matching event is not stalled, and each commit restarts the interval. A stalled search index makes its provider report `DEGRADED`. See [`docs/architecture/projections.md`](architecture/projections.md).
+
 **Outcome** — Loom term for reliable asynchronous work caused by a committed event and performed by a durable worker, such as sending an email or updating another system. See [ADR-073](adr/ADR-073-define-the-loom-architecture.md).
 
 **Notification Occurrence** — Projected current state of one exact recipient-specific notification signal. It is Unread or Read until deletion or expiry removes it; minimal lifecycle facts prevent dismissed activity from being recreated. Identity is deterministic per recipient, source event, and signal kind. See [ADR-076](adr/ADR-076-deterministic-notification-occurrences.md).
@@ -242,7 +303,17 @@ domain fact. EVT stores this value. See
 
 **Auth generation** — Per-user authentication epoch derived from durable user events. Cookie sessions, bearer tokens, and OAuth authorization codes are valid only when their stored generation matches the user's current generation. See [FDR-023](fdr/FDR-023-authentication-and-sessions.md).
 
+**Strict auth generation check** — Auth generation check that first reads from the `EVT` stream leader the newest position of each subject of the user that can change the result, then waits until the User Auth projection of the replica has applied them. A revocation that a different replica wrote cannot be missed. See [`docs/architecture/projections.md`](architecture/projections.md).
+
+**Auth generation check window** — Time (60 seconds) during which the read-only first pass of request validation on a replica accepts a runtime credential from its local User Auth projection after a strict auth generation check accepted that user, or after the replica took a replica proof. Only an acceptance can come from the local projection; every other answer runs the strict check. The window ends early when the replica has no NATS connection, has not completed reconnect recovery, or its User Auth projector failed or is stalled. See [ADR-127](adr/ADR-127-bounded-staleness-for-credential-validation.md).
+
+**Replica proof** — One check by a replica that its Users and User Auth projections have applied the newest event, of every user, that can change an auth generation. The replica reads the positions from the `EVT` stream leader with subject filters for all users. Inside the auth generation check window, a replica proof permits the local read for all users, as an accepting strict auth generation check does for one user. See [ADR-127](adr/ADR-127-bounded-staleness-for-credential-validation.md), section 8.
+
 **External identity** — Provider-issued account identity linked to a user, keyed by verified issuer/provider namespace plus provider subject rather than email. See [FDR-023](fdr/FDR-023-authentication-and-sessions.md).
+
+**Fresh-auth re-verification** — A new sign-in through an OIDC provider that is already linked to the account. It marks the current session fresh for sensitive account operations and does not create a session. Chatto rejects an identity of another account and a provider sign-in that happened before the attempt. See [FDR-023](fdr/FDR-023-authentication-and-sessions.md).
+
+**Verified identity** — A public identity that a Chatto server associates with a member through a verification method. Members trust the server operator for this association. See [FDR-058](fdr/FDR-058-atproto-sign-in.md) and [ADR-124](adr/ADR-124-atproto-handle-verification-needs-an-issuer.md).
 
 **CIMD (Client ID Metadata Document)** — Public OAuth client metadata served at the client's URL identifier and used by Chatto to bind that client identity to exact callbacks without prior operator registration. See [ADR-071](adr/ADR-071-cimd-identified-open-oauth-clients.md).
 

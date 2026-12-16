@@ -12,8 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type auditRequestMetadataKey struct{}
@@ -279,11 +279,12 @@ func (c *ChattoCore) recordBearerTokenRevoked(ctx context.Context, userID, reaso
 	return nil
 }
 
-func (c *ChattoCore) recordPrivilegedModeActivated(ctx context.Context, userID string, expiresAt time.Time) error {
+func (c *ChattoCore) recordPrivilegedModeActivated(ctx context.Context, userID string, activation PrivilegedModeActivation) error {
 	event := newEvent(userID, &evtv1.Event{Event: &evtv1.Event_PrivilegedModeActivated{
 		PrivilegedModeActivated: &evtv1.PrivilegedModeActivatedEvent{
 			UserId:    userID,
-			ExpiresAt: timestamppb.New(expiresAt),
+			ExpiresAt: timestamppb.New(activation.ExpiresAt),
+			RoleNames: activation.Roles,
 			Request:   auditRequestMetadata(ctx),
 		},
 	}})

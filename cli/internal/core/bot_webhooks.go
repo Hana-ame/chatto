@@ -12,11 +12,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hmans.de/chatto/internal/core/linkpreview"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	logv1 "hmans.de/chatto/internal/pb/chatto/core/log/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/core/linkpreview"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	logv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/log/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // BotOutboundWebhook exposes the saved destination only to bot managers.
@@ -184,7 +184,7 @@ func (m *botWebhookModel) mutate(ctx context.Context, actorID, botID, webhookID 
 			return nil, err
 		}
 	}
-	for attempt := 0; attempt < 10; attempt++ {
+	for range 10 {
 		filter := evtstream.UserAggregate(botID).AllEventsFilter()
 		seq, err := m.core.EventPublisher.LastSubjectSeq(ctx, filter)
 		if err != nil {
@@ -253,7 +253,7 @@ func (m *botWebhookModel) mutate(ctx context.Context, actorID, botID, webhookID 
 
 		}
 		subject := evtstream.UserAggregate(botID).SubjectFor(event)
-		seqs, err := m.core.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: subject, Event: event, HasOCC: true, ExpectedSeq: seq, FilterSubject: filter}})
+		seqs, err := m.core.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: subject, Event: event, Expect: events.ExpectFilterSeq(filter, seq)}})
 		if errors.Is(err, events.ErrConflict) {
 			continue
 		}
@@ -287,7 +287,9 @@ func (m *botWebhookModel) credentials(ctx context.Context, e *evtv1.Event) (botW
 	if x.GetCredentials() == nil {
 		return result, ErrNotFound
 	}
-	if err := m.core.userModel.waitForUserAuthCurrent(ctx, "outbound webhook credentials"); err != nil {
+	// The credentials are encrypted with a content key of the bot. Only the
+	// content key projection is read here.
+	if err := m.core.userModel.waitForContentKeysCurrent(ctx, x.GetBotUserId()); err != nil {
 		return result, err
 	}
 	key, ok, err := m.core.userModel.contentKeyAtEpoch(x.GetBotUserId(), evtv1.UserDEKPurpose_USER_DEK_PURPOSE_USER_PII, x.GetCredentials().GetContentKeyEpoch())

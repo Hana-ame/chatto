@@ -3,34 +3,80 @@
 # separate `mise trust` or `mise install` step.
 min_version = "2026.8.9"
 
+[settings]
+# Turbo can restore outputs with older timestamps than local sources. Compare
+# content and the complete output tree so warm builds skip and missing files rebuild.
+task.source_freshness_hash_contents = true
+
+[vars]
+# The completion output must also change when build environment inputs change.
+frontend_build_environment = "{{ env.CHATTO_BUILD_VERSION | default(value='') | hash(len=16) }}-{{ env.CHATTO_FRONTEND_PRECOMPRESS | default(value='') | hash(len=16) }}-{{ env.NODE_OPTIONS | default(value='') | hash(len=16) }}"
+
 [tools]
+"github:chattocorp/sweet-release" = "sweet@0.5.0"
 actionlint = "1.7.12"
 "aqua:koalaman/shellcheck" = "0.11.0"
 "aqua:axllent/mailpit" = "1.30.6"
-buf = "latest"
-go = "1.27.1"
-goreleaser = "latest"
-node = "lts"
+buf = "1.75.0"
+go = "1.27.3"
+# Keep the release workflow's GoReleaser action on the same version.
+goreleaser = "2.19.0"
+# Includes the Brotli decoder fix for CVE-2026-111497.
+node = "24.22.1"
 pnpm = "11.25.0"
 uv = "0.11.30"
 
 [env]
 _.file = '.env'
-CHATTO_DEVELOPMENT_VERSION = "0.5.0-dev"
-CHATTO_DEV_PORT_BASE = "{{env.CONDUCTOR_PORT | default(value='4000')}}"
+# Share Go build-cache entries across checkout paths; preserve incoming flags.
+GOFLAGS = "{{env.GOFLAGS | default(value='')}} -trimpath"
+# Use the Go version that mise pins. Do not download other toolchains to the
+# module cache. The cache never removes them.
+GOTOOLCHAIN = "local"
+# Use the numeric release version for development builds, including during a beta.
+CHATTO_DEVELOPMENT_VERSION = "{{ read_file(path='.sweet.yml') | split(pat='version: ') | nth(n=1) | split(pat='\n') | first | trim | regex_replace(pattern='[-+].*', rep='') }}-dev"
+# The development stack uses the workspace port block. The base is
+# `GEORDI_PORT`, then `CONDUCTOR_PORT`, or 4000 outside these tools.
+# Each workspace needs ten ports. Tasks and scripts use these names, not offsets.
+CHATTO_DEV_PORT_BASE = "{% if env.GEORDI_PORT | default(value='') != '' %}{{env.GEORDI_PORT}}{% elif env.CONDUCTOR_PORT | default(value='') == '' %}4000{% else %}{{env.CONDUCTOR_PORT}}{% endif %}"
+# Chatto with its embedded frontend (`mise dev`).
+# Keep override inputs separate from resolved values inherited by nested mise.
+# Geordi and Conductor select port blocks. The Geordi tasks also supply the
+# overrides, from the named ports of the workspace.
+CHATTO_DEV_CHATTO_PORT = "{{env.CHATTO_DEV_CHATTO_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE)}}"
+# Vite frontend development server (`mise dev-frontend`).
+CHATTO_DEV_VITE_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 1}}"
+CHATTO_DEV_AUTHLING_PORT = "{{env.CHATTO_DEV_AUTHLING_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 2)}}"
+# Runling bot console.
+CHATTO_DEV_RUNLING_PORT = "{{env.CHATTO_DEV_RUNLING_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 3)}}"
+# Chatto embedded NATS.
+CHATTO_DEV_NATS_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 4}}"
+# LiveKit HTTP and WebSocket signaling, then RTC over TCP and UDP.
+CHATTO_DEV_LIVEKIT_PORT = "{{env.CHATTO_DEV_LIVEKIT_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 5)}}"
+CHATTO_DEV_LIVEKIT_RTC_TCP_PORT = "{{env.CHATTO_DEV_LIVEKIT_RTC_TCP_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 6)}}"
+CHATTO_DEV_LIVEKIT_RTC_UDP_PORT = "{{env.CHATTO_DEV_LIVEKIT_RTC_UDP_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 7)}}"
+# Mailpit SMTP and web UI.
+CHATTO_DEV_SMTP_PORT = "{{env.CHATTO_DEV_SMTP_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 8)}}"
+CHATTO_DEV_MAILPIT_PORT = "{{env.CHATTO_DEV_MAILPIT_PORT_OVERRIDE | default(value=env.CHATTO_DEV_PORT_BASE | int + 9)}}"
 # The development stack runs this pinned LiveKit server through `mise x`.
 CHATTO_DEV_LIVEKIT_SERVER = "go:github.com/livekit/livekit-server/cmd/server@v1.13.5"
 # Browser-facing development services use `<service>.<workspace>.localhost`.
 # These names resolve to loopback without DNS or /etc/hosts changes. They also
 # give concurrent workspaces separate cookie scopes, because cookies ignore ports.
-# In Conductor, the label is `ws` followed by the Conductor port. Conductor
+# In Geordi and Conductor, the label is `ws` followed by the base port. Conductor
 # preview URLs in .conductor/settings.toml can expand the port, but not the
 # workspace name or ID. The port is different for each concurrent workspace
-# and does not change when a workspace is renamed. Outside Conductor, the
+# and does not change when a workspace is renamed. Outside these tools, the
 # label is `local`. The label must be a valid DNS label, and it keys the
 # Authling state directory. Set CHATTO_DEV_WORKSPACE to override it.
-CHATTO_DEV_WORKSPACE = "{% if env.CONDUCTOR_PORT is defined and env.CONDUCTOR_PORT != '' %}{% set default_workspace = 'ws' ~ env.CONDUCTOR_PORT %}{% else %}{% set default_workspace = 'local' %}{% endif %}{{env.CHATTO_DEV_WORKSPACE | default(value=default_workspace) | slugify}}"
-CHATTO_DEV_AUTHLING_URL = "http://authling.{{env.CHATTO_DEV_WORKSPACE}}.localhost:{{env.CHATTO_DEV_PORT_BASE | int + 2}}"
+CHATTO_DEV_WORKSPACE = "{% if env.GEORDI_PORT | default(value='') != '' %}{% set default_workspace = 'ws' ~ env.GEORDI_PORT %}{% elif env.CONDUCTOR_PORT is defined and env.CONDUCTOR_PORT != '' %}{% set default_workspace = 'ws' ~ env.CONDUCTOR_PORT %}{% else %}{% set default_workspace = 'local' %}{% endif %}{{env.CHATTO_DEV_WORKSPACE | default(value=default_workspace) | slugify}}"
+CHATTO_DEV_CHATTO_URL = "{{env.CHATTO_DEV_CHATTO_URL_OVERRIDE | default(value='http://chatto.' ~ env.CHATTO_DEV_WORKSPACE ~ '.localhost:' ~ env.CHATTO_DEV_CHATTO_PORT)}}"
+CHATTO_DEV_LIVEKIT_URL = "ws://localhost:{{env.CHATTO_DEV_LIVEKIT_PORT}}"
+CHATTO_DEV_AUTHLING_URL = "http://authling.{{env.CHATTO_DEV_WORKSPACE}}.localhost:{{env.CHATTO_DEV_AUTHLING_PORT}}"
+# Chatto data of the development stack, and the TestBot API key that the
+# Runling bot reads. Set CHATTO_DEV_DATA_ROOT to an absolute path to use a
+# different directory. An empty value selects the default.
+CHATTO_DEV_DATA_ROOT = "{% if env.CHATTO_DEV_DATA_ROOT | default(value='') == '' %}{{config_root}}/cli/data{% else %}{{env.CHATTO_DEV_DATA_ROOT}}{% endif %}"
 CHATTO_DEV_AUTHLING_CLIENT_ID = "chatto-dev"
 CHATTO_DEV_AUTHLING_CLIENT_SECRET = "development-only-chatto-authling-client-secret"
 
@@ -47,7 +93,10 @@ run = [
     { task = "setup-cli" },
     { task = "setup-datacrypto" },
     { task = "setup-events" },
+    { task = "setup-jetstreamutil" },
+    { task = "setup-jobs" },
     { task = "setup-natsruntime" },
+    { task = "setup-ratelimit" },
     { task = "setup-frontend" },
     { task = "setup-livekit" },
     { task = "setup-authling" },
@@ -75,6 +124,24 @@ dir = "pkg/datacrypto"
 run = "GOWORK=off go mod download"
 sources = ["go.mod", "go.sum"]
 
+[tasks.deps-jetstreamutil]
+description = "Install JetStream utilities dependencies"
+dir = "pkg/jetstreamutil"
+run = "GOWORK=off go mod download"
+sources = ["go.mod", "go.sum"]
+
+[tasks.deps-ratelimit]
+description = "Install rate limiter dependencies"
+dir = "pkg/ratelimit"
+run = "GOWORK=off go mod download"
+sources = ["go.mod", "go.sum"]
+
+[tasks.deps-jobs]
+description = "Install shared job queue dependencies"
+dir = "pkg/jobs"
+run = "GOWORK=off go mod download"
+sources = ["go.mod", "go.sum"]
+
 [tasks.deps-events]
 description = "Install event framework Go dependencies"
 dir = "pkg/events"
@@ -94,7 +161,8 @@ env.SHARP_IGNORE_GLOBAL_LIBVIPS = "1"
 run = "pnpm install"
 # package.json also contains app metadata and scripts; the lockfile is the
 # dependency-resolution input that should trigger installs.
-sources = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", "apps/*/package.json", "examples/*/package.json", "packages/*/package.json"]
+sources = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", "apps/*/package.json", "examples/*/package.json", "packages/*/package.json", "ci/package.json"]
+outputs = ["node_modules/.modules.yaml"]
 
 [tasks.deps]
 description = "Install all dependencies"
@@ -102,7 +170,10 @@ run = { task = "deps-*" }
 
 [tasks.setup-cli]
 description = "Set up the CLI module"
-depends = ["deps-cli", "sync-cli-legal"]
+# Builds and tests download the modules they need. Prefetching the complete
+# dependency graph also downloads unused tool dependencies in workspace mode.
+# Keep deps-cli available for explicit prefetching, such as offline work.
+depends = ["sync-cli-legal"]
 
 [tasks.setup-appconfig]
 description = "Set up the application configuration module"
@@ -111,6 +182,18 @@ depends = ["deps-appconfig"]
 [tasks.setup-datacrypto]
 description = "Set up the data cryptography module"
 depends = ["deps-datacrypto"]
+
+[tasks.setup-jetstreamutil]
+description = "Set up the JetStream utilities module"
+depends = ["deps-jetstreamutil"]
+
+[tasks.setup-ratelimit]
+description = "Set up the rate limiter module"
+depends = ["deps-ratelimit"]
+
+[tasks.setup-jobs]
+description = "Set up the shared job queue module"
+depends = ["deps-jobs"]
 
 [tasks.setup-events]
 description = "Set up the event framework module"
@@ -148,7 +231,23 @@ run = "uvx --with charset-normalizer 'reuse==6.2.0' lint"
 
 [tasks.lint-actions]
 description = "Check GitHub Actions workflows and repository shell scripts"
-run = ["actionlint", "shellcheck --severity=warning tools/*.sh"]
+run = ["actionlint", "shellcheck --severity=warning tools/*.sh tools/release/*.sh"]
+
+[tasks.test-release-policy]
+description = "Test GitHub release publication and Latest selection"
+run = "node --test tools/release-policy.test.mjs"
+
+[tasks.test-interchange]
+description = "Validate draft CHIEF schemas and synthetic conformance fixtures"
+run = "uv run --script tools/test_interchange.py"
+
+[tasks.test-slack]
+description = "Test Slack conversion and legacy import with synthetic exports"
+depends = ["setup-frontend"]
+run = [
+    "uv run --with 'jsonschema[format]==4.26.0' python -B -m unittest discover -s tools/slack -p 'test_slack*.py'",
+    "pnpm --dir apps/frontend exec tsx ../../tools/slack/test-slack-markdown.mjs",
+]
 
 # =============================================================================
 # Code Generation
@@ -159,26 +258,32 @@ description = "Check Chatto protobuf naming and schema conventions"
 dir = "proto"
 run = "buf lint"
 
+[tasks.build-proto-generators]
+description = "Build the pinned protobuf generators before Buf runs"
+depends = ["setup-cli"]
+dir = "cli"
+run = "go build -o bin/proto/ google.golang.org/protobuf/cmd/protoc-gen-go connectrpc.com/connect/cmd/protoc-gen-connect-go github.com/pseudomuto/protoc-gen-doc/cmd/protoc-gen-doc"
+
 [tasks.codegen-proto]
 description = "Generate Go and frontend code from protobuf schemas"
-depends = ["setup-cli", "setup-frontend"]
+depends = ["build-proto-generators", "setup-frontend"]
 dir = "proto"
-# `clean` also removes the built package. Rebuild it at the end so tools that
-# read `packages/api-types/dist` directly, such as svelte-check and Vitest run
-# from `apps/frontend`, never see a missing package after codegen.
 run = [
     "pnpm --dir ../packages/api-types run clean",
     "buf generate",
     "node ../tools/split-connectrpc-docs.mjs",
     "node ../tools/trim-proto-codegen-output.mjs",
     "node ../packages/chatto-client/scripts/generate-types.mjs",
-    "pnpm --dir .. run build:api-types",
 ]
 
 [tasks.codegen-emoji]
-description = "Generate Go emoji map from gemoji npm package"
+description = "Generate server, client, and converter emoji maps from gemoji and Unicode data"
 depends = ["setup-frontend"]
 run = "node tools/gen-emoji-map.mjs"
+
+[tasks.update-twemoji-font]
+description = "Build the bundled Twemoji font from the pinned Twemoji release (output is committed)"
+run = "uv run --script tools/build-twemoji-font.py"
 
 [tasks.codegen]
 description = "Run all code generation tasks"
@@ -190,6 +295,12 @@ run = { task = "codegen-*" }
 
 # Chatto does not expose Gin's MessagePack binding. Keep the nomsgpack tag on
 # every Chatto binary build so the large, unused ugorji codec is not linked.
+
+[tasks.sync-server-messages]
+description = "Copy the server translation catalogs into the CLI module for go:embed"
+run = "node tools/sync-server-messages.mjs"
+sources = ["apps/frontend/messages/*/server/*.json"]
+outputs = ["cli/internal/i18n/messages/**/*.json"]
 
 [tasks.sync-cli-legal]
 description = "Copy root legal files into the CLI module for go:embed"
@@ -213,6 +324,22 @@ depends = ["build-frontend"]
 dir = "apps/desktop"
 run = "pnpm build"
 
+[tasks.desktop-build-dev]
+description = "Build Chatto Desktop Dev with separate macOS permissions and app data"
+depends = ["build-frontend"]
+dir = "apps/desktop"
+env.CHATTO_DESKTOP_BUILD = "development"
+run = "pnpm build"
+
+[tasks.desktop-run-dev]
+description = "Build and open Chatto Desktop Dev on macOS"
+depends = ["desktop-build-dev"]
+run = 'open "apps/desktop/dist/Chatto Dev.app"'
+
+[tasks.desktop-video-benchmark]
+description = "Compare macOS hardware encoder settings locally (pass --output <new-directory>)"
+run = "xcrun swift run --package-path apps/desktop/native/macos-capture-probe -c release chatto-video-benchmark"
+
 [tasks.mobile-ios-sync]
 description = "Bundle the shared frontend into the experimental iOS app"
 depends = ["build-frontend"]
@@ -231,16 +358,6 @@ depends = ["mobile-ios-sync"]
 dir = "apps/mobile"
 run = "pnpm build:ios"
 
-[tasks.build-api-types]
-description = "Build the generated TypeScript API package"
-depends = ["setup-frontend"]
-run = "pnpm run build:api-types"
-
-[tasks.build-lingua]
-description = "Build the JSON internationalisation runtime package"
-depends = ["setup-frontend"]
-run = "pnpm run build:lingua"
-
 [tasks.test-runling-bot]
 description = "Test the Runling webhook bot example"
 depends = ["setup-frontend"]
@@ -252,14 +369,9 @@ depends = ["setup-frontend"]
 run = "pnpm turbo run build --filter=runling"
 
 [tasks.build-runling-bot]
-description = "Build Runling and the Chatto client for the Runling webhook bot example"
+description = "Build Runling for the Runling webhook bot example"
 depends = ["setup-frontend"]
 run = "pnpm turbo run build --filter=@chatto/runling-bot^..."
-
-[tasks.build-chatto-client]
-description = "Build the framework-neutral Chatto client"
-depends = ["setup-frontend"]
-run = "pnpm run build:chatto-client"
 
 [tasks.test-chatto-client]
 description = "Check, lint, and test the Chatto client"
@@ -270,26 +382,6 @@ run = "pnpm turbo run check lint test --filter=@chatto/client"
 description = "Check Runling types and Svelte components"
 depends = ["setup-frontend"]
 run = "pnpm turbo run check --filter=runling"
-
-[tasks.chattobot]
-description = "Build ChattoBot's dependencies and start it with its Runling console"
-depends = ["setup-frontend"]
-run = "pnpm -F @chattocorp/chattobot start"
-
-[tasks.dev-chattobot]
-description = "Run ChattoBot with its Runling console"
-depends = ["setup-frontend"]
-run = "pnpm -F @chattocorp/chattobot dev"
-
-[tasks.check-chattobot]
-description = "Check the ChattoBot package types"
-depends = ["setup-frontend"]
-run = "pnpm turbo run check --filter=@chattocorp/chattobot"
-
-[tasks.test-chattobot]
-description = "Test the ChattoBot package"
-depends = ["setup-frontend"]
-run = "pnpm turbo run test --filter=@chattocorp/chattobot"
 
 [tasks.test-runling]
 description = "Run Runling unit and integration tests"
@@ -314,6 +406,22 @@ env = { CHATTO_DEV_BUILD_ID = "{{ now(timestamp=true) }}" }
 run = [
     "pnpm --dir ../.. run build:frontend",
     "bash ../../tools/prepare-embedded-frontend.sh build ../../cli/internal/http_server/.client",
+    "bash -c \"mkdir -p ../../.context/build-frontend && touch ../../.context/build-frontend/{{vars.frontend_build_environment}}\"",
+]
+# Include the workspace libraries whose source the frontend bundles. Declare
+# both the frontend build and the embedded copy, so either can be restored.
+sources = [
+    "{src,messages,static}/**",
+    "{package.json,*config.*,scripts/*.mjs,.env*}",
+    "../../{package.json,pnpm-*.yaml,.npmrc,.env*,turbo.json,tools/turbo.mjs,tools/prepare-embedded-frontend.sh}",
+    "../../packages/{api-types,translatto,chatto-client}/{src/**,package.json,tsconfig*.json}",
+    # Help → What's new reads the release highlights at build time.
+    "../../{CHANGELOG.md,.sweet.config.yml,.sweet/*.md,tools/changelog.mjs}",
+]
+outputs = [
+    "build",
+    "../../cli/internal/http_server/.client",
+    "../../.context/build-frontend/{{vars.frontend_build_environment}}",
 ]
 
 [tasks.build-dev-cli]
@@ -323,11 +431,19 @@ dir = "cli"
 # `-w` omits DWARF debug information. This reduces each link by approximately
 # 5 seconds. Stack traces still work. Remove `-w` locally to debug with Delve.
 run = "go build -trimpath -tags 'bootstrap nomsgpack' -ldflags \"-w -X main.Version=$CHATTO_DEVELOPMENT_VERSION\" -o bin/chatto ."
+# Workspace inputs: see test-cli.
 sources = [
     "go.mod",
     "go.sum",
     "**/*.go",
     "!**/*_test.go",
+    "../pkg/**/*.go",
+    "!../pkg/**/*_test.go",
+    "../go.work",
+    "../go.work.sum",
+    "../authling/go.mod",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
     "cmd/embedded/LICENSE",
     "cmd/embedded/NOTICE",
     "internal/http_server/.client/**/*",
@@ -339,7 +455,7 @@ description = "Add reproducible synthetic data to the running development server
 depends = ["build-dev-cli"]
 dir = "cli"
 run = '''
-exec ./bin/chatto operator seed --operator-socket "${CHATTO_DEV_DATA_ROOT:-./data}/operator/operator.sock" "$@"
+exec ./bin/chatto operator seed --operator-socket "$CHATTO_DEV_DATA_ROOT/operator/operator.sock" "$@"
 '''
 
 [tasks.build-e2e-server]
@@ -352,8 +468,19 @@ dir = "cli"
 # fixtures. Deliberately scoped — the e2e binary should NOT pull in any
 # future broader dev-only code that might land under a separate tag.
 run = "CGO_ENABLED=0 go build -trimpath -tags 'bootstrap nomsgpack test_endpoints' -ldflags \"-s -w -X main.Version=$CHATTO_DEVELOPMENT_VERSION\" -o ../apps/frontend/e2e/fixtures/bin/chatto ."
+# Workspace inputs: see test-cli.
 sources = [
+    "go.mod",
+    "go.sum",
     "**/*.go",
+    "!**/*_test.go",
+    "../pkg/**/*.go",
+    "!../pkg/**/*_test.go",
+    "../go.work",
+    "../go.work.sum",
+    "../authling/go.mod",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
     "cmd/embedded/LICENSE",
     "cmd/embedded/NOTICE",
     "internal/http_server/.client/**/*",
@@ -365,8 +492,19 @@ description = "Build the production Chatto binary used as the current side of co
 depends = ["setup-cli", "build-frontend"]
 dir = "cli"
 run = "CGO_ENABLED=0 go build -trimpath -tags nomsgpack -ldflags \"-s -w -X main.Version=$CHATTO_DEVELOPMENT_VERSION\" -o ../apps/frontend/e2e/fixtures/bin/chatto-current ."
+# Workspace inputs: see test-cli.
 sources = [
+    "go.mod",
+    "go.sum",
     "**/*.go",
+    "!**/*_test.go",
+    "../pkg/**/*.go",
+    "!../pkg/**/*_test.go",
+    "../go.work",
+    "../go.work.sum",
+    "../authling/go.mod",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
     "cmd/embedded/LICENSE",
     "cmd/embedded/NOTICE",
     "internal/http_server/.client/**/*",
@@ -375,16 +513,20 @@ outputs = ["../apps/frontend/e2e/fixtures/bin/chatto-current"]
 
 [tasks.storybook]
 description = "Run the Storybook design-system catalog"
-depends = ["setup-frontend", "build-api-types"]
+depends = ["setup-frontend"]
 dir = "apps/frontend"
-# `mise dev` and `mise dev-frontend` use the complete workspace port block.
+# `mise dev-full` and `mise dev-frontend` use the complete workspace port block.
 # Storybook therefore uses the first free loopback port from 6006. Storybook's
 # own fallback checks a different address than the loopback listener.
+# Set STORYBOOK_PORT to use a fixed port, as the Geordi task does.
 run = '''
-port=6006
-while lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; do
-  port=$((port + 1))
-done
+port="${STORYBOOK_PORT:-}"
+if [ -z "$port" ]; then
+  port=6006
+  while lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; do
+    port=$((port + 1))
+  done
+fi
 exec pnpm exec storybook dev --host 127.0.0.1 --port "$port" --exact-port --no-open
 '''
 
@@ -394,71 +536,90 @@ depends = ["build-frontend"]
 dir = "apps/desktop"
 run = "pnpm dev"
 
-# The development stack uses the workspace port block as follows. The base is
-# `CONDUCTOR_PORT`, or 4000 outside Conductor.
-#
-#   +0  Chatto with its embedded frontend (`mise dev`)
-#   +1  Vite frontend development server (`mise dev-frontend`)
-#   +2  Authling
-#   +3  Runling bot console
-#   +4  Chatto embedded NATS
-#   +5  LiveKit HTTP and WebSocket signaling
-#   +6  LiveKit RTC over TCP
-#   +7  LiveKit RTC over UDP
-#   +8  Mailpit SMTP
-#   +9  Mailpit web UI
-
-[tasks.stop]
-description = "Stop the development stack of this workspace"
-run = 'CONDUCTOR_WORKSPACE_PATH="$PWD" tools/stop-workspace-dev.sh "$CHATTO_DEV_PORT_BASE"'
+[tasks.check-dev-ports]
+description = "Check that the ports of the development stack are free"
+# Pass `full` to also check the ports of the `mise dev-full` services. The
+# Geordi full-stack tasks use named ports and do not run this check.
+run = "tools/check-dev-ports.sh"
 
 [tasks.dev]
-description = "Build and run Chatto, Authling, Runling, Mailpit, and LiveKit"
-# Setup is fast when nothing changed, so a fresh checkout needs only `mise dev`.
-# A stack that still runs in this workspace stops first and frees its ports.
-depends = ["stop", "setup", "build-dev-cli", "build-runling-bot"]
-run = '''
-exec "$PWD/tools/dev-supervisor.sh" mise run --jobs 5 --output prefix \
-  dev-stack-mailpit ::: dev-stack-livekit ::: dev-stack-authling ::: \
-  dev-stack-backend ::: dev-stack-runling-bot
-'''
+description = "Build and run Chatto"
+# mise installs missing tools, and the build tasks install the Chatto
+# dependencies, so a fresh checkout needs only `mise dev`. The port check fails the start early and does
+# not stop other processes.
+depends = ["check-dev-ports", "build-dev-cli"]
+run = ['echo "Chatto: $CHATTO_DEV_CHATTO_URL"', { task = "chatto run" }]
+
+[tasks.dev-full]
+description = "Build and run Chatto with Authling, Runling, Mailpit, and LiveKit"
+depends = ["check-dev-ports full", "setup", "build-dev-cli", "build-runling-bot"]
+# mise runs each service in its own process group. On SIGHUP, SIGINT, or
+# SIGTERM, it signals all of these groups, and when one service fails, it stops
+# the others. The services need five parallel jobs; the mise default is eight.
+run = [
+  'echo "Chatto: $CHATTO_DEV_CHATTO_URL"',
+  { tasks = [
+    "dev-stack-mailpit",
+    "dev-stack-livekit",
+    "dev-stack-authling",
+    "dev-stack-chatto",
+    "dev-stack-runling-bot",
+  ] },
+]
 
 [tasks.dev-frontend]
 description = "Run the Vite frontend development server against a Chatto server"
-depends = ["setup-frontend", "build-api-types", "build-lingua"]
+depends = ["setup-frontend"]
 dir = "apps/frontend"
-env = { VITE_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 1}}" }
+env = { VITE_PORT = "{{env.CHATTO_DEV_VITE_PORT}}" }
 # CHATTO_BACKEND_URL selects the proxied Chatto server. The default is the
 # server that `mise dev` runs in the same workspace.
 run = '''
-export CHATTO_BACKEND_URL="${CHATTO_BACKEND_URL:-http://127.0.0.1:$CHATTO_DEV_PORT_BASE}"
+export CHATTO_BACKEND_URL="${CHATTO_BACKEND_URL:-http://127.0.0.1:$CHATTO_DEV_CHATTO_PORT}"
 echo "Vite: http://chatto.$CHATTO_DEV_WORKSPACE.localhost:$VITE_PORT (Chatto server: $CHATTO_BACKEND_URL)"
 exec ./node_modules/.bin/vite dev --host 127.0.0.1
 '''
 
+# Chatto with the settings of the full stack. `mise dev-full` runs it beside the
+# other `dev-stack-*` services; the Geordi tasks in `.geordi.yml` run each one
+# as a task of its own.
+[tasks.dev-stack-chatto]
+hide = true
+depends = ["build-dev-cli"]
+# These settings reach the `chatto run` task. They enable email and LiveKit and
+# add the Authling and AT Protocol login providers. Environment values replace the complete
+# provider list of `cli/chatto.toml`.
+env = {
+  CHATTO_SMTP_ENABLED = "true",
+  CHATTO_LIVEKIT_ENABLED = "true",
+  CHATTO_AUTH_PROVIDERS_0_ID = "authling",
+  CHATTO_AUTH_PROVIDERS_0_TYPE = "oidc",
+  CHATTO_AUTH_PROVIDERS_0_LABEL = "Authling",
+  CHATTO_AUTH_PROVIDERS_0_ISSUER_URL = "{{env.CHATTO_DEV_AUTHLING_URL}}",
+  CHATTO_AUTH_PROVIDERS_0_CLIENT_ID = "{{env.CHATTO_DEV_AUTHLING_CLIENT_ID}}",
+  CHATTO_AUTH_PROVIDERS_0_CLIENT_SECRET = "{{env.CHATTO_DEV_AUTHLING_CLIENT_SECRET}}",
+  CHATTO_AUTH_PROVIDERS_0_REQUEST_EMAIL = "false",
+  CHATTO_AUTH_PROVIDERS_0_AUTO_PROVISION = "true",
+  CHATTO_AUTH_PROVIDERS_1_ID = "atproto",
+  CHATTO_AUTH_PROVIDERS_1_TYPE = "atproto",
+  CHATTO_AUTH_PROVIDERS_1_AUTO_PROVISION = "true",
+  CHATTO_AUTH_PROVIDERS_1_MANAGE_USERNAMES = "true",
+}
+run = [{ task = "chatto run" }]
+
 [tasks.dev-stack-mailpit]
 hide = true
-env = {
-  CHATTO_DEV_MAILPIT_SMTP_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 8}}",
-  CHATTO_DEV_MAILPIT_UI_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 9}}",
-}
 run = '''
-echo "Mailpit: http://localhost:$CHATTO_DEV_MAILPIT_UI_PORT"
-exec mailpit --smtp "127.0.0.1:$CHATTO_DEV_MAILPIT_SMTP_PORT" \
-  --listen "127.0.0.1:$CHATTO_DEV_MAILPIT_UI_PORT"
+echo "Mailpit: http://localhost:$CHATTO_DEV_MAILPIT_PORT"
+exec mailpit --smtp "127.0.0.1:$CHATTO_DEV_SMTP_PORT" \
+  --listen "127.0.0.1:$CHATTO_DEV_MAILPIT_PORT"
 '''
 
 [tasks.dev-stack-livekit]
 hide = true
-env = {
-  CHATTO_DEV_BACKEND_PORT = "{{env.CHATTO_DEV_PORT_BASE}}",
-  CHATTO_DEV_LIVEKIT_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 5}}",
-  CHATTO_DEV_LIVEKIT_RTC_TCP_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 6}}",
-  CHATTO_DEV_LIVEKIT_UDP_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 7}}",
-}
 run = '''
 set -eu
-livekit_config=$(printf 'port: %s\nrtc:\n  tcp_port: %s\n  udp_port: %s\n  use_external_ip: false\n  enable_loopback_candidate: true\nkeys:\n  devkey: compose-only-livekit-secret-change-me\nwebhook:\n  urls:\n    - http://127.0.0.1:%s/webhooks/livekit\n  api_key: devkey\nlogging:\n  level: info\n' "$CHATTO_DEV_LIVEKIT_PORT" "$CHATTO_DEV_LIVEKIT_RTC_TCP_PORT" "$CHATTO_DEV_LIVEKIT_UDP_PORT" "$CHATTO_DEV_BACKEND_PORT")
+livekit_config=$(printf 'port: %s\nrtc:\n  tcp_port: %s\n  udp_port: %s\n  use_external_ip: false\n  enable_loopback_candidate: true\nkeys:\n  devkey: compose-only-livekit-secret-change-me\nwebhook:\n  urls:\n    - http://127.0.0.1:%s/webhooks/livekit\n  api_key: devkey\nlogging:\n  level: info\n' "$CHATTO_DEV_LIVEKIT_PORT" "$CHATTO_DEV_LIVEKIT_RTC_TCP_PORT" "$CHATTO_DEV_LIVEKIT_RTC_UDP_PORT" "$CHATTO_DEV_CHATTO_PORT")
 exec mise x "$CHATTO_DEV_LIVEKIT_SERVER" -- \
   server --bind 127.0.0.1 --node-ip 127.0.0.1 --config-body "$livekit_config"
 '''
@@ -466,13 +627,15 @@ exec mise x "$CHATTO_DEV_LIVEKIT_SERVER" -- \
 [tasks.dev-stack-authling]
 hide = true
 env = {
-  AUTHLING_HTTP_BIND_ADDRESS = "127.0.0.1:{{env.CHATTO_DEV_PORT_BASE | int + 2}}",
+  AUTHLING_BOOTSTRAP_ENABLED = "true",
+  AUTHLING_ADMIN_EMAILS = "{{env.AUTHLING_ADMIN_EMAILS | default(value='alice@alice.com')}}",
+  AUTHLING_HTTP_BIND_ADDRESS = "127.0.0.1:{{env.CHATTO_DEV_AUTHLING_PORT}}",
   AUTHLING_AUTHENTICATION_PASSWORD_MINIMUM_LENGTH = "10",
   AUTHLING_NATS_REPLICAS = "1",
   AUTHLING_NATS_EMBEDDED_ENABLED = "true",
   AUTHLING_SMTP_ENABLED = "true",
   AUTHLING_SMTP_HOST = "127.0.0.1",
-  AUTHLING_SMTP_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 8}}",
+  AUTHLING_SMTP_PORT = "{{env.CHATTO_DEV_SMTP_PORT}}",
   AUTHLING_SMTP_TLS = "opportunistic",
   AUTHLING_SMTP_FROM = "authling@authling.local",
 }
@@ -482,17 +645,16 @@ env = {
 run = '''
 set -eu
 project_dir=$(pwd -P)
-chatto_url="http://chatto.$CHATTO_DEV_WORKSPACE.localhost:$CHATTO_DEV_PORT_BASE"
 data_root="$project_dir/.context/dev/$CHATTO_DEV_WORKSPACE/authling"
 config_path="$data_root/authling.toml"
 # The issuer URL includes the port, and Authling cannot change its issuer after
 # the first start. Conductor can give a workspace a different port, so keep one
 # state directory for each issuer port. State from before this layout stays in
 # "$data_root/nats". Its port is unknown, so the stack does not use it.
-state_dir="$data_root/port-$((CHATTO_DEV_PORT_BASE + 2))"
+state_dir="$data_root/port-$CHATTO_DEV_AUTHLING_PORT"
 mkdir -p "$state_dir/nats"
 cd authling
-mise build
+mise build-dev
 cp authling.toml "$config_path"
 cat >>"$config_path" <<TOML
 
@@ -500,111 +662,25 @@ cat >>"$config_path" <<TOML
 id = '$CHATTO_DEV_AUTHLING_CLIENT_ID'
 name = 'Chatto'
 secret = '$CHATTO_DEV_AUTHLING_CLIENT_SECRET'
-redirect_uris = ['$chatto_url/auth/providers/authling/callback']
+redirect_uris = ['$CHATTO_DEV_CHATTO_URL/auth/providers/authling/callback']
 TOML
 export AUTHLING_HTTP_PUBLIC_URL="$CHATTO_DEV_AUTHLING_URL"
 export AUTHLING_NATS_EMBEDDED_DATA_DIR="$state_dir/nats"
 echo "Authling: $AUTHLING_HTTP_PUBLIC_URL"
-exec bin/authling run --config "$config_path"
-'''
-
-[tasks.dev-stack-backend]
-hide = true
-depends = ["build-dev-cli"]
-shell = "bash -c"
-env = {
-  CHATTO_WEBSERVER_PORT = "{{env.CHATTO_DEV_PORT_BASE}}",
-  CHATTO_WEBSERVER_URL = "http://chatto.{{env.CHATTO_DEV_WORKSPACE}}.localhost:{{env.CHATTO_DEV_PORT_BASE}}",
-  CHATTO_NATS_EMBEDDED_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 4}}",
-  CHATTO_SMTP_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 8}}",
-  CHATTO_LOG_LEVEL = "debug",
-  CHATTO_LOG_FORMAT = "text",
-  CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET = "871a846584490a6153305533cce100b8e6f39d4184c2fb499d2ed198a9ed37a3",
-  CHATTO_WEBSERVER_COOKIE_ENCRYPTION_SECRET = "a3955a342ba4cb4ffb457a1177295779fbbb73f8e22cd4f68ecb9fb584afcf66",
-  CHATTO_METRICS_ENABLED = "false",
-  CHATTO_EXPORTER_ENABLED = "false",
-  CHATTO_OPERATOR_API_ENABLED = "true",
-  CHATTO_MCP_ENABLED = "true",
-  CHATTO_SEARCH_ENABLED = "true",
-  CHATTO_SEARCH_PROVIDER_ENABLED = "true",
-  CHATTO_SEARCH_PROVIDER_LANGUAGES = "de,en",
-  CHATTO_CORE_SECRET_KEY = "2ff88b0e8ceb09c399193d1b9339577e6b0fac883777176231e84f92aa78f794",
-  CHATTO_CORE_PROJECTION_SNAPSHOTS = "true",
-  CHATTO_CORE_ASSETS_SIGNING_SECRET = "2e5cac66f8ea81759952186886d233410c1e6e18e3048bc680792935206240e0",
-  CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE = "25MB",
-  CHATTO_CORE_ASSETS_CACHE_ENABLED = "true",
-  CHATTO_CORE_ASSETS_CACHE_TTL = "7d",
-  CHATTO_AUTH_ACCOUNT_CREATION_POLICY = "open",
-  CHATTO_AUTH_PROVIDERS_0_ID = "authling",
-  CHATTO_AUTH_PROVIDERS_0_TYPE = "oidc",
-  CHATTO_AUTH_PROVIDERS_0_LABEL = "Authling",
-  CHATTO_AUTH_PROVIDERS_0_ISSUER_URL = "{{env.CHATTO_DEV_AUTHLING_URL}}",
-  CHATTO_AUTH_PROVIDERS_0_CLIENT_ID = "{{env.CHATTO_DEV_AUTHLING_CLIENT_ID}}",
-  CHATTO_AUTH_PROVIDERS_0_CLIENT_SECRET = "{{env.CHATTO_DEV_AUTHLING_CLIENT_SECRET}}",
-  CHATTO_AUTH_PROVIDERS_0_REQUEST_EMAIL = "false",
-  CHATTO_AUTH_PROVIDERS_0_AUTO_PROVISION = "true",
-  CHATTO_SMTP_ENABLED = "true",
-  CHATTO_SMTP_HOST = "127.0.0.1",
-  CHATTO_SMTP_TLS = "opportunistic",
-  CHATTO_SMTP_FROM = "chatto@chatto.local",
-  CHATTO_VIDEO_ENABLED = "true",
-  CHATTO_ASSET_PROCESSING_ENABLED = "true",
-  CHATTO_LIVEKIT_ENABLED = "true",
-  # Development-only Web Push keys, the same pair as cli/chatto.toml.
-  CHATTO_PUSH_ENABLED = "true",
-  CHATTO_PUSH_VAPID_PUBLIC_KEY = "BKBVYBi1oSQ0rOjiS86KCNa2VfxnH03kON54RUqm3X7Q2JQMBkspTHlgBo27OV3wfcX36cxVyJ2h2I_Zd4Yz_DI",
-  CHATTO_PUSH_VAPID_PRIVATE_KEY = "rOYtIsUZwE3_91odhvbJX7W6sEFjxCAPeC1FO3CtPEc",
-  CHATTO_PUSH_VAPID_SUBJECT = "mailto:dev@chatto.run",
-  CHATTO_LIVEKIT_URL = "ws://localhost:{{env.CHATTO_DEV_PORT_BASE | int + 5}}",
-  CHATTO_LIVEKIT_WEBHOOK_URL = "http://127.0.0.1:{{env.CHATTO_DEV_PORT_BASE}}/webhooks/livekit",
-  CHATTO_LIVEKIT_API_KEY = "devkey",
-  CHATTO_LIVEKIT_API_SECRET = "compose-only-livekit-secret-change-me",
-  CHATTO_NATS_EMBEDDED_ENABLED = "true",
-  CHATTO_NATS_EMBEDDED_AUTH_TOKEN = "a4a3102bf032b2d8ec14cf4c23fe54cb6a2054e1ad5e24aa4ada78768340e263",
-  CHATTO_BOOTSTRAP_USERS_0_LOGIN = "alice",
-  CHATTO_BOOTSTRAP_USERS_0_DISPLAY_NAME = "Alice",
-  CHATTO_BOOTSTRAP_USERS_0_EMAIL = "alice@example.com",
-  CHATTO_BOOTSTRAP_USERS_0_PASSWORD = "foobar123",
-  CHATTO_BOOTSTRAP_USERS_0_SERVER_ROLE = "owner",
-  CHATTO_BOOTSTRAP_USERS_1_LOGIN = "bob",
-  CHATTO_BOOTSTRAP_USERS_1_DISPLAY_NAME = "Bob",
-  CHATTO_BOOTSTRAP_USERS_1_EMAIL = "bob@example.com",
-  CHATTO_BOOTSTRAP_USERS_1_PASSWORD = "foobar123",
-  CHATTO_BOOTSTRAP_BOTS_0_LOGIN = "test_bot",
-  CHATTO_BOOTSTRAP_BOTS_0_DISPLAY_NAME = "TestBot",
-  CHATTO_BOOTSTRAP_BOTS_0_BIO = "I'm **TestBot**, Chatto's development assistant. Mention `@test_bot` in a channel or send me a direct message.",
-  CHATTO_BOOTSTRAP_BOTS_0_OWNER_LOGIN = "alice",
-  CHATTO_BOOTSTRAP_BOTS_0_API_KEY_NAME = "Local development",
-  CHATTO_BOOTSTRAP_BOTS_0_OUTBOUND_WEBHOOK_URL = "http://localhost:{{env.CHATTO_DEV_PORT_BASE | int + 3}}/api/runs/start/chatto",
-  CHATTO_BOOTSTRAP_BOTS_0_CREDENTIAL_FILE = "./data/bootstrap/test_bot.key",
-  CHATTO_BOOTSTRAP_BOTS_0_PERMISSIONS = "room.join,room.list,message.read,message.post-in-thread",
-  CHATTO_BOOTSTRAP_BOTS_0_ROOMS = "general",
-  CHATTO_BOOTSTRAP_SERVER_NAME = "Chatto + Authling",
-}
-run = '''
-set -eu
-project_dir=$(pwd -P)
-data_root=${CHATTO_DEV_DATA_ROOT:-$project_dir/cli/data}
-mkdir -p "$data_root/bootstrap" "$data_root/nats" "$data_root/search"
-export CHATTO_OPERATOR_API_SOCKET_PATH="$data_root/operator/operator.sock"
-export CHATTO_NATS_EMBEDDED_DATA_DIR="$data_root/nats"
-export CHATTO_SEARCH_PROVIDER_DIRECTORY="$data_root/search"
-export CHATTO_BOOTSTRAP_BOTS_0_CREDENTIAL_FILE="$data_root/bootstrap/test_bot.key"
-echo "Chatto: $CHATTO_WEBSERVER_URL"
-exec cli/bin/chatto start
+exec bin/authling-dev run --config "$config_path"
 '''
 
 [tasks.dev-stack-runling-bot]
 hide = true
+depends = ["build-runling-bot"]
 env = {
-  CHATTO_RUNLING_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 3}}",
-  CHATTO_RUNLING_SERVER_URL = "http://127.0.0.1:{{env.CHATTO_DEV_PORT_BASE}}",
+  CHATTO_RUNLING_PORT = "{{env.CHATTO_DEV_RUNLING_PORT}}",
+  CHATTO_RUNLING_SERVER_URL = "http://127.0.0.1:{{env.CHATTO_DEV_CHATTO_PORT}}",
 }
 run = '''
 set -eu
 project_dir=$(pwd -P)
-data_root=${CHATTO_DEV_DATA_ROOT:-$project_dir/cli/data}
-export CHATTO_RUNLING_API_KEY_FILE="$data_root/bootstrap/test_bot.key"
+export CHATTO_RUNLING_API_KEY_FILE="$CHATTO_DEV_DATA_ROOT/bootstrap/test_bot.key"
 cd examples/runling-bot
 echo "Runling: http://localhost:$CHATTO_RUNLING_PORT"
 exec node "$project_dir/packages/runling/bin/runling.js" serve --host 127.0.0.1 --port "$CHATTO_RUNLING_PORT"
@@ -618,31 +694,41 @@ dir = "apps/docs-website"
 # workspace already uses it.
 run = "exec pnpm astro dev --host 127.0.0.1"
 
+[tasks.dev-whatto-chatto]
+description = "Run the Whatto Chatto development server"
+depends = ["setup-frontend"]
+dir = "apps/whatto-chatto"
+run = "exec pnpm vite dev --host 127.0.0.1"
+
+# Uses `cli/chatto.toml` with the ports of the workspace. `mise dev` runs
+# `chatto run`, and `mise dev-full` runs it with more settings. The email and
+# LiveKit values take effect only when `mise dev-full` enables these features.
+# TestBot is set here, because bootstrap runs only on the first start of an
+# empty server, and either command can do that start. Its webhook needs the
+# Runling bot of `mise dev-full`. Environment values replace the complete bot
+# list of `cli/chatto.toml`. The data paths come from CHATTO_DEV_DATA_ROOT.
 [tasks.chatto]
 description = "Build and run the bundled Chatto CLI command with the development stack's ports"
 depends = ["build-dev-cli"]
 dir = "cli"
 env = {
-  CHATTO_WEBSERVER_PORT = "{{env.CHATTO_DEV_PORT_BASE}}",
-  CHATTO_WEBSERVER_URL = "http://chatto.{{env.CHATTO_DEV_WORKSPACE}}.localhost:{{env.CHATTO_DEV_PORT_BASE}}",
-  CHATTO_NATS_EMBEDDED_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 4}}",
-  CHATTO_NATS_CLIENT_URL = "nats://localhost:{{env.CHATTO_DEV_PORT_BASE | int + 4}}",
-  CHATTO_MCP_ENABLED = "true",
-  CHATTO_LIVEKIT_ENABLED = "true",
-  # Development-only Web Push keys, the same pair as cli/chatto.toml.
-  CHATTO_PUSH_ENABLED = "true",
-  CHATTO_PUSH_VAPID_PUBLIC_KEY = "BKBVYBi1oSQ0rOjiS86KCNa2VfxnH03kON54RUqm3X7Q2JQMBkspTHlgBo27OV3wfcX36cxVyJ2h2I_Zd4Yz_DI",
-  CHATTO_PUSH_VAPID_PRIVATE_KEY = "rOYtIsUZwE3_91odhvbJX7W6sEFjxCAPeC1FO3CtPEc",
-  CHATTO_PUSH_VAPID_SUBJECT = "mailto:dev@chatto.run",
-  CHATTO_LIVEKIT_URL = "ws://localhost:{{env.CHATTO_DEV_PORT_BASE | int + 5}}",
-  CHATTO_LIVEKIT_API_KEY = "devkey",
-  CHATTO_LIVEKIT_API_SECRET = "compose-only-livekit-secret-change-me",
-  CHATTO_LIVEKIT_WEBHOOK_URL = "http://127.0.0.1:{{env.CHATTO_DEV_PORT_BASE}}/webhooks/livekit",
-  CHATTO_SMTP_ENABLED = "true",
-  CHATTO_SMTP_HOST = "127.0.0.1",
-  CHATTO_SMTP_PORT = "{{env.CHATTO_DEV_PORT_BASE | int + 8}}",
-  CHATTO_SMTP_TLS = "opportunistic",
-  CHATTO_SMTP_FROM = "chatto-dev@chatto.localhost",
+  CHATTO_WEBSERVER_PORT = "{{env.CHATTO_DEV_CHATTO_PORT}}",
+  CHATTO_WEBSERVER_URL = "{{env.CHATTO_DEV_CHATTO_URL}}",
+  CHATTO_NATS_EMBEDDED_PORT = "{{env.CHATTO_DEV_NATS_PORT}}",
+  CHATTO_NATS_EMBEDDED_DATA_DIR = "{{env.CHATTO_DEV_DATA_ROOT}}/nats",
+  CHATTO_SEARCH_PROVIDER_DIRECTORY = "{{env.CHATTO_DEV_DATA_ROOT}}/search",
+  CHATTO_OPERATOR_API_SOCKET_PATH = "{{env.CHATTO_DEV_DATA_ROOT}}/operator/operator.sock",
+  CHATTO_SMTP_PORT = "{{env.CHATTO_DEV_SMTP_PORT}}",
+  CHATTO_LIVEKIT_URL = "{{env.CHATTO_DEV_LIVEKIT_URL}}",
+  CHATTO_BOOTSTRAP_BOTS_0_LOGIN = "test_bot",
+  CHATTO_BOOTSTRAP_BOTS_0_DISPLAY_NAME = "TestBot",
+  CHATTO_BOOTSTRAP_BOTS_0_BIO = "I'm **TestBot**, Chatto's development assistant. Mention `@test_bot` in a channel or send me a direct message.",
+  CHATTO_BOOTSTRAP_BOTS_0_OWNER_LOGIN = "alice",
+  CHATTO_BOOTSTRAP_BOTS_0_API_KEY_NAME = "Local development",
+  CHATTO_BOOTSTRAP_BOTS_0_OUTBOUND_WEBHOOK_URL = "http://localhost:{{env.CHATTO_DEV_RUNLING_PORT}}/api/runs/start/chatto",
+  CHATTO_BOOTSTRAP_BOTS_0_CREDENTIAL_FILE = "{{env.CHATTO_DEV_DATA_ROOT}}/bootstrap/test_bot.key",
+  CHATTO_BOOTSTRAP_BOTS_0_PERMISSIONS = "message.read-interactions,message.post-in-interactions,message.react,message.attach",
+  CHATTO_BOOTSTRAP_BOTS_0_ROOMS = "general",
 }
 run = "exec bin/chatto"
 
@@ -657,6 +743,24 @@ dir = "cli"
 run = [
     "go test -trimpath ./internal/core -run '^$' -bench '^BenchmarkProjectionReplay$' -benchmem -count=${CHATTO_BENCH_COUNT:-5}",
     "go test -trimpath ./internal/core -run '^$' -bench '^BenchmarkProjectionRetainedHeap$' -benchmem -benchtime=1x -count=${CHATTO_BENCH_COUNT:-5}",
+]
+
+[tasks.bench-realtime-fanout]
+description = "Benchmark realtime hub fanout and per-viewer frame encoding for one message post"
+depends = ["setup-cli"]
+dir = "cli"
+run = [
+    "go test -trimpath ./internal/core -run '^$' -bench '^BenchmarkMyEventsHubRoomFanout$' -benchmem -benchtime=200x -count=${CHATTO_BENCH_COUNT:-5}",
+    "go test -trimpath -tags test_endpoints ./internal/http_server -run '^$' -bench '^BenchmarkRealtimeMessagePostFrames$' -benchmem -benchtime=50x -count=${CHATTO_BENCH_COUNT:-5}",
+]
+
+[tasks.bench-import]
+description = "Measure fresh synthetic imports through the Operator API"
+depends = ["setup-cli"]
+dir = "cli"
+run = [
+    "go test -trimpath ./cmd -run '^$' -bench '^BenchmarkOperatorImport$' -benchtime=1x -count=${CHATTO_BENCH_COUNT:-3} -timeout=20m",
+    "go test -trimpath ./cmd -run '^$' -bench '^BenchmarkOperatorImportJournal$' -benchtime=1000x -count=${CHATTO_BENCH_COUNT:-3} -timeout=2m",
 ]
 
 [tasks.bench-projections-profile]
@@ -686,11 +790,44 @@ description = "Run CLI tests"
 depends = ["setup-cli", "build-frontend"]
 dir = "cli"
 run = [
-    "../tools/dev-supervisor_test.sh",
     "node ../tools/dev-seed-smoke.mjs",
-    "go test -trimpath -p ${CHATTO_GO_TEST_P:-4} -tags test_endpoints ./...",
+    "go test -trimpath -shuffle=${CHATTO_GO_TEST_SHUFFLE:-on} -tags test_endpoints ./...",
 ]
-sources = ["**/*.go", "cmd/embedded/LICENSE", "cmd/embedded/NOTICE", "../mise.toml", "../tools/dev-seed-smoke.mjs"]
+# Go builds the cli module in workspace mode with the shared pkg/* modules as
+# local sources, and selects dependency versions across every workspace
+# module. The i18n tests also compare the embedded catalogs with their sources.
+sources = [
+    "**/*.go",
+    "internal/i18n/messages/**/*.json",
+    "../apps/frontend/messages/*/server/*.json",
+    "go.mod",
+    "go.sum",
+    "chatto.toml",
+    "cmd/embedded/LICENSE",
+    "cmd/embedded/NOTICE",
+    "../pkg/**/*.go",
+    "../go.work",
+    "../go.work.sum",
+    "../authling/go.mod",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
+    "../mise.toml",
+    "../tools/dev-seed-smoke.mjs",
+]
+
+[tasks.test-cli-stability]
+description = "Repeat shuffled CLI service tests with the race detector"
+depends = ["setup-cli"]
+dir = "cli"
+env = { GOMAXPROCS = "4" }
+# Keep four Go scheduler threads per package, with one test at a time inside
+# each binary. Let Go run different packages concurrently. Do not cache this
+# task: each invocation must exercise the workers and cleanup again.
+run = "bash ../tools/test-cli-stability.sh"
+
+[tasks.test-cli-stability-runner]
+description = "Check stability-test budgets, flags, and failure propagation"
+run = "node --test tools/test-cli-stability.test.mjs"
 
 [tasks.test-appconfig]
 description = "Run application configuration tests standalone and in the repository workspace"
@@ -722,6 +859,36 @@ run = [
 ]
 sources = ["go.mod", "go.sum", "**/*.go"]
 
+[tasks.test-jetstreamutil]
+description = "Run JetStream utilities tests standalone and in the repository workspace"
+depends = ["setup-jetstreamutil"]
+dir = "pkg/jetstreamutil"
+run = [
+    "GOWORK=off go test -trimpath ./...",
+    "go test -trimpath ./...",
+]
+sources = ["go.mod", "go.sum", "**/*.go"]
+
+[tasks.test-ratelimit]
+description = "Run rate limiter tests standalone and in the repository workspace"
+depends = ["setup-ratelimit"]
+dir = "pkg/ratelimit"
+run = [
+    "GOWORK=off go test -trimpath ./...",
+    "go test -trimpath ./...",
+]
+sources = ["go.mod", "go.sum", "**/*.go"]
+
+[tasks.test-jobs]
+description = "Run shared job queue tests standalone and in the repository workspace"
+depends = ["setup-jobs"]
+dir = "pkg/jobs"
+run = [
+    "GOWORK=off go test -trimpath ./...",
+    "go test -trimpath ./...",
+]
+sources = ["go.mod", "go.sum", "**/*.go"]
+
 [tasks.test-natsruntime]
 description = "Run embedded NATS runtime tests standalone and in the repository workspace"
 depends = ["setup-natsruntime"]
@@ -737,10 +904,23 @@ description = "Run backend process shutdown integration tests"
 depends = ["setup-cli"]
 dir = "cli"
 run = "go test -trimpath -tags integration ./cmd -run TestRunCommandShutsDownOnSignals -count=1 -timeout 2m"
-sources = ["**/*.go", "cmd/embedded/LICENSE", "cmd/embedded/NOTICE"]
+# Workspace inputs: see test-cli.
+sources = [
+    "go.mod",
+    "go.sum",
+    "**/*.go",
+    "../pkg/**/*.go",
+    "../go.work",
+    "../go.work.sum",
+    "../authling/go.mod",
+    "../pkg/*/go.mod",
+    "../pkg/*/go.sum",
+    "cmd/embedded/LICENSE",
+    "cmd/embedded/NOTICE",
+]
 
 [tasks.knip]
-description = "Find unused frontend/docs files, dependencies, and exports"
+description = "Check root pnpm workspace files, dependencies, and duplicate exports"
 depends = ["setup-frontend"]
 run = "pnpm knip"
 
@@ -750,13 +930,15 @@ depends = ["setup-frontend"]
 run = ["pnpm run check:frontend", "pnpm run lint:frontend"]
 
 [tasks.lint-cli]
-description = "Vet the Chatto CLI module and check it for unused code"
+description = "Vet the Chatto CLI module and check it for formatting, unused code, unreachable code, and outdated idioms"
 depends = ["setup-cli", "build-frontend"]
 dir = "cli"
-tools = { "go:honnef.co/go/tools/cmd/staticcheck" = "0.8.1" }
+tools = { "go:honnef.co/go/tools/cmd/staticcheck" = "0.8.2", "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0", "go:golang.org/x/tools/cmd/deadcode" = "0.51.0" }
 # The build matrix makes staticcheck report a symbol as unused only when no
 # build tag set uses it.
 run = [
+    # gofmt lists the files that are not formatted.
+    'files=$(gofmt -l .); [ -z "$files" ] || { echo "Run gofmt -w on these files:" >&2; echo "$files" >&2; exit 1; }',
     "go vet ./...",
     '''
 staticcheck -checks U1000 -matrix ./... <<'EOF'
@@ -766,45 +948,99 @@ test_endpoints: -tags test_endpoints
 integration: -tags integration
 EOF
 ''',
+    # The default build covers negated tags; the combined set covers the rest.
+    '../tools/go-modernize-check.sh "" "bootstrap,test_endpoints,integration"',
+    # U1000 counts test usage; deadcode reports code that only tests call.
+    "../tools/go-deadcode-check.sh",
 ]
 
 [tasks.lint-appconfig]
 description = "Vet application configuration standalone and in the workspace"
 depends = ["setup-appconfig"]
 dir = "pkg/appconfig"
-run = ["GOWORK=off go vet ./...", "go vet ./..."]
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
 
 [tasks.lint-datacrypto]
 description = "Vet data cryptography standalone and in the workspace"
 depends = ["setup-datacrypto"]
 dir = "pkg/datacrypto"
-run = ["GOWORK=off go vet ./...", "go vet ./..."]
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
+
+[tasks.lint-jetstreamutil]
+description = "Vet JetStream utilities standalone and in the workspace"
+depends = ["setup-jetstreamutil"]
+dir = "pkg/jetstreamutil"
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
+
+[tasks.lint-ratelimit]
+description = "Vet the rate limiter standalone and in the workspace"
+depends = ["setup-ratelimit"]
+dir = "pkg/ratelimit"
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
+
+[tasks.lint-jobs]
+description = "Vet the shared job queue standalone and in the workspace"
+depends = ["setup-jobs"]
+dir = "pkg/jobs"
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
 
 [tasks.lint-events]
 description = "Vet the event framework standalone and in the workspace"
 depends = ["setup-events"]
 dir = "pkg/events"
-run = ["GOWORK=off go vet ./...", "go vet ./..."]
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
 
 [tasks.lint-natsruntime]
 description = "Vet the embedded NATS runtime standalone and in the workspace"
 depends = ["setup-natsruntime"]
 dir = "pkg/natsruntime"
-run = ["GOWORK=off go vet ./...", "go vet ./..."]
-
-[tasks.lint-lingua]
-description = "Type-check the JSON internationalisation runtime package"
-depends = ["setup-frontend"]
-run = "pnpm turbo run check --filter=@chatto/lingua"
+tools = { "go:golang.org/x/tools/go/analysis/passes/modernize/cmd/modernize" = "0.51.0" }
+run = ["GOWORK=off go vet ./...", "go vet ./...", "../../tools/go-modernize-check.sh"]
 
 [tasks.lint]
 description = "Run linters"
-run = [{ task = "lint-*" }]
+run = [{ task = "lint-*" }, { task = "check-workspace" }]
 
 [tasks.test-frontend]
 description = "Run frontend unit tests"
 depends = ["setup-frontend"]
 run = "pnpm run test:frontend"
+
+[tasks.test-dev-tooling]
+description = "Test the development environment defaults and the port preflight"
+run = "bash tools/test-dev-env.sh"
+
+[tasks.test-repo-tooling]
+description = "Test repository checks, release policy, and development tooling"
+depends = ["setup-frontend"]
+# Discover new Node tooling tests without another local or CI file list.
+# Run files serially so the tests do not compete for resources.
+run = [
+    "node --test --test-concurrency=1 tools/*.test.mjs",
+    "bash tools/test-dev-env.sh",
+    { task = "test-interchange" },
+    { task = "test-slack" },
+    { task = "test-alert-rules" },
+]
+
+[tasks.test-alert-rules]
+description = "Check and unit-test the example Prometheus alerting rules"
+dir = "examples/prometheus"
+tools = { promtool = "3.16.0" }
+run = [
+    "promtool check rules chatto-alerts.yml",
+    "promtool test rules chatto-alerts.test.yml",
+]
+
+[tasks.test-chatto-build]
+description = "Check that unchanged Chatto builds skip and missing assets are restored"
+run = "bash tools/test-chatto-build.sh"
 
 # Arguments go to Vitest, for example:
 #   mise test-frontend-focused -- src/path/Component.svelte.spec.ts -t 'substring'
@@ -816,18 +1052,13 @@ description = "Run selected frontend Vitest specs"
 depends = ["setup-frontend"]
 run = "pnpm run test:frontend:focused"
 
-[tasks.test-lingua]
-description = "Test the JSON internationalisation runtime package"
-depends = ["setup-frontend"]
-run = "pnpm run test:lingua"
-
 [tasks.check-workspace]
 description = "Type-check every pnpm workspace package"
 depends = ["setup-frontend"]
 run = "pnpm run check"
 
 [tasks.test-workspace]
-description = "Run all pnpm workspace package tests"
+description = "Run pnpm workspace package tests except local experiments"
 depends = ["setup-frontend"]
 run = "pnpm test"
 
@@ -865,9 +1096,14 @@ run = [
     { task = "test-appconfig" },
     { task = "test-datacrypto" },
     { task = "test-events" },
+    { task = "test-jetstreamutil" },
+    { task = "test-jobs" },
     { task = "test-natsruntime" },
+    { task = "test-ratelimit" },
     { task = "test-cli" },
     { task = "test-desktop" },
+    { task = "test-chatto-build" },
+    { task = "test-repo-tooling" },
     { task = "test-workspace" },
     { task = "test-e2e" },
 ]
@@ -876,53 +1112,40 @@ run = [
 # Utility
 # =============================================================================
 
-[tasks.run]
-description = "Compile and run the project"
-depends = ["build"]
-dir = "cli"
-run = "bin/chatto run"
-
 [tasks.clean]
-description = "Clean all build artifacts"
+description = "Clean Chatto and root pnpm workspace outputs; keep data and native build caches"
+# Use explicit paths: committed generated source, dependency caches, captures,
+# and runtime state must survive. Authling owns its separate clean task.
 run = [
-    "rm -rf cli/bin/*",
+    "rm -rf dist cli/bin cli/chatto",
     "rm -rf cli/cmd/embedded",
-    "rm -rf cli/internal/http_server/.client",
-    "rm -rf apps/frontend/build",
+    # The embedding directory contains a tracked placeholder, not only output.
+    "if [ -d cli/internal/http_server/.client ]; then find cli/internal/http_server/.client -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf {} +; fi",
+    "rm -rf apps/frontend/build apps/frontend/.svelte-kit apps/frontend/storybook-static",
+    "rm -rf apps/frontend/e2e/fixtures/bin apps/frontend/e2e/fixtures/chatto-e2e-server",
+    "rm -rf apps/docs-website/dist apps/docs-website/.astro",
+    "rm -rf apps/whatto-chatto/build apps/whatto-chatto/.svelte-kit",
     "rm -rf apps/desktop/dist",
-    "rm -rf packages/lingua/dist",
+    "rm -rf apps/mobile/www apps/mobile/ios/App/App/public",
+    "rm -f apps/mobile/ios/App/App/capacitor.config.json apps/mobile/ios/App/App/config.xml",
+    "rm -rf packages/chatto-client/dist packages/translatto/dist packages/runling/dist packages/runling/.svelte-kit",
+    "rm -rf .context/build-frontend",
 ]
 
-[tasks.reset-config]
-description = "Delete and reinitialize chatto.toml"
-confirm = "Are you sure you want to re-initialize chatto.toml? This will delete your current configuration."
-depends = ["setup-cli"]
-dir = "cli"
-run = ["rm chatto.toml", "go run . init"]
+[tasks.test-clean]
+description = "Check clean-task output removal and preservation in isolated fixtures"
+run = "node --test tools/clean.test.mjs"
 
 [tasks.reset]
-description = "Reset the local development environment"
-run = [{ task = "reset-data" }]
-
-[tasks.reset-data]
 description = "Reset the development data of Chatto and Authling"
 confirm = "Are you sure you want to reset the development environment? This will delete all Chatto and Authling data of this workspace."
-# Stop this workspace's stack first, so that no service writes during the removal.
+# Stop `mise dev` or `mise dev-full` first, so that no service writes during
+# the removal.
 # Remove the data of every Authling issuer port: Chatto users link to its accounts.
-depends = ["stop"]
 run = [
   "rm -rf cli/data",
   'rm -rf ".context/dev/${CHATTO_DEV_WORKSPACE:?}/authling"',
 ]
-
-[tasks.docs]
-description = "Start pkgsite documentation server for the CLI"
-dir = "cli"
-run = """
-echo "Starting pkgsite documentation server..."
-echo "Browse to: http://localhost:6060/hmans.de/chatto"
-pkgsite -http=localhost:6060 .
-"""
 
 [tasks.verify-docker]
 description = "Validate Docker, GoReleaser, and image workflow wiring"
@@ -937,6 +1160,8 @@ tmp="$(mktemp -d /tmp/chatto-docker-verify.XXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 
 docker/nats-wrapper_test.sh
+sh docker/frontend-entrypoint_test.sh
+shellcheck --severity=warning docker/frontend-entrypoint.sh docker/frontend-entrypoint_test.sh docker/frontend-image_test.sh
 shellcheck --severity=warning examples/dockercompose/init-env.sh
 compose_example="$tmp/dockercompose"
 cp -R examples/dockercompose "$compose_example"
@@ -970,3 +1195,7 @@ docker buildx build --build-arg TARGETARCH=amd64 -f "$context/Dockerfile" "$cont
 [tasks.test-oidc-conformance]
 description = "Check Authling and Chatto against the official OIDC suite"
 run = "bash tools/test-oidc-conformance.sh"
+
+[tasks.test-mcp-conformance]
+description = "Run selected official MCP application protocol checks (not full conformance)"
+run = "node tools/test-mcp-conformance.mjs"

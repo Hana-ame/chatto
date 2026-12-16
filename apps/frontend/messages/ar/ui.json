@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "المساعدة",
     "toggle_sidebar": "تبديل الشريط الجانبي",
     "notifications": "الإشعارات",
     "open_quick_switcher": "افتح المحول السريع",
-    "quick_switcher_shortcut": "محول سريع (Cmd+K)",
     "realtime_paused": "توقفت التحديثات في الوقت الحقيقي مؤقتًا. جارٍ إعادة الاتصال...",
     "update_available": "يتوفر إصدار جديد",
     "reload": "إعادة التحميل",
-    "sign_out": "تسجيل الخروج",
     "close": "إغلاق",
     "auth_status": {
       "origin_title": "انتهت صلاحية الجلسة",
@@ -69,12 +68,14 @@
       "loading": "..."
     },
     "image_modal": {
+      "open_larger": "افتح بحجم أكبر",
       "previous": "الصورة السابقة",
       "next": "الصورة التالية",
       "fallback_alt": "صورة",
       "zoom_in": "تكبير",
       "zoom_out": "تصغير",
       "fit": "ملاءمة",
+      "pause_animation": "أوقف الحركة مؤقتًا",
       "details": "التفاصيل",
       "file_type": "نوع الملف"
     },
@@ -84,7 +85,8 @@
     "combobox": {
       "loading": "...",
       "empty": "لا يوجد تطابقات",
-      "clear": "مسح"
+      "clear": "مسح",
+      "remove": "أزل {label}"
     },
     "expiry": {
       "24h": "24 ساعة",
@@ -97,8 +99,7 @@
       "error_future": "يجب أن يكون وقت انتهاء الصلاحية في المستقبل."
     },
     "form": {
-      "required": "مطلوب",
-      "max_bytes": "الحد الأقصى {max} بايت؛ تستخدم بعض الأحرف أكثر من بايت واحد."
+      "required": "مطلوب"
     },
     "dates": {
       "today": "اليوم",

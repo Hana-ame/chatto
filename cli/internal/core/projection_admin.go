@@ -2,11 +2,12 @@ package core
 
 import (
 	"context"
+	"time"
 	"unsafe"
 
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const (
@@ -36,6 +37,18 @@ type ProjectionAdminState struct {
 	Failed            bool
 	FailedSeq         uint64
 	Failure           string
+	// Stalled, PendingFor, CurrentOperation, CurrentOperationDuration, and
+	// LastCommitAt copy the projector's freshness status.
+	Stalled                  bool
+	PendingFor               time.Duration
+	CurrentOperation         string
+	CurrentOperationDuration time.Duration
+	LastCommitAt             time.Time
+	LastCommitDuration       time.Duration
+	// EstimateAvailable is false when the memory estimate did not finish in
+	// time, for example because a blocked apply holds the projection lock.
+	// EntryCount, EstimatedBytes, AverageEntryBytes, and Metrics are then zero.
+	EstimateAvailable bool
 	EntryCount        int64
 	EstimatedBytes    int64
 	AverageEntryBytes int64
@@ -48,11 +61,48 @@ type ProjectionAdminMetric struct {
 	Bytes int64
 }
 
+// projectionEstimateTimeout bounds how long diagnostics wait for the estimate
+// of one projection. Estimates take projection read locks, and a blocked apply
+// can hold the write lock indefinitely. Diagnostics must still report the
+// projector status in that case.
+const projectionEstimateTimeout = 500 * time.Millisecond
+
+type projectionEstimate struct {
+	entries, bytes int64
+	metrics        []ProjectionAdminMetric
+}
+
+// boundedProjectionEstimate runs estimate in its own goroutine and waits at
+// most projectionEstimateTimeout, or until ctx ends. At most one estimate per
+// projection runs at a time: while an earlier estimate still waits for a lock,
+// later calls return at once, so a blocked projection holds at most one
+// goroutine. ok is false when no estimate is available.
+func (c *ChattoCore) boundedProjectionEstimate(ctx context.Context, key string, estimate func() (int64, int64, []ProjectionAdminMetric)) (projectionEstimate, bool) {
+	if _, running := c.projectionEstimates.LoadOrStore(key, struct{}{}); running {
+		return projectionEstimate{}, false
+	}
+	result := make(chan projectionEstimate, 1)
+	go func() {
+		defer c.projectionEstimates.Delete(key)
+		entries, bytes, metrics := estimate()
+		result <- projectionEstimate{entries: entries, bytes: bytes, metrics: metrics}
+	}()
+	timer := time.NewTimer(projectionEstimateTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-result:
+		return r, true
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return projectionEstimate{}, false
+}
+
 // ProjectionAdminStates returns read-only projection diagnostics for the
 // server-admin UI. It is intentionally on-demand; the byte counts walk
 // in-memory projection state and are meant for operator pages, not hot paths.
 func (c *ChattoCore) ProjectionAdminStates(ctx context.Context) ([]ProjectionAdminState, error) {
-	info, err := c.storage.serverEvtStream.Info(ctx)
+	info, err := c.currentEventStreamInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +115,10 @@ func (c *ChattoCore) ProjectionAdminStates(ctx context.Context) ([]ProjectionAdm
 			return err
 		}
 		status := projector.Status()
+		var failure string
+		if status.Err != nil {
+			failure = status.Err.Error()
+		}
 		lastApplied := status.LastSeq
 		var lag uint64
 		if targetSeq > lastApplied {
@@ -75,33 +129,40 @@ func (c *ChattoCore) ProjectionAdminStates(ctx context.Context) ([]ProjectionAdm
 			avg = estimatedBytes / entries
 		}
 		states = append(states, ProjectionAdminState{
-			Key:               key,
-			Name:              name,
-			Subjects:          projector.Subjects(),
-			Started:           status.Started,
-			StartupComplete:   status.StartupComplete,
-			StartupDuration:   status.StartupDuration.Seconds(),
-			StartupMessages:   status.StartupMessages,
-			LastAppliedSeq:    lastApplied,
-			MatchingStreamSeq: targetSeq,
-			StreamLastSeq:     streamLastSeq,
-			Lag:               lag,
-			Failed:            status.Failed,
-			FailedSeq:         status.FailedSeq,
-			Failure:           status.Failure,
-			EntryCount:        entries,
-			EstimatedBytes:    estimatedBytes,
-			AverageEntryBytes: avg,
-			Metrics:           metrics,
+			Key:                      key,
+			Name:                     name,
+			Subjects:                 projector.Subjects(),
+			Started:                  status.Started,
+			StartupComplete:          status.StartupComplete,
+			StartupDuration:          status.StartupDuration.Seconds(),
+			StartupMessages:          status.StartupMessages,
+			LastAppliedSeq:           lastApplied,
+			MatchingStreamSeq:        targetSeq,
+			StreamLastSeq:            streamLastSeq,
+			Lag:                      lag,
+			Failed:                   status.Err != nil,
+			FailedSeq:                status.FailedSeq,
+			Failure:                  failure,
+			Stalled:                  status.Stalled,
+			PendingFor:               status.PendingFor,
+			CurrentOperation:         string(status.CurrentOperation),
+			CurrentOperationDuration: status.CurrentOperationDuration,
+			LastCommitAt:             status.LastCommitAt,
+			LastCommitDuration:       status.LastCommitDuration,
+			EntryCount:               entries,
+			EstimatedBytes:           estimatedBytes,
+			AverageEntryBytes:        avg,
+			Metrics:                  metrics,
 		})
 		return nil
 	}
 
 	for _, projection := range c.projections {
-		entries, bytes, metrics := projection.estimate()
-		if err := add(projection.key, projection.name, projection.projector, entries, bytes, metrics); err != nil {
+		estimate, ok := c.boundedProjectionEstimate(ctx, projection.key, projection.estimate)
+		if err := add(projection.key, projection.name, projection.projector, estimate.entries, estimate.bytes, estimate.metrics); err != nil {
 			return nil, err
 		}
+		states[len(states)-1].EstimateAvailable = ok
 	}
 	return states, nil
 }
@@ -269,7 +330,7 @@ func (p *RBACProjection) adminProjectionEstimate() (int64, int64, []ProjectionAd
 	for name, role := range p.roles {
 		roleBytes += projectionMapEntryOverhead + int64(len(name))
 		if role != nil {
-			roleBytes += int64(proto.Size(role))
+			roleBytes += int64(unsafe.Sizeof(*role)) + int64(len(role.Name)+len(role.DisplayName)+len(role.Description))
 		}
 	}
 	var assignmentBytes, assignments int64
@@ -352,7 +413,7 @@ func (p *RoomTimelineProjection) adminProjectionEstimate() (int64, int64, []Proj
 		entries += int64(len(roomEntries))
 	}
 	rawBytes := int64(cap(p.entries)) * int64(unsafe.Sizeof(timelineRow{}))
-	sharedIDBytes := p.rooms.estimatedBytes() + p.users.estimatedBytes()
+	sharedIDBytes := p.rooms.EstimatedBytes() + p.users.EstimatedBytes()
 
 	var messagePostIndexBytes, messagePosts int64
 	for roomID, roomEntries := range p.messagePostsByRoom {
@@ -370,19 +431,19 @@ func (p *RoomTimelineProjection) adminProjectionEstimate() (int64, int64, []Proj
 	}
 	var eventIDBytes int64
 	if !p.sharedEventIDs {
-		eventIDBytes = p.eventIDs.estimatedBytes()
+		eventIDBytes = p.eventIDs.EstimatedBytes()
 	}
 	retainedEventIDs := p.replayGuard.retainedEventIDs()
 	appliedEventIDsBytes := estimateStringSetBytes(retainedEventIDs)
 	var bodyStateBytes, activeBodyReferenceBytes, activeBodyReferences, supersededSeqBytes, supersededSeqs int64
-	bodyStateBytes = int64(cap(p.bodyStates))*int64(unsafe.Sizeof(timelineBodyState{})) + p.bodyEventIDs.retainedBytes()
+	bodyStateBytes = int64(cap(p.bodyStates))*int64(unsafe.Sizeof(timelineBodyState{})) + p.bodyEventIDs.EstimatedBytes()
 	countBody := func(state timelineBodyState) {
 		if state.currentSequence == 0 {
 			return
 		}
 		if state.active() {
 			activeBodyReferences++
-			activeBodyReferenceBytes += int64(unsafe.Sizeof(state)) + int64(state.currentEventID.length())
+			activeBodyReferenceBytes += int64(unsafe.Sizeof(state)) + int64(state.currentEventID.Len())
 		}
 	}
 	for _, state := range p.bodyStates {
@@ -446,7 +507,7 @@ func (p *RoomTimelineProjection) adminProjectionEstimate() (int64, int64, []Proj
 	return entries, totalBytes, []ProjectionAdminMetric{
 		{Name: "rooms", Value: int64(len(p.byRoom)), Bytes: 0},
 		{Name: "timeline_entries", Value: entries, Bytes: rawBytes},
-		{Name: "shared_room_user_ids", Value: int64(p.rooms.len() + p.users.len()), Bytes: sharedIDBytes},
+		{Name: "shared_room_user_ids", Value: int64(p.rooms.Len() + p.users.Len()), Bytes: sharedIDBytes},
 		{Name: "room_timeline_index", Value: entries, Bytes: roomIndexBytes},
 		{Name: "message_posts", Value: messagePosts, Bytes: 0},
 		{Name: "message_posts_by_room_index", Value: messagePosts, Bytes: messagePostIndexBytes},
@@ -508,9 +569,9 @@ func (p *ThreadProjection) adminProjectionEstimate() (int64, int64, []Projection
 		followedByUserBytes += projectionCompactMapEntryOverhead + 4 + projectionSliceEntryOverhead + int64(cap(followed))*int64(unsafe.Sizeof(threadFollowTarget{}))
 	}
 	channelRoomBytes := estimateStringSetBytes(p.channelRooms)
-	idTableBytes := p.principalIDs.estimatedBytes()
+	idTableBytes := p.principalIDs.EstimatedBytes()
 	if !p.sharedEventIDs {
-		idTableBytes += p.eventIDs.estimatedBytes()
+		idTableBytes += p.eventIDs.EstimatedBytes()
 	}
 	var messageRefs int64
 	for _, ref := range p.messageRefs {
@@ -533,7 +594,7 @@ func (p *ThreadProjection) adminProjectionEstimate() (int64, int64, []Projection
 		{Name: "follower_refs", Value: followerRefs, Bytes: followerBytes},
 		{Name: "followed_thread_refs", Value: followedRefs, Bytes: followedByUserBytes},
 		{Name: "channel_rooms", Value: int64(len(p.channelRooms)), Bytes: channelRoomBytes},
-		{Name: "interned_ids", Value: int64(p.principalIDs.len()) + privateEventIDCount(p.sharedEventIDs, p.eventIDs), Bytes: idTableBytes},
+		{Name: "interned_ids", Value: int64(p.principalIDs.Len()) + privateEventIDCount(p.sharedEventIDs, p.eventIDs), Bytes: idTableBytes},
 		{Name: "message_thread_refs", Value: messageRefs, Bytes: messageRefBytes},
 		{Name: "interaction_refs", Value: int64(len(p.interactions)), Bytes: interactionBytes},
 		{Name: "applied_event_ids", Value: int64(len(retainedEventIDs)), Bytes: appliedEventIDsBytes},
@@ -562,9 +623,9 @@ func (p *ReactionProjection) adminProjectionEstimate() (int64, int64, []Projecti
 	for roomID := range p.roomSeq {
 		roomSeqBytes += projectionMapEntryOverhead + int64(len(roomID)) + 8
 	}
-	idTableBytes := p.ids.estimatedBytes()
+	idTableBytes := p.ids.EstimatedBytes()
 	if !p.sharedEventIDs {
-		idTableBytes += p.messages.estimatedBytes()
+		idTableBytes += p.messages.EstimatedBytes()
 	}
 	messageRoomBytes := int64(len(p.messageRooms))*4 + int64(len(p.echoOriginal))*(projectionCompactMapEntryOverhead+8)
 	var assetRoomBytes int64
@@ -580,7 +641,7 @@ func (p *ReactionProjection) adminProjectionEstimate() (int64, int64, []Projecti
 		{Name: "emoji_groups", Value: emojiGroups, Bytes: 0},
 		{Name: "active_reactions", Value: active, Bytes: reactionBytes},
 		{Name: "room_seq_index", Value: int64(len(p.roomSeq)), Bytes: roomSeqBytes},
-		{Name: "interned_ids", Value: int64(p.ids.len()) + privateEventIDCount(p.sharedEventIDs, p.messages), Bytes: idTableBytes},
+		{Name: "interned_ids", Value: int64(p.ids.Len()) + privateEventIDCount(p.sharedEventIDs, p.messages), Bytes: idTableBytes},
 		{Name: "message_room_index", Value: int64(len(p.messageRooms)), Bytes: messageRoomBytes},
 		{Name: "asset_room_index", Value: int64(len(p.assetRoom)), Bytes: assetRoomBytes},
 		{Name: "seen_event_ids", Value: int64(len(retainedEventIDs)), Bytes: seenBytes},
@@ -604,7 +665,9 @@ func (p *UserProjection) adminProjectionEstimate() (int64, int64, []ProjectionAd
 			users++
 		}
 		if user.user != nil {
-			userBytes += int64(proto.Size(user.user))
+			value := user.user
+			userBytes += int64(unsafe.Sizeof(*value)) + int64(len(value.Id)+len(value.Login)+len(value.DisplayName)+len(value.Bio)+len(value.BotOwnerUserId))
+			userBytes += int64(proto.Size(value.CreatedAt) + proto.Size(value.CustomStatus))
 		}
 		for _, pii := range []*projectedUserPII{user.login, user.displayName} {
 			if pii != nil {
@@ -696,8 +759,8 @@ func (p *UserAuthProjection) adminProjectionEstimate() (int64, int64, []Projecti
 func (p *ContentKeyProjection) adminProjectionEstimate() (int64, int64, []ProjectionAdminMetric) {
 	p.RLock()
 	defer p.RUnlock()
-	users := make(map[uint32]struct{})
-	bytes := p.users.estimatedBytes()
+	users := make(map[userHandle]struct{})
+	bytes := p.users.EstimatedBytes()
 	for id, record := range p.keys {
 		users[id.user] = struct{}{}
 		bytes += projectionCompactMapEntryOverhead + int64(unsafe.Sizeof(id)+unsafe.Sizeof(record))
@@ -727,7 +790,7 @@ func privateEventIDCount(shared bool, table *eventIDTable) int64 {
 	if shared {
 		return 0
 	}
-	return int64(table.len())
+	return int64(table.Len())
 }
 
 func estimateStringSetBytes(values map[string]struct{}) int64 {

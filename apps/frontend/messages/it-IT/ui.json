@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Aiuto",
     "toggle_sidebar": "Attiva/disattiva la barra laterale",
     "notifications": "Notifiche",
     "open_quick_switcher": "Apri il cambio rapido",
-    "quick_switcher_shortcut": "Cambio rapido (Cmd+K)",
     "realtime_paused": "Aggiornamenti in tempo reale sospesi. Riconnessione...",
     "update_available": "Una nuova versione è disponibile",
     "reload": "Ricarica",
-    "sign_out": "Esci",
     "close": "Chiudi",
     "auth_status": {
       "origin_title": "Sessione scaduta",
@@ -65,12 +64,14 @@
       "loading": "Caricamento..."
     },
     "image_modal": {
+      "open_larger": "Ingrandisci",
       "previous": "Immagine precedente",
       "next": "Immagine successiva",
       "fallback_alt": "Immagine",
       "zoom_in": "Ingrandisci",
       "zoom_out": "Riduci",
       "fit": "Adatta",
+      "pause_animation": "Metti in pausa l'animazione",
       "details": "Dettagli",
       "file_type": "Tipo di file"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Caricamento...",
       "empty": "Nessuna corrispondenza",
-      "clear": "Chiaro"
+      "clear": "Chiaro",
+      "remove": "Rimuovi {label}"
     },
     "expiry": {
       "24h": "24 ore",
@@ -93,8 +95,7 @@
       "error_future": "La scadenza deve essere nel futuro."
     },
     "form": {
-      "required": "Obbligatorio",
-      "max_bytes": "Numero massimo di {max} byte; alcuni caratteri utilizzano più di un byte."
+      "required": "Obbligatorio"
     },
     "dates": {
       "today": "Oggi",

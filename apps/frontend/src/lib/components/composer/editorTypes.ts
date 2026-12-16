@@ -3,14 +3,20 @@ import type { QuoteInsertionContent } from '$lib/state/room';
 export type ComposerFormattingCommand =
   | 'bold'
   | 'italic'
+  | 'underline'
+  | 'strikethrough'
   | 'inlineCode'
   | 'heading'
   | 'bulletList'
   | 'orderedList'
   | 'blockquote'
-  | 'codeBlock';
+  | 'codeBlock'
+  | 'footnote';
 
-export type ComposerFormattingState = Record<ComposerFormattingCommand, boolean>;
+export type ComposerFormattingState = Record<
+  Exclude<ComposerFormattingCommand, 'footnote'>,
+  boolean
+>;
 
 export type ComposerIndentDirection = 'indent' | 'outdent';
 
@@ -45,7 +51,7 @@ export type ComposerEditorApi = {
   replaceTextBeforeCursor: (charCount: number, replacement: string) => void;
   /** Insert plain text at the current cursor position. */
   insertText: (text: string) => void;
-  /** Toggle a Markdown formatting command at the current selection. */
+  /** Toggle formatting or insert a footnote at the current selection. */
   toggleFormatting: (command: ComposerFormattingCommand) => void;
   /** Apply the editor's native indent or outdent action. */
   adjustIndent: (direction: ComposerIndentDirection) => boolean;
@@ -56,6 +62,11 @@ export type ComposerEditorApi = {
 export type ComposerEditorProps = {
   placeholder?: string;
   editable?: boolean;
+  /**
+   * Rejects input but, unlike `editable: false`, keeps focus and the on-screen
+   * keyboard. `setContent` still replaces the content.
+   */
+  readOnly?: boolean;
   autofocus?: boolean;
   testid?: string;
   onUpdate?: (markdown: string) => void;

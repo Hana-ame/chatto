@@ -5,22 +5,23 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	"github.com/stretchr/testify/require"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 )
 
 func TestEffectivePermissionServiceBoundaryAndCompleteResult(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	service := &effectivePermissionService{api: env.api}
+	allowBotCreation(t, env.ctx, env.core, env.viewer.Id)
 	bot, err := env.core.CreateBot(env.ctx, env.viewer.Id, "public_bot", "Bot")
 	require.NoError(t, err)
 	viewer, err := env.core.CreateUser(env.ctx, core.SystemActorID, "reader", "Reader", "password123")
 	require.NoError(t, err)
 	require.NoError(t, env.core.GrantUserPermission(env.ctx, env.viewer.Id, bot.User.Id, core.PermMessageRead))
 	// Exceed the former maximum page size to catch silent truncation.
-	for i := 0; i < 55; i++ {
+	for i := range 55 {
 		_, err := env.core.CreateRoom(env.ctx, core.SystemActorID, core.KindChannel, "", fmt.Sprintf("effective-%d", i), "")
 		require.NoError(t, err)
 	}

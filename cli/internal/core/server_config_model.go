@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/evtstream"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // ErrConfigConflict is returned when a config update fails due to
@@ -40,14 +41,15 @@ func (cm *ConfigModel) GetServerConfig() *configv1.ServerConfig {
 		p.server.description == "" &&
 		p.server.welcomeMessage == "" &&
 		p.server.motd == "" &&
-		p.server.blockedUsernames == nil {
+		p.server.blockedUsernames == nil && effectiveRegistrationAdmission(p.server.registrationAdmission) == evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_OPEN {
 		return nil
 	}
 	cfg := &configv1.ServerConfig{
-		ServerName:     p.server.serverName,
-		Description:    p.server.description,
-		WelcomeMessage: p.server.welcomeMessage,
-		Motd:           p.server.motd,
+		RegistrationAdmission: effectiveRegistrationAdmission(p.server.registrationAdmission),
+		ServerName:            p.server.serverName,
+		Description:           p.server.description,
+		WelcomeMessage:        p.server.welcomeMessage,
+		Motd:                  p.server.motd,
 	}
 	if p.server.blockedUsernames != nil {
 		cfg.BlockedUsernames = *p.server.blockedUsernames
@@ -80,7 +82,7 @@ func (cm *ConfigModel) UpdateServerConfigFunc(
 		return nil, fmt.Errorf("config model: event publisher/projector not configured")
 	}
 
-	for attempt := 0; attempt < maxConfigUpdateRetries; attempt++ {
+	for range maxConfigUpdateRetries {
 		agg, filter, expectedSeq, err := cm.prepareSubject(ctx, ConfigSubjectServer)
 		if err != nil {
 			return nil, err
@@ -192,6 +194,11 @@ func serverConfigEvents(actorID string, current, next *configv1.ServerConfig) []
 			ServerMotdChanged: &evtv1.ServerMotdChangedEvent{Motd: next.GetMotd()},
 		}}))
 	}
+	if effectiveRegistrationAdmission(current.GetRegistrationAdmission()) != effectiveRegistrationAdmission(next.GetRegistrationAdmission()) {
+		evs = append(evs, newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_ServerRegistrationAdmissionChanged{
+			ServerRegistrationAdmissionChanged: &evtv1.ServerRegistrationAdmissionChangedEvent{Admission: effectiveRegistrationAdmission(next.GetRegistrationAdmission())},
+		}}))
+	}
 	if current.GetBlockedUsernames() != next.GetBlockedUsernames() {
 		evs = append(evs, newEvent(actorID, &evtv1.Event{Event: &evtv1.Event_ServerBlockedUsernamesChanged{
 			ServerBlockedUsernamesChanged: &evtv1.ServerBlockedUsernamesChangedEvent{BlockedUsernames: next.GetBlockedUsernames()},
@@ -293,12 +300,7 @@ func (cm *ConfigModel) GetBlockedUsernamesList() []string {
 func (cm *ConfigModel) IsUsernameBlocked(login string) bool {
 	blockedList := cm.GetBlockedUsernamesList()
 	loginLower := strings.ToLower(login)
-	for _, blocked := range blockedList {
-		if blocked == loginLower {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(blockedList, loginLower)
 }
 
 // parseBlockedUsernames parses a newline-separated string into a slice

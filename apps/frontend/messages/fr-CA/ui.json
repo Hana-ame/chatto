@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Aide",
     "toggle_sidebar": "Basculer la barre latérale",
     "notifications": "Notifications",
     "open_quick_switcher": "Ouvrir le sélecteur rapide",
-    "quick_switcher_shortcut": "Sélecteur rapide (Cmd+K)",
     "realtime_paused": "Les mises à jour en temps réel ont été suspendues. Reconnexion...",
     "update_available": "Une nouvelle version est disponible",
     "reload": "Recharger",
-    "sign_out": "Déconnecter",
     "close": "Fermer",
     "auth_status": {
       "origin_title": "La session expirée",
@@ -65,12 +64,14 @@
       "loading": "Chargement..."
     },
     "image_modal": {
+      "open_larger": "Agrandir",
       "previous": "Image précédente",
       "next": "Image suivante",
       "fallback_alt": "Image",
       "zoom_in": "Agrandir",
       "zoom_out": "Réduire",
       "fit": "Ajuster",
+      "pause_animation": "Mettre l'animation en pause",
       "details": "Détails",
       "file_type": "Type de fichier"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Chargement...",
       "empty": "Aucune correspondance",
-      "clear": "Effacer"
+      "clear": "Effacer",
+      "remove": "Retirer {label}"
     },
     "expiry": {
       "24h": "24 h",
@@ -93,8 +95,7 @@
       "error_future": "L'expiration doit être dans le futur."
     },
     "form": {
-      "required": "Requis",
-      "max_bytes": "Maximum de {max} octets; certains caractères utilisent plus d'un octet."
+      "required": "Requis"
     },
     "dates": {
       "today": "Aujourd'hui",

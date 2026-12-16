@@ -1,0 +1,6 @@
+name: authling
+version: 0.6.0
+tag-prefix: authling/v
+version-files:
+  - path: version.go
+    format: annotated

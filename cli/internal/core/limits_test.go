@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"hmans.de/chatto/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/config"
 )
 
 func TestCreateUser_RespectsMaxUsersLimit(t *testing.T) {
@@ -22,7 +22,7 @@ func TestCreateUser_RespectsMaxUsersLimit(t *testing.T) {
 
 	// Now lock the door at 1 verified account.
 	one := 1
-	core.config.Limits = config.LimitsConfig{MaxUsers: &one}
+	core.config.Accounts = config.AccountsConfig{MaxUsers: &one}
 
 	if _, err := core.CreateUser(ctx, "system", "signup-user-2", "U2", "password123"); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("signup should be blocked when at verified-account limit, got %v", err)
@@ -35,12 +35,12 @@ func TestCountVerifiedAccounts(t *testing.T) {
 
 	baselineUsers, _ := core.CountVerifiedAccounts(ctx)
 
-	emailUser, _ := core.CreateUser(ctx, "system", "count-email-user", "Count Email", "password123")
+	emailUser := mustCreateUser(t, ctx, core, "system", "count-email-user", "Count Email", "password123")
 	if err := core.AddVerifiedEmailDirect(ctx, emailUser.Id, "count@example.com"); err != nil {
 		t.Fatalf("verify email: %v", err)
 	}
 
-	ssoUser, _ := core.CreateUser(ctx, "system", "count-sso-user", "Count SSO", "password123")
+	ssoUser := mustCreateUser(t, ctx, core, "system", "count-sso-user", "Count SSO", "password123")
 	if err := core.LinkExternalIdentity(ctx, "oidc-main", "oidc", "https://id.example", "subject-1", ssoUser.Id); err != nil {
 		t.Fatalf("link external identity: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestVerifiedFactorAddRespectsMaxUsersLimit(t *testing.T) {
 	}
 
 	one := 1
-	core.config.Limits = config.LimitsConfig{MaxUsers: &one}
+	core.config.Accounts = config.AccountsConfig{MaxUsers: &one}
 
 	if err := core.AddVerifiedEmailDirect(ctx, verified.Id, "verified-factor-1@example.com"); err != nil {
 		t.Fatalf("adding another factor to counted account should be allowed: %v", err)

@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/email"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/authling/internal/web"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/email"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/authling/internal/web"
 )
 
 func TestRecoveryAdmissionSurvivesDeliveryFailureAndRestart(t *testing.T) {
@@ -191,7 +191,7 @@ func TestOIDCSilentAuthorizationNeverShowsInteractivePages(t *testing.T) {
 	silent := betaAuthorizationURL() + "&prompt=none"
 	check(silent, nil, "login_required")
 	check(silent, cookie, "consent_required")
-	grant, err := runtime.Authorizations.Authorize(t.Context(), account.ID, authorizations.Client{ID: "test-client", Name: "Test Client", Host: "configured by this Authling operator"}, []string{"openid"})
+	grant, err := runtime.Authorizations.Authorize(t.Context(), account.ID, authorizations.Client{ID: "test-client", Name: "Test Client", Host: "configured by this Authling operator"}, []string{"openid"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

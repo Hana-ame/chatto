@@ -5,16 +5,21 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	realtimev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/evtstream"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 func TestMyEventsHubPrefiltersMessageBodiesBeforeDecode(t *testing.T) {
@@ -140,7 +145,7 @@ func TestMyEventsHubDeliversRoomGroupFactAfterProjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamMyEvents: %v", err)
 	}
-	group, err := core.CreateRoomGroup(ctx, viewer.Id, "Engineering", "Product engineering")
+	group, err := core.roomLayout.CreateRoomGroup(ctx, viewer.Id, "Engineering", "Product engineering")
 	if err != nil {
 		t.Fatalf("CreateRoomGroup: %v", err)
 	}
@@ -169,8 +174,15 @@ func TestMyEventsHubDeliversRoomGroupFactAfterProjection(t *testing.T) {
 }
 
 func TestMyEventsHubSharesDecodedEventAcrossUserSessions(t *testing.T) {
-	core, nc := setupTestCore(t)
+	// Keep the server so that the test can read this connection's
+	// subscriptions from it.
+	ns, nc := testutil.StartNATS(t)
 	ctx := testContext(t)
+	core, err := NewChattoCore(ctx, nc, testCoreConfig())
+	if err != nil {
+		t.Fatalf("NewChattoCore: %v", err)
+	}
+	startCoreServices(t, core)
 
 	author, err := core.CreateUser(ctx, SystemActorID, "hub-author", "Hub Author", "password123")
 	if err != nil {
@@ -196,7 +208,7 @@ func TestMyEventsHubSharesDecodedEventAcrossUserSessions(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("myEvents hub did not become ready")
 	}
-	baselineSubscriptions := nc.NumSubscriptions()
+	baselineSubscriptions := liveSubscriptionCount(t, ns, nc)
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream1, err := core.StreamMyEventsWithOptions(streamCtx, viewer.Id, StreamMyEventsOptions{})
@@ -207,8 +219,8 @@ func TestMyEventsHubSharesDecodedEventAcrossUserSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamMyEvents second session: %v", err)
 	}
-	if got := nc.NumSubscriptions(); got != baselineSubscriptions {
-		t.Fatalf("NATS subscriptions after opening streams = %d, want %d", got, baselineSubscriptions)
+	if got := liveSubscriptionCount(t, ns, nc); got != baselineSubscriptions {
+		t.Fatalf("live NATS subscriptions after opening streams = %d, want %d", got, baselineSubscriptions)
 	}
 
 	core.myEventsModel.hub.mu.Lock()
@@ -228,6 +240,83 @@ func TestMyEventsHubSharesDecodedEventAcrossUserSessions(t *testing.T) {
 	if event1 != event2 {
 		t.Fatal("sessions received different decoded event pointers")
 	}
+}
+
+// TestMyEventsHubSharesEnvelopeAcrossUsers protects an assumption of the
+// realtime API: the hub gives the same envelope to every user that can receive
+// a fact, so per-event work on the envelope runs once for all users. The
+// realtime fanout benchmark passes one envelope to all viewers for this reason.
+func TestMyEventsHubSharesEnvelopeAcrossUsers(t *testing.T) {
+	core, _ := setupTestCore(t)
+	ctx := testContext(t)
+	author, err := core.CreateUser(ctx, SystemActorID, "envelope-author", "Envelope Author", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser author: %v", err)
+	}
+	viewer, err := core.CreateUser(ctx, SystemActorID, "envelope-viewer", "Envelope Viewer", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	room, err := core.CreateRoom(ctx, author.Id, KindChannel, "", "envelope-room", "")
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	for _, id := range []string{author.Id, viewer.Id} {
+		if _, err := core.JoinRoom(ctx, id, KindChannel, id, room.Id); err != nil {
+			t.Fatalf("JoinRoom: %v", err)
+		}
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	authorStream, err := core.StreamMyEventsWithOptions(streamCtx, author.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatalf("StreamMyEvents author: %v", err)
+	}
+	viewerStream, err := core.StreamMyEventsWithOptions(streamCtx, viewer.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatalf("StreamMyEvents viewer: %v", err)
+	}
+
+	posted, err := core.PostMessage(ctx, KindChannel, room.Id, author.Id, "shared envelope", nil, "", "", nil, false)
+	if err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	authorEnvelope := receiveEnvelopeByID(t, authorStream, posted.Id)
+	viewerEnvelope := receiveEnvelopeByID(t, viewerStream, posted.Id)
+	if authorEnvelope != viewerEnvelope {
+		t.Fatal("users received different envelopes for one event")
+	}
+}
+
+// liveSubscriptionCount returns the number of subscriptions that nc has on
+// ns for the realtime live subjects. It does not use nc.NumSubscriptions:
+// durable workers on the same connection open and close an inbox
+// subscription for each JetStream pull, so the total changes at any time.
+func liveSubscriptionCount(t *testing.T, ns *server.Server, nc *nats.Conn) int {
+	t.Helper()
+	// Flush, so that the server has processed every SUB that nc sent.
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("flush NATS connection: %v", err)
+	}
+	cid, err := nc.GetClientID()
+	if err != nil {
+		t.Fatalf("NATS client ID: %v", err)
+	}
+	connz, err := ns.Connz(&server.ConnzOptions{CID: cid, SubscriptionsDetail: true})
+	if err != nil {
+		t.Fatalf("NATS connection info: %v", err)
+	}
+	if len(connz.Conns) != 1 {
+		t.Fatalf("NATS connections with client ID %d = %d, want 1", cid, len(connz.Conns))
+	}
+	const liveSyncRoot = "live.sync."
+	count := 0
+	for _, sub := range connz.Conns[0].SubsDetail {
+		if sub.Subject == myEventsIngressSubject || strings.HasPrefix(sub.Subject, evtstream.LiveSubjectRoot) || strings.HasPrefix(sub.Subject, liveSyncRoot) {
+			count++
+		}
+	}
+	return count
 }
 
 func TestMyEventsHubDeliversServerMOTDChangedEvent(t *testing.T) {
@@ -276,12 +365,13 @@ func TestRealtimeEVTRequiresSnapshotClassifiesServerConfig(t *testing.T) {
 		{name: "public profile", eventType: evtstream.EventServerNameChanged, want: false},
 		{name: "public event", eventType: evtstream.EventServerMotdChanged, want: false},
 		{name: "private blocked usernames", eventType: evtstream.EventServerBlockedUsernamesChanged, want: false},
+		{name: "private registration admission", eventType: evtstream.EventServerRegistrationAdmissionChanged, want: false},
 		{name: "separate neighbor resource", eventType: evtstream.EventServerNeighborCreated, want: false},
 		{name: "unknown future event", eventType: "future_server_setting_changed", want: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			subject := evtstream.ConfigAggregate().Subject(test.eventType)
+			subject := evtstream.ConfigSubjectAggregate(evtstream.ConfigSingletonID).Subject(test.eventType)
 			if got := realtimeEVTRequiresSnapshot(subject, test.eventType); got != test.want {
 				t.Fatalf("realtimeEVTRequiresSnapshot(%q, %q) = %t, want %t", subject, test.eventType, got, test.want)
 			}
@@ -417,7 +507,7 @@ func TestMyEventsHubIgnoresLateVisibilityFactsCoveredBySnapshot(t *testing.T) {
 		roomSnapshotSeq: 42,
 		subscribers:     map[uint64]*myEventsSubscription{1: sub},
 	}
-	hub.users[sub.principal] = state
+	hub.addUserLocked(sub.principal, state)
 	hub.subscribers[sub.id] = sub
 	join := newEvent(sub.principal.userID, &evtv1.Event{
 		Event: &evtv1.Event_UserJoinedRoom{UserJoinedRoom: &evtv1.UserJoinedRoomEvent{RoomId: room.Id}},
@@ -585,7 +675,7 @@ func TestMyEventsHubDisconnectsOnlySubscriberOverByteLimit(t *testing.T) {
 		memberRooms: map[string]struct{}{},
 		subscribers: map[uint64]*myEventsSubscription{1: sub},
 	}
-	hub.users[sub.principal] = state
+	hub.addUserLocked(sub.principal, state)
 	hub.subscribers[sub.id] = sub
 
 	hub.mu.Lock()
@@ -631,12 +721,12 @@ func TestMyEventsHubFansDirectoryInvalidationsOnlyToProjectionSessions(t *testin
 	hub := model.hub
 	projection := newMyEventsSubscription(entitledMyEventsPrincipal(viewer.Id))
 	projection.id = 1
-	hub.users[entitledMyEventsPrincipal(viewer.Id)] = &myEventsUserState{
+	hub.addUserLocked(entitledMyEventsPrincipal(viewer.Id), &myEventsUserState{
 		memberRooms:     map[string]struct{}{},
 		visibleRooms:    map[string]struct{}{room.Id: {}},
 		subscribers:     map[uint64]*myEventsSubscription{projection.id: projection},
 		roomSnapshotSeq: 1,
-	}
+	})
 	hub.subscribers[projection.id] = projection
 
 	event := &evtv1.Event{Id: "room-update-1", Event: &evtv1.Event_RoomUpdated{
@@ -677,12 +767,12 @@ func TestMyEventsHubSuppressesHiddenDirectoryInvalidations(t *testing.T) {
 	hub := model.hub
 	projection := newMyEventsSubscription(entitledMyEventsPrincipal(viewer.Id))
 	projection.id = 1
-	hub.users[entitledMyEventsPrincipal(viewer.Id)] = &myEventsUserState{
+	hub.addUserLocked(entitledMyEventsPrincipal(viewer.Id), &myEventsUserState{
 		memberRooms:     map[string]struct{}{},
 		visibleRooms:    map[string]struct{}{},
 		subscribers:     map[uint64]*myEventsSubscription{projection.id: projection},
 		roomSnapshotSeq: 1,
-	}
+	})
 	hub.subscribers[projection.id] = projection
 	event := &evtv1.Event{Id: "hidden-room-update", Event: &evtv1.Event_RoomUpdated{
 		RoomUpdated: &evtv1.RoomUpdatedEvent{RoomId: room.Id},
@@ -733,7 +823,7 @@ func TestMyEventsHubRemovesProjectionVisibilityAfterUniversalMembershipEnds(t *t
 		subscribers:     map[uint64]*myEventsSubscription{first.id: first, second.id: second},
 		roomSnapshotSeq: 1,
 	}
-	hub.users[entitledMyEventsPrincipal(viewer.Id)] = state
+	hub.addUserLocked(entitledMyEventsPrincipal(viewer.Id), state)
 	hub.subscribers[first.id] = first
 	hub.subscribers[second.id] = second
 	event := &evtv1.Event{Id: "universal-disabled", ActorId: actor.Id, Event: &evtv1.Event_RoomUniversalChanged{
@@ -797,7 +887,7 @@ func TestMyEventsHubReconcilesVisibilityOnViewerLeave(t *testing.T) {
 		subscribers:     map[uint64]*myEventsSubscription{first.id: first, second.id: second},
 		roomSnapshotSeq: 1,
 	}
-	hub.users[entitledMyEventsPrincipal(viewer.Id)] = state
+	hub.addUserLocked(entitledMyEventsPrincipal(viewer.Id), state)
 	hub.subscribers[first.id] = first
 	hub.subscribers[second.id] = second
 	leave := &evtv1.Event{Id: "viewer-left", ActorId: viewer.Id, Event: &evtv1.Event_UserLeftRoom{
@@ -902,17 +992,18 @@ func TestMyEventsHubSeparatesOwnerSessionsByPrivilegedMode(t *testing.T) {
 		}
 	}
 
-	session := func(deadline time.Time) context.Context {
+	session := func(deadline time.Time, role string) context.Context {
 		return authctx.WithCredential(ctx, authctx.RuntimeCredential{
 			Kind:                    authctx.RuntimeCredentialKindCookieSession,
 			UserID:                  owner.Id,
 			Handle:                  "hub-owner-session",
+			PrivilegedRoles:         []string{role},
 			PrivilegedModeExpiresAt: deadline,
 		})
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	privileged, err := core.StreamMyEventsWithOptions(session(time.Now().Add(time.Minute)), owner.Id, StreamMyEventsOptions{})
+	privileged, err := core.StreamMyEventsWithOptions(session(time.Now().Add(time.Minute), RoleOwner), owner.Id, StreamMyEventsOptions{})
 	if err != nil {
 		t.Fatalf("StreamMyEvents privileged: %v", err)
 	}
@@ -925,9 +1016,16 @@ func TestMyEventsHubSeparatesOwnerSessionsByPrivilegedMode(t *testing.T) {
 		t.Fatalf("StreamMyEvents unprivileged: %v", err)
 	}
 
+	if err := core.AssignServerRole(ctx, SystemActorID, owner.Id, RoleModerator); err != nil {
+		t.Fatal(err)
+	}
+	limited, err := core.StreamMyEventsWithOptions(session(time.Now().Add(time.Minute), RoleModerator), owner.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	hub := core.myEventsModel.hub
 	hub.mu.Lock()
-	privilegedState := hub.users[myEventsPrincipal{userID: owner.Id, privileged: true}]
+	privilegedState := hub.users[myEventsPrincipal{userID: owner.Id, privileged: true, roles: RoleOwner}]
 	unprivilegedState := hub.users[myEventsPrincipal{userID: owner.Id, privileged: false}]
 	if privilegedState == nil || unprivilegedState == nil || privilegedState == unprivilegedState {
 		hub.mu.Unlock()
@@ -957,27 +1055,38 @@ func TestMyEventsHubSeparatesOwnerSessionsByPrivilegedMode(t *testing.T) {
 	for _, id := range restrictedIDs {
 		receiveEVTEventByID(t, privileged, id)
 	}
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case envelope, ok := <-unprivileged:
-			if !ok {
-				t.Fatal("unprivileged stream closed")
+	assertRestrictedEventsHidden := func(stream <-chan EventEnvelope) {
+		t.Helper()
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case envelope, ok := <-stream:
+				if !ok {
+					t.Fatal("unprivileged stream closed")
+				}
+				if slices.Contains(restrictedIDs, envelope.ID()) {
+					t.Fatalf("unprivileged owner session received restricted event %s", envelope.ID())
+				}
+				if envelope.ID() == sentinel.Id {
+					return
+				}
+			case <-timer.C:
+				t.Fatal("unprivileged owner session did not receive the sentinel")
 			}
-			if slices.Contains(restrictedIDs, envelope.ID()) {
-				t.Fatalf("unprivileged owner session received restricted event %s", envelope.ID())
-			}
-			if envelope.ID() == sentinel.Id {
-				return
-			}
-		case <-timer.C:
-			t.Fatal("unprivileged owner session did not receive the sentinel")
 		}
 	}
+	assertRestrictedEventsHidden(unprivileged)
+	assertRestrictedEventsHidden(limited)
 }
 
 func receiveEVTEventByID(t *testing.T, stream <-chan EventEnvelope, eventID string) *evtv1.Event {
+	t.Helper()
+	return receiveEnvelopeByID(t, stream, eventID).EVTEvent()
+}
+
+// receiveEnvelopeByID returns the first durable envelope with eventID.
+func receiveEnvelopeByID(t *testing.T, stream <-chan EventEnvelope, eventID string) EventEnvelope {
 	t.Helper()
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
@@ -988,7 +1097,7 @@ func receiveEVTEventByID(t *testing.T, stream <-chan EventEnvelope, eventID stri
 				t.Fatal("event stream closed")
 			}
 			if envelope.ID() == eventID && envelope.EVTEvent() != nil {
-				return envelope.EVTEvent()
+				return envelope
 			}
 		case <-timer.C:
 			t.Fatalf("event %q was not delivered", eventID)
@@ -999,5 +1108,367 @@ func receiveEVTEventByID(t *testing.T, stream <-chan EventEnvelope, eventID stri
 // entitledMyEventsPrincipal is the principal of a stream opened without a
 // human credential, which keeps entitlement semantics.
 func entitledMyEventsPrincipal(userID string) myEventsPrincipal {
-	return myEventsPrincipal{userID: userID, privileged: true}
+	return myEventsPrincipal{userID: userID, privileged: true, allRoles: true}
+}
+
+// publishHubBurst publishes count live messages while the hub cannot process
+// them: it holds the hub lock, which the hub needs to fan out a live sync
+// event. The burst therefore waits in the hub's ingress. Half of the burst is
+// user-scoped live sync hints for burstUserID, which is the shape of the
+// unread-state invalidations of one message post in a large room. The other
+// half is prefiltered live EVT facts. The function returns after the hub
+// decoded or prefiltered every message, or after it ended the generation.
+func publishHubBurst(t *testing.T, ctx context.Context, core *ChattoCore, burstUserID string, count int) {
+	t.Helper()
+	hub := core.myEventsModel.hub
+	decodedBefore := hub.decoded.Load()
+	prefilteredBefore := hub.prefiltered.Load()
+	hub.mu.Lock()
+	generationBefore := hub.generation
+	publications := make([]pubsubEventPublication, 0, count/2)
+	for range count / 2 {
+		publications = append(publications, userPubSubEventPublication(burstUserID, newPubSubEvent(SystemActorID, &pubsubv1.PubSubEvent{
+			Event: &pubsubv1.PubSubEvent_NotificationUnreadStateChanged{
+				NotificationUnreadStateChanged: &realtimev1.NotificationUnreadStateChangedEvent{RoomId: "burst-room"},
+			},
+		})))
+	}
+	if err := core.publishPubSubEvents(ctx, publications); err != nil {
+		hub.mu.Unlock()
+		t.Fatalf("publish live sync burst: %v", err)
+	}
+	evtSubject := evtstream.LiveSubjectRoot + evtstream.AggregateRoom + ".burst-room." + evtstream.EventMessageBody
+	for range count - count/2 {
+		if err := core.nc.Publish(evtSubject, []byte("private body")); err != nil {
+			hub.mu.Unlock()
+			t.Fatalf("publish live EVT burst: %v", err)
+		}
+	}
+	if err := core.nc.Flush(); err != nil {
+		hub.mu.Unlock()
+		t.Fatalf("flush burst: %v", err)
+	}
+	// Give the NATS client time to receive the burst before the hub drains it.
+	time.Sleep(200 * time.Millisecond)
+	hub.mu.Unlock()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		processed := hub.decoded.Load() - decodedBefore + hub.prefiltered.Load() - prefilteredBefore
+		hub.mu.Lock()
+		ended := !hub.accepting || hub.generation != generationBefore
+		hub.mu.Unlock()
+		if processed >= uint64(count) || ended {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("hub did not process the burst")
+}
+
+// TestMyEventsHubBurstDoesNotCloseUnrelatedSubscribers covers issue #3828:
+// a burst of live messages larger than the hub's ingress channel must wait
+// in the NATS pending queue. It must not close every realtime connection.
+func TestMyEventsHubBurstDoesNotCloseUnrelatedSubscribers(t *testing.T) {
+	core, _ := setupTestCore(t)
+	ctx := testContext(t)
+	viewer, err := core.CreateUser(ctx, SystemActorID, "burst-viewer", "Burst Viewer", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	stream, err := core.StreamMyEventsWithOptions(ctx, viewer.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatalf("StreamMyEvents: %v", err)
+	}
+
+	publishHubBurst(t, ctx, core, "burst-recipient", 8*myEventsIngressBuffer)
+
+	// Session termination after the burst still arrives and ends the stream.
+	if err := core.PublishSessionTerminated(ctx, viewer.Id, "logout"); err != nil {
+		t.Fatalf("PublishSessionTerminated: %v", err)
+	}
+	for {
+		select {
+		case event, ok := <-stream:
+			if !ok {
+				t.Fatal("stream closed before session termination arrived")
+			}
+			if terminated := EventSessionTerminated(event); terminated != nil {
+				if terminated.GetReason() != "logout" {
+					t.Fatalf("termination reason = %q, want logout", terminated.GetReason())
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("session termination did not arrive after the burst")
+		}
+	}
+}
+
+// TestMyEventsHubIngressGapClosesSubscribersForRecovery checks that a real
+// ingress gap still fails closed: a dropped message can be a durable fact or
+// a session termination, so every subscriber closes and can reconnect.
+func TestMyEventsHubIngressGapClosesSubscribersForRecovery(t *testing.T) {
+	previous := myEventsIngressPendingBytes
+	myEventsIngressPendingBytes = 1024
+	t.Cleanup(func() { myEventsIngressPendingBytes = previous })
+
+	core, _ := setupTestCore(t)
+	ctx := testContext(t)
+	viewer, err := core.CreateUser(ctx, SystemActorID, "gap-viewer", "Gap Viewer", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	stream, err := core.StreamMyEventsWithOptions(ctx, viewer.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatalf("StreamMyEvents: %v", err)
+	}
+
+	publishHubBurst(t, ctx, core, "gap-recipient", 8*myEventsIngressBuffer)
+
+	for {
+		select {
+		case _, ok := <-stream:
+			if !ok {
+				// The hub starts a new generation, so the client can reconnect
+				// and catch up through resume or snapshot.
+				if _, err := core.StreamMyEventsWithOptions(ctx, viewer.Id, StreamMyEventsOptions{}); err != nil {
+					t.Fatalf("reconnect after ingress gap: %v", err)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("ingress gap did not close the subscriber")
+		}
+	}
+}
+
+// TestMyEventsHubDrainsPendingQueueBeforeAdmission checks the admission
+// boundary: the drain includes messages in the NATS pending queue, not only
+// in the hub channel, and it does not wait for messages that do not exist.
+func TestMyEventsHubDrainsPendingQueueBeforeAdmission(t *testing.T) {
+	_, nc := testutil.StartNATS(t)
+	hub := NewMyEventsModel(&ChattoCore{logger: testCoreLogger()}).hub
+	const total = 100
+	subject := "live.sync.user.backlog.test"
+	msgChan := make(chan *nats.Msg, 4)
+	stop := make(chan struct{})
+	defer close(stop)
+	sub, err := nc.Subscribe(subject, func(msg *nats.Msg) {
+		select {
+		case msgChan <- msg:
+		case <-stop:
+		}
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Unsubscribe()
+	for range total {
+		if err := nc.Publish(subject, []byte("not a protobuf")); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for hub.decoded.Load() == 0 {
+		pending, _, _ := sub.Pending()
+		if len(msgChan)+pending >= total || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, discontinuous, err := hub.drainIngressBacklog(testContext(t), msgChan, sub); discontinuous || err != nil {
+			t.Errorf("drain = discontinuous %v, error %v", discontinuous, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drain did not return")
+	}
+	if got := hub.decoded.Load(); got != total {
+		t.Fatalf("drained messages = %d, want %d", got, total)
+	}
+}
+
+func TestMyEventsHubDiscardsSessionsRevoked(t *testing.T) {
+	core := &ChattoCore{logger: testCoreLogger()}
+	hub := NewMyEventsModel(core).hub
+	event := &evtv1.Event{
+		Event: &evtv1.Event_UserSessionsRevoked{
+			UserSessionsRevoked: &evtv1.UserSessionsRevokedEvent{},
+		},
+	}
+	data, err := proto.Marshal(event)
+	if err != nil {
+		t.Fatalf("marshal private user event: %v", err)
+	}
+	msg := &nats.Msg{
+		Subject: evtstream.LiveSubjectRoot + evtstream.AggregateUser + ".user-1." + evtstream.EventUserSessionsRevoked,
+		Header:  nats.Header{nats.JSSequence: []string{"42"}},
+		Data:    data,
+	}
+
+	if discontinuity := hub.handleLiveEVT(context.Background(), msg); discontinuity {
+		t.Fatal("known private user event caused a delivery discontinuity")
+	}
+	if got := hub.decoded.Load(); got != 1 {
+		t.Fatalf("decoded events = %d, want one validated private event", got)
+	}
+}
+
+// An account deletion must not close the sessions of other users. The hub
+// delivers the key-shredding request after the timeline holds the tombstones,
+// keeps the stream open, and does not deliver the internal completion fact.
+func TestMyEventsHubKeepsSessionsThroughAccountDeletion(t *testing.T) {
+	core, _ := setupTestCore(t)
+	ctx := testContext(t)
+	viewer, err := core.CreateUser(ctx, SystemActorID, "shred-live-viewer", "Viewer", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	author, err := core.CreateUser(ctx, SystemActorID, "shred-live-author", "Author", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser author: %v", err)
+	}
+	room, err := core.CreateRoom(ctx, viewer.Id, KindChannel, "", "shred-live-room", "")
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	for _, userID := range []string{viewer.Id, author.Id} {
+		if _, err := core.JoinRoom(ctx, userID, KindChannel, userID, room.Id); err != nil {
+			t.Fatalf("JoinRoom %q: %v", userID, err)
+		}
+	}
+	message, err := core.PostMessage(ctx, KindChannel, room.Id, author.Id, "must be purged", nil, "", "", nil, false)
+	if err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	stream, err := core.StreamMyEventsWithOptions(ctx, viewer.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatalf("StreamMyEvents: %v", err)
+	}
+	if err := core.DeleteUser(ctx, SystemActorID, author.Id); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	requested := false
+	for {
+		select {
+		case envelope, ok := <-stream:
+			if !ok {
+				t.Fatal("account deletion closed the stream of another user")
+			}
+			event := envelope.EVTEvent()
+			if event.GetUserKeyShredded() != nil {
+				t.Fatal("hub delivered the internal key-shredding completion fact")
+			}
+			if event.GetUserKeyShreddingRequested().GetUserId() == author.Id {
+				requested = true
+				// The client reads its timelines again after this event.
+				if !core.roomModel.timeline.Projection().MessageTombstoned(message.Id) {
+					t.Fatal("timeline does not hold the tombstone when the request is delivered")
+				}
+			}
+			// The deletion fact follows the request in the same operation.
+			if event.GetUserAccountDeleted().GetUserId() == author.Id {
+				if !requested {
+					t.Fatal("account deletion arrived before the key-shredding request")
+				}
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for account deletion events (request delivered: %t)", requested)
+		}
+	}
+}
+
+// On a second replica, the hub must not deliver the key-shredding request
+// before its own room timeline holds the tombstones: the client reads its
+// loaded timelines again when it gets the event, possibly from this replica.
+// The deletion runs on the first replica, and the viewer's session on the
+// second replica stays open.
+func TestMyEventsHubDeliversAccountDeletionAfterReplicaTombstones(t *testing.T) {
+	ns, _ := testutil.StartNATS(t)
+	first := startReplica(t, ns, testCoreConfig())
+	second := startReplica(t, ns, testCoreConfig())
+	ctx := testContext(t)
+	viewer, err := first.CreateUser(ctx, SystemActorID, "shred-replica-viewer", "Viewer", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	author, err := first.CreateUser(ctx, SystemActorID, "shred-replica-author", "Author", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser author: %v", err)
+	}
+	room, err := first.CreateRoom(ctx, viewer.Id, KindChannel, "", "shred-replica-room", "")
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	for _, userID := range []string{viewer.Id, author.Id} {
+		if _, err := first.JoinRoom(ctx, userID, KindChannel, userID, room.Id); err != nil {
+			t.Fatalf("JoinRoom %q: %v", userID, err)
+		}
+	}
+	message, err := first.PostMessage(ctx, KindChannel, room.Id, author.Id, "must be purged", nil, "", "", nil, false)
+	if err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	stream, err := second.StreamMyEventsWithOptions(ctx, viewer.Id, StreamMyEventsOptions{})
+	if err != nil {
+		t.Fatalf("StreamMyEvents on second replica: %v", err)
+	}
+
+	// next reads the stream until it finds an event that match accepts.
+	next := func(what string, match func(*evtv1.Event) bool) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case envelope, ok := <-stream:
+				if !ok {
+					t.Fatalf("account deletion closed the stream on the second replica before %s", what)
+				}
+				event := envelope.EVTEvent()
+				if event.GetUserKeyShredded() != nil {
+					t.Fatal("hub delivered the internal key-shredding completion fact")
+				}
+				if match(event) {
+					return
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	// checkWhileHeld fails the test if the request arrives while the second
+	// replica cannot apply the fact. The room timeline is a component of the
+	// Server Content View projector, so the hold stops that projector.
+	tombstoned := checkWhileHeld(t, second.roomModel.timeline.Projector(), func() {
+		if err := first.DeleteUser(ctx, SystemActorID, author.Id); err != nil {
+			t.Errorf("DeleteUser on first replica: %v", err)
+		}
+	}, func() bool {
+		next("the key-shredding request", func(event *evtv1.Event) bool {
+			return event.GetUserKeyShreddingRequested().GetUserId() == author.Id
+		})
+		return second.roomModel.timeline.Projection().MessageTombstoned(message.Id)
+	})
+	if !tombstoned {
+		t.Fatal("second replica delivered the request before its timeline held the tombstone")
+	}
+	next("the account deletion", func(event *evtv1.Event) bool {
+		return event.GetUserAccountDeleted().GetUserId() == author.Id
+	})
 }

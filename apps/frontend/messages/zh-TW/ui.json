@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "說明",
     "toggle_sidebar": "切換側邊欄",
     "notifications": "通知",
     "open_quick_switcher": "開啟快速切換器",
-    "quick_switcher_shortcut": "快速切換器 (Cmd+K)",
     "realtime_paused": "即時更新已暫停。正在重新連線...",
     "update_available": "有新版本可用",
     "reload": "重新載入",
-    "sign_out": "登出",
     "close": "關閉",
     "auth_status": {
       "origin_title": "工作階段已過期",
@@ -65,12 +64,14 @@
       "loading": "正在載入..."
     },
     "image_modal": {
+      "open_larger": "放大顯示",
       "previous": "上一張圖片",
       "next": "下一張圖片",
       "fallback_alt": "圖片",
       "zoom_in": "放大",
       "zoom_out": "縮小",
       "fit": "符合視窗",
+      "pause_animation": "暫停動畫",
       "details": "詳細資料",
       "file_type": "檔案類型"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "正在載入...",
       "empty": "找不到相符項目",
-      "clear": "清除"
+      "clear": "清除",
+      "remove": "移除 {label}"
     },
     "expiry": {
       "24h": "24 小時",
@@ -93,8 +95,7 @@
       "error_future": "到期時間必須是未來時間。"
     },
     "form": {
-      "required": "必填",
-      "max_bytes": "上限為 {max} 位元組；部分字元會使用超過一個位元組。"
+      "required": "必填"
     },
     "dates": {
       "today": "今天",

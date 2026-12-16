@@ -57,6 +57,9 @@ const (
 	// it directly.
 	PermRoomJoin Permission = "room.join"
 
+	// PermRoomInvite allows members to invite human accounts to a channel room.
+	PermRoomInvite Permission = "room.invite"
+
 	// PermRoomList allows seeing a room in the directory and elsewhere
 	// the server enumerates rooms (e.g. group "Join all" affordances).
 	// Default-granted at server scope so the directory works out of the
@@ -66,6 +69,10 @@ const (
 
 	// PermRoomManage allows updating or deleting channel rooms.
 	PermRoomManage Permission = "room.manage"
+
+	// PermRoomManageNotice allows members to publish, correct, republish, and
+	// clear channel notices. It is independent of general room management.
+	PermRoomManageNotice Permission = "room.manage-notice"
 
 	// PermRoomMemberRemove allows moderated removal from channel rooms,
 	// with an optional suspension that prevents rejoining.
@@ -118,6 +125,10 @@ const (
 	// NOT need this permission; it is always allowed.
 	PermMessageManage Permission = "message.manage"
 
+	// PermMessagePin allows pinning and unpinning messages in channel rooms.
+	// It does not grant room management or message read access.
+	PermMessagePin Permission = "message.pin"
+
 	// PermMessageReact allows adding/removing reactions to messages.
 	PermMessageReact Permission = "message.react"
 
@@ -159,8 +170,11 @@ const (
 	// PermUserDeleteSelf allows users to delete their own account.
 	PermUserDeleteSelf Permission = "user.delete-self"
 
-	// PermUserInvite allows listing, creating, copying, and revoking invite links.
+	// PermUserInvite allows creating, reading, and revoking one's own invitation codes.
 	PermUserInvite Permission = "user.invite"
+
+	// PermUserManageInvites allows listing, creating, copying, and revoking all codes.
+	PermUserManageInvites Permission = "user.manage-invites"
 
 	// PermUserManageAccounts allows account lifecycle and recovery operations
 	// for other users, such as creating accounts, admin profile edits, password
@@ -173,10 +187,12 @@ const (
 
 	// ===== Bot Account Permissions =====
 
-	// PermBotCreate allows a human user to create bot accounts they own.
+	// PermBotCreate allows bot creation for the caller's human owner (or the
+	// caller itself when human). Newly created bots have no permission grants.
 	PermBotCreate Permission = "bot.create"
 
-	// PermBotManage allows a human user to manage every bot on the server.
+	// PermBotManage allows management of every bot, including issuing keys
+	// that act with the target bot's authority rather than the manager's.
 	PermBotManage Permission = "bot.manage"
 )
 
@@ -184,29 +200,30 @@ const (
 // permissions that an allow for this permission also grants. Each relationship
 // is direct and explicit. Denials do not follow inclusion relationships.
 type PermissionMetadata struct {
-	Permission             Permission
-	Category               PermissionCategory
-	Scopes                 []PermissionScope // Scopes where this permission can be configured
-	Includes               []Permission      // Permissions granted by an allow for this permission
-	RequiresPrivilegedMode bool              // Whether a human session must explicitly activate this permission
+	Permission Permission
+	Category   PermissionCategory
+	Scopes     []PermissionScope // Scopes where this permission can be configured
+	Includes   []Permission      // Permissions granted by an allow for this permission
 }
 
 // allPermissions holds metadata for all permissions. The Chatto client copies
-// the categories, scopes, inclusions, and privileged-mode requirements into
+// the categories, scopes, and inclusions into
 // packages/chatto-client/src/util/permissionCatalog.ts, and the frontend adds
 // localized text in apps/frontend/src/lib/permissions.ts. Update the catalogs
 // together.
 var allPermissions = []PermissionMetadata{
 	// Server
-	{Permission: PermServerManage, Category: CategoryServer, Scopes: []PermissionScope{ScopeServer}, Includes: []Permission{PermServerManageNeighbors}, RequiresPrivilegedMode: true},
-	{Permission: PermServerManageNeighbors, Category: CategoryServer, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
+	{Permission: PermServerManage, Category: CategoryServer, Scopes: []PermissionScope{ScopeServer}, Includes: []Permission{PermServerManageNeighbors}},
+	{Permission: PermServerManageNeighbors, Category: CategoryServer, Scopes: []PermissionScope{ScopeServer}},
 
 	// Room
-	{Permission: PermRoomCreate, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup}, RequiresPrivilegedMode: true},
+	{Permission: PermRoomCreate, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup}},
 	{Permission: PermRoomJoin, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
+	{Permission: PermRoomInvite, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
 	{Permission: PermRoomList, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
-	{Permission: PermRoomManage, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}, RequiresPrivilegedMode: true},
-	{Permission: PermRoomMemberRemove, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}, RequiresPrivilegedMode: true},
+	{Permission: PermRoomManage, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
+	{Permission: PermRoomManageNotice, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
+	{Permission: PermRoomMemberRemove, Category: CategoryRoom, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
 
 	// Calls
 	{Permission: PermCallStart, Category: CategoryCall, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
@@ -222,28 +239,30 @@ var allPermissions = []PermissionMetadata{
 	{Permission: PermMessagePostInThread, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
 	{Permission: PermMessagePostInInteractions, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
 	{Permission: PermMessageAttach, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
-	{Permission: PermMessageManage, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}, RequiresPrivilegedMode: true},
+	{Permission: PermMessageManage, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
+	{Permission: PermMessagePin, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom}},
 	{Permission: PermMessageReact, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
 	{Permission: PermMessageEcho, Category: CategoryMessage, Scopes: []PermissionScope{ScopeServer, ScopeGroup, ScopeRoom, ScopeDM}},
 
 	// Role management
-	{Permission: PermRoleManage, Category: CategoryRole, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
-	{Permission: PermRoleAssign, Category: CategoryRole, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
+	{Permission: PermRoleManage, Category: CategoryRole, Scopes: []PermissionScope{ScopeServer}},
+	{Permission: PermRoleAssign, Category: CategoryRole, Scopes: []PermissionScope{ScopeServer}},
 
 	// Admin
-	{Permission: PermAdminUsersView, Category: CategoryAdmin, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
-	{Permission: PermAdminAuditView, Category: CategoryAdmin, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
+	{Permission: PermAdminUsersView, Category: CategoryAdmin, Scopes: []PermissionScope{ScopeServer}},
+	{Permission: PermAdminAuditView, Category: CategoryAdmin, Scopes: []PermissionScope{ScopeServer}},
 
 	// User management
-	{Permission: PermUserDeleteAny, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
+	{Permission: PermUserDeleteAny, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}},
 	{Permission: PermUserDeleteSelf, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}},
-	{Permission: PermUserInvite, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
-	{Permission: PermUserManageAccounts, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
-	{Permission: PermUserManagePermissions, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
+	{Permission: PermUserInvite, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}},
+	{Permission: PermUserManageInvites, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}},
+	{Permission: PermUserManageAccounts, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}},
+	{Permission: PermUserManagePermissions, Category: CategoryUser, Scopes: []PermissionScope{ScopeServer}},
 
 	// Bot accounts
 	{Permission: PermBotCreate, Category: CategoryBot, Scopes: []PermissionScope{ScopeServer}},
-	{Permission: PermBotManage, Category: CategoryBot, Scopes: []PermissionScope{ScopeServer}, RequiresPrivilegedMode: true},
+	{Permission: PermBotManage, Category: CategoryBot, Scopes: []PermissionScope{ScopeServer}},
 }
 
 // permissionIndex provides fast lookup of permission metadata by permission value.
@@ -282,9 +301,6 @@ func validatePermissionCatalog(catalog []PermissionMetadata) (map[Permission]Per
 			}
 			if !samePermissionScopes(metadata.Scopes, included.Scopes) {
 				return nil, fmt.Errorf("permission %s and included permission %s use different scopes", metadata.Permission, includedPermission)
-			}
-			if metadata.RequiresPrivilegedMode != included.RequiresPrivilegedMode {
-				return nil, fmt.Errorf("permission %s and included permission %s use different privileged-mode requirements", metadata.Permission, includedPermission)
 			}
 		}
 	}
@@ -330,11 +346,6 @@ func ValidatePermission(perm Permission) error {
 	return nil
 }
 
-// ValidatePermissionString checks if a string is a valid permission.
-func ValidatePermissionString(perm string) error {
-	return ValidatePermission(Permission(perm))
-}
-
 // PermissionAppliesAtScope checks if a permission can be configured at a given scope.
 func PermissionAppliesAtScope(perm Permission, scope PermissionScope) bool {
 	meta, ok := permissionIndex[perm]
@@ -375,17 +386,6 @@ func PermissionsForScope(scope PermissionScope) []PermissionMetadata {
 	return result
 }
 
-// PermissionsForCategory returns all permissions in a given category.
-func PermissionsForCategory(category PermissionCategory) []PermissionMetadata {
-	var result []PermissionMetadata
-	for _, p := range allPermissions {
-		if p.Category == category {
-			result = append(result, p)
-		}
-	}
-	return result
-}
-
 // ============================================================================
 // Default Role Permissions
 // ============================================================================
@@ -405,7 +405,6 @@ func DefaultEveryonePermissions() []Permission {
 		PermMessageAttach,
 		PermMessageReact,
 		PermMessageEcho,
-		PermBotCreate,
 		PermCallStart,
 		PermCallJoin,
 		PermCallVoice,
@@ -420,6 +419,7 @@ func DefaultEveryonePermissions() []Permission {
 func DefaultModeratorPermissions() []Permission {
 	return []Permission{
 		PermMessageManage,
+		PermMessagePin,
 		PermRoomMemberRemove,
 	}
 }
@@ -432,12 +432,16 @@ func DefaultAdminPermissions() []Permission {
 	return []Permission{
 		PermServerManage,
 		PermUserInvite,
+		PermUserManageInvites,
 		PermRoomCreate,
 		PermRoomJoin,
 		PermRoomList,
 		PermRoomManage,
+		PermRoomManageNotice,
+		PermRoomInvite,
 		PermRoomMemberRemove,
 		PermMessageManage,
+		PermMessagePin,
 		PermRoleManage,
 		PermRoleAssign,
 		PermAdminUsersView,
@@ -446,6 +450,7 @@ func DefaultAdminPermissions() []Permission {
 		PermUserDeleteSelf,
 		PermUserManageAccounts,
 		PermUserManagePermissions,
+		PermBotCreate,
 		PermBotManage,
 	}
 }
@@ -456,7 +461,8 @@ const AnnouncementsRoomName = "announcements"
 
 // DefaultAnnouncementsEveryoneDenials returns the room-scope denials for the
 // built-in announcements room. This blocks root posts unless a named role or
-// direct user has a room-local allow. Effective owners bypass the decision.
+// direct user has a room-local allow. Effective owners bypass the decision
+// while privileged mode is active.
 func DefaultAnnouncementsEveryoneDenials() []Permission {
 	return []Permission{PermMessagePost}
 }

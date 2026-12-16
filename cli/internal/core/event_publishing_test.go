@@ -13,11 +13,11 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/dynamicpb"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	realtimev1 "hmans.de/chatto/internal/pb/chatto/realtime/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	realtimev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 func TestEventPublishingHelpers_RejectInvalidEvents(t *testing.T) {
@@ -124,7 +124,7 @@ func TestRoomMutationsDoNotWriteServerEvents(t *testing.T) {
 		t.Fatalf("GrantUserRoomPermission room.manage: %v", err)
 	}
 	if _, err := core.RoomCommands().UpdateRoom(ctx, RoomUpdateInput{
-		ActorID: user.Id, RoomID: room.Id, Name: proto.String("serverevents_room_2"), Description: proto.String("updated"),
+		ActorID: user.Id, RoomID: room.Id, Name: new("serverevents_room_2"), Description: new("updated"),
 	}); err != nil {
 		t.Fatalf("UpdateRoom: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestRoomMutationsDoNotWriteServerEvents(t *testing.T) {
 	if _, _, err := core.FindOrCreateDM(ctx, user.Id, []string{other.Id}); err != nil {
 		t.Fatalf("FindOrCreateDM: %v", err)
 	}
-	if err := core.DeleteRoom(ctx, user.Id, KindChannel, room.Id); err != nil {
+	if err := core.roomCommands.DeleteRoom(ctx, user.Id, KindChannel, room.Id); err != nil {
 		t.Fatalf("DeleteRoom: %v", err)
 	}
 
@@ -150,7 +150,7 @@ func TestRoomMutationsDoNotWriteServerEvents(t *testing.T) {
 // the room-id-extraction switch in StreamMyEvents (cli/internal/core/core.go).
 // If a future refactor drops the MessageRetracted case from that switch, the
 // event would be silently dropped (the rule doc explicitly warns about this).
-// This test catches that regression by subscribing as a real space member and
+// This test catches that regression by subscribing as a real server member and
 // asserting the event flows through end-to-end.
 func TestStreamMyEvents_DeliversMessageRetracted(t *testing.T) {
 	core, _ := setupTestCore(t)
@@ -205,7 +205,7 @@ func TestStreamMyEvents_DeliversMessageRetracted(t *testing.T) {
 	for {
 		select {
 		case ev := <-eventChan:
-			retracted := EventMessageRetracted(ev)
+			retracted := ev.EVTEvent().GetMessageRetracted()
 			if retracted == nil {
 				continue
 			}
@@ -318,7 +318,7 @@ func TestStreamMyEvents_DoesNotDeliverMessageBodyEvent(t *testing.T) {
 			if evt := ev.EVTEvent(); evt != nil && evt.GetMessageBody() != nil {
 				t.Fatal("StreamMyEvents delivered private MessageBodyEvent")
 			}
-			msg := EventMessagePosted(ev)
+			msg := ev.EVTEvent().GetMessagePosted()
 			if msg == nil {
 				continue
 			}
@@ -345,7 +345,7 @@ func TestStreamMyEvents_ClosesWhenLiveEVTProjectionReadinessFails(t *testing.T) 
 		},
 	}
 	subject := evtstream.RoomAggregate(roomID).SubjectFor(event)
-	seq, err := harness.publisher.Append(ctx, subject, event)
+	seq, err := harness.publisher.AppendEventually(ctx, subject, event)
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
@@ -396,13 +396,13 @@ func TestStreamMyEvents_ClosesWhenCallProjectionReadinessFails(t *testing.T) {
 		},
 	}
 	subject := evtstream.RoomAggregate(roomID).SubjectFor(event)
-	seq, err := harness.publisher.Append(ctx, subject, event)
+	seq, err := harness.publisher.AppendEventually(ctx, subject, event)
 	if err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
 	timelineProjection := NewRoomTimelineProjection()
-	timelineProjector := harness.projector(timelineProjection)
+	timelineProjector := testProjector(harness, timelineProjection)
 	startTestProjector(t, timelineProjector)
 	core := &ChattoCore{
 		logger:    testCoreLogger(),
@@ -476,15 +476,8 @@ func TestMyEventsFilter_DeliversUniversalDisableToPriorEffectiveMember(t *testin
 		},
 	}
 
-	delivered, ok := service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, event, 123)
-	if !ok || delivered == nil {
-		t.Fatalf("filterReadyEVTRoomSubjectEvent delivered %T/%v, want RoomUniversalChangedEvent", delivered, ok)
-	}
-	if delivered.EVTEvent() != event {
-		t.Fatalf("delivered EVT event = %p, want %p", delivered.EVTEvent(), event)
-	}
-	if delivered.DeliverySeq() != 123 {
-		t.Fatalf("DeliverySeq = %d, want 123", delivered.DeliverySeq())
+	if !service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, event, 123) {
+		t.Fatal("filterReadyEVTRoomSubjectEvent dropped RoomUniversalChangedEvent, want delivery")
 	}
 	if _, stillCached := memberRooms[room.Id]; stillCached {
 		t.Fatal("memberRooms still contains room after universal disable")
@@ -497,9 +490,8 @@ func TestMyEventsFilter_DeliversUniversalDisableToPriorEffectiveMember(t *testin
 			RoomUpdated: &evtv1.RoomUpdatedEvent{RoomId: room.Id},
 		},
 	}
-	delivered, ok = service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, nextEvent, 124)
-	if ok || delivered != nil {
-		t.Fatalf("next room event delivered %T/%v after universal disable, want dropped", delivered, ok)
+	if service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, nextEvent, 124) {
+		t.Fatal("next room event delivered after universal disable, want dropped")
 	}
 }
 
@@ -521,8 +513,8 @@ func TestMyEventsFilter_DropsMessageAndAssetFactsWithoutMessageRead(t *testing.T
 
 	service := NewMyEventsModel(chatto)
 	memberRooms := map[string]struct{}{room.Id: {}}
-	if delivered, ok := service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, message, 123); ok || delivered != nil {
-		t.Fatalf("message event delivered %T/%v without a message read mode, want dropped", delivered, ok)
+	if service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, message, 123) {
+		t.Fatal("message event delivered without a message read mode, want dropped")
 	}
 
 	assetEvent := &evtv1.Event{
@@ -531,8 +523,8 @@ func TestMyEventsFilter_DropsMessageAndAssetFactsWithoutMessageRead(t *testing.T
 			AssetId: "asset-1", MessageEventId: messageID,
 		}},
 	}
-	if delivered, ok := service.filterReadyEVTAssetSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, assetEvent, 124); ok || delivered != nil {
-		t.Fatalf("asset event delivered %T/%v without a message read mode, want dropped", delivered, ok)
+	if service.filterReadyEVTAssetSubjectEvent(context.Background(), viewer.Id, memberRooms, room.Id, assetEvent, 124) {
+		t.Fatal("asset event delivered without a message read mode, want dropped")
 	}
 }
 
@@ -561,8 +553,8 @@ func TestMyEventsFilter_DeliversDMFactsDespiteMessageReadDenial(t *testing.T) {
 
 	service := NewMyEventsModel(chatto)
 	memberRooms := map[string]struct{}{dm.GetId(): {}}
-	if delivered, ok := service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.GetId(), memberRooms, dm.GetId(), message, 123); !ok || delivered == nil {
-		t.Fatalf("DM message event delivered %T/%v, want delivery", delivered, ok)
+	if !service.filterReadyEVTRoomSubjectEvent(context.Background(), viewer.GetId(), memberRooms, dm.GetId(), message, 123) {
+		t.Fatal("DM message event dropped, want delivery")
 	}
 	assetEvent := &evtv1.Event{
 		Id: NewEventID(),
@@ -570,8 +562,8 @@ func TestMyEventsFilter_DeliversDMFactsDespiteMessageReadDenial(t *testing.T) {
 			AssetId: "dm-asset-1", MessageEventId: message.GetId(),
 		}},
 	}
-	if delivered, ok := service.filterReadyEVTAssetSubjectEvent(context.Background(), viewer.GetId(), memberRooms, dm.GetId(), assetEvent, 124); !ok || delivered == nil {
-		t.Fatalf("DM asset event delivered %T/%v, want delivery", delivered, ok)
+	if !service.filterReadyEVTAssetSubjectEvent(context.Background(), viewer.GetId(), memberRooms, dm.GetId(), assetEvent, 124) {
+		t.Fatal("DM asset event dropped, want delivery")
 	}
 }
 
@@ -640,7 +632,7 @@ func TestStreamMyEvents_DeleteEchoDeliversOnlyEchoRetract(t *testing.T) {
 	for {
 		select {
 		case ev := <-eventChan:
-			retracted := EventMessageRetracted(ev)
+			retracted := ev.EVTEvent().GetMessageRetracted()
 			if retracted == nil {
 				continue
 			}
@@ -708,7 +700,7 @@ func TestStreamMyEvents_DeliversDMEventsWhenMessagePostDenied(t *testing.T) {
 			if !ok {
 				t.Fatal("event stream closed unexpectedly")
 			}
-			if pubsubEventRoomID(ev) == room.Id && EventMessagePosted(ev) != nil {
+			if pubsubEventRoomID(ev) == room.Id && ev.EVTEvent().GetMessagePosted() != nil {
 				return
 			}
 		case <-timeout:
@@ -760,7 +752,7 @@ func TestStreamMyEvents_DeliversRawEVTRepublish(t *testing.T) {
 			},
 		},
 	})
-	if _, err := core.roomModel.appendTimelineEventually(ctx, core.EventPublisher, evtstream.RoomAggregate(room.Id), event); err != nil {
+	if _, err := appendEventuallyAndWait(ctx, core.EventPublisher, core.roomModel.timeline.Projector(), evtstream.RoomAggregate(room.Id), event); err != nil {
 		t.Fatalf("append raw EVT event: %v", err)
 	}
 
@@ -768,7 +760,7 @@ func TestStreamMyEvents_DeliversRawEVTRepublish(t *testing.T) {
 	for {
 		select {
 		case ev := <-eventChan:
-			edited := EventMessageEdited(ev)
+			edited := ev.EVTEvent().GetMessageEdited()
 			if edited == nil {
 				continue
 			}

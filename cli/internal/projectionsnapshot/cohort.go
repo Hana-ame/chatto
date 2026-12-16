@@ -13,9 +13,9 @@ import (
 	"io"
 	"time"
 
+	projectionv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	projectionv1 "hmans.de/chatto/internal/pb/chatto/core/projection/v1"
 )
 
 const (
@@ -59,6 +59,9 @@ type SaveCohortInput struct {
 
 // LoadedCohort is one complete compatible projection snapshot cohort.
 type LoadedCohort struct {
+	// RestoreSource and RestoreReason describe Load results only; they are not persisted.
+	RestoreSource   string
+	RestoreReason   string
 	GenerationID    string
 	CutoffSequence  uint64
 	StreamIdentity  string
@@ -106,7 +109,6 @@ func (r *Repository) SaveCohort(ctx context.Context, input SaveCohortInput) (Loa
 		}
 	}
 
-	started := time.Now()
 	createdAt := r.now().UTC()
 	manifest := &projectionv1.ProjectionSnapshotCohortManifest{}
 	writtenKeys := make([]string, 0, len(input.Components)+1)
@@ -176,9 +178,6 @@ func (r *Repository) SaveCohort(ctx context.Context, input SaveCohortInput) (Loa
 	if droppedID != "" && droppedID != pointer.GetPreviousGenerationId() {
 		r.deleteCohortGeneration(ctx, input.ProjectionKey, input.ContractID, input.StreamName, droppedIdentity, droppedCutoff, droppedID)
 	}
-	r.logInfo("Projection snapshot cohort published", input.ProjectionKey, "publish", nil,
-		"generation_id", manifestGeneration.GenerationID, "cutoff_seq", input.CutoffSequence,
-		"components", len(input.Components), "duration", time.Since(started))
 	return LoadedCohort{
 		GenerationID: manifestGeneration.GenerationID, CutoffSequence: input.CutoffSequence,
 		StreamIdentity: input.StreamIdentity, Components: cloneCohortComponents(input.Components),
@@ -218,9 +217,12 @@ func (r *Repository) LoadCohortForComponents(
 		}
 		loaded, err := r.loadCohortGeneration(ctx, generationID, projectionKey, contractID, streamName, streamIdentity, maxCutoff, contracts)
 		if err == nil {
-			r.logInfo("Projection snapshot cohort loaded", projectionKey, "restore", nil,
-				"generation_id", generationID, "cutoff_seq", loaded.CutoffSequence,
-				"pointer_slot", index, "components", len(loaded.Components))
+			loaded.RestoreSource = "current"
+			loaded.RestoreReason = "none"
+			if index == 1 {
+				loaded.RestoreSource = "previous"
+				loaded.RestoreReason = RestoreFailureReason(errors.Join(failures...))
+			}
 			return loaded, nil
 		}
 		failures = append(failures, fmt.Errorf("generation %s: %w", generationID, err))

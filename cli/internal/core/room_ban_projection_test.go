@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 func TestRoomBanProjectionStableOrder(t *testing.T) {
@@ -15,7 +15,7 @@ func TestRoomBanProjectionStableOrder(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reverse_replay_%t", reverse), func(t *testing.T) {
 			p := NewRoomBanProjection()
-			for n := 0; n < 10; n++ {
+			for n := range 10 {
 				i := n
 				if reverse {
 					i = 9 - n
@@ -36,7 +36,7 @@ func TestRoomBanProjectionStableOrder(t *testing.T) {
 				}, uint64(n+1)))
 			}
 			// Both list paths must give the same page boundaries on repeated reads.
-			for read := 0; read < 32; read++ {
+			for range 32 {
 				for _, bans := range [][]RoomBan{p.ActiveBans(now), p.ActiveRoomBans("room", now)} {
 					require.Len(t, bans, 10)
 					for i, ban := range bans {

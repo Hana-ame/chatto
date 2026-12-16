@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Hjelp",
     "toggle_sidebar": "Bytt sidefelt",
     "notifications": "Varsler",
     "open_quick_switcher": "Åpne hurtigbryteren",
-    "quick_switcher_shortcut": "Hurtigbytter (Cmd+K)",
     "realtime_paused": "Sanntidsoppdateringer satt på pause. Kobler på nytt ...",
     "update_available": "En ny versjon er tilgjengelig",
     "reload": "Last inn på nytt",
-    "sign_out": "Logg av",
     "close": "Lukk",
     "auth_status": {
       "origin_title": "Økten er utløpt",
@@ -65,12 +64,14 @@
       "loading": "Laster ..."
     },
     "image_modal": {
+      "open_larger": "Åpne større",
       "previous": "Forrige bilde",
       "next": "Neste bilde",
       "fallback_alt": "Bilde",
       "zoom_in": "Zoom inn",
       "zoom_out": "Zoom ut",
       "fit": "Tilpass",
+      "pause_animation": "Sett animasjonen på pause",
       "details": "Detaljer",
       "file_type": "Filtype"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Laster ...",
       "empty": "Ingen treff",
-      "clear": "Fjern"
+      "clear": "Fjern",
+      "remove": "Fjern {label}"
     },
     "expiry": {
       "24h": "24 timer",
@@ -93,8 +95,7 @@
       "error_future": "Utløpet må være i fremtiden."
     },
     "form": {
-      "required": "Obligatorisk",
-      "max_bytes": "Maksimalt {max} byte; noen tegn bruker mer enn én byte."
+      "required": "Obligatorisk"
     },
     "dates": {
       "today": "I dag",

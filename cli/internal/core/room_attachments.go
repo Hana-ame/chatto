@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/encryption"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 // RoomAttachmentItem is one current attachment as it appears in a room,
@@ -163,15 +163,17 @@ func (c *ChattoCore) roomAsset(roomID, assetID string) (*evtv1.Attachment, error
 // assets without a durable message owner do not qualify for interaction-scoped
 // reads. Callers must enforce current room membership.
 func (c *ChattoCore) CanReadRoomAsset(ctx context.Context, actorID string, kind RoomKind, roomID, assetID string) (bool, error) {
-	broad, err := c.CanReadMessages(ctx, actorID, kind, roomID)
-	if err != nil || broad {
-		return broad, err
-	}
-	ownerRoomID, messageEventID, ok := c.AssetMessageTarget(assetID)
-	if !ok || ownerRoomID != roomID {
-		return false, nil
-	}
-	return c.CanReadMessage(ctx, actorID, kind, roomID, messageEventID)
+	return c.authorization.readContentDecision(ctx, func(readCtx context.Context) (bool, error) {
+		access, err := c.authorization.roomMessageReadAccess(readCtx, actorID, kind, roomID)
+		if err != nil || (access.broad && access.historyCutoff == 0) {
+			return access.broad, err
+		}
+		ownerRoomID, messageEventID, ok := c.AssetMessageTarget(assetID)
+		if !ok || ownerRoomID != roomID {
+			return false, nil
+		}
+		return c.authorization.canReadMessageWithAccess(access, actorID, roomID, messageEventID), nil
+	})
 }
 
 // MessageAttachments returns the current attachments for one visible message in
@@ -279,7 +281,7 @@ func (c *ChattoCore) getRoomAttachments(ctx context.Context, kind RoomKind, room
 		skip int
 		take int
 	}
-	for attempt := 0; attempt < maxTimelineHydrationAttempts; attempt++ {
+	for range maxTimelineHydrationAttempts {
 		selected := make([]selectedMessage, 0)
 		totalCount := 0
 		pageEnd := offset + limit

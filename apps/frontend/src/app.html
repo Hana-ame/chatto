@@ -159,6 +159,7 @@
             'tr-TR',
             'cs-CZ',
             'ru-RU',
+            'el',
             'ar',
             'he-IL',
             'ja-JP',
@@ -185,6 +186,7 @@
             tr: 'tr-TR',
             cs: 'cs-CZ',
             ru: 'ru-RU',
+            el: 'el',
             ar: 'ar',
             he: 'he-IL',
             ja: 'ja-JP',
@@ -229,12 +231,26 @@
           root.dir = textDirection(locale);
         }
 
-        // Restore accent, depth, and contrast before CSS loads.
+        // Restore motion, accent, depth, and contrast before CSS loads.
         // Keep this allowlist aligned with lib/state/userPreferences.svelte.ts.
         // The iOS shell serves its bundled page through this native-only scheme.
         const defaultDepth = location.protocol === 'capacitor:' ? 0 : 50;
+        let stored = {};
         try {
-          const stored = JSON.parse(localStorage.getItem('chatto:preferences') ?? '{}');
+          stored = JSON.parse(localStorage.getItem('chatto:preferences') ?? '{}') ?? {};
+        } catch {}
+        const animations =
+          stored.animations === 'enabled' || stored.animations === 'disabled'
+            ? stored.animations
+            : 'automatic';
+        root.dataset.animations = animations;
+        root.dataset.motion =
+          animations === 'disabled' ||
+          (animations === 'automatic' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+            ? 'reduced'
+            : 'full';
+        try {
           const age = stored?.contrastAge;
           const contrastAge =
             typeof age === 'number' &&
@@ -367,18 +383,26 @@
           transform: translate(12%, 6%) scale(1.05);
         }
       }
-      @media (prefers-reduced-motion: reduce) {
+      :root[data-motion='reduced'] {
         #app-loading::before {
           animation: none;
         }
       }
     </style>
-    <!-- OG_META_PLACEHOLDER -->
+    <!-- The server and the standalone image replace this block with their own title,
+         description, and link-preview tags. Static hosting keeps these defaults. -->
+    <!-- OG_META_START -->
+    <title>Chatto</title>
+    <meta
+      name="description"
+      content="Chat with your teams and communities. Sign in to any Chatto server and keep all your conversations in one place."
+    />
+    <!-- OG_META_END -->
+    <!-- FRONTEND_CONFIG_PLACEHOLDER -->
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
     />
-    <meta name="description" content="Real-time chat application" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <!-- Keep standalone iOS content below the system status bar. -->
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />

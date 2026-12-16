@@ -17,10 +17,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/jetstreamutil"
-	runtimestatev1 "hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
-	"hmans.de/chatto/internal/pushendpoint"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/pushendpoint"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 // ============================================================================
@@ -28,10 +28,8 @@ import (
 // ============================================================================
 
 const (
-	pushEndpointOwnerKeyPrefix            = "push_endpoint_owner."
-	pushTestNotificationThrottleKeyPrefix = "push_test_notification_throttle."
-	pushEndpointOwnerMaxRetries           = 8
-	pushTestNotificationThrottleTTL       = 10 * time.Second
+	pushEndpointOwnerKeyPrefix  = "push_endpoint_owner."
+	pushEndpointOwnerMaxRetries = 8
 
 	// MaxPushSubscriptionsPerUser is the maximum number of active browser
 	// subscriptions that one account can fan push delivery out to.
@@ -214,18 +212,14 @@ func (c *ChattoCore) checkPushSubscriptionCapacity(ctx context.Context, userID, 
 	return nil
 }
 
-// AdmitPushTestNotification reserves the per-account test-notification window
-// in shared runtime state so concurrent replicas enforce one limit.
+// AdmitPushTestNotification uses the per-account test-notification allowance,
+// which all replicas share (ADR-131).
 func (c *ChattoCore) AdmitPushTestNotification(ctx context.Context, userID string) error {
-	key := pushTestNotificationThrottleKeyPrefix + userID
-	_, err := c.storage.runtimeStateKV.Create(ctx, key, []byte{1}, jetstream.KeyTTL(pushTestNotificationThrottleTTL))
-	if jetstreamutil.IsSequenceConflict(err) {
+	err := c.allowRateLimit(ctx, pushTestNotificationBucket, c.rateLimitHash(pushTestNotificationBucket, userID))
+	if errors.Is(err, ErrRateLimited) {
 		return ErrPushTestNotificationRateLimited
 	}
-	if err != nil {
-		return fmt.Errorf("failed to reserve push test notification window: %w", err)
-	}
-	return nil
+	return err
 }
 
 // pushSubscriptionExpired reports whether a subscription's most recent save is
@@ -248,37 +242,21 @@ func (c *ChattoCore) pushNow() time.Time {
 	return time.Now()
 }
 
-func isPushRuntimeStateKeyAbsent(err error) bool {
-	return errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted)
-}
-
 // listPushRuntimeStateKeys waits for JetStream's explicit initial-snapshot
 // sentinel. The newer jetstream.KeyLister API closes its only channel both on
 // completion and on interruption, so it cannot distinguish a complete list
 // from a partial one. Cleanup callers must not acknowledge physical erasure
 // after seeing only a prefix of the matching keys.
 func listPushRuntimeStateKeys(ctx context.Context, kv jetstream.KeyValue, filters ...string) ([]string, error) {
-	watcher, err := kv.WatchFiltered(ctx, filters, jetstream.IgnoreDeletes(), jetstream.MetaOnly())
+	var keys []string
+	err := visitRuntimeStateSnapshot(ctx, kv, filters, func(entry jetstream.KeyValueEntry) error {
+		keys = append(keys, entry.Key())
+		return nil
+	}, jetstream.MetaOnly())
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = watcher.Stop() }()
-
-	var keys []string
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case entry, ok := <-watcher.Updates():
-			if !ok {
-				return nil, errors.New("push runtime-state key snapshot ended before completion")
-			}
-			if entry == nil {
-				return keys, nil
-			}
-			keys = append(keys, entry.Key())
-		}
-	}
+	return keys, nil
 }
 
 func (c *ChattoCore) claimPushEndpointOwnership(ctx context.Context, userID, endpoint string) error {
@@ -286,7 +264,7 @@ func (c *ChattoCore) claimPushEndpointOwnership(ctx context.Context, userID, end
 	subscriptionKey := pushSubscriptionKey(userID, endpoint)
 	for range pushEndpointOwnerMaxRetries {
 		subscriptionEntry, err := c.storage.runtimeStateKV.Get(ctx, subscriptionKey)
-		if isPushRuntimeStateKeyAbsent(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil
 		}
 		if err != nil {
@@ -307,7 +285,7 @@ func (c *ChattoCore) claimPushEndpointOwnership(ctx context.Context, userID, end
 			return fmt.Errorf("failed to marshal push endpoint owner: %w", err)
 		}
 		entry, err := c.storage.runtimeStateKV.Get(ctx, ownerKey)
-		if isPushRuntimeStateKeyAbsent(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			if ownerRevision, err := c.storage.runtimeStateKV.Create(ctx, ownerKey, value); err == nil {
 				if current, err := c.storage.runtimeStateKV.Get(ctx, subscriptionKey); err == nil && current.Revision() == owner.SubscriptionRevision {
 					return nil
@@ -357,7 +335,7 @@ func (c *ChattoCore) claimPushEndpointOwnership(ctx context.Context, userID, end
 
 func (c *ChattoCore) deleteStalePushEndpointOwner(ctx context.Context, key string, revision uint64) error {
 	err := c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(revision))
-	if err == nil || isPushRuntimeStateKeyAbsent(err) || jetstreamutil.IsSequenceConflict(err) {
+	if err == nil || errors.Is(err, jetstream.ErrKeyNotFound) || jetstreamutil.IsSequenceConflict(err) {
 		return nil
 	}
 	return fmt.Errorf("failed to remove stale push endpoint owner: %w", err)
@@ -381,7 +359,7 @@ func (c *ChattoCore) PushSubscriptionCurrentForUser(ctx context.Context, userID 
 	endpoint := subscription.GetEndpoint()
 	key := pushSubscriptionKey(userID, endpoint)
 	entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-	if isPushRuntimeStateKeyAbsent(err) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return false, nil
 	}
 	if err != nil {
@@ -400,7 +378,7 @@ func (c *ChattoCore) PushSubscriptionCurrentForUser(ctx context.Context, userID 
 
 func (c *ChattoCore) getPushEndpointOwner(ctx context.Context, endpoint string) (*pushEndpointOwner, error) {
 	entry, err := c.storage.runtimeStateKV.Get(ctx, pushEndpointOwnerKey(endpoint))
-	if isPushRuntimeStateKeyAbsent(err) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, nil
 	}
 	if err != nil {
@@ -425,7 +403,7 @@ func (c *ChattoCore) releasePushEndpointOwnership(ctx context.Context, userID, e
 	key := pushEndpointOwnerKey(endpoint)
 	for range pushEndpointOwnerMaxRetries {
 		entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-		if isPushRuntimeStateKeyAbsent(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil
 		}
 		if err != nil {
@@ -439,7 +417,7 @@ func (c *ChattoCore) releasePushEndpointOwnership(ctx context.Context, userID, e
 			return nil
 		}
 		err = c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
-		if err == nil || isPushRuntimeStateKeyAbsent(err) {
+		if err == nil || errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil
 		}
 		if jetstreamutil.IsSequenceConflict(err) {
@@ -510,7 +488,7 @@ func validatePushClientHost(value string) error {
 func (c *ChattoCore) DeletePushSubscription(ctx context.Context, userID, endpoint string) error {
 	key := pushSubscriptionKey(userID, endpoint)
 	entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-	if err != nil && !isPushRuntimeStateKeyAbsent(err) {
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return fmt.Errorf("failed to get push subscription before deleting: %w", err)
 	}
 
@@ -526,7 +504,7 @@ func (c *ChattoCore) DeletePushSubscription(ctx context.Context, userID, endpoin
 
 	if entry != nil {
 		err = c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
-		if err != nil && !isPushRuntimeStateKeyAbsent(err) && !jetstreamutil.IsSequenceConflict(err) {
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) && !jetstreamutil.IsSequenceConflict(err) {
 			return fmt.Errorf("failed to delete push subscription: %w", err)
 		}
 	}
@@ -566,7 +544,7 @@ func (c *ChattoCore) DeletePushSubscriptionByCapability(ctx context.Context, end
 	}
 	key := pushSubscriptionKey(owner.UserID, endpoint)
 	entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-	if isPushRuntimeStateKeyAbsent(err) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil
 	}
 	if err != nil {
@@ -590,7 +568,7 @@ func (c *ChattoCore) DeletePushSubscriptionByCapability(ctx context.Context, end
 		return err
 	}
 	err = c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
-	if err != nil && !isPushRuntimeStateKeyAbsent(err) && !jetstreamutil.IsSequenceConflict(err) {
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) && !jetstreamutil.IsSequenceConflict(err) {
 		return fmt.Errorf("failed to delete push subscription by capability: %w", err)
 	}
 	return nil
@@ -611,7 +589,7 @@ func (c *ChattoCore) GetUserPushSubscriptions(ctx context.Context, userID string
 	var subscriptions []*runtimestatev1.PushSubscription
 	for _, key := range keys {
 		entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-		if isPushRuntimeStateKeyAbsent(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
 		}
 		if err != nil {
@@ -655,7 +633,7 @@ func (c *ChattoCore) deleteExpiredPushSubscription(ctx context.Context, userID, 
 		return err
 	}
 	err := c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(revision))
-	if err != nil && !isPushRuntimeStateKeyAbsent(err) && !jetstreamutil.IsSequenceConflict(err) {
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) && !jetstreamutil.IsSequenceConflict(err) {
 		return fmt.Errorf("failed to delete expired push subscription: %w", err)
 	}
 	return nil
@@ -674,7 +652,7 @@ func (c *ChattoCore) DeleteAllUserPushSubscriptions(ctx context.Context, userID 
 	var cleanupErrors []error
 	for _, key := range keys {
 		entry, err := c.storage.runtimeStateKV.Get(ctx, key)
-		if isPushRuntimeStateKeyAbsent(err) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue
 		}
 		if err != nil {
@@ -688,7 +666,7 @@ func (c *ChattoCore) DeleteAllUserPushSubscriptions(ctx context.Context, userID 
 			// damaged payload cannot be decoded. Erase it first; the global
 			// reconciler separately removes unusable or orphaned owner records.
 			deleteErr := c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
-			if deleteErr == nil || isPushRuntimeStateKeyAbsent(deleteErr) {
+			if deleteErr == nil || errors.Is(deleteErr, jetstream.ErrKeyNotFound) {
 				deleted++
 				cleanupErrors = append(cleanupErrors, fmt.Errorf("decode push subscription %s during deletion: %w", key, err))
 				continue
@@ -704,7 +682,7 @@ func (c *ChattoCore) DeleteAllUserPushSubscriptions(ctx context.Context, userID 
 		}
 
 		err = c.storage.runtimeStateKV.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
-		if err != nil && !isPushRuntimeStateKeyAbsent(err) {
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			// A revision conflict means a concurrent registration replaced the
 			// credentials. Report it so the durable delivery retries and removes
 			// the newer exact revision rather than acknowledging partial cleanup.

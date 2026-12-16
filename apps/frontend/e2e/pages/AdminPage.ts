@@ -17,7 +17,7 @@ export class AdminPage {
 
   /** The sidebar navigation container (inside ServerSidebar component) */
   get sidebar(): Locator {
-    return this.page.locator('nav').first();
+    return this.page.getByTestId('server-sidebar');
   }
 
   /** The main content area (flex-1 div containing the page content) */
@@ -141,7 +141,7 @@ export class AdminPage {
    * Navigate to a specific role's page.
    */
   async gotoRole(roleName: string): Promise<void> {
-    await this.page.goto(routes.serverAdminPermission(roleName));
+    await this.page.goto(routes.serverAdminRole(roleName));
   }
 
   async navigateToGeneral(): Promise<void> {
@@ -161,7 +161,7 @@ export class AdminPage {
 
   async navigateToSettings(): Promise<void> {
     await this.settingsLink.click();
-    await this.page.waitForURL(routes.settingsAppearance);
+    await this.page.waitForURL(routes.settingsOverview);
   }
 
   async navigateBackToChat(): Promise<void> {
@@ -468,24 +468,43 @@ export class AdminPage {
    */
   async expectSystemConnected(): Promise<void> {
     await expect(this.page.getByText('NATS Broker')).toBeVisible();
-    await expect(this.page.getByText('Connected')).toBeVisible({
+    await expect(this.page.getByText('Connected', { exact: true })).toBeVisible({
       timeout: TIMEOUTS.REALTIME_EVENT
     });
   }
 
   /**
-   * Assert that system stat cards are visible.
+   * Assert that the health summary, stat cards, and usage panel of the System
+   * Overview tab are visible.
    */
   async expectSystemStatsVisible(): Promise<void> {
-    await expect(this.mainContent.getByText('JetStream Account')).toBeVisible();
-    await expect(this.mainContent.getByText('File Storage')).toBeVisible();
-    await expect(this.mainContent.getByText('Memory Storage')).toBeVisible();
-    await expect(this.mainContent.getByText('Stream Capacity')).toBeVisible();
-    await expect(this.mainContent.getByText('Consumer Capacity')).toBeVisible();
-    await expect(this.mainContent.getByText('Stream Activity')).toBeVisible();
-    await expect(this.mainContent.getByText('Stream Summary')).toBeVisible();
-    await expect(this.mainContent.getByText('Consumer Summary')).toBeVisible();
-    await expect(this.mainContent.getByText('Projection Summary')).toBeVisible();
+    await expect(this.mainContent.getByTestId('system-health-overall')).toBeVisible();
+    await expect(this.mainContent.getByText('Stored Data', { exact: true })).toBeVisible();
+    await expect(this.mainContent.getByText('JetStream Usage', { exact: true })).toBeVisible();
+    await expect(this.mainContent.getByText('File Storage', { exact: true })).toBeVisible();
+    await expect(this.mainContent.getByText('Memory Storage', { exact: true })).toBeVisible();
+  }
+
+  /**
+   * Open the Streams, Projections, and Workers tabs of the System page and
+   * assert that each tab shows its details.
+   */
+  async expectSystemSectionTabsWork(): Promise<void> {
+    const tabs = this.page.getByRole('navigation', { name: 'System sections' });
+
+    await tabs.getByRole('link', { name: /^Streams/ }).click();
+    await expect(this.page).toHaveURL(/\/manage\/server\/system\/streams$/);
+    await expect(
+      this.page.getByRole('columnheader', { name: 'Stream', exact: true })
+    ).toBeVisible();
+
+    await tabs.getByRole('link', { name: /^Projections/ }).click();
+    await expect(this.page).toHaveURL(/\/manage\/server\/system\/projections$/);
+    await expect(this.page.getByText('Projection Summary', { exact: true })).toBeVisible();
+
+    await tabs.getByRole('link', { name: /^Workers/ }).click();
+    await expect(this.page).toHaveURL(/\/manage\/server\/system\/workers$/);
+    await expect(this.page.getByText('Background Workers', { exact: true })).toBeVisible();
   }
 
   /**
@@ -563,14 +582,14 @@ export class AdminPage {
     return this.page.getByLabel(/^Name\*?$/);
   }
 
-  /** MOTD input — on /manage/server/general. */
+  /** MOTD composer editor — on /manage/server/general. */
   get motdInput(): Locator {
-    return this.page.getByRole('textbox', { name: 'Message of the Day', exact: true });
+    return this.page.getByTestId('server-motd-editor');
   }
 
-  /** Welcome Message textarea — on /manage/server/general. */
+  /** Welcome Message composer editor — on /manage/server/general. */
   get welcomeMessageInput(): Locator {
-    return this.page.getByLabel('Welcome Message');
+    return this.page.getByTestId('server-welcome-message-editor');
   }
 
   /** Save button — copy varies by page. */
@@ -611,11 +630,11 @@ export class AdminPage {
       dirty = true;
     }
     if (options.motd !== undefined) {
-      await this.motdInput.fill(options.motd);
+      await this.typeMarkdown(this.motdInput, options.motd);
       dirty = true;
     }
     if (options.welcomeMessage !== undefined) {
-      await this.welcomeMessageInput.fill(options.welcomeMessage);
+      await this.typeMarkdown(this.welcomeMessageInput, options.welcomeMessage);
       dirty = true;
     }
     if (dirty) {
@@ -624,6 +643,23 @@ export class AdminPage {
         timeout: TIMEOUTS.UI_STANDARD
       });
     }
+  }
+
+  /**
+   * Replace the text of a composer editor. Typing applies the visual editor's
+   * Markdown input rules, so `**bold**` becomes bold as it does for a person.
+   */
+  private async typeMarkdown(editor: Locator, text: string): Promise<void> {
+    // `fill('')` on a rich-text editor can return before the editor accepts
+    // the edit, and the old text then stays. Clear the editor as a person
+    // does, and try again until it is empty.
+    await expect(async () => {
+      await editor.click();
+      await editor.press('ControlOrMeta+A');
+      await editor.press('Backspace');
+      await expect(editor).toHaveText('', { timeout: 1_000 });
+    }).toPass({ timeout: TIMEOUTS.UI_STANDARD });
+    if (text) await editor.pressSequentially(text);
   }
 
   /**
@@ -658,15 +694,15 @@ export class AdminPage {
    */
   async expectMotd(value: string): Promise<void> {
     await this.ensureOn(routes.serverAdminGeneral);
-    await expect(this.motdInput).toHaveValue(value);
+    await expect(this.motdInput).toHaveText(value);
   }
 
   /**
-   * Assert that the welcome message input has a specific value. The field
+   * Assert that the welcome message editor shows a specific text. The field
    * lives on /manage/server/general (Messages panel).
    */
   async expectWelcomeMessage(value: string): Promise<void> {
     await this.ensureOn(routes.serverAdminGeneral);
-    await expect(this.welcomeMessageInput).toHaveValue(value);
+    await expect(this.welcomeMessageInput).toHaveText(value);
   }
 }

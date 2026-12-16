@@ -4,16 +4,17 @@
   import type { RunDetail } from '$lib/runs.ts';
   import { isRunWaiting, summarizeRunActivity } from '$lib/run-activity.ts';
   import { duration } from '$lib/runs.ts';
-  import { runLogRows } from '$lib/run-log.ts';
+  import { activityLogRows, runLogRows } from '$lib/run-log.ts';
   import { buildTimeline, findActivity } from '$lib/timeline.ts';
   import StatusBadge from './StatusBadge.svelte';
   import Timeline from './Timeline.svelte';
-  import Usage from './Usage.svelte';
+  import RunUsage from './RunUsage.svelte';
   import RunValue from './RunValue.svelte';
   import RunOutput from './RunOutput.svelte';
   import RunLog from './RunLog.svelte';
   import ActivityInspector from './ActivityInspector.svelte';
   import ActivityDetails from './ActivityDetails.svelte';
+  import RunMessageComposer from './RunMessageComposer.svelte';
 
   let { run, connection }: { run: RunDetail; connection: string } = $props();
   let cancelling = $state(false);
@@ -25,12 +26,17 @@
   let selected = $state('');
   let tab = $state<'log' | 'timeline'>('log');
   let currentActivity = $derived(summarizeRunActivity(run));
-  let pendingInputs = $derived(currentActivity?.pendingInputs ?? 0);
-  let nodes = $derived(buildTimeline(run.events, run.status));
+  let waiting = $derived(isRunWaiting(currentActivity));
+  let events = $derived(run.events);
+  let status = $derived(run.status);
+  let nodes = $derived(buildTimeline(events, status));
   let activity = $derived(findActivity(nodes, selected));
   let elapsed = $derived(run.durationMs ?? Math.max(0, now - run.startedAt));
-  let quietFor = $derived(Math.max(0, elapsed - (run.events.at(-1)?.timestamp ?? 0)));
-  let logs = $derived(runLogRows(run.events));
+  let quietFor = $derived(
+    Math.max(0, elapsed - (run.lastEventAt ?? events.at(-1)?.timestamp ?? 0))
+  );
+  let logs = $derived(runLogRows(events));
+  let activities = $derived(activityLogRows(events, status, nodes));
   const wide = new MediaQuery('(min-width: 96rem)', false);
   const paneTitleId = $props.id();
 
@@ -92,29 +98,17 @@
     <div class="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
       <div class="min-w-0 flex-1">
         <h1 class="m-0 wrap-anywhere text-xl font-semibold tracking-tight sm:text-2xl">
-          {run.workflow}
+          {run.title ?? run.workflow}
         </h1>
         <div
           class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-base-content/55 tabular-nums"
         >
-          <span
-            >{run.source === 'web'
-              ? 'Started from web'
-              : run.source === 'cli'
-                ? 'Started with runling run'
-                : run.source === 'source'
-                  ? `Source ${run.sourceName ?? run.webhook}`
-                  : `Webhook /${run.webhook}`}</span
-          >
-          <time datetime={new Date(run.startedAt).toISOString()}
-            >{new Date(run.startedAt).toLocaleString()}</time
-          >
+          {#if run.title}<span>{run.workflow}</span>{/if}
           <span>{duration(elapsed)}</span>
-          <span title={connection}>{connection}</span>
         </div>
       </div>
       <div class="flex shrink-0 items-center gap-2">
-        <StatusBadge status={run.status} waiting={isRunWaiting(currentActivity)} />
+        <StatusBadge status={run.status} {waiting} />
         {#if run.status === 'running'}
           <button
             class="btn btn-ghost btn-sm gap-1.5 text-xs text-base-content/65 hover:bg-error/10 hover:text-error focus-visible:outline-error"
@@ -135,11 +129,13 @@
         {/if}
       </div>
     </div>
-    {#if pendingInputs}<p class="mt-2 text-sm text-warning">
-        {pendingInputs}
-        {pendingInputs === 1 ? 'input' : 'inputs'} pending
-      </p>{/if}
-    {#if run.status === 'running' && !isRunWaiting(currentActivity) && quietFor >= 120_000}
+    {#if waiting && currentActivity}
+      <p class="mt-2 text-sm text-base-content/70">
+        {currentActivity.step ?? 'The workflow'} waits for a message ({duration(
+          Math.max(0, elapsed - currentActivity.startedAt)
+        )}).
+      </p>
+    {:else if run.status === 'running' && quietFor >= 120_000}
       <p class="mt-2 text-sm text-warning" role="status">
         No recorded activity for {duration(quietFor)}. Last reported status: running.
       </p>
@@ -150,35 +146,50 @@
     {:else if run.error}
       <p class="mt-2 text-sm text-error" role="alert">{run.error}</p>
     {/if}
-    <div class="mt-2 flex min-w-0 items-center gap-1 text-xs text-base-content/60">
-      <span class="select-text truncate" title={reference}>{reference}</span>
-      <button
-        class="btn btn-ghost btn-square btn-xs shrink-0"
-        onclick={copyReference}
-        aria-label="Copy run reference"
-        title="Copy run reference"
-      >
-        <span
-          class={copiedReference === reference
-            ? 'icon-[lucide--check] size-3.5'
-            : 'icon-[lucide--copy] size-3.5'}
-          aria-hidden="true"
-        ></span>
-      </button>
-    </div>
-    <p class="sr-only" role="status">
-      {copiedReference === reference ? 'Run reference copied.' : ''}
-    </p>
-    {#if failedReference === reference}<p class="text-xs text-error" role="alert">
-        Could not copy. Select the reference and copy it manually.
-      </p>{/if}
-    <details class="mt-2 text-sm 2xl:hidden">
+    <RunUsage usage={run.usage} />
+    <details class="text-sm">
       <summary
         class="w-fit cursor-pointer text-xs text-base-content/65 hover:text-base-content focus-visible:outline-2 focus-visible:outline-primary"
         >Run details</summary
       >
       <div class="mt-3 max-h-[40vh] space-y-4 overflow-auto pb-2">
-        <Usage usage={run.usage} detail />
+        <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-base-content/70">
+          <span
+            >{run.source === 'web'
+              ? 'Started from web'
+              : run.source === 'cli'
+                ? 'Started with runling run'
+                : run.source === 'source'
+                  ? `Source ${run.sourceName ?? run.webhook}`
+                  : `Webhook /${run.webhook}`}</span
+          >
+          <time datetime={new Date(run.startedAt).toISOString()}
+            >{new Date(run.startedAt).toLocaleString()}</time
+          >
+          <span>{connection}</span>
+        </div>
+        <div class="flex min-w-0 items-center gap-1 text-xs text-base-content/70">
+          <span class="select-text truncate" title={reference}>{reference}</span>
+          <button
+            class="btn btn-ghost btn-square btn-xs shrink-0"
+            onclick={copyReference}
+            aria-label="Copy run reference"
+            title="Copy run reference"
+          >
+            <span
+              class={copiedReference === reference
+                ? 'icon-[lucide--check] size-3.5'
+                : 'icon-[lucide--copy] size-3.5'}
+              aria-hidden="true"
+            ></span>
+          </button>
+        </div>
+        <p class="sr-only" role="status">
+          {copiedReference === reference ? 'Run reference copied.' : ''}
+        </p>
+        {#if failedReference === reference}<p class="text-xs text-error" role="alert">
+            Could not copy. Select the reference and copy it manually.
+          </p>{/if}
         <div class="grid gap-4 xl:grid-cols-2">
           <RunValue value={run.input} kind="input" />
           <RunOutput {run} />
@@ -223,7 +234,9 @@
           aria-label="Log"
         >
           <RunLog
-            rows={logs}
+            runId={run.id}
+            detailedRows={logs}
+            compactRows={activities}
             running={run.status === 'running'}
             selectedActivity={selected}
             onselectActivity={(id) => (selected = id)}
@@ -241,6 +254,7 @@
           </div>
           {#if nodes.length}
             <Timeline
+              runId={run.id}
               {nodes}
               {selected}
               onselect={(id) => (selected = selected === id ? '' : id)}
@@ -261,31 +275,27 @@
           {/if}
         </div>
       {/if}
+      {#if run.status === 'running'}
+        {#key run.id}<RunMessageComposer runId={run.id} />{/key}
+      {/if}
     </div>
-    <aside
-      class="hidden min-h-0 min-w-[25rem] w-[40%] max-w-[48rem] flex-col border-l border-base-300 2xl:flex"
-      aria-label="Details pane"
-    >
-      {#if activity}
+    {#if activity && wide.current}<aside
+        class="hidden min-h-0 min-w-[25rem] w-[40%] max-w-[48rem] flex-col border-l border-base-300 2xl:flex"
+        aria-label="Details pane"
+      >
         <ActivityDetails
+          runId={run.id}
+          running={run.status === 'running'}
           {activity}
           {elapsed}
           titleId={paneTitleId}
           onclose={() => (selected = '')}
         />
-      {:else}
-        <div class="shrink-0 border-b border-base-300 px-5 py-4">
-          <h2 class="text-lg font-medium">Run details</h2>
-        </div>
-        <div class="min-h-0 space-y-5 overflow-auto px-5 py-5">
-          <Usage usage={run.usage} detail />
-          <RunValue value={run.input} kind="input" />
-          <RunOutput {run} />
-        </div>
-      {/if}
-    </aside>
+      </aside>{/if}
   </div>
   {#if activity && !wide.current}<ActivityInspector
+      runId={run.id}
+      running={run.status === 'running'}
       {activity}
       {elapsed}
       onclose={() => (selected = '')}

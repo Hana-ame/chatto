@@ -5,16 +5,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core/neighborhood"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	cachestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	discoveryv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	discoveryv1 "hmans.de/chatto/internal/pb/chatto/discovery/v1"
 )
 
 const discoveryCacheControl = "public, no-cache"
@@ -39,16 +43,22 @@ func (s *serverDiscoveryService) GetServer(ctx context.Context, _ *connect.Reque
 			return nil, connectInternalError(err)
 		}
 	}
+	// Discovery reports the local projection as a UI hint. Account creation
+	// independently catches up and checks admission under OCC.
+	admission := evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_OPEN
+	if s.api.core != nil {
+		admission = s.api.core.ConfigModel().RegistrationAdmission()
+	}
 	directLoginEnabled := s.api.config.Auth.DirectLoginOrDefault()
 	response := &discoveryv1.GetServerResponse{
 		Profile:       profile,
 		SetupRequired: setupRequired,
 		Login: &apiv1.ServerLogin{
-			DirectRegistrationEnabled: s.api.config.Auth.DirectRegistrationOrDefault() && !setupRequired,
+			DirectRegistrationEnabled: s.api.config.Auth.DirectRegistrationEnabled() && !setupRequired,
 			DirectLoginEnabled:        &directLoginEnabled,
 			Providers:                 apiAuthProviders(s.api.config.Auth.PublicProviders()),
 			AuthorizeUrl:              "/oauth/authorize",
-			AccountCreationPolicy:     apiAccountCreationPolicy(s.api.config.Auth.AccountCreationPolicyOrDefault()),
+			AccountCreationPolicy:     apiAccountCreationPolicy(admission),
 		},
 	}
 	if callInfo, ok := connect.CallInfoForHandlerContext(ctx); ok && callInfo.HTTPMethod() == http.MethodGet {
@@ -63,9 +73,7 @@ func (s *serverDiscoveryService) GetServer(ctx context.Context, _ *connect.Reque
 		if ifNoneMatch(callInfo.RequestHeader().Get("If-None-Match"), etag) {
 			return nil, connect.NewNotModifiedError(cacheHeaders)
 		}
-		for name, values := range cacheHeaders {
-			callInfo.ResponseHeader()[name] = values
-		}
+		maps.Copy(callInfo.ResponseHeader(), cacheHeaders)
 	}
 	return connect.NewResponse(response), nil
 }
@@ -86,11 +94,24 @@ func (s *serverDiscoveryService) ListNeighbors(ctx context.Context, _ *connect.R
 		if ifNoneMatch(callInfo.RequestHeader().Get("If-None-Match"), etag) {
 			return nil, connect.NewNotModifiedError(cacheHeaders)
 		}
-		for name, values := range cacheHeaders {
-			callInfo.ResponseHeader()[name] = values
-		}
+		maps.Copy(callInfo.ResponseHeader(), cacheHeaders)
 	}
 	return connect.NewResponse(response), nil
+}
+
+// neighborhoodImageURL returns the signed remote image path of one
+// Neighborhood profile image, or nil when there is no usable image. Records
+// from older versions can hold a relative source URL, so the URL resolves
+// against the origin of the record.
+func (s *serverDiscoveryService) neighborhoodImageURL(origin string, image *cachestatev1.NeighborhoodImage, preset remoteimage.Preset) *string {
+	if image.GetSourceUrl() == "" {
+		return nil
+	}
+	sourceURL, ok := neighborhood.ResolveImageURL(origin, image.GetSourceUrl())
+	if !ok {
+		return nil
+	}
+	return new(s.api.core.RemoteImagePath(preset, sourceURL))
 }
 
 func (s *serverDiscoveryService) ListNeighborhoodServers(ctx context.Context, _ *connect.Request[discoveryv1.ListNeighborhoodServersRequest]) (*connect.Response[discoveryv1.ListNeighborhoodServersResponse], error) {
@@ -102,20 +123,17 @@ func (s *serverDiscoveryService) ListNeighborhoodServers(ctx context.Context, _ 
 		Servers:     make([]*discoveryv1.NeighborhoodServer, 0, len(directory.GetServers())),
 		RefreshedAt: directory.GetRefreshedAt(),
 	}
-	// Image URLs are server-relative paths, so they always name the origin
-	// that the client called, also one that the server does not configure. A
-	// client accepts a cached image only from the server that it called.
+	// Image URLs are server-relative remote image paths, so they always name
+	// the origin that the client called, also one that the server does not
+	// configure. A client accepts a cached image only from the server that it
+	// called.
 	for _, record := range directory.GetServers() {
 		profile := &apiv1.ServerPublicProfile{Name: record.GetName(), Version: record.GetVersion()}
 		if description := record.GetDescription(); description != "" {
-			profile.Description = stringPtr(description)
+			profile.Description = new(description)
 		}
-		if logo := record.GetLogo(); logo != nil {
-			profile.LogoUrl = stringPtr(core.NeighborhoodImagePath(logo.GetObjectName()))
-		}
-		if banner := record.GetBanner(); banner != nil {
-			profile.BannerUrl = stringPtr(core.NeighborhoodImagePath(banner.GetObjectName()))
-		}
+		profile.LogoUrl = s.neighborhoodImageURL(record.GetOrigin(), record.GetLogo(), remoteimage.PresetAvatar)
+		profile.BannerUrl = s.neighborhoodImageURL(record.GetOrigin(), record.GetBanner(), remoteimage.PresetBanner)
 		response.Servers = append(response.Servers, &discoveryv1.NeighborhoodServer{
 			Origin:               record.GetOrigin(),
 			Profile:              profile,
@@ -132,18 +150,20 @@ func (s *serverDiscoveryService) ListNeighborhoodServers(ctx context.Context, _ 
 		if ifNoneMatch(callInfo.RequestHeader().Get("If-None-Match"), etag) {
 			return nil, connect.NewNotModifiedError(cacheHeaders)
 		}
-		for name, values := range cacheHeaders {
-			callInfo.ResponseHeader()[name] = values
-		}
+		maps.Copy(callInfo.ResponseHeader(), cacheHeaders)
 	}
 	return connect.NewResponse(response), nil
 }
 
-func apiAccountCreationPolicy(policy string) apiv1.AccountCreationPolicy {
-	if policy == config.AccountCreationPolicyInviteOnly {
+func apiAccountCreationPolicy(policy evtv1.RegistrationAdmission) apiv1.AccountCreationPolicy {
+	switch policy {
+	case evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_UNSPECIFIED, evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_OPEN:
+		return apiv1.AccountCreationPolicy_ACCOUNT_CREATION_POLICY_OPEN
+	case evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY:
 		return apiv1.AccountCreationPolicy_ACCOUNT_CREATION_POLICY_INVITE_ONLY
+	default:
+		return apiv1.AccountCreationPolicy_ACCOUNT_CREATION_POLICY_UNSPECIFIED
 	}
-	return apiv1.AccountCreationPolicy_ACCOUNT_CREATION_POLICY_OPEN
 }
 
 func discoveryResponseETag(response proto.Message) (string, error) {
@@ -183,10 +203,10 @@ func (a *API) serverProfile(ctx context.Context, options serverProfileOptions) (
 	if a.core != nil && a.core.ConfigModel() != nil {
 		cm := a.core.ConfigModel()
 		if welcome := cm.GetEffectiveWelcomeMessage(); welcome != "" {
-			profile.WelcomeMessage = stringPtr(welcome)
+			profile.WelcomeMessage = new(welcome)
 		}
 		if cfg := cm.GetServerConfig(); cfg != nil && cfg.GetDescription() != "" {
-			profile.Description = stringPtr(cfg.GetDescription())
+			profile.Description = new(cfg.GetDescription())
 		}
 	}
 
@@ -197,7 +217,7 @@ func (a *API) serverProfile(ctx context.Context, options serverProfileOptions) (
 				return nil, err
 			}
 		} else if u != "" {
-			profile.BannerUrl = stringPtr(a.absolutizeServerURL(ctx, u))
+			profile.BannerUrl = new(a.absolutizeServerURL(ctx, u))
 		}
 		lw, lh := 256, 256
 		if u, err := a.core.GetServerLogoURL(ctx, &lw, &lh, "cover"); err != nil {
@@ -205,7 +225,7 @@ func (a *API) serverProfile(ctx context.Context, options serverProfileOptions) (
 				return nil, err
 			}
 		} else if u != "" {
-			profile.LogoUrl = stringPtr(a.absolutizeServerURL(ctx, u))
+			profile.LogoUrl = new(a.absolutizeServerURL(ctx, u))
 		}
 	}
 

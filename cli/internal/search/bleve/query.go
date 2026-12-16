@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +16,7 @@ import (
 	blevequery "github.com/blevesearch/bleve/v2/search/query"
 	"google.golang.org/protobuf/proto"
 
-	searchv1 "hmans.de/chatto/internal/pb/chatto/search/v1"
+	searchv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/search/v1"
 )
 
 var errInvalidCursor = fmt.Errorf("invalid search cursor")
@@ -32,8 +34,13 @@ type cursor struct {
 }
 
 func (p *Projection) query(ctx context.Context, request *searchv1.QueryRequest) (*searchv1.QueryResponse, error) {
+	locked := p.diagnostics.beginRead()
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	defer locked()()
+	if p.index == nil {
+		return nil, fmt.Errorf("search index is closed")
+	}
 	query, err := buildQuery(request, p.languages)
 	if err != nil {
 		return nil, err
@@ -81,7 +88,13 @@ func (p *Projection) query(ctx context.Context, request *searchv1.QueryRequest) 
 	}
 	if hasMore {
 		last := hits[len(hits)-1]
-		encoded, err := json.Marshal(cursor{QueryHash: hash, Sort: last.Sort})
+		sortValues := slices.Clone(last.Sort)
+		if request.GetOrder() == searchv1.SearchOrder_SEARCH_ORDER_RELEVANCE {
+			// Bleve returns "_score" in Sort, but SearchAfter needs the
+			// numeric score. Preserve its precision and the tie-break values.
+			sortValues[0] = strconv.FormatFloat(last.Score, 'g', -1, 64)
+		}
+		encoded, err := json.Marshal(cursor{QueryHash: hash, Sort: sortValues})
 		if err != nil {
 			return nil, err
 		}

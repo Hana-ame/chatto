@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Hjälp",
     "toggle_sidebar": "Växla sidofältet",
     "notifications": "Aviseringar",
     "open_quick_switcher": "Öppna snabbväxeln",
-    "quick_switcher_shortcut": "Snabbväxling (Cmd+K)",
     "realtime_paused": "Realtidsuppdateringar pausade. Återansluter...",
     "update_available": "En ny version är tillgänglig",
     "reload": "Ladda om",
-    "sign_out": "Logga ut",
     "close": "Stäng",
     "auth_status": {
       "origin_title": "Sessionen har löpt ut",
@@ -65,12 +64,14 @@
       "loading": "Laddar..."
     },
     "image_modal": {
+      "open_larger": "Öppna större",
       "previous": "Föregående bild",
       "next": "Nästa bild",
       "fallback_alt": "Bild",
       "zoom_in": "Zooma in",
       "zoom_out": "Zooma ut",
       "fit": "Anpassa",
+      "pause_animation": "Pausa animeringen",
       "details": "Detaljer",
       "file_type": "Filtyp"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Laddar...",
       "empty": "Inga matchningar",
-      "clear": "Rensa"
+      "clear": "Rensa",
+      "remove": "Ta bort {label}"
     },
     "expiry": {
       "24h": "24 timmar",
@@ -93,8 +95,7 @@
       "error_future": "Förfallodatumet måste vara i framtiden."
     },
     "form": {
-      "required": "Krävs",
-      "max_bytes": "Högst {max} byte; vissa tecken använder mer än en byte."
+      "required": "Krävs"
     },
     "dates": {
       "today": "Idag",

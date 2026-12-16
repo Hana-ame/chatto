@@ -11,12 +11,13 @@ type BootstrapConfig struct {
 	Bots           []BootstrapBot   `toml:"bots"`
 	Server         *BootstrapServer `toml:"server,commented" comment:"Seeds the server config (name) and the deployment's primary room group on first boot."`
 	LegacyInstance *BootstrapServer `toml:"instance,commented" comment:"Deprecated alias for [bootstrap.server]. Prefer [bootstrap.server]."`
+	Fixture        string           `toml:"fixture,commented" comment:"Optional YAML seed fixture with people, profiles, channels, and conversations. Applied once, also on a server that already has data; skipped when its first login exists."`
 }
 
 // BootstrapUser describes a user to create on startup in bootstrap-tag builds.
 type BootstrapUser struct {
 	Login        string `toml:"login" comment:"Required. The user's login (username)."`
-	DisplayName  string `toml:"display_name,commented" comment:"Defaults to Login if empty."`
+	DisplayName  string `toml:"display_name,commented" comment:"Defaults to the first 32 characters of the login."`
 	Email        string `toml:"email,commented" comment:"Optional. If set, added as a verified email."`
 	Password     string `toml:"password,commented" comment:"Optional. Required to log in via password; safe in plaintext because bootstrap-tag builds only."`
 	ServerRole   string `toml:"server_role,commented" comment:"Optional: owner | admin | moderator."`
@@ -38,7 +39,7 @@ func (u BootstrapUser) RoleOrDefault() string {
 type BootstrapBot struct {
 	Bio                string   `toml:"bio,commented" comment:"Optional public Markdown bio. Applied only on first boot."`
 	Login              string   `toml:"login" comment:"Required. The bot's login name."`
-	DisplayName        string   `toml:"display_name,commented" comment:"Defaults to Login if empty."`
+	DisplayName        string   `toml:"display_name,commented" comment:"Defaults to the first 32 characters of the login."`
 	OwnerLogin         string   `toml:"owner_login" comment:"Required. Login name of a bootstrapped human owner."`
 	APIKeyName         string   `toml:"api_key_name,commented" comment:"Optional display name for the initial API key."`
 	CredentialFile     string   `toml:"credential_file" comment:"Required. File that receives the show-once API key with mode 0600."`
@@ -57,10 +58,8 @@ func (c BootstrapConfig) ServerOrDefault() *BootstrapServer {
 }
 
 // BootstrapServer describes the server to seed on startup in bootstrap-tag
-// builds. Per ADR-027 there is no separate "space" concept any more — the
-// server is the product surface. The bootstrap creates whatever underlying storage
-// records (notably a primary space) the data layer still needs, but those
-// are internal: operators only configure the server's name.
+// builds. Operators configure only the server's name; the bootstrap creates
+// the records that the data layer needs.
 type BootstrapServer struct {
 	Name  string   `toml:"name" comment:"Required. The instance's display name."`
 	Rooms []string `toml:"rooms,commented" comment:"Optional. Auto-join rooms created on the instance; defaults to announcements + general."`

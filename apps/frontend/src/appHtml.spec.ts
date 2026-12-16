@@ -58,6 +58,7 @@ function runThemeScript({
   preferences,
   legacyTheme,
   systemDark,
+  systemReducedMotion = false,
   storedLocale,
   legacyStoredLocale,
   browserLanguages,
@@ -67,6 +68,7 @@ function runThemeScript({
   preferences?: unknown;
   legacyTheme?: string;
   systemDark: boolean;
+  systemReducedMotion?: boolean;
   storedLocale?: string;
   legacyStoredLocale?: string;
   browserLanguages?: string[];
@@ -134,9 +136,9 @@ function runThemeScript({
       ? { navigator: { languages: browserLanguages, language: browserLanguages[0] } }
       : {}),
     window: {
-      matchMedia: () => ({
+      matchMedia: (query: string) => ({
         get matches() {
-          return dark;
+          return query === '(prefers-reduced-motion: reduce)' ? systemReducedMotion : dark;
         },
         addEventListener: (_type: string, handler: () => void) => {
           changeHandler = handler;
@@ -156,6 +158,28 @@ function runThemeScript({
     }
   };
 }
+
+describe('app.html animation preference bootstrap', () => {
+  it.each([
+    [undefined, false, 'automatic', 'full'],
+    [undefined, true, 'automatic', 'reduced'],
+    ['invalid', true, 'automatic', 'reduced'],
+    ['automatic', true, 'automatic', 'reduced'],
+    ['enabled', true, 'enabled', 'full'],
+    ['disabled', false, 'disabled', 'reduced']
+  ])(
+    'resolves %s with system reduced motion %s before first paint',
+    (animations, systemReducedMotion, preference, motion) => {
+      const { root } = runThemeScript({
+        preferences: { animations },
+        systemDark: false,
+        systemReducedMotion
+      });
+      expect(root.dataset.animations).toBe(preference);
+      expect(root.dataset.motion).toBe(motion);
+    }
+  );
+});
 
 function firstPaintDirection(locale: string): string {
   if (!directionFunction) throw new Error('textDirection function not found');
@@ -256,6 +280,43 @@ describe('app.html metadata', () => {
 
     expect(metadata.width).toBe(32);
     expect(metadata.height).toBe(32);
+  });
+
+  it('keeps the Android notification badge white with a transparent background', async () => {
+    const badge = sharp(
+      fileURLToPath(new URL('../static/icons/notification-badge.png', import.meta.url))
+    );
+    const metadata = await badge.metadata();
+    expect(metadata.format).toBe('png');
+    expect(metadata.width).toBe(96);
+    expect(metadata.height).toBe(96);
+    expect(metadata.hasAlpha).toBe(true);
+
+    const { data, info } = await badge.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    let transparentPixels = 0;
+    let opaquePixels = 0;
+    let colouredPixels = 0;
+    for (let offset = 0; offset < data.length; offset += info.channels) {
+      const alpha = data[offset + 3];
+      if (alpha === 0) transparentPixels += 1;
+      if (alpha === 255) opaquePixels += 1;
+      if (alpha > 0 && data.subarray(offset, offset + 3).some((value) => value !== 255)) {
+        colouredPixels += 1;
+      }
+    }
+
+    expect(transparentPixels).toBeGreaterThan(0);
+    expect(opaquePixels).toBeGreaterThan(0);
+    expect(colouredPixels).toBe(0);
+    expect(data[3]).toBe(0);
+
+    // Eyes, nose, and mouth must remain holes when Android masks the artwork.
+    const alphaAt = (x: number, y: number) => data[(y * info.width + x) * info.channels + 3];
+    expect(alphaAt(28, 57)).toBe(0);
+    expect(alphaAt(68, 57)).toBe(0);
+    expect(alphaAt(48, 51)).toBe(0);
+    expect(alphaAt(48, 70)).toBe(0);
+    expect(alphaAt(48, 40)).toBe(255);
   });
 });
 
@@ -523,14 +584,14 @@ describe('app.html locale bootstrap', () => {
     expect(root.dir).toBe('ltr');
   });
 
-  it('uses the stored locale before browser languages', () => {
+  it.each(['fr-CA', 'el'])('uses stored %s before browser languages', (locale) => {
     const { root } = runThemeScript({
       systemDark: false,
-      storedLocale: 'fr-CA',
+      storedLocale: locale,
       browserLanguages: ['en-US']
     });
 
-    expect(root.lang).toBe('fr-CA');
+    expect(root.lang).toBe(locale);
   });
 
   it('migrates the former Paraglide storage key', () => {
@@ -608,6 +669,9 @@ describe('app.html locale bootstrap', () => {
     ['tr', 'tr-TR'],
     ['cs', 'cs-CZ'],
     ['ru', 'ru-RU'],
+    ['el', 'el'],
+    ['el-GR', 'el'],
+    ['el-CY', 'el'],
     ['ar', 'ar'],
     ['ar-EG', 'ar'],
     ['he', 'he-IL']

@@ -2,8 +2,8 @@ package cmd
 
 import (
 	"context"
-	"hmans.de/chatto/internal/pb/chatto/core/key_material/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/key_material/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +13,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/kms"
+	"github.com/chattocorp/chatto/cli/internal/kms"
 )
 
 func TestEncryptDecryptKeysRoundTrip(t *testing.T) {
@@ -193,6 +193,14 @@ func TestKeysExportImportRoundTrip(t *testing.T) {
 	}
 
 	// --- Verify: importing again skips existing keys ---
+
+	imported, skippedExisting, _, err = importKeys(ctx, dstKV, decrypted)
+	if err != nil {
+		t.Fatal("second importKeys failed:", err)
+	}
+	if imported != 0 || skippedExisting != len(testKeys) {
+		t.Errorf("second import imported=%d skipped_existing=%d, want 0/%d", imported, skippedExisting, len(testKeys))
+	}
 
 	for _, key := range decrypted {
 		if _, err := dstKV.Create(ctx, keyRefForImport(key), key.Key); err == nil {

@@ -5,28 +5,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
 )
 
 func TestChattoCore_PostMessage(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room (required for posting messages)
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -88,8 +91,7 @@ func TestMessageModelPostMessageCreatesEmptyThreadAndFollowsAuthor(t *testing.T)
 	require.NotNil(t, result.Event)
 	require.Empty(t, result.Event.GetMessagePosted().GetInThread())
 
-	metadata, err := chatto.GetThreadMetadata(ctx, KindChannel, room.Id, result.Event.Id)
-	require.NoError(t, err)
+	metadata := chatto.GetThreadMetadata(result.Event.Id)
 	require.True(t, metadata.Exists)
 	require.Zero(t, metadata.ReplyCount)
 	following, err := chatto.IsFollowingThread(ctx, KindChannel, user.Id, room.Id, result.Event.Id)
@@ -284,8 +286,27 @@ func TestPostMessageRejectsEchoAsThreadRoot(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidArgument)
 }
 
+// postMessageAssetWaitKey marks the context of the PostMessage call under
+// test, so the asset wait override ignores waits from background workers.
+type postMessageAssetWaitKey struct{}
+
 func TestPostMessageWaitsForAssetProjectionMessageBody(t *testing.T) {
-	core, _ := setupTestCore(t)
+	core, _ := newTestCore(t)
+	// Install the override before startup: background workers also wait for
+	// the asset projection, so the field must not change while they run.
+	var (
+		waitMu sync.Mutex
+		waited events.StreamPosition
+	)
+	core.assetModel.waitForAssetsOverride = func(ctx context.Context, pos events.StreamPosition) error {
+		if ctx.Value(postMessageAssetWaitKey{}) != nil {
+			waitMu.Lock()
+			waited = pos
+			waitMu.Unlock()
+		}
+		return core.assetModel.assets.Projector().WaitFor(ctx, pos)
+	}
+	startCoreServices(t, core)
 	ctx := testContext(t)
 	user, err := core.CreateUser(ctx, SystemActorID, "asset-wait-user", "Asset Wait User", "password123")
 	if err != nil {
@@ -299,14 +320,12 @@ func TestPostMessageWaitsForAssetProjectionMessageBody(t *testing.T) {
 		t.Fatalf("JoinRoom: %v", err)
 	}
 
-	var waited events.StreamPosition
-	core.assetModel.waitForAssetsOverride = func(_ context.Context, pos events.StreamPosition) error {
-		waited = pos
-		return core.assetModel.assets.Projector().WaitFor(ctx, pos)
-	}
-	if _, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "hello", nil, "", "", nil, false); err != nil {
+	postCtx := context.WithValue(ctx, postMessageAssetWaitKey{}, true)
+	if _, err := core.PostMessage(postCtx, KindChannel, room.Id, user.Id, "hello", nil, "", "", nil, false); err != nil {
 		t.Fatalf("PostMessage: %v", err)
 	}
+	waitMu.Lock()
+	defer waitMu.Unlock()
 	if waited.Seq == 0 || waited.SubjectFilter != evtstream.RoomAggregate(room.Id).Subject(evtstream.EventMessageBody) {
 		t.Fatalf("asset projection wait = %+v, want message_body position", waited)
 	}
@@ -487,7 +506,7 @@ func TestPublishMessageEditRejectsRetractionCommittedDuringAttempt(t *testing.T)
 
 	agg := evtstream.RoomAggregate(room.Id)
 	attempts := 0
-	_, err = chattoCore.publishMessageEdit(ctx, user.Id, agg, room.Id, posted.Id, func(_ context.Context, _ *evtv1.MessageBody, _ map[string]string) (string, error) {
+	_, err = chattoCore.publishMessageEditWithAuthorization(ctx, user.Id, agg, room.Id, posted.Id, nil, nil, "", "", nil, func(_ context.Context, _ *evtv1.MessageBody, _ map[string]string) (string, error) {
 		attempts++
 		if attempts == 1 {
 			_, published, err := chattoCore.publishMessageRetract(ctx, user.Id, KindChannel, agg, room.Id, posted.Id, nil)
@@ -524,7 +543,7 @@ func TestPublishMessageEditRebuildsBodyAfterOCCConflict(t *testing.T) {
 
 	agg := evtstream.RoomAggregate(room.Id)
 	attempts := 0
-	_, err = chattoCore.publishMessageEdit(ctx, user.Id, agg, room.Id, posted.Id, func(_ context.Context, _ *evtv1.MessageBody, _ map[string]string) (string, error) {
+	_, err = chattoCore.publishMessageEditWithAuthorization(ctx, user.Id, agg, room.Id, posted.Id, nil, nil, "", "", nil, func(_ context.Context, _ *evtv1.MessageBody, _ map[string]string) (string, error) {
 		attempts++
 		if attempts == 1 {
 			require.NoError(t, chattoCore.DeleteLinkPreviewFromMessage(ctx, user.Id, KindChannel, room.Id, posted.Id, preview.GetUrl()))
@@ -602,8 +621,8 @@ func TestChattoCore_PostMessageSchedulesVideoProcessing(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	attachment, err := core.UploadAttachment(ctx, user.Id, room.Id, "clip.mp4", "video/mp4", bytes.NewReader([]byte("video")))
@@ -668,9 +687,9 @@ func TestChattoCore_PostMessage_BodyStoredInMessageBodyEvent(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room (required for posting messages)
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -732,8 +751,8 @@ func TestChattoCore_MessageBodyEventsKeepCanonicalPostedEventsBodyless(t *testin
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "bodyless-user", "Bodyless User", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "bodyless-user", "Bodyless User", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	posted, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "private body payload", nil, "", "", nil, false)
@@ -1009,8 +1028,8 @@ func TestChattoCore_MessageBodyEventsAreSecureDeletedAfterEditAndDelete(t *testi
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "secure-delete-user", "Secure Delete User", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "secure-delete-user", "Secure Delete User", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	posted, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "original", nil, "", "", nil, false)
@@ -1032,9 +1051,10 @@ func TestChattoCore_MessageBodyEventsAreSecureDeletedAfterEditAndDelete(t *testi
 	if err := core.EditMessage(ctx, user.Id, KindChannel, room.Id, posted.Id, "edited"); err != nil {
 		t.Fatalf("EditMessage: %v", err)
 	}
-	if _, err := core.storage.serverEvtStream.GetMsg(ctx, originalSeq); !errors.Is(err, jetstream.ErrMsgNotFound) {
-		t.Fatalf("original body event after edit error = %v, want ErrMsgNotFound", err)
-	}
+	require.Eventually(t, func() bool {
+		_, err := core.storage.serverEvtStream.GetMsg(ctx, originalSeq)
+		return errors.Is(err, jetstream.ErrMsgNotFound)
+	}, 3*time.Second, 10*time.Millisecond)
 	if _, err := core.eventReader.EventAt(ctx, originalSeq); !errors.Is(err, jetstream.ErrMsgNotFound) {
 		t.Fatalf("cached original body event after edit error = %v, want ErrMsgNotFound", err)
 	}
@@ -1052,9 +1072,10 @@ func TestChattoCore_MessageBodyEventsAreSecureDeletedAfterEditAndDelete(t *testi
 	if err := core.DeleteMessage(ctx, user.Id, KindChannel, room.Id, posted.Id); err != nil {
 		t.Fatalf("DeleteMessage: %v", err)
 	}
-	if _, err := core.storage.serverEvtStream.GetMsg(ctx, editedSeq); !errors.Is(err, jetstream.ErrMsgNotFound) {
-		t.Fatalf("edited body event after delete error = %v, want ErrMsgNotFound", err)
-	}
+	require.Eventually(t, func() bool {
+		_, err := core.storage.serverEvtStream.GetMsg(ctx, editedSeq)
+		return errors.Is(err, jetstream.ErrMsgNotFound)
+	}, 3*time.Second, 10*time.Millisecond)
 	if _, err := core.eventReader.EventAt(ctx, editedSeq); !errors.Is(err, jetstream.ErrMsgNotFound) {
 		t.Fatalf("cached edited body event after delete error = %v, want ErrMsgNotFound", err)
 	}
@@ -1064,9 +1085,9 @@ func TestChattoCore_PostMessage_ConcurrentOCC(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -1078,7 +1099,7 @@ func TestChattoCore_PostMessage_ConcurrentOCC(t *testing.T) {
 	errChan := make(chan error, numMessages)
 	idChan := make(chan string, numMessages)
 
-	for i := 0; i < numMessages; i++ {
+	for i := range numMessages {
 		go func(msgNum int) {
 			body := fmt.Sprintf("Concurrent message %d", msgNum)
 			roomEvent, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, body, nil, "", "", nil, false)
@@ -1093,7 +1114,7 @@ func TestChattoCore_PostMessage_ConcurrentOCC(t *testing.T) {
 	// Collect results
 	var errs []error
 	eventIDs := make(map[string]bool)
-	for i := 0; i < numMessages; i++ {
+	for range numMessages {
 		select {
 		case err := <-errChan:
 			errs = append(errs, err)
@@ -1130,7 +1151,7 @@ func TestEditMessageReauthorizesAfterMemberRemoval(t *testing.T) {
 		withEditMessageAuthorization(),
 		withEditMessageCommitAuthorization(func(attemptCtx context.Context) error {
 			checks++
-			removed, err := core.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
+			removed, err := core.roomMemberships.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
 			if err != nil {
 				return err
 			}
@@ -1238,6 +1259,10 @@ func TestEditMessageIgnoresUnrelatedEVTMutation(t *testing.T) {
 	edits, _, err := core.EventPublisher.SubjectEvents(ctx, evtstream.RoomAggregate(room.Id).Subject(evtstream.EventMessageEdited))
 	require.NoError(t, err)
 	require.Len(t, edits, 1, "the mutation must commit one logical edit")
+	require.Eventually(t, func() bool {
+		jobs := jobsOfType(t, ctx, core, jobTypeMessageBodyErasure)
+		return len(jobs) == 1 && jobs[0].Status == jobqueue.Succeeded
+	}, 3*time.Second, 10*time.Millisecond)
 	bodyEvents, _, err := core.EventPublisher.SubjectEvents(ctx, evtstream.RoomAggregate(room.Id).Subject(evtstream.EventMessageBody))
 	require.NoError(t, err)
 	require.Len(t, bodyEvents, 1, "the mutation must commit one replacement body after obsolete-body cleanup")
@@ -1330,7 +1355,7 @@ func TestDeleteMessageReauthorizesAfterMemberRemoval(t *testing.T) {
 				return err
 			}
 			checks++
-			removed, err := core.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
+			removed, err := core.roomMemberships.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
 			if err != nil {
 				return err
 			}
@@ -1564,7 +1589,7 @@ func TestEditMessageEchoRemovalSharesParentRoomOCC(t *testing.T) {
 		WithMessageChannelEcho(disabled),
 		withEditMessageAuthorization(),
 		withEditMessageCommitAuthorization(func(attemptCtx context.Context) error {
-			removed, err := core.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
+			removed, err := core.roomMemberships.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
 			if err != nil {
 				return err
 			}
@@ -1595,7 +1620,7 @@ func TestPartialMessageEditReauthorizesAfterMemberRemoval(t *testing.T) {
 	err = core.editEmbeddedBody(ctx, author.Id, KindChannel, room.Id, message.Id,
 		messageMutationAuthorization{authorOnly: true},
 		func(attemptCtx context.Context) error {
-			removed, err := core.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
+			removed, err := core.roomMemberships.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, author.Id)
 			if err != nil {
 				return err
 			}
@@ -1682,7 +1707,7 @@ func TestChattoCore_PostMessageCommitAuthorizationRetriesAfterMemberRemoval(t *t
 			return err
 		}
 		if attempts == 1 {
-			removed, err := core.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, user.Id)
+			removed, err := core.roomMemberships.RemoveMember(attemptCtx, SystemActorID, KindChannel, room.Id, user.Id)
 			if err != nil {
 				return fmt.Errorf("remove member between authorization and append: %w", err)
 			}
@@ -1826,9 +1851,9 @@ func TestChattoCore_PostMessageCommitAuthorizationRetriesAfterRoomGroupChange(t 
 
 	user, err := core.CreateUser(ctx, SystemActorID, "post-group-race", "Post Group Race", "password123")
 	require.NoError(t, err)
-	sourceGroup, err := core.CreateRoomGroup(ctx, SystemActorID, "Post Source", "")
+	sourceGroup, err := core.roomLayout.CreateRoomGroup(ctx, SystemActorID, "Post Source", "")
 	require.NoError(t, err)
-	targetGroup, err := core.CreateRoomGroup(ctx, SystemActorID, "Post Denied", "")
+	targetGroup, err := core.roomLayout.CreateRoomGroup(ctx, SystemActorID, "Post Denied", "")
 	require.NoError(t, err)
 	room, err := core.CreateRoom(ctx, SystemActorID, KindChannel, sourceGroup.Id, "post-group-race", "")
 	require.NoError(t, err)
@@ -1855,7 +1880,7 @@ func TestChattoCore_PostMessageCommitAuthorizationRetriesAfterRoomGroupChange(t 
 			return err
 		}
 		if attempts == 1 {
-			if err := core.MoveRoomToGroup(attemptCtx, SystemActorID, room.Id, targetGroup.Id); err != nil {
+			if err := core.roomLayout.MoveRoomToGroup(attemptCtx, SystemActorID, room.Id, targetGroup.Id); err != nil {
 				return fmt.Errorf("move room between authorization and append: %w", err)
 			}
 		}
@@ -1891,8 +1916,6 @@ func TestChattoCore_PostMessage_InvalidRoom(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space
-
 	// Try to post to non-existent room
 	_, err := core.PostMessage(ctx, KindChannel, "nonexistent", "user123", "Hello", nil, "", "", nil, false)
 	if err == nil {
@@ -1906,9 +1929,9 @@ func TestChattoCore_PostMessage_BodyTooLong(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -2002,8 +2025,8 @@ func TestChattoCore_EditMessage_BodyTooLong(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "editlength", "editlength", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "editlength", "editlength", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 	posted, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "original", nil, "", "", nil, false)
 	if err != nil {
@@ -2028,8 +2051,8 @@ func TestChattoCore_PostMessage_LinkPreviewLengthLimits(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "Previews", "Preview discussion")
-	user, _ := core.CreateUser(ctx, "system", "previewuser", "previewuser", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "Previews", "Preview discussion")
+	user := mustCreateUser(t, ctx, core, "system", "previewuser", "previewuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	t.Run("link preview at max lengths succeeds", func(t *testing.T) {
@@ -2216,7 +2239,7 @@ func TestChattoCore_PostMessage_InvisibleChars(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
+	// Create room and user
 	room, err := core.CreateRoom(ctx, "test-user", KindChannel, "", "invisible-characters", "Invisible character validation")
 	require.NoError(t, err)
 	user, err := core.CreateUser(ctx, "system", "invisiblechars", "Invisible Characters", "password123")
@@ -2274,9 +2297,9 @@ func TestChattoCore_DeleteMessage_GDPR(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room (required for posting messages)
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -2330,8 +2353,8 @@ func TestChattoCore_DeleteEcho_HidesEchoOnly(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "echo-delete-user", "Echo Delete User", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "echo-delete-user", "Echo Delete User", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	rootEvent, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "Thread root", nil, "", "", nil, false)
@@ -2404,8 +2427,8 @@ func TestChattoCore_DeleteEcho_PreservesOriginalAttachment(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "echo-attachment-delete-user", "Echo Attachment Delete User", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "echo-attachment-delete-user", "Echo Attachment Delete User", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	attachment, err := core.UploadAttachment(ctx, user.Id, room.Id, "echo-attachment.png", "image/png", bytes.NewReader(createTestPNG(100, 100)))
@@ -2463,8 +2486,8 @@ func TestChattoCore_DeleteOriginalReply_TombstonesEcho(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "echo-original-delete-user", "Echo Original Delete User", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "echo-original-delete-user", "Echo Original Delete User", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	rootEvent, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "Thread root", nil, "", "", nil, false)
@@ -2528,9 +2551,9 @@ func TestChattoCore_DeleteMessage_DeletesAttachments(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room (required for posting messages)
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -2590,9 +2613,9 @@ func TestChattoCore_DeleteAttachmentFromMessage(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and user
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	// Create room and user
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 
 	// Join space and room (required for posting messages)
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
@@ -2664,8 +2687,8 @@ func TestChattoCore_DeleteAttachmentFromMessage_DeletesVideoDerivatives(t *testi
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	original, err := core.UploadAttachment(ctx, user.Id, room.Id, "original.mp4", "video/mp4", bytes.NewReader([]byte("original")))
@@ -2724,10 +2747,10 @@ func TestChattoCore_DeleteAttachmentFromMessage_NotAuthor(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	// Create space, room, and two users
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	author, _ := core.CreateUser(ctx, "system", "author", "author", "password123")
-	otherUser, _ := core.CreateUser(ctx, "system", "other", "other", "password123")
+	// Create room and two users
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	author := mustCreateUser(t, ctx, core, "system", "author", "author", "password123")
+	otherUser := mustCreateUser(t, ctx, core, "system", "other", "other", "password123")
 
 	// Both users join space and room
 	core.JoinRoom(ctx, author.Id, KindChannel, author.Id, room.Id)
@@ -2768,8 +2791,8 @@ func TestChattoCore_DeleteMessage_DeletesS3Attachments(t *testing.T) {
 	core, _, s3Client := setupTestCoreWithS3(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	// Upload attachment (stored in S3)
@@ -2810,8 +2833,8 @@ func TestChattoCore_DeleteAttachmentFromMessage_S3(t *testing.T) {
 	core, _, s3Client := setupTestCoreWithS3(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	// Upload two attachments (stored in S3)
@@ -2874,8 +2897,8 @@ func TestChattoCore_ArchiveRoom_BlocksWrites(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		user, _ := core.CreateUser(ctx, "system", "poster", "poster", "password123")
-		room, _ := core.CreateRoom(ctx, user.Id, KindChannel, "", "general", "")
+		user := mustCreateUser(t, ctx, core, "system", "poster", "poster", "password123")
+		room := mustCreateRoom(t, ctx, core, user.Id, KindChannel, "", "general", "")
 		core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 		if _, err := core.ArchiveRoom(ctx, user.Id, KindChannel, room.Id); err != nil {
 			t.Fatalf("ArchiveRoom failed: %v", err)
@@ -2891,8 +2914,8 @@ func TestChattoCore_ArchiveRoom_BlocksWrites(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "Archived", "Archived room")
-		user, _ := core.CreateUser(ctx, "system", "preflight-archived", "Preflight Archived", "password123")
+		room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "Archived", "Archived room")
+		user := mustCreateUser(t, ctx, core, "system", "preflight-archived", "Preflight Archived", "password123")
 		core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 		if _, err := core.ArchiveRoom(ctx, user.Id, KindChannel, room.Id); err != nil {
 			t.Fatalf("Failed to archive room: %v", err)
@@ -2913,8 +2936,8 @@ func TestChattoCore_ArchiveRoom_BlocksWrites(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		user, _ := core.CreateUser(ctx, "system", "editor", "editor", "password123")
-		room, _ := core.CreateRoom(ctx, user.Id, KindChannel, "", "general", "")
+		user := mustCreateUser(t, ctx, core, "system", "editor", "editor", "password123")
+		room := mustCreateRoom(t, ctx, core, user.Id, KindChannel, "", "general", "")
 		core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 		event, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "hello", nil, "", "", nil, false)
 		if err != nil {
@@ -2936,8 +2959,8 @@ func TestChattoCore_ArchiveRoom_BlocksWrites(t *testing.T) {
 		core, _ := setupTestCore(t)
 		ctx := testContext(t)
 
-		user, _ := core.CreateUser(ctx, "system", "reactor", "reactor", "password123")
-		room, _ := core.CreateRoom(ctx, user.Id, KindChannel, "", "general", "")
+		user := mustCreateUser(t, ctx, core, "system", "reactor", "reactor", "password123")
+		room := mustCreateRoom(t, ctx, core, user.Id, KindChannel, "", "general", "")
 		core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 		event, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "hello", nil, "", "", nil, false)
 		if err != nil {
@@ -2949,7 +2972,7 @@ func TestChattoCore_ArchiveRoom_BlocksWrites(t *testing.T) {
 			t.Fatalf("ArchiveRoom failed: %v", err)
 		}
 
-		_, err = core.ReactionModel().addReaction(ctx, KindChannel, room.Id, eventID, "thumbsup", user.Id)
+		_, err = core.ReactionModel().AddReaction(ctx, ReactionMutationInput{ActorID: user.Id, RoomID: room.Id, MessageEventID: eventID, Emoji: "thumbsup"})
 		if !errors.Is(err, ErrRoomArchived) {
 			t.Errorf("Expected ErrRoomArchived reacting in archived room, got: %v", err)
 		}
@@ -3097,7 +3120,7 @@ func TestHistoricalEchoBodyIsIgnoredAndDeletedWithoutErasingOriginal(t *testing.
 	filter := evtstream.RoomAggregate(room.Id).AllEventsFilter()
 	tail, err := c.EventPublisher.LastSubjectSeq(ctx, filter)
 	require.NoError(t, err)
-	seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: subject, Event: fact, HasOCC: true, ExpectedSeq: tail, FilterSubject: filter}})
+	seqs, err := c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: subject, Event: fact, Expect: events.ExpectFilterSeq(filter, tail)}})
 	require.NoError(t, err)
 	require.NoError(t, c.roomModel.waitForTimeline(ctx, events.SubjectPosition(subject, seqs[0])))
 	text, err := c.GetMessageBody(ctx, echoID)
@@ -3111,8 +3134,10 @@ func TestHistoricalEchoBodyIsIgnoredAndDeletedWithoutErasingOriginal(t *testing.
 	_, err = c.storage.serverEvtStream.GetMsg(ctx, seqs[0])
 	require.NoError(t, err)
 	require.NoError(t, c.DeleteMessage(ctx, user.Id, KindChannel, room.Id, echoID))
-	_, err = c.storage.serverEvtStream.GetMsg(ctx, seqs[0])
-	require.Error(t, err)
+	require.Eventually(t, func() bool {
+		_, err := c.storage.serverEvtStream.GetMsg(ctx, seqs[0])
+		return errors.Is(err, jetstream.ErrMsgNotFound)
+	}, 3*time.Second, 10*time.Millisecond)
 	text, err = c.GetMessageBody(ctx, reply.Id)
 	require.NoError(t, err)
 	require.Equal(t, "current original", text)

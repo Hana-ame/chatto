@@ -3,14 +3,14 @@
 
 Shared frame of the member detail sections. It loads the member, renders the
 header and the section tabs, and provides the member to the Profile, Account,
-Roles, and Permissions pages through `memberDetailContext`. The account
-deletion page is outside this route group and has its own frame.
+Roles, and Permissions pages through `memberDetailContext`.
 -->
 <script lang="ts">
   import AccountName from '$lib/components/users/AccountName.svelte';
   import { formatAccountName } from '@chatto/client/timeline/accountName';
   import { onDestroy, type Snippet } from 'svelte';
   import { resolve } from '$app/paths';
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import {
     createAdminUserManagementAPI,
@@ -21,13 +21,14 @@ deletion page is outside this route group and has its own frame.
   import { serverIdToSegment } from '$lib/navigation';
   import { adminQueryKeys } from '$lib/query/admin';
   import { registerAdminUserRemovalListener } from '$lib/query/cacheRegistry';
-  import { createQuery, queryClient } from '$lib/query/client';
+  import { createQuery, queryClient, removeAdminUserQueries } from '$lib/query/client';
+  import { toast } from '$lib/ui/toast';
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { createSessionGuard } from '$lib/state/server/sessionGuard.svelte';
   import {
     Hint,
     PaneContent,
-    LoadingFog,
+    LoadingDots,
     PaneHeader,
     PageTitle,
     TabNav,
@@ -42,12 +43,18 @@ deletion page is outside this route group and has its own frame.
   const serverSegment = serverIdToSegment(activeServerId);
   const store = serverScope.store;
   const userId = $derived(page.params.userId!);
+  const isPermissionsSection = $derived(
+    page.route.id === '/chat/[serverId]/manage/server/members/[userId]/(sections)/permissions'
+  );
   const isSelf = $derived(store.viewerId === userId);
   const canViewMemberEmails = $derived(isSelf || store.permissions.canAdminViewUsers);
   const canAdminManageAccounts = $derived(store.permissions.canAdminManageAccounts);
   const backHref = resolve('/chat/[serverId]/manage/server/members', { serverId: serverSegment });
 
   const session = createSessionGuard(serverScope);
+  // Deletion may remove the member before the RPC returns. Keep navigation
+  // fenced to the session and route without invalidating it on that removal.
+  const deletionSession = createSessionGuard(serverScope);
   let removedMember = $state<{ serverId: string; userId: string } | null>(null);
 
   const removeUserRemovalListener = registerAdminUserRemovalListener((serverId, removedUserId) => {
@@ -64,7 +71,7 @@ deletion page is outside this route group and has its own frame.
     const targetUserId = userId;
     const removed = removedMember?.serverId === serverId && removedMember.userId === targetUserId;
     return {
-      queryKey: adminQueryKeys.member(serverId, connection, targetUserId),
+      queryKey: adminQueryKeys.member(serverScope, targetUserId),
       queryFn: ({ signal }) =>
         connection.getAPI(createAdminUserManagementAPI).getMember(targetUserId, { signal }),
       enabled: !!serverId && !!targetUserId && !removed
@@ -86,6 +93,20 @@ deletion page is outside this route group and has its own frame.
   }
 
   provideMemberDetail({
+    async deleteMember() {
+      if (!canDeleteHere) return;
+      const target = { ...deletionSession.snapshot(), userId };
+      await target.connection
+        .getAPI(createAdminUserManagementAPI)
+        .deleteUser({ userId: target.userId });
+      if (!deletionSession.isCurrent(target) || target.userId !== userId) return;
+      toast.success(m('admin.member_delete.success'));
+      removeAdminUserQueries(target.serverId, target.userId);
+      void queryClient.invalidateQueries({
+        queryKey: adminQueryKeys.membersRoot(target)
+      });
+      await goto(backHref);
+    },
     get userId() {
       return userId;
     },
@@ -119,7 +140,7 @@ deletion page is outside this route group and has its own frame.
       return {
         ...snapshot,
         userId,
-        queryKey: adminQueryKeys.member(snapshot.serverId, snapshot.connection, userId),
+        queryKey: adminQueryKeys.member(snapshot, userId),
         api: snapshot.connection.getAPI(createAdminUserManagementAPI)
       };
     },
@@ -132,13 +153,13 @@ deletion page is outside this route group and has its own frame.
     },
     invalidateMemberLists(target) {
       const filters = {
-        queryKey: adminQueryKeys.membersRoot(target.serverId, target.connection)
+        queryKey: adminQueryKeys.membersRoot(target)
       };
       void queryClient.cancelQueries(filters).then(() => queryClient.invalidateQueries(filters));
     },
     invalidateRole(target, roleName) {
       void queryClient.invalidateQueries({
-        queryKey: adminQueryKeys.roleMembers(target.serverId, target.connection, roleName),
+        queryKey: adminQueryKeys.roleMembers(target, roleName),
         exact: true
       });
     }
@@ -178,7 +199,7 @@ deletion page is outside this route group and has its own frame.
         href: resolve(`${base}/permissions`, params),
         label: m('admin.members.tabs.permissions'),
         icon: 'icon-[uil--shield-check]',
-        current: routeId === `${base}/permissions`
+        current: isPermissionsSection
       });
     }
     return items;
@@ -189,7 +210,7 @@ deletion page is outside this route group and has its own frame.
   {#if member}
     <AccountName name={member.displayName} identity={member} />
   {:else}
-    <LoadingFog class="h-4 w-28" label={m('admin.members.loading_member')} />
+    <LoadingDots class="h-4 w-28" label={m('admin.members.loading_member')} />
   {/if}
 {/snippet}
 
@@ -212,13 +233,16 @@ deletion page is outside this route group and has its own frame.
     {/snippet}
   </PaneHeader>
 
-  <PaneContent>
-    <div class="flex flex-col gap-6">
+  <PaneContent fillHeight={isPermissionsSection}>
+    <div class={['flex flex-col gap-6', isPermissionsSection && 'min-h-0 flex-1']}>
       {#if loading}
-        <LoadingFog class="h-40 w-full" label={m('admin.members.loading_member')} />
+        <LoadingDots class="h-40 w-full" label={m('admin.members.loading_member')} />
       {:else if !details || !member}
         <Hint tone="danger">{m('admin.members.not_found')}</Hint>
       {:else}
+        {#if member.deactivated}
+          <Hint tone="warning">{m('admin.members.deactivated_description')}</Hint>
+        {/if}
         {@render children()}
       {/if}
     </div>

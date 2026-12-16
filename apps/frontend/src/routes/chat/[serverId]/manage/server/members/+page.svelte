@@ -1,8 +1,8 @@
 <script lang="ts">
   import { errorMessage } from '$lib/utils/errorMessage';
+  import { flattenUniquePages, nextOffset } from '$lib/query/pagination';
   import AccountName from '$lib/components/users/AccountName.svelte';
-  import { resolve } from '$app/paths';
-  import { serverIdToSegment } from '$lib/navigation';
+  import { accountManagementHref } from '$lib/navigation/accountManagementHref';
   import { createAdminUserManagementAPI, type AdminRoleSummary } from '$lib/api/adminUsers';
   import { Panel, DataTable, Hint, PaneContent, Pill, PaneHeader, PageTitle } from '$lib/ui';
   import UserAvatar from '$lib/components/UserAvatar.svelte';
@@ -12,7 +12,6 @@
   import { formatDate as formatDateUtil, timeFormatSettingsFor } from '$lib/utils/formatTime';
   import { getLocale } from '$lib/i18n/runtime';
   import { useDebounce } from '$lib/hooks/useDebounce.svelte';
-  import { SvelteSet } from 'svelte/reactivity';
   import { adminQueryKeys } from '$lib/query/admin';
   import { createInfiniteQuery } from '$lib/query/client';
   import { m } from '$lib/i18n/messages';
@@ -30,33 +29,27 @@
   let scrollContainer = $state<HTMLDivElement>();
 
   const membersQuery = createInfiniteQuery(() => {
-    const serverId = serverScope.serverId;
     const activeConnection = serverScope.connection;
     const search = activeSearch;
     return {
-      queryKey: adminQueryKeys.members(serverId, activeConnection, search),
+      queryKey: adminQueryKeys.members(serverScope, search),
       queryFn: ({ pageParam, signal }) =>
         activeConnection
           .getAPI(createAdminUserManagementAPI)
           .listMembers({ search: search || null, limit: PAGE_SIZE, offset: pageParam }, { signal }),
       initialPageParam: 0,
-      getNextPageParam: (lastPage, _pages, lastPageParam) =>
-        lastPage.hasMore && lastPage.consumedCount > 0
-          ? lastPageParam + lastPage.consumedCount
-          : undefined
+      getNextPageParam: (lastPage, _pages, offset) =>
+        nextOffset(lastPage.hasMore, lastPage.consumedCount, offset)
     };
   });
 
-  const users = $derived.by(() => {
-    const seen = new SvelteSet<string>();
-    return (membersQuery.data?.pages ?? []).flatMap((page) =>
-      page.users.filter((user) => {
-        if (seen.has(user.id)) return false;
-        seen.add(user.id);
-        return true;
-      })
-    );
-  });
+  const users = $derived(
+    flattenUniquePages(
+      membersQuery.data,
+      (page) => page.users,
+      (user) => user.id
+    )
+  );
   // An empty ID page needs no batch read, so retain the last hydrated labels.
   const roles = $derived<AdminRoleSummary[]>(
     membersQuery.data?.pages.findLast((page) => page.roles.length > 0)?.roles ?? []
@@ -124,7 +117,7 @@
               label={m('admin.members.search')}
               labelHidden
               leadingIcon="iconify icon-[uil--search]"
-              placeholder={m('admin.members.search_placeholder')}
+              placeholder={m('common.user_search_placeholder')}
               bind:value={searchInput}
               oninput={scheduleSearch}
             />
@@ -150,18 +143,17 @@
             <th class="table-header-cell">{m('admin.common.roles')}</th>
           {/snippet}
           {#snippet row(user)}
+            {@const href = accountManagementHref(serverScope.serverId, user, serverScope.store)}
             <td class="px-4 py-3">
               <div class="flex items-center gap-2">
                 <UserAvatar user={{ ...user, presenceStatus: PresenceStatus.OFFLINE }} size="sm" />
-                <a
-                  class="data-table-row-link min-w-0"
-                  href={resolve('/chat/[serverId]/manage/server/members/[userId]', {
-                    serverId: serverIdToSegment(serverScope.serverId),
-                    userId: user.id
-                  })}
-                >
+                {#if href}
+                  <a class="data-table-row-link min-w-0" {href}>
+                    <AccountName name={user.displayName || user.login} identity={user} />
+                  </a>
+                {:else}
                   <AccountName name={user.displayName || user.login} identity={user} />
-                </a>
+                {/if}
               </div>
             </td>
             <td class="px-4 py-3 text-muted">@{user.login}</td>
@@ -192,14 +184,6 @@
           {/snippet}
         </DataTable>
       </Panel>
-
-      {#if !initialLoading}
-        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div class="text-sm text-muted">
-            {m('admin.members.showing', { shown: users.length, total: totalCount })}
-          </div>
-        </div>
-      {/if}
     </div>
   </PaneContent>
 </div>

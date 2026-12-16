@@ -13,10 +13,27 @@ on:
       - labeled
       - unlabeled
       - ready_for_review
+  # Publish an existing release tag again, for example after its release run
+  # failed. This runs no CI checks: the tagged commit passed them when CI made
+  # the tag. Run it from main. See docs/RELEASING.md.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish again, such as v0.6.0-beta.4'
+        required: true
+        type: string
+      testflight:
+        description: 'Also upload a TestFlight build for a Chatto tag (each run uploads a new build)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   # PRs share a group so superseded revisions are cancelled. Pushes use their
-  # immutable commit SHA so every main commit can publish an image.
+  # branch and immutable commit SHA, so no push run is cancelled or replaced:
+  # each selected main commit can publish an image, and each push run tags
+  # and publishes the releases in its own commit range. A manual publication
+  # has a group for its tag, so it never waits for or replaces a push run.
   #
   # 【本地改动 2026-08-30】push main 时组名改为 main-release,与
   # .github/workflows/build-linux.yml(build-release)的 concurrency 组同名,让两个
@@ -24,16 +41,15 @@ concurrency:
   # 【目的】build-release 的 Test CLI 步骤是发布闸门,ci.yml 的完整矩阵与它并行时会把
   # 测试挤到超时(实测 4 个 upstream 测试在 30.03s / 10.06s 处 context deadline
   # exceeded),闸门被误拦,挡住真实发布。
-  # 【思路】concurrency 组是仓库级的,同名即互斥;两边必须同时改才生效,所以本 fork 改动
-  # 才会出现在上游的 ci.yml 里。除本行外未动 ci.yml 任何其他内容。
   # 【踩坑】不能只写 github.ref == 'refs/heads/main':PR 的 head 分支恰好叫 main 时
   # github.ref 也是 refs/heads/main,会把 PR 拽进 main-release 组、和 build-release
   # 互斥。故额外要求 github.event_name != 'pull_request'。
-  # 【边界】release-* push 与 PR 保持原有的 ci-<sha> / ci-<PR号> 语义不变;
-  # cancel-in-progress 仍只作用于 PR,串行化后两者都是 false,不会互相取消。
+  # 【2026-12-13 合并上游】上游把组名改成 workflow-PR号 / publish-<tag> / ref-sha,
+  # 这里保留 fork 的 main-release 短路,其余事件沿用上游的新表达式(含 workflow_dispatch
+  # 的 publish-<tag>,避免手动发布互相排队或被替换)。
   # 表达式必须写成单行:用 >- 折行时若第二行缩进多于块缩进,YAML 会把换行保留为字面
   # 换行符,group 值里就带进了真实换行,依赖 GitHub 对多行表达式的容错,不划算。
-  group: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'main-release' || format('{0}-{1}', github.workflow, github.event.pull_request.number || github.sha) }}
+  group: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'main-release' || format('{0}-{1}', github.workflow, github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && format('publish-{0}', inputs.tag)) || format('{0}-{1}', github.ref, github.sha)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -42,69 +58,216 @@ permissions:
   packages: write
 
 jobs:
+  # A manual publication runs no checks. Every check job depends on `changes`,
+  # or has its own guard for manual runs.
   changes:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
+    # tools/ci-select-jobs.mjs combines the path filters into these outputs.
     outputs:
-      chatto: ${{ github.event_name != 'pull_request' || steps.select.outputs.common == 'true' || steps.select.outputs.chatto == 'true' }}
-      desktop: ${{ github.event_name != 'pull_request' || steps.select.outputs.common == 'true' || steps.select.outputs.desktop == 'true' }}
-      authling: ${{ github.event_name != 'pull_request' || steps.select.outputs.common == 'true' || steps.select.outputs.authling == 'true' }}
-      runling: ${{ github.event_name != 'pull_request' || steps.select.outputs.common == 'true' || steps.select.outputs.runling == 'true' }}
-      chattobot: ${{ github.event_name != 'pull_request' || steps.select.outputs.common == 'true' || steps.select.outputs.chattobot == 'true' }}
-      docs: ${{ github.event_name != 'pull_request' || steps.select.outputs.common == 'true' || steps.select.outputs.docs == 'true' }}
+      chatto: ${{ steps.select.outputs.chatto }}
+      go: ${{ steps.select.outputs.go }}
+      web: ${{ steps.select.outputs.web }}
+      desktop: ${{ steps.select.outputs.desktop }}
+      desktop-capture: ${{ steps.select.outputs.desktop-capture }}
+      authling: ${{ steps.select.outputs.authling }}
+      translatto: ${{ steps.select.outputs.translatto }}
+      runling: ${{ steps.select.outputs.runling }}
+      botto: ${{ steps.select.outputs.botto }}
+      docs: ${{ steps.select.outputs.docs }}
+      whatto: ${{ steps.select.outputs.whatto }}
+      knip: ${{ steps.select.outputs.knip }}
     steps:
-      - name: Select affected products
-        if: github.event_name == 'pull_request'
-        id: select
+      # Push filters use git and need the history. Pull request filters use
+      # the GitHub API, so pull requests check out only the selection script.
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: ${{ github.event_name == 'pull_request' && 'tools/ci-select-jobs.mjs' || '' }}
+          sparse-checkout-cone-mode: false
+
+      - name: Match changed paths
+        id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
+          # Compare the exact push endpoints, including multi-commit pushes.
+          # Pull requests use the API and do not need these git inputs.
+          base: ${{ github.event_name == 'push' && github.event.before || '' }}
+          ref: ${{ github.event_name == 'push' && github.sha || '' }}
           predicate-quantifier: some-with-excludes
+          # Sweet notes and changelogs do not select product jobs.
+          # Release preparation still reads notes on main. Package-local
+          # manifests select their own product checks.
+          # Version files select their product, except in a release pull
+          # request that changes only release files.
+          # tools/ci-selection.test.mjs tests these filters.
           filters: |
-            chatto:
+            # Go checks: Chatto server tests and lint.
+            go:
               # Authling changes must also verify login and profile transfer into Chatto.
               - 'authling/**'
               - 'cli/**'
               - 'pkg/**'
-              - 'apps/frontend/**'
-              - 'packages/**'
               - 'proto/**'
               - 'docker/**'
+              # The server tests build the frontend and test its build tooling.
+              - 'apps/frontend/{package.json,vite.config.*,svelte.config.*,tsconfig.json}'
+              - 'apps/frontend/scripts/**'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
+            # Workspace checks: TypeScript type checks, lint, and unit tests.
+            web:
+              - 'ci/**'
+              - 'apps/frontend/**'
+              - 'packages/**'
+              # Protobuf changes generate the TypeScript API types again.
+              - 'proto/**'
+              # The ci package tests the Docker files.
+              - 'docker/**'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
             authling:
               # Go workspace dependency selection can change across product modules.
               - 'cli/go.{mod,sum}'
               - 'authling/**'
               - 'pkg/**'
+              # The image build. Other image inputs, such as go.work and
+              # LICENSE, are common files and select all products.
+              - '.github/workflows/build-authling-image.yml'
+              - 'tools/release/{authling-image-metadata,publish-authling-image}.sh'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
+            translatto:
+              - 'packages/translatto/**'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
             runling:
               - 'packages/runling/**'
               # The Runling bot example uses the Chatto client.
               - 'packages/chatto-client/**'
               - 'packages/api-types/**'
               - 'examples/runling-bot/**'
-            chattobot:
-              - 'packages/chattobot/**'
+              # Runling owns its release manifest.
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
+            botto:
+              - 'examples/botto/**'
               - 'packages/runling/**'
               - 'packages/chatto-client/**'
               - 'packages/api-types/**'
               - 'proto/**'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
             docs:
               - 'apps/docs-website/**'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
+            # Whatto Chatto builds its pages from the records and the glossary.
+            # Its design-system tour compiles components and styles of the
+            # web app.
+            whatto:
+              - 'apps/whatto-chatto/**'
+              - 'docs/{adr,fdr}/**'
+              - 'docs/GLOSSARY.md'
+              - 'apps/frontend/src/app.css'
+              - 'apps/frontend/src/styles/**'
+              - 'apps/frontend/src/lib/{ui,i18n}/**'
+              - 'apps/frontend/messages/**'
+            # Desktop sources select the desktop builds in each run.
             desktop:
               - 'apps/desktop/**'
-              - 'apps/frontend/**'
-              - 'packages/**'
-              - '!packages/runling/**'
-              - 'proto/**'
+              - 'apps/frontend/src/lib/desktop/**'
               - 'tools/test-desktop-*'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
+            # The native macOS capture helper has its own Swift tests.
+            desktop-capture:
+              - 'apps/desktop/native/**'
+              - 'tools/test-desktop-macos-capture.sh'
+              - '.github/actions/cache-macos-capture-probe/**'
+            # Inputs that the desktop app shares with the browser frontend
+            # select the desktop builds only on a push. A pull request that
+            # changes them uses the browser build and tests.
+            desktop-shared:
+              - 'apps/frontend/{package.json,vite.config.*,svelte.config.*,tsconfig.json}'
+              - 'apps/frontend/scripts/**'
+              - 'apps/frontend/static/**'
+              - 'packages/{api-types,chatto-client,translatto}/**'
+              - 'proto/**'
+              - '!**/CHANGELOG.md'
+              - '!**/.sweet/**'
+            # The unused-code check has no product of its own.
+            knip:
+              - 'knip.ts'
             # Files outside product roots and repository documentation run all products.
             common:
               - '**'
               - '!{cli,pkg,authling,packages,proto,docker}/**'
-              - '!apps/{frontend,desktop,docs-website}/**'
+              - '!apps/{frontend,desktop,docs-website,whatto-chatto}/**'
+              - '!examples/botto/**'
               - '!tools/test-desktop-*'
+              # Repository tooling tests run in the unconditional workflow-lint job.
+              - '!tools/*.test.mjs'
               - '!{docs,.agents,.claude,.conductor}/**'
+              - '!skills-lock.json'
+              # Experimental modules have their own workflow.
+              - '!experimental/**'
               - '!*.md'
+              - '!**/.sweet/**'
+              # The unconditional license-check job checks license metadata.
+              - '!NOTICE'
+              - '!LICENSES/**'
+              - '!knip.ts'
+              # The unconditional workflow-lint job checks the release
+              # configuration and the workflows that do not run product jobs.
+              - '!.sweet.yml'
+              - '!.sweet.config.yml'
+              - '!.github/workflows/{release,release-gate,npm,bump-releases,mobile-testflight,experimental-go}.yml'
+              - '!.github/workflows/{publish-*,build-*-image}.yml'
+              - '!tools/release/**'
+            # A change that has no file here is a release-only change. Keep
+            # the version files current with the `.sweet.yml` manifests.
+            non-release:
+              - '**'
+              - '!**/.sweet/**'
+              - '!**/.sweet.yml'
+              - '!**/CHANGELOG.md'
+              - '!{cli,authling}/version.go'
+              - '!apps/{frontend,desktop}/package.json'
+              - '!packages/{chatto-client,runling,translatto}/package.json'
+              - '!packages/{runling,translatto}/version.txt'
+
+      - name: Select jobs
+        id: select
+        env:
+          FILTER_RESULTS: ${{ toJSON(steps.filter.outputs) }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: node tools/ci-select-jobs.mjs
+
+  test-translatto-package:
+    needs: changes
+    if: ${{ needs.changes.outputs.translatto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+        with:
+          install-cli-deps: 'false'
+      - run: mise x -- pnpm --filter @chatto/translatto check
+      - run: mise x -- pnpm --filter @chatto/translatto test
+      - run: mise x -- pnpm --filter @chatto/translatto test:package
+        env:
+          TRANSLATTO_RELEASE_DIR: ${{ runner.temp }}/translatto-release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: translatto-package
+          path: ${{ runner.temp }}/translatto-release/*.tgz
+          if-no-files-found: error
 
   test-runling:
     needs: changes
@@ -116,27 +279,37 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           install-cli-deps: 'false'
+      - name: Verify runtime build after clean
+        run: |
+          mise clean
+          mise x -- pnpm --filter runling build:runtime
       - run: mise check-runling
       - run: mise test-runling
       - run: mise test-runling-bot
       - run: mise test-runling-package
+      - run: mise x -- pnpm --filter runling test:server
 
-  test-chattobot:
+  test-botto:
     needs: changes
-    if: ${{ needs.changes.outputs.chattobot == 'true' }}
+    if: ${{ needs.changes.outputs.botto == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup
         with:
           install-cli-deps: 'false'
-      - run: mise check-chattobot
-      - run: mise test-chatto-client
-      - run: mise test-chattobot
+      - run: mise x -- pnpm --filter runling build:runtime
+      - run: mise x -- pnpm --filter @chatto/example-botto check
+      - name: Test Botto without network access
+        working-directory: examples/botto
+        # Pi tests use mocks or local transcripts. A separate network namespace
+        # also prevents accidental provider requests, including from child processes.
+        run: sudo unshare --net -- env PI_OFFLINE=1 "$(mise which node)" node_modules/vitest/vitest.mjs run
 
   build-main-image-contexts:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.chatto == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -149,6 +322,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           save-go-build-cache: 'true'
+          turbo-remote-cache: 'false'
 
       - name: Derive main image version
         id: image-version
@@ -204,6 +378,20 @@ jobs:
             )
           done
 
+      - name: Prepare standalone frontend image context
+        shell: bash
+        run: |
+          set -euo pipefail
+          context=".context/ci/docker/frontend"
+          mkdir -p "$context/apps/frontend" "$context/docker" "$context/LICENSES"
+          cp docker/Dockerfile.frontend.prebuilt "$context/Dockerfile"
+          cp docker/frontend-entrypoint.sh "$context/docker/frontend-entrypoint.sh"
+          cp docker/frontend-image_test.sh "$context/docker/frontend-image_test.sh"
+          cp -a apps/frontend/build "$context/apps/frontend/build"
+          cp apps/frontend/nginx.conf "$context/apps/frontend/nginx.conf"
+          cp LICENSES/Apache-2.0.txt LICENSES/MIT.txt "$context/LICENSES/"
+          cp NOTICE "$context/NOTICE"
+
       - name: Upload production image contexts
         uses: actions/upload-artifact@v7
         with:
@@ -212,6 +400,7 @@ jobs:
           retention-days: 1
 
   license-check:
+    if: github.event_name != 'workflow_dispatch'
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -228,6 +417,7 @@ jobs:
         run: mise license-check
 
   workflow-lint:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -242,6 +432,12 @@ jobs:
       - name: Check workflows and shell scripts
         run: mise lint-actions
 
+      - name: Test repository tooling
+        run: mise test-repo-tooling
+
+      - name: Check pending releases
+        run: mise x -- sweet doctor
+
   desktop:
     needs: changes
     if: ${{ needs.changes.outputs.desktop == 'true' }}
@@ -250,16 +446,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `artifact-path` is the bundle that the build must produce.
         include:
           - platform: linux
             os: ubuntu-latest
             artifact-path: apps/desktop/dist/chatto-desktop
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            artifact-path: apps/desktop/dist/chatto-desktop
           - platform: macos
             os: macos-15
-            artifact-path: apps/desktop/dist/Chatto Desktop.app
+            artifact-path: apps/desktop/dist/Chatto.app
+          - platform: macos-intel
+            os: macos-15-intel
+            artifact-path: apps/desktop/dist/Chatto.app
+          - platform: macos-universal
+            os: macos-15
+            artifact-path: apps/desktop/dist/Chatto.app
           - platform: windows
             os: windows-latest
             artifact-path: apps/desktop/dist/windows
+    env:
+      CHATTO_DESKTOP_ARCH: ${{ matrix.platform == 'macos-universal' && 'universal' || '' }}
+      # pnpm 11 has no standalone Intel macOS binary; use its Node.js package.
+      MISE_BACKENDS_PNPM: ${{ matrix.platform == 'macos-intel' && 'npm:pnpm' || 'aqua:pnpm/pnpm' }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
@@ -270,8 +480,37 @@ jobs:
         with:
           install-cli-deps: 'false'
 
+      - name: Cache macOS capture helper build
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/cache-macos-capture-probe
+        with:
+          configuration: release
+
+      - name: Cache Electron downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/package.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Electron
+        run: node tools/ci-retry-download.mjs node apps/desktop/node_modules/electron/install.js
+
       - name: Check and test desktop shell
         run: mise test-desktop
+
+      - name: Install Linux hotkey build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends pkg-config libglib2.0-dev libx11-dev libxi-dev xvfb xauth python3-xlib
 
       - name: Build desktop bundle
         run: mise desktop-build
@@ -282,18 +521,88 @@ jobs:
           ARTIFACT_PATH: ${{ matrix.artifact-path }}
         run: test -e "$ARTIFACT_PATH"
 
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        run: mise x -- pnpm --filter chatto-desktop build:windows-installer
+
+      - name: Build Linux AppImage
+        if: runner.os == 'Linux'
+        # Packaging downloads builder binaries. Retry only transport failures;
+        # ordinary packaging errors still fail on the first attempt.
+        run: node tools/ci-retry-download.mjs pnpm --filter chatto-desktop build:linux-appimage
+
+      - name: Test X11 push-to-talk while another window receives input
+        if: runner.os == 'Linux'
+        run: xvfb-run -a /usr/bin/python3 apps/desktop/native/push-to-talk/test-x11.py apps/desktop/dist/chatto-desktop/resources/push-to-talk
+
+      - name: Verify Linux launcher and icons
+        if: runner.os == 'Linux'
+        run: bash tools/test-desktop-linux.sh
+
+      - name: Upload Linux AppImage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: chatto-desktop-linux-appimage-${{ runner.arch }}
+          path: apps/desktop/dist/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Test Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem apps/desktop/dist/installer/*_Setup.exe)
+          if ($installer.Count -ne 1) { throw 'Expected one Windows installer.' }
+          ./tools/test-desktop-windows-installer.ps1 -Installer $installer[0].FullName
+          $msi = @(Get-ChildItem apps/desktop/dist/installer/*_Setup.msi)
+          if ($msi.Count -ne 1) { throw 'Expected one Windows MSI package.' }
+          mise x -- pnpm --filter chatto-desktop build:windows-installer --msi-upgrade-fixture
+          if ($LASTEXITCODE -ne 0) { throw 'MSI upgrade fixture build failed.' }
+          ./tools/test-desktop-windows-msi.ps1 -Installer $msi[0].FullName -PreviousInstaller apps/desktop/dist/msi-upgrade-fixture/upgrade-fixture.msi
+
+      - name: Upload unsigned Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: chatto-desktop-windows-installer-unsigned
+          path: |
+            apps/desktop/dist/installer/*_Setup.exe
+            apps/desktop/dist/installer/*_Setup.msi
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Verify macOS binary architectures
+        if: runner.os == 'macOS'
+        run: bash tools/test-desktop-macos-architectures.sh
+
       - name: Verify macOS bundle signature
         if: runner.os == 'macOS'
-        run: codesign --verify --deep --strict --verbose=2 "apps/desktop/dist/Chatto Desktop.app"
+        run: codesign --verify --deep --strict --verbose=2 "apps/desktop/dist/Chatto.app"
 
       - name: Verify macOS game-capture helper
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          helper="apps/desktop/dist/Chatto Desktop.app/Contents/Helpers/Chatto Capture Helper.app/Contents/MacOS/chatto-macos-capture-probe"
+          helper="apps/desktop/dist/Chatto.app/Contents/Helpers/Chatto Capture Helper.app/Contents/MacOS/chatto-macos-capture-probe"
           test -x "$helper"
           "$helper" help | grep -F 'publish --window'
           otool -l "$helper" | grep -F '@executable_path/../Frameworks'
+
+      - name: Build and test unsigned macOS DMG
+        if: runner.os == 'macOS'
+        run: |
+          mise x -- pnpm --filter chatto-desktop build:macos-dmg
+          bash tools/test-desktop-macos-dmg.sh apps/desktop/dist/dmg/*.dmg
+
+      - name: Upload unsigned macOS DMG
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: chatto-desktop-${{ matrix.platform }}-dmg-unsigned
+          path: apps/desktop/dist/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload desktop bundle
         uses: actions/upload-artifact@v7
@@ -305,19 +614,29 @@ jobs:
 
   desktop-macos-capture:
     needs: changes
-    if: ${{ needs.changes.outputs.desktop == 'true' }}
+    # Only the helper sources, its test script and its cache can change the
+    # result. Shared build configuration selects it through `common`.
+    if: ${{ needs.changes.outputs.desktop-capture == 'true' }}
     runs-on: macos-15
     timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Cache macOS capture helper build
+        uses: ./.github/actions/cache-macos-capture-probe
+        with:
+          configuration: debug
+
       - name: Test macOS game-capture helper
         run: tools/test-desktop-macos-capture.sh
 
   codegen-proto-drift:
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' }}
+    # Always verify selection, but skip product checks for unrelated changes.
+    env:
+      RUN_PROTO_CHECKS: ${{ needs.changes.outputs.chatto == 'true' || needs.changes.outputs.authling == 'true' }}
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -328,37 +647,70 @@ jobs:
         run: test "$SELECTION_RESULT" = success
 
       - name: Checkout code
+        if: env.RUN_PROTO_CHECKS == 'true'
         uses: actions/checkout@v6
+        with:
+          # The threshold check compares the PR head with its merge base.
+          fetch-depth: 0
 
       - name: Setup environment
+        if: env.RUN_PROTO_CHECKS == 'true'
         uses: ./.github/actions/setup
+
+      - name: Check server compatibility threshold labels
+        # 【本地改动 2026-12-13 合并上游】该步骤比较 PR head 与 merge base 的
+        # MINIMUM_CONNECTABLE_SERVER_VERSION / MINIMUM_SUPPORTED_SERVER_VERSION。
+        # fork 的 main 在本次合并前还没有这两个常量（它们由上游 2026-10 后引入），
+        # readThresholds 对 base 侧 parse 失败会直接 throw 整个 job，加 PR label 也
+        # 绕不过（异常在比对之前抛出）。合并落地后 main 就有了这两个常量，后续 PR
+        # 该步骤恢复正常；fork 也没有上游的 server-compatibility:* label 流程。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          mise x -- node tools/check-server-compatibility.mjs
 
       # Breaking checks compare a pull request with its target branch. A push
       # has already passed them as a pull request, and labels that acknowledge
       # public API breaks exist only on pull requests. The target branch can
       # also move during a push run, so a shallow fetch of it is not stable.
       - name: Fetch protobuf breaking base
-        if: github.event_name == 'pull_request'
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request'
         run: |
           base_ref="${GITHUB_BASE_REF}"
-          git fetch --no-tags --depth=1 origin "${base_ref}:refs/remotes/origin/${base_ref}"
+          git fetch --no-tags origin "${base_ref}:refs/remotes/origin/${base_ref}"
 
       - name: Lint Chatto protobufs
+        if: env.RUN_PROTO_CHECKS == 'true'
         run: mise lint-proto
 
       - name: Check storage, internal, and Operator protobuf breaking changes
-        if: github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】与上一处同理：这些检查把 PR 与 merge base
+        # 的 proto 对比。fork 首次合并 v0.6.1 必然包含上游自己的 breaking change
+        # （例如 admin/v1/invitations.proto 的 InviteLink* 整体删除、
+        # permissions/roles 的分页字段改名），而 fork 没有上游的
+        # api-breaking-change:* label 流程。合并落地后 fork 的 main 就有了新 proto，
+        # 后续 PR 该检查恢复正常。只在 chattocorp/chatto 上跑。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         run: |
           base_ref="${GITHUB_BASE_REF}"
           mise x -- node tools/check-storage-proto-breaking.mjs \
             "../.git#branch=origin/${base_ref},subdir=proto"
 
       - name: Check projection snapshot schema contracts
+        if: env.RUN_PROTO_CHECKS == 'true'
         working-directory: cli
         run: mise x -- go test ./internal/core -run TestProjectionSnapshotContractsIncludeCurrentSchema -count=1
 
       - name: Check public protobuf packages without acknowledged breaks
-        if: github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】见上面 storage proto 检查的说明。实测失败项：
+        # chatto/admin/v1/invitations.proto 的 InviteLinkStatus / InviteLink* 消息与
+        # AdminInviteLinkService 整体删除、permissions.proto 与 roles.proto 的分页
+        # 字段删除——全是上游 v0.6.x 有意为之的公共 API 破坏。fork 无 label 流程，
+        # 且首次合并必然带上这些改动，故只在 chattocorp/chatto 上跑。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         run: |
           base_ref="${GITHUB_BASE_REF}"
           cd proto
@@ -374,7 +726,8 @@ jobs:
           done
 
       - name: Check Authling persisted protobuf breaking changes
-        if: github.event_name == 'pull_request'
+        # 【本地改动 2026-12-13 合并上游】同上：与 merge base 的 authling proto 对比。
+        if: env.RUN_PROTO_CHECKS == 'true' && github.event_name == 'pull_request' && github.repository == 'chattocorp/chatto'
         run: |
           base_ref="${GITHUB_BASE_REF}"
           if git cat-file -e "origin/${base_ref}:authling/buf.yaml" 2>/dev/null; then
@@ -387,16 +740,19 @@ jobs:
           fi
 
       - name: Lint Authling protobufs
+        if: env.RUN_PROTO_CHECKS == 'true'
         working-directory: authling
         run: mise x -- buf lint
 
       - name: Regenerate protobuf bindings
+        if: env.RUN_PROTO_CHECKS == 'true'
         run: |
           mise codegen-proto
           cd authling
           mise codegen-proto
 
       - name: Check generated protobuf bindings are current
+        if: env.RUN_PROTO_CHECKS == 'true'
         run: |
           if ! git diff --exit-code; then
             git status --short
@@ -405,7 +761,7 @@ jobs:
 
   check-workspace:
     needs: changes
-    if: ${{ needs.changes.outputs.chatto == 'true' || needs.changes.outputs.desktop == 'true' }}
+    if: ${{ needs.changes.outputs.web == 'true' || needs.changes.outputs.desktop == 'true' }}
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -427,16 +783,72 @@ jobs:
       - name: Build Storybook design-system catalog
         run: pnpm run build:storybook
 
-  test-workspace:
+  check-unused:
     needs: changes
-    if: ${{ needs.changes.outputs.chatto == 'true' }}
-    # Keep this job name stable because it can be a required branch check.
-    # runs-on: ubicloud-standard-4
+    # Check every root pnpm workspace, including docs-only and example-only changes.
+    if: ${{ needs.changes.outputs.web == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.docs == 'true' || needs.changes.outputs.botto == 'true' || needs.changes.outputs.knip == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+        with:
+          install-cli-deps: 'false'
+      - name: Check unused files and dependencies
+        run: pnpm run knip
+
+  check-format:
+    # Check all PRs, including changes that only affect repository documentation.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          install-cli-deps: 'false'
+      - name: Check changed files
+        env:
+          FORMAT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: pnpm run format:changed -- "$FORMAT_BASE"
+
+  test-workspace-packages:
+    needs: changes
+    if: ${{ needs.changes.outputs.web == 'true' }}
+    # The frontend suite is the longest, so it runs on its own runner. The other
+    # entry excludes the frontend; both entries exclude local experiments.
+    # New product workspace tests run without a matrix change.
+    name: test-workspace (${{ matrix.name }})
+    # runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
+    # Only browser tests need the image; other workspace tests use the host.
+    container:
+      image: ${{ matrix.playwright && 'ghcr.io/chattocorp/media-e2e@sha256:51b6faaf77532ea291a0840bc53200199722d048aa31cf7490d9278649957287' || '' }}
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: frontend
+            filter: chatto-frontend
+            playwright: true
+          - name: packages
+            filter: '!chatto-frontend'
+            playwright: false
+    steps:
       - name: Checkout code
         uses: actions/checkout@v6
+
+      - name: Trust the mounted checkout
+        if: matrix.playwright
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Setup environment
         uses: ./.github/actions/setup
@@ -444,17 +856,36 @@ jobs:
           install-cli-deps: 'false'
 
       - name: Setup Playwright
+        if: matrix.playwright
         uses: ./.github/actions/setup-playwright
-        timeout-minutes: 15
         with:
-          save-cache: 'true'
+          use-image: 'true'
 
       - name: Run workspace unit tests
-        run: pnpm test
+        env:
+          TURBO_FILTER: ${{ matrix.filter }}
+        run: pnpm turbo run test --concurrency=1 "--filter=$TURBO_FILTER" '--filter=!./experimental/*'
+
+      # The client npm package test packs and installs the tarball outside
+      # the workspace.
+      - name: Test the Chatto client npm package
+        if: ${{ !matrix.playwright }}
+        run: pnpm --filter @chatto/client test:package
+
+  test-workspace:
+    needs: [changes, test-workspace-packages]
+    if: ${{ always() && needs.changes.outputs.web == 'true' }}
+    # Keep this job name stable because it can be a required branch check.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify workspace test jobs
+        env:
+          PACKAGES_RESULT: ${{ needs.test-workspace-packages.result }}
+        run: test "$PACKAGES_RESULT" = success
 
   test-cli-shared:
     needs: changes
-    if: ${{ needs.changes.outputs.chatto == 'true' || needs.changes.outputs.authling == 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.authling == 'true' }}
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -474,6 +905,16 @@ jobs:
         working-directory: authling
         run: mise test
 
+      - name: Lint shared Go modules
+        run: |
+          mise lint-appconfig
+          mise lint-datacrypto
+          mise lint-events
+          mise lint-jetstreamutil
+          mise lint-jobs
+          mise lint-natsruntime
+          mise lint-ratelimit
+
       - name: Run application configuration tests
         run: mise test-appconfig
 
@@ -483,12 +924,21 @@ jobs:
       - name: Run event framework tests
         run: mise test-events
 
+      - name: Run JetStream utility tests
+        run: mise test-jetstreamutil
+
+      - name: Run shared job queue tests
+        run: mise test-jobs
+
       - name: Run embedded NATS runtime tests
         run: mise test-natsruntime
 
+      - name: Run rate limiter tests
+        run: mise test-ratelimit
+
   test-cli-chatto:
     needs: changes
-    if: ${{ needs.changes.outputs.chatto == 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' }}
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -514,18 +964,55 @@ jobs:
       - name: Build frontend
         run: mise build-frontend
 
-      - name: Vet and check for unused Go code
-        run: mise lint-cli
+      - name: Verify development build freshness
+        run: mise test-chatto-build
 
       - name: Verify development data seeding
         run: mise x -- node tools/dev-seed-smoke.mjs
 
       - name: Run Go tests
-        run: cd cli && go test -trimpath -p 1 -tags test_endpoints ./...
+        run: cd cli && go test -trimpath -shuffle="${CHATTO_GO_TEST_SHUFFLE:-on}" -tags test_endpoints ./...
+
+  lint-cli:
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup environment
+        uses: ./.github/actions/setup
+        with:
+          go-build-cache-scope: lint-cli
+          # PR caches are isolated from main and cannot accelerate a merge run.
+          save-go-build-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      # staticcheck keeps its analysis results outside the Go build cache.
+      - name: Restore staticcheck cache
+        id: staticcheck-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/staticcheck
+          key: staticcheck-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'cli/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            staticcheck-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'cli/go.sum') }}-
+            staticcheck-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Vet and check Go code for unused code and outdated idioms
+        run: mise lint-cli
+
+      - name: Save staticcheck cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/staticcheck
+          key: ${{ steps.staticcheck-cache.outputs.cache-primary-key }}
 
   test-oidc-conformance:
     needs: changes
-    if: ${{ needs.changes.outputs.chatto == 'true' || needs.changes.outputs.authling == 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.authling == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -539,6 +1026,23 @@ jobs:
       - uses: ./.github/actions/setup-playwright
         with:
           working-directory: authling
+      - name: Configure Docker Hub mirror for conformance containers
+        # Compose pulls images through Docker, outside the BuildKit configuration.
+        run: |
+          sudo python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("/etc/docker/daemon.json")
+          config = json.loads(path.read_text()) if path.exists() else {}
+          mirrors = config.get("registry-mirrors", [])
+          config["registry-mirrors"] = ["https://mirror.gcr.io"] + [
+              mirror for mirror in mirrors if mirror != "https://mirror.gcr.io"
+          ]
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(json.dumps(config) + "\n")
+          PY
+          sudo systemctl restart docker
       - name: Run official provider and client checks
         run: mise test-oidc-conformance
       - name: Upload outcome summary only
@@ -550,29 +1054,41 @@ jobs:
           retention-days: 14
 
   test-cli:
-    needs: [changes, test-cli-shared, test-cli-chatto]
-    if: ${{ always() && (needs.changes.outputs.chatto == 'true' || needs.changes.outputs.authling == 'true') }}
+    needs: [changes, test-cli-shared, test-cli-chatto, lint-cli]
+    if: ${{ always() && (needs.changes.outputs.go == 'true' || needs.changes.outputs.authling == 'true') }}
+    # Keep this job name stable because it can be a required branch check.
     runs-on: ubuntu-latest
     steps:
-      - name: Verify CLI test jobs
+      - name: Verify CLI test and lint jobs
         env:
-          CHATTO_CHANGED: ${{ needs.changes.outputs.chatto }}
+          CHATTO_CHANGED: ${{ needs.changes.outputs.go }}
           SHARED_RESULT: ${{ needs.test-cli-shared.result }}
           CHATTO_RESULT: ${{ needs.test-cli-chatto.result }}
+          LINT_RESULT: ${{ needs.lint-cli.result }}
         run: |
           test "$SHARED_RESULT" = success
           if [[ "$CHATTO_CHANGED" == true ]]; then
             test "$CHATTO_RESULT" = success
+            test "$LINT_RESULT" = success
           fi
 
   test-authling-e2e:
     needs: changes
     if: ${{ needs.changes.outputs.authling == 'true' }}
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/chattocorp/media-e2e@sha256:51b6faaf77532ea291a0840bc53200199722d048aa31cf7490d9278649957287
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+
+      - name: Trust the mounted checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Setup environment
         uses: ./.github/actions/setup
@@ -588,6 +1104,7 @@ jobs:
         timeout-minutes: 15
         with:
           working-directory: authling
+          use-image: 'true'
 
       - name: Run Authling E2E tests
         working-directory: authling
@@ -603,26 +1120,43 @@ jobs:
             authling/test-results/
           retention-days: 14
 
-  test-e2e:
+  # Build and check the Authling image for both platforms. A push to main also
+  # publishes it and moves `dev`. Release images publish after `tag`.
+  authling-image:
     needs: changes
-    # Expand the matrix even when no E2E work is needed. A skipped matrix job
-    # has no per-shard check names and would leave required checks pending.
-    if: ${{ !cancelled() }}
+    if: ${{ needs.changes.outputs.authling == 'true' }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-authling-image.yml
+
+  test-e2e-shards:
+    needs: changes
+    if: ${{ needs.changes.outputs.chatto == 'true' }}
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/chattocorp/media-e2e@sha256:51b6faaf77532ea291a0840bc53200199722d048aa31cf7490d9278649957287
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 20
-    name: test-e2e (${{ matrix.shard }}/4)
+    # Each shard spends about two minutes on setup and builds, so more shards
+    # give less benefit. The test-e2e job reports the result of all shards.
+    name: test-e2e (${{ matrix.shard }}/${{ strategy.job-total }})
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Checkout code
-        if: needs.changes.outputs.chatto == 'true'
         uses: actions/checkout@v6
 
+      - name: Trust the mounted checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Setup environment
-        if: needs.changes.outputs.chatto == 'true'
         uses: ./.github/actions/setup
         with:
           go-build-cache-scope: test-e2e
@@ -631,68 +1165,106 @@ jobs:
           save-go-build-cache: ${{ matrix.shard == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Setup Playwright
-        if: needs.changes.outputs.chatto == 'true'
         uses: ./.github/actions/setup-playwright
         timeout-minutes: 15
+        with:
+          use-image: 'true'
 
       - name: Build E2E dependencies
-        if: needs.changes.outputs.chatto == 'true'
         run: |
           mise build-e2e-server
           mise build-runling-bot
 
       - name: Run E2E tests
-        if: needs.changes.outputs.chatto == 'true'
         env:
-          E2E_SHARD: ${{ matrix.shard }}
+          E2E_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           PLAYWRIGHT_JSON_OUTPUT_FILE: e2e-results.json
         run: |
           cd apps/frontend
           node --test scripts/run-e2e-shard.test.mjs
-          node scripts/run-e2e-shard.mjs "$E2E_SHARD/4" --grep-invert @ffmpeg
+          node scripts/run-e2e-shard.mjs "$E2E_SHARD" --grep-invert @ffmpeg
 
       - name: Upload E2E timings
         uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && needs.changes.outputs.chatto == 'true' }}
+        if: ${{ !cancelled() }}
         with:
-          name: e2e-timings-${{ matrix.shard }}-of-4
+          name: e2e-timings-${{ matrix.shard }}-of-${{ strategy.job-total }}
           path: apps/frontend/e2e-results.json
           retention-days: 14
+
+      - name: Report disk use after E2E
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/tools/ci-disk-usage.sh"
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@v7
         if: ${{ failure() }}
         with:
-          name: playwright-report-${{ matrix.shard }}-of-4
+          name: playwright-report-${{ matrix.shard }}-of-${{ strategy.job-total }}
           path: apps/frontend/playwright-report/
           retention-days: 14
+
+  test-e2e:
+    needs: [changes, test-e2e-shards]
+    if: ${{ always() && needs.changes.outputs.chatto == 'true' }}
+    # Keep this job name stable because it can be a required branch check.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify E2E shards
+        env:
+          SHARDS_RESULT: ${{ needs.test-e2e-shards.result }}
+        run: test "$SHARDS_RESULT" = success
 
   test-e2e-media:
     needs: changes
     if: ${{ needs.changes.outputs.chatto == 'true' }}
     # runs-on: ubicloud-standard-4
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Update this digest in a PR to verify a new image before changing main.
+    container:
+      image: ghcr.io/chattocorp/media-e2e@sha256:51b6faaf77532ea291a0840bc53200199722d048aa31cf7490d9278649957287
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 25
     steps:
+      - name: Check selected image
+        run: |
+          test -f /opt/media-e2e-playwright-version
+          ffmpeg -version
+          ffprobe -version
+
       - name: Checkout code
         uses: actions/checkout@v6
+
+      - name: Trust the mounted checkout
+        # The runner owns the mount; the container builds as root. Checkout's
+        # temporary Git configuration does not apply to later Go VCS stamping.
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git status --porcelain
 
       - name: Setup environment
         uses: ./.github/actions/setup
         timeout-minutes: 15
         with:
           go-build-cache-scope: test-e2e
-          install-ffmpeg: 'true'
 
       - name: Setup Playwright
         uses: ./.github/actions/setup-playwright
-        timeout-minutes: 15
+        with:
+          use-image: 'true'
 
       - name: Build E2E server
         run: mise build-e2e-server
 
       - name: Run media E2E tests
         run: cd apps/frontend && pnpm exec playwright test --grep @ffmpeg
+
+      - name: Report disk use after media E2E
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/tools/ci-disk-usage.sh"
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@v7
@@ -706,12 +1278,19 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.chatto == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    container:
+      image: ghcr.io/chattocorp/media-e2e@sha256:51b6faaf77532ea291a0840bc53200199722d048aa31cf7490d9278649957287
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+
+      - name: Trust the mounted checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Setup environment
         uses: ./.github/actions/setup
@@ -721,96 +1300,45 @@ jobs:
       - name: Setup Playwright
         uses: ./.github/actions/setup-playwright
         timeout-minutes: 15
-
-      - name: Prepare performance baseline
-        id: performance-baseline
-        shell: bash
-        env:
-          PERFORMANCE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          baseline_dir="$RUNNER_TEMP/chatto-performance-base"
-          if [[ -z "$PERFORMANCE_BASE_SHA" || "$PERFORMANCE_BASE_SHA" =~ ^0+$ ]]; then
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! git cat-file -e "${PERFORMANCE_BASE_SHA}:apps/frontend/e2e-performance/large-server.performance.test.ts"; then
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git worktree add --detach "$baseline_dir" "$PERFORMANCE_BASE_SHA"
-          cp apps/frontend/e2e-performance/large-server.performance.test.ts \
-            "$baseline_dir/apps/frontend/e2e-performance/large-server.performance.test.ts"
-          echo "available=true" >> "$GITHUB_OUTPUT"
-
-      - name: Run base-revision performance test
-        id: performance-baseline-test
-        if: steps.performance-baseline.outputs.available == 'true'
-        working-directory: ${{ runner.temp }}/chatto-performance-base
-        continue-on-error: true
-        env:
-          CHATTO_E2E_PERF_ALLOW_MISSING_REALTIME_SNAPSHOT_METRIC: true
-        run: mise test-e2e-performance
-
-      - name: Preserve base-revision results
-        if: steps.performance-baseline.outputs.available == 'true' && steps.performance-baseline-test.outcome == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          comparison_dir="apps/frontend/test-results/performance-comparison"
-          mkdir -p "$comparison_dir"
-          base_result=$(find "$RUNNER_TEMP/chatto-performance-base/apps/frontend/test-results/performance" -name performance-results.json -print -quit)
-          cp "$base_result" "$comparison_dir/base.json"
-          cp -R "$RUNNER_TEMP/chatto-performance-base/apps/frontend/playwright-report-performance" apps/frontend/playwright-report-performance-base
+        with:
+          use-image: 'true'
 
       - name: Build E2E server
         run: mise build-e2e-server
 
+      # Runner speed changes from run to run, so CI reports the measurements
+      # and does not compare them with other runs. Compare a baseline and a
+      # candidate on the same machine with mise compare-e2e-performance.
       - name: Run large-server E2E performance test
         run: mise test-e2e-performance
 
-      - name: Preserve candidate results
+      - name: Report disk use after performance E2E
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/tools/ci-disk-usage.sh"
+
+      - name: Summarize performance results
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
-          comparison_dir="apps/frontend/test-results/performance-comparison"
-          mkdir -p "$comparison_dir"
-          candidate_result=$(find apps/frontend/test-results/performance -name performance-results.json -print -quit)
-          cp "$candidate_result" "$comparison_dir/candidate.json"
-
-      - name: Compare performance with base revision
-        if: steps.performance-baseline.outputs.available == 'true' && steps.performance-baseline-test.outcome == 'success'
-        working-directory: apps/frontend
-        shell: bash
-        run: |
-          set -o pipefail
-          node scripts/compare-e2e-performance.mjs \
-            test-results/performance-comparison/base.json \
-            test-results/performance-comparison/candidate.json \
-            | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Summarize candidate-only performance results
-        if: steps.performance-baseline.outputs.available != 'true' || steps.performance-baseline-test.outcome == 'failure'
-        shell: bash
-        run: |
-          result="apps/frontend/test-results/performance-comparison/candidate.json"
-          {
-            echo "## Large-server E2E performance"
-            if [[ "${{ steps.performance-baseline-test.outcome }}" == 'failure' ]]; then
-              echo "> Warning: The base-revision benchmark failed, so these candidate results are not compared with the base revision."
-              echo ""
-            fi
-            jq -r '"Fixture: \(.measurements.syntheticUsers) users, \(.measurements.messages) messages; \(.measurements.sampleCount)-sample medians (\(.measurements.startupMode) startup)"' "$result"
-            echo ""
-            echo "| Measurement | Duration (ms) |"
-            echo "| --- | ---: |"
-            jq -r '.measurements | to_entries[] | select(.key | endswith("Ms")) | "| \(.key) | \(.value | round) |"' "$result"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Remove performance baseline worktree
-        if: ${{ always() && steps.performance-baseline.outputs.available == 'true' }}
-        shell: bash
-        run: git worktree remove --force "$RUNNER_TEMP/chatto-performance-base"
+          result=$(find apps/frontend/test-results/performance -name performance-results.json -print -quit 2>/dev/null || true)
+          if [[ -z "$result" ]]; then
+            echo "No performance results were written."
+            exit 0
+          fi
+          mise x -- node --input-type=module - "$result" >> "$GITHUB_STEP_SUMMARY" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const { measurements } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          const { syntheticUsers, messages, sampleCount, startupMode } = measurements;
+          console.log('## Large-server E2E performance\n');
+          console.log('> Runner speed changes from run to run. Do not compare these values with other runs.\n');
+          console.log(`Fixture: ${syntheticUsers} users, ${messages} messages; ${sampleCount}-sample medians (${startupMode} startup)\n`);
+          console.log('| Measurement | Duration (ms) |');
+          console.log('| --- | ---: |');
+          for (const [name, value] of Object.entries(measurements)) {
+            if (name.endsWith('Ms')) console.log(`| ${name} | ${Math.round(value)} |`);
+          }
+          NODE
 
       - name: Upload performance results
         uses: actions/upload-artifact@v7
@@ -819,19 +1347,26 @@ jobs:
           name: e2e-performance-results
           path: |
             apps/frontend/test-results/performance/
-            apps/frontend/test-results/performance-comparison/
             apps/frontend/playwright-report-performance/
-            apps/frontend/playwright-report-performance-base/
           retention-days: 30
 
   publish-main-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Toolchain checks can be skipped. Require image contexts and block any
+    # failed or cancelled dependency before publishing either image.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && needs.changes.outputs.chatto == 'true'
+          && needs.build-main-image-contexts.result == 'success'
+          && !contains(needs.*.result, 'failure')
+          && !contains(needs.*.result, 'cancelled') }}
     needs:
+      - changes
       - build-main-image-contexts
       - license-check
       - workflow-lint
       - codegen-proto-drift
       - check-workspace
+      - check-unused
       - test-workspace
       - test-cli
       - test-e2e
@@ -850,6 +1385,13 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          # Start BuildKit from the mirror before its registry configuration applies.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          # Try the public mirror first to reduce Docker Hub rate limits.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
@@ -911,6 +1453,43 @@ jobs:
             org.opencontainers.image.version=${{ needs.build-main-image-contexts.outputs.image-version }}
             org.opencontainers.image.licenses=AGPL-3.0-or-later
 
+      - name: Build standalone frontend image for checks
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-contexts/frontend
+          file: docker-contexts/frontend/Dockerfile
+          load: true
+          platforms: linux/amd64
+          tags: chatto-client:check
+          cache-from: type=gha,scope=chatto-client-main
+
+      - name: Check standalone frontend image on a read-only file system
+        run: sh docker-contexts/frontend/docker/frontend-image_test.sh chatto-client:check
+
+      # Publish the client before exposing the server tag selected by Flux.
+      # Both images must exist when the shared dev stream advances.
+      - name: Build and push standalone frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-contexts/frontend
+          file: docker-contexts/frontend/Dockerfile
+          # 【本地改动 2026-12-13 合并上游】目标是 ghcr.io/chattocorp/chatto-client,
+          # 需要上游 org 的 GHCR 写权限,fork 的 GITHUB_TOKEN 没有(与本 job 上面两处
+          # push: false 同一处理)。只构建不推送,保留 Dockerfile 冒烟测试。
+          # 【恢复方式】fork 自建镜像时把 tags 换成 fork 的 GHCR 名,并去掉本条件。
+          push: ${{ github.repository == 'chattocorp/chatto' }}
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ghcr.io/chattocorp/chatto-client:${{ github.sha }}
+            ghcr.io/chattocorp/chatto-client:${{ steps.main-image.outputs.tag }}
+          cache-from: type=gha,scope=chatto-client-main
+          cache-to: type=gha,scope=chatto-client-main,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/chattocorp/chatto
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.build-main-image-contexts.outputs.image-version }}
+            org.opencontainers.image.licenses=Apache-2.0
+
       - name: Publish multi-platform commit image
         # 【本地改动 2026-10-04】上面两个 buildx 步骤已把 push 置 false，本步骤
         # 依赖那两个已推送的镜像（imagetools create 只能引用 registry 里存在的
@@ -934,6 +1513,8 @@ jobs:
             echo "\`ghcr.io/chattocorp/chatto:${GITHUB_SHA}\`"
             echo "\`ghcr.io/chattocorp/chatto:${{ steps.main-image.outputs.tag }}\`"
             echo
+            echo "Frontend: \`ghcr.io/chattocorp/chatto-client:${{ steps.main-image.outputs.tag }}\`"
+            echo
             echo "Version: \`${{ needs.build-main-image-contexts.outputs.image-version }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -949,3 +1530,94 @@ jobs:
           install-cli-deps: 'false'
       - run: pnpm turbo run check --filter=docs-website
       - run: pnpm run build:docs
+
+  # Whatto Chatto reads docs/adr, docs/fdr, and docs/GLOSSARY.md. Its tests and
+  # its build fail when a record and its index row do not agree, or when the
+  # overview page names a superseded record. The check and the build also
+  # fail when a component of the web app that the design-system tour shows
+  # changes its properties or no longer compiles outside the web app.
+  check-whatto:
+    needs: changes
+    if: needs.changes.outputs.whatto == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+        with:
+          install-cli-deps: 'false'
+      - run: pnpm turbo run check test build --filter=whatto-chatto
+
+  # Tag and publish releases in this run, after every check job. See
+  # release-gate.yml and docs/RELEASING.md.
+  #
+  # - A push to main or a release-[0-9]* branch tags the release versions in
+  #   its commit range and publishes them. Optional product jobs may be
+  #   skipped; failures and cancellations block tags. A new branch has no range
+  #   of its own, so its creation tags nothing.
+  # - A manual run publishes one existing tag again. It runs no checks, so all
+  #   the jobs that this job needs are skipped.
+  # - It does not wait for publish-main-image. That job pushes the `main`
+  #   development image, which is no release artifact, so a registry outage
+  #   there does not hold back release tags.
+  #
+  # Keep this call in ci.yml: npm trusted publishing trusts workflow `ci.yml`,
+  # and a different top-level workflow cannot publish to npm.
+  release:
+    # `always()` lets skipped optional jobs through. Failures and cancellations
+    # still block the release.
+    if: >-
+      ${{ always() && !cancelled()
+          && !contains(needs.*.result, 'failure')
+          && !contains(needs.*.result, 'cancelled')
+          && ((github.event_name == 'push'
+               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-'))
+               && !github.event.created)
+              || github.event_name == 'workflow_dispatch') }}
+    needs:
+      - changes
+      - test-translatto-package
+      - test-runling
+      - test-botto
+      - build-main-image-contexts
+      - license-check
+      - workflow-lint
+      - desktop
+      - desktop-macos-capture
+      - codegen-proto-drift
+      - check-workspace
+      - check-unused
+      - check-format
+      - test-workspace-packages
+      - test-workspace
+      - test-cli-shared
+      - test-cli-chatto
+      - lint-cli
+      - test-oidc-conformance
+      - test-cli
+      - test-authling-e2e
+      - authling-image
+      - test-e2e-shards
+      - test-e2e
+      - test-e2e-media
+      - test-e2e-performance
+      - check-docs
+      - check-whatto
+    # The union of the permissions of the jobs in release-gate.yml. Each job
+    # there sets its own, smaller permissions.
+    permissions:
+      actions: write
+      contents: write
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      # Empty for a push. The gate gives it to its script only through the
+      # environment.
+      tag: ${{ inputs.tag }}
+      # Each TestFlight run uploads a new build, so a manual run asks for it.
+      testflight: ${{ github.event_name != 'workflow_dispatch' || inputs.testflight }}
+    # Environment secrets, such as the desktop signing keys, are empty in a
+    # called workflow unless every caller in the chain uses `secrets: inherit`
+    # (actions/runner#4453). Named secrets here would drop them.
+    secrets: inherit

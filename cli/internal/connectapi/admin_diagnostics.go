@@ -6,10 +6,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"google.golang.org/protobuf/proto"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
 )
 
 type adminDiagnosticsService struct {
@@ -32,8 +31,42 @@ func (s *adminDiagnosticsService) GetSystemInfo(ctx context.Context, _ *connect.
 		Projections:          adminProjectionStates(diagnostics.Projections),
 		AssetCleanup:         adminAssetCleanupStatus(diagnostics.AssetCleanup),
 		DurableWorkers:       adminDurableWorkerStatuses(diagnostics.DurableWorkers),
-		ProjectionsAvailable: proto.Bool(diagnostics.ProjectionsAvailable),
+		ProjectionsAvailable: new(diagnostics.ProjectionsAvailable),
+		Livekit:              adminLiveKitStatus(diagnostics.LiveKit),
 	}), nil
+}
+
+func adminLiveKitStatus(status core.LiveKitAdminStatus) *adminv1.AdminLiveKitStatus {
+	return &adminv1.AdminLiveKitStatus{
+		Enabled:               status.Enabled,
+		Configured:            status.Configured,
+		Url:                   status.URL,
+		ApiKey:                status.APIKey,
+		SeparateWebhookKey:    status.SeparateWebhookKey,
+		WebhookUrl:            status.WebhookURL,
+		ConnectionState:       adminLiveKitConnectionState(status.ConnectionState),
+		ConnectionError:       status.ConnectionError,
+		InsecureUrl:           status.InsecureURL,
+		LastWebhookAt:         optionalTimestamp(status.LastWebhookAt),
+		LastRejectedWebhookAt: optionalTimestamp(status.LastRejectedWebhookAt),
+	}
+}
+
+func adminLiveKitConnectionState(state core.LiveKitConnectionState) adminv1.AdminLiveKitConnectionState {
+	switch state {
+	case core.LiveKitConnectionNotConfigured:
+		return adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_NOT_CONFIGURED
+	case core.LiveKitConnectionOK:
+		return adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_OK
+	case core.LiveKitConnectionUnreachable:
+		return adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_UNREACHABLE
+	case core.LiveKitConnectionUnauthorized:
+		return adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_UNAUTHORIZED
+	case core.LiveKitConnectionError:
+		return adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_ERROR
+	default:
+		return adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_UNSPECIFIED
+	}
 }
 
 func adminDurableWorkerStatuses(statuses []core.DurableWorkerAdminStatus) []*adminv1.AdminDurableWorkerStatus {
@@ -239,23 +272,35 @@ func adminProjectionState(state core.ProjectionAdminState) *adminv1.AdminProject
 	if state.StartupComplete {
 		startupDurationSeconds = &state.StartupDuration
 	}
+	var pendingSeconds, operationSeconds *float64
+	if state.PendingFor > 0 {
+		pendingSeconds = new(state.PendingFor.Seconds())
+	}
+	if state.CurrentOperation != "" {
+		operationSeconds = new(state.CurrentOperationDuration.Seconds())
+	}
 
 	return &adminv1.AdminProjectionState{
-		Key:                    state.Key,
-		Name:                   state.Name,
-		Subjects:               append([]string(nil), state.Subjects...),
-		Started:                state.Started,
-		StartupDurationSeconds: startupDurationSeconds,
-		LastAppliedSequence:    strconv.FormatUint(state.LastAppliedSeq, 10),
-		MatchingStreamSequence: strconv.FormatUint(state.MatchingStreamSeq, 10),
-		StreamLastSequence:     strconv.FormatUint(state.StreamLastSeq, 10),
-		Lag:                    int64(state.Lag),
-		Failed:                 state.Failed,
-		FailedSequence:         strconv.FormatUint(state.FailedSeq, 10),
-		Failure:                state.Failure,
-		EntryCount:             state.EntryCount,
-		EstimatedBytes:         state.EstimatedBytes,
-		AverageEntryBytes:      state.AverageEntryBytes,
-		Metrics:                metrics,
+		Key:                     state.Key,
+		Name:                    state.Name,
+		Subjects:                append([]string(nil), state.Subjects...),
+		Started:                 state.Started,
+		StartupDurationSeconds:  startupDurationSeconds,
+		LastAppliedSequence:     strconv.FormatUint(state.LastAppliedSeq, 10),
+		MatchingStreamSequence:  strconv.FormatUint(state.MatchingStreamSeq, 10),
+		StreamLastSequence:      strconv.FormatUint(state.StreamLastSeq, 10),
+		Lag:                     int64(state.Lag),
+		Failed:                  state.Failed,
+		FailedSequence:          strconv.FormatUint(state.FailedSeq, 10),
+		Failure:                 state.Failure,
+		EntryCount:              state.EntryCount,
+		EstimatedBytes:          state.EstimatedBytes,
+		AverageEntryBytes:       state.AverageEntryBytes,
+		Stalled:                 state.Stalled,
+		PendingSeconds:          pendingSeconds,
+		CurrentOperation:        state.CurrentOperation,
+		CurrentOperationSeconds: operationSeconds,
+		LastCommitTime:          optionalTimestamp(state.LastCommitAt),
+		Metrics:                 metrics,
 	}
 }

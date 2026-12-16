@@ -8,7 +8,7 @@ import (
 	connect "connectrpc.com/connect"
 	context "context"
 	errors "errors"
-	v1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+	v1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	http "net/http"
 	strings "strings"
 )
@@ -71,8 +71,8 @@ type ThreadServiceClient interface {
 	// Reads up to 100 states under the same authorization as GetThreadReadState.
 	// Missing and inaccessible resources are omitted; duplicates use first-seen order.
 	BatchGetThreadReadStates(context.Context, *connect.Request[v1.BatchGetThreadReadStatesRequest]) (*connect.Response[v1.BatchGetThreadReadStatesResponse], error)
-	// Lists distinct authors of non-retracted replies, excluding erased users.
-	// The root author is included only if they also replied. Requires the same
+	// Lists distinct authors of non-retracted replies,
+	// excluding erased users. Each author appears once. Requires the same
 	// membership and message-read access as GetThreadEvents.
 	ListThreadParticipants(context.Context, *connect.Request[v1.ListThreadParticipantsRequest]) (*connect.Response[v1.ListThreadParticipantsResponse], error)
 	// Returns followed threads in rooms where the current user is a member.
@@ -247,8 +247,8 @@ type ThreadServiceHandler interface {
 	// Reads up to 100 states under the same authorization as GetThreadReadState.
 	// Missing and inaccessible resources are omitted; duplicates use first-seen order.
 	BatchGetThreadReadStates(context.Context, *connect.Request[v1.BatchGetThreadReadStatesRequest]) (*connect.Response[v1.BatchGetThreadReadStatesResponse], error)
-	// Lists distinct authors of non-retracted replies, excluding erased users.
-	// The root author is included only if they also replied. Requires the same
+	// Lists distinct authors of non-retracted replies,
+	// excluding erased users. Each author appears once. Requires the same
 	// membership and message-read access as GetThreadEvents.
 	ListThreadParticipants(context.Context, *connect.Request[v1.ListThreadParticipantsRequest]) (*connect.Response[v1.ListThreadParticipantsResponse], error)
 	// Returns followed threads in rooms where the current user is a member.

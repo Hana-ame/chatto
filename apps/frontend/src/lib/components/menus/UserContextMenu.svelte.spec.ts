@@ -1,6 +1,6 @@
+import type { UserProfileDetails, VerifiedIdentity } from '@chatto/client/api/users';
 import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
 import { RoomKind } from '@chatto/api-types/api/v1/rooms_pb';
-import { TimeFormat } from '@chatto/api-types/api/v1/viewer_pb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
@@ -8,13 +8,14 @@ import { q } from '$lib/test-utils';
 import { getToasts, toast } from '$lib/ui/toast';
 import UserContextMenu from './UserContextMenu.svelte';
 
-const liveProfileState = { bio: null as string | null, timezone: null as string | null };
-const viewerSettingsState = {
-  timezone: 'Europe/Berlin',
-  timeFormat: TimeFormat.TIME_FORMAT_24_HOUR
-};
+/** Profile details without roles or account age, carrying the given identities. */
+function details(verifiedIdentities: VerifiedIdentity[]): UserProfileDetails {
+  return { roles: [], createdAt: null, verifiedIdentities };
+}
+
 const serverScopeMock = vi.hoisted(() => ({
   serverId: 'server-1',
+  getProfileDetails: vi.fn<() => Promise<UserProfileDetails>>(),
   permissions: {
     loaded: true,
     canAdminViewUsers: false,
@@ -41,24 +42,29 @@ vi.mock('$lib/navigation', () => ({
 vi.mock('$lib/state/server/scope.svelte', () => ({
   useServerScope: () => ({
     serverId: serverScopeMock.serverId,
+    connection: {
+      queryScope: 'menu-session',
+      getAPI: () => ({ getProfileDetails: serverScopeMock.getProfileDetails })
+    },
     store: {
       get accountId() {
         return serverScopeMock.accountId;
       },
       permissions: serverScopeMock.permissions,
       currentUser: serverScopeMock.currentUser,
-      projection: serverScopeMock.projection
+      projection: serverScopeMock.projection,
+      presence: new Map(),
+      mentionRoles: { roles: [], load: async () => true }
     }
   })
 }));
 
 vi.mock('$lib/state/userProfiles.svelte', () => ({
-  getLiveBio: (_userId: string, fallback: string | null) => liveProfileState.bio ?? fallback,
-  getLiveTimezone: (_userId: string, fallback: string | null) =>
-    liveProfileState.timezone ?? fallback,
   getLiveDisplayName: (_userId: string, fallback: string) => fallback,
   getLiveLogin: (_userId: string, fallback: string) => fallback,
   getLiveAvatarUrl: (_userId: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_userId: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
   getLiveCustomStatus: (_userId: string, fallback: unknown) => fallback,
   getLiveBotOwnerUserId: (_userId: string, fallback: string | null) => fallback
 }));
@@ -95,7 +101,6 @@ function renderMenu(props: Record<string, unknown> = {}) {
     props: {
       user,
       anchorRect: { top: 10, bottom: 30, left: 20 },
-      viewerSettings: viewerSettingsState,
       onClose: vi.fn(),
       ...props
     }
@@ -115,6 +120,11 @@ afterAll(() => {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  serverScopeMock.getProfileDetails
+    .mockReset()
+    .mockResolvedValue(
+      details([{ method: 'atproto', methodLabel: 'AT Protocol', value: 'alice.example' }])
+    );
   serverScopeMock.serverId = 'server-1';
   serverScopeMock.permissions.loaded = true;
   serverScopeMock.permissions.canAdminViewUsers = false;
@@ -127,9 +137,6 @@ beforeEach(() => {
   toast.clear();
   writeClipboardText.mockReset();
   writeClipboardText.mockResolvedValue(undefined);
-  liveProfileState.bio = null;
-  liveProfileState.timezone = null;
-  viewerSettingsState.timeFormat = TimeFormat.TIME_FORMAT_24_HOUR;
   Object.defineProperty(navigator, 'clipboard', {
     value: { writeText: writeClipboardText },
     configurable: true
@@ -137,50 +144,26 @@ beforeEach(() => {
 });
 
 describe('UserContextMenu', () => {
+  it('does not offer own-profile settings for another account', () => {
+    const { container } = renderMenu();
+    expect(linkWithText(container, 'Edit profile')).toBeNull();
+  });
+
+  it.each([{ isBot: true }, { deleted: true }])(
+    'does not offer own-profile settings for %o',
+    (identity) => {
+      serverScopeMock.accountId = user.id;
+      const { container } = renderMenu({ user: { ...user, ...identity } });
+      expect(linkWithText(container, 'Edit profile')).toBeNull();
+    }
+  );
+
   it('renders the user profile content', async () => {
     const { container } = renderMenu();
 
     await expect.element(q(container, '[role="dialog"]')).toBeInTheDocument();
     expect(container.textContent).toContain('Alice Example');
     expect(container.textContent).toContain('@alice');
-  });
-
-  it('shows a bio and local time when the user shares them', () => {
-    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2025-04-27T14:30:00Z'));
-    liveProfileState.bio = 'I build chat software.';
-    liveProfileState.timezone = 'Europe/Berlin';
-    const { container } = renderMenu();
-    const dialog = q(container, '[role="dialog"]');
-
-    expect(q(dialog ?? document.body, '[data-testid="user-bio"]')?.textContent).toBe(
-      'I build chat software.'
-    );
-    expect(dialog?.textContent).toContain('Europe/Berlin');
-    expect(dialog?.textContent).toContain('16:30');
-  });
-
-  it('uses the viewer preferred 12-hour format for another user local time', () => {
-    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2025-04-27T14:30:00Z'));
-    viewerSettingsState.timeFormat = TimeFormat.TIME_FORMAT_12_HOUR;
-    liveProfileState.timezone = 'Europe/Berlin';
-    const { container } = renderMenu();
-
-    expect(q(container, '[role="dialog"]')?.textContent).toMatch(/04:30\s*pm/i);
-  });
-
-  it('uses profile fields from the supplied user before a live update arrives', () => {
-    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2025-04-27T14:30:00Z'));
-    const { container } = renderMenu({
-      user: {
-        ...user,
-        bio: 'Cached profile bio',
-        timezone: 'Europe/Berlin'
-      }
-    });
-
-    expect(q(container, '[role="dialog"]')?.textContent).toContain('Cached profile bio');
-    expect(q(container, '[role="dialog"]')?.textContent).toContain('Europe/Berlin');
-    expect(q(container, '[role="dialog"]')?.textContent).toContain('16:30');
   });
 
   it('calls the supplied profile callback and closes the menu', () => {
@@ -232,33 +215,81 @@ describe('UserContextMenu', () => {
     expect(buttonWithText(container, 'View profile')).toBeNull();
   });
 
-  it('renders custom status as its own profile line', async () => {
-    const { container } = renderMenu({
-      user: {
-        ...user,
-        customStatus: {
-          emoji: '🍜',
-          text: 'chatto:status:out_for_lunch',
-          expiresAt: null
-        }
-      }
-    });
+  it('shows the name and login above the commands', async () => {
+    const { container } = renderMenu();
 
     await expect.element(q(container, '[role="dialog"]')).toBeInTheDocument();
-    expect(container.querySelector('[role="dialog"] .flex-1 > .font-semibold')?.textContent).toBe(
-      'Alice Example'
-    );
-    expect(q(container, '[aria-label="🍜 Out for lunch"]')).toBeTruthy();
-    expect(container.textContent).toContain('Out for lunch');
+    expect(q(container, '[data-testid="profile-name"]')?.textContent?.trim()).toBe('Alice Example');
+    expect(container.textContent).toContain('@alice');
   });
 
-  it('shows Send Message only when allowed', async () => {
+  it('shows Open conversation only when allowed', async () => {
     const hidden = renderMenu({ canSendMessage: false });
-    expect(hidden.container.textContent).not.toContain('Send Message');
+    expect(hidden.container.textContent).not.toContain('Open conversation');
     hidden.unmount();
 
     const visible = renderMenu({ canSendMessage: true });
-    await expect.element(buttonWithText(visible.container, 'Send Message')).toBeInTheDocument();
+    await expect
+      .element(buttonWithText(visible.container, 'Open conversation'))
+      .toBeInTheDocument();
+  });
+
+  it('shows the custom status the host knows, and announces an emoji-only status', async () => {
+    const withText = renderMenu({
+      user: { ...user, customStatus: { emoji: '🌴', text: 'Vacation' } }
+    });
+    await expect
+      .element(q(withText.container, '[data-testid="profile-custom-status"]'))
+      .toHaveTextContent('Vacation');
+    withText.unmount();
+
+    const emojiOnly = renderMenu({ user: { ...user, customStatus: { emoji: '🌴', text: '' } } });
+    const row = q(emojiOnly.container, '[data-testid="profile-custom-status"]');
+    await expect.element(row).toBeInTheDocument();
+    // The leading emoji is hidden from assistive technology; the row repeats it.
+    expect(row!.querySelector('.sr-only')?.textContent).toBe('🌴');
+  });
+
+  it('uses the large avatar for the sharp image and the list size for the backdrop', async () => {
+    const { container } = renderMenu({
+      user: { ...user, avatarUrl: '/small.jpg', avatarUrlLarge: '/large.jpg' }
+    });
+    const hero = q(container, '[data-testid="profile-hero-avatar"]');
+    await expect.element(hero).toBeInTheDocument();
+    const sources = Array.from(hero!.querySelectorAll('img')).map(
+      (img) => new URL(img.src).pathname
+    );
+    expect(sources).toEqual(['/small.jpg', '/large.jpg']);
+  });
+
+  it('shows the presence badge, except for an offline bot', async () => {
+    const human = renderMenu();
+    await expect
+      .element(q(human.container, '[data-testid="profile-presence"]'))
+      .toHaveTextContent('Online');
+    human.unmount();
+
+    const bot = renderMenu({
+      user: {
+        ...user,
+        isBot: true,
+        bot: { ownerUserId: 'owner-1' },
+        presenceStatus: PresenceStatus.OFFLINE
+      }
+    });
+    await expect
+      .element(q(bot.container, '[data-testid="profile-hero-avatar"]'))
+      .toBeInTheDocument();
+    expect(q(bot.container, '[data-testid="profile-presence"]')).toBeNull();
+  });
+
+  it('never offers Open conversation for a deleted user', async () => {
+    const { container } = renderMenu({
+      user: { ...user, deleted: true },
+      canSendMessage: true
+    });
+    await expect.element(q(container, '[role="dialog"]')).toBeInTheDocument();
+    expect(container.textContent).not.toContain('Open conversation');
   });
 
   it('shows the selected user admin page only when its permission is loaded and granted', async () => {
@@ -304,17 +335,19 @@ describe('UserContextMenu', () => {
       onOpenProfile: vi.fn()
     });
     const dialog = q(container, '[role="dialog"]')!;
+    const profile = q(dialog, '[data-testid="user-menu-profile"]')!;
     const sections = dialog.querySelectorAll('.menu-section');
-    const actionLabels = Array.from(sections[1]!.querySelectorAll('button, a')).map((action) =>
+    const actionLabels = Array.from(sections[0]!.querySelectorAll('button, a')).map((action) =>
       action.textContent?.trim()
     );
 
-    expect(sections).toHaveLength(3);
-    expect(sections[0]?.textContent).toContain('Alice Example');
+    expect(profile.textContent).toContain('Alice Example');
+    expect(sections).toHaveLength(1);
     expect(actionLabels).toEqual([
-      'Send Message',
+      'Open conversation',
       'View profile',
       'View in Server Admin',
+      'Copy user ID',
       'Remove from room'
     ]);
     const actionIcons = Array.from(dialog.querySelectorAll('.menu-entry > .menu-entry-leading'));
@@ -326,22 +359,36 @@ describe('UserContextMenu', () => {
       'icon-[uil--comment-alt-message]',
       'icon-[uil--user]',
       'icon-[uil--servers]',
-      'icon-[uil--user-minus]',
-      'icon-[uil--copy]'
+      'icon-[uil--copy]',
+      'icon-[uil--user-minus]'
     ]);
-    expect(sections[2]?.textContent).toContain('Copy User ID');
-    expect(sections[0]?.parentElement).toBe(sections[1]?.parentElement);
-    expect(sections[1]?.parentElement).toBe(sections[2]?.parentElement);
+    expect(profile.parentElement).toBe(sections[0]?.parentElement);
     expect(dialog.querySelector('[class~="border-t"], [role="separator"]')).toBeNull();
   });
 
-  it('shows Copy User ID last and copies the exact user ID', async () => {
+  it('shows assigned roles in the header, below the name', async () => {
+    serverScopeMock.getProfileDetails.mockResolvedValue({
+      roles: ['moderator'],
+      createdAt: null,
+      verifiedIdentities: []
+    });
+    const { container } = renderMenu();
+    const header = q(container, '[data-testid="profile-header"]')!;
+    await expect
+      .poll(() => header.querySelector('[data-testid="profile-roles"]')?.textContent)
+      .toContain('moderator');
+    expect(
+      q(container, '[data-testid="profile-details"] [data-testid="profile-roles"]')
+    ).toBeNull();
+  });
+
+  it('shows Copy user ID as the last command without removal and copies the exact user ID', async () => {
     const onClose = vi.fn();
     const { container } = renderMenu({ onClose });
     const copyUserId = q(container, '[data-testid="copy-user-id"]') as HTMLButtonElement;
     const dialogButtons = q(container, '[role="dialog"]')?.querySelectorAll('button');
 
-    await expect.element(copyUserId).toHaveTextContent('Copy User ID');
+    await expect.element(copyUserId).toHaveTextContent('Copy user ID');
     expect(dialogButtons?.item((dialogButtons?.length ?? 0) - 1)).toBe(copyUserId);
 
     copyUserId.click();
@@ -359,7 +406,7 @@ describe('UserContextMenu', () => {
     const onClose = vi.fn();
     const { container } = renderMenu({ canSendMessage: true, onSendMessage, onClose });
 
-    buttonWithText(container, 'Send Message')?.click();
+    buttonWithText(container, 'Open conversation')?.click();
 
     expect(onSendMessage).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();

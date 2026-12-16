@@ -1,10 +1,12 @@
-import type { WorkflowContext } from './context.ts';
+import type { TaskContext } from './context.ts';
+import { usePrivateTempDirectory } from './private-temp.ts';
 import { requireDirectory } from './directory.ts';
+import { executionServices } from './execution.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { dirname } from 'node:path';
 import { rm } from 'node:fs/promises';
 import {
-  createAgentSession,
+  createAgentSession as createPiAgentSession,
   convertToLlm,
   DefaultResourceLoader,
   defineTool,
@@ -12,6 +14,7 @@ import {
   type AgentSessionEvent,
   type ExtensionAPI,
   type InlineExtension,
+  type ToolDefinition,
   ModelRuntime,
   SessionManager,
   SettingsManager
@@ -28,7 +31,7 @@ import {
 import { createTrustExtension, type TrustPolicy } from '../../extensions/trust.ts';
 import { bindRunlingContext, emitRunlingEvent } from './events.ts';
 import { randomId } from './id.ts';
-import { log, withLogSource } from './log.ts';
+import { log, logMarkdown, withLogSource } from './log.ts';
 import { parseModelReference } from './model.ts';
 import { displayPath, displayText } from './paths.ts';
 import { RUNLING_SYSTEM_PROMPT, formatAgentInstructions } from './system-prompt.ts';
@@ -92,6 +95,10 @@ export type AgentResult = AgentReport & {
 export type CompletedAgentReport = AgentResult & { outcome: 'completed' };
 /** A named or anonymous pi extension instantiated for one agent session. */
 export type AgentExtension = InlineExtension;
+/** A tool that an agent extension registers. */
+export type AgentTool = ToolDefinition;
+/** Define an agent tool and keep the type of its parameters for `execute`. */
+export const defineAgentTool = defineTool;
 /** The API available while configuring an agent-local extension. */
 export type AgentExtensionAPI = ExtensionAPI;
 
@@ -104,7 +111,8 @@ export interface AgentResourceOptions {
   /** Directory containing global pi configuration and resources. */
   agentDir?: string;
   extensions?: boolean;
-  skills?: boolean;
+  /** Default discovery unless false. An array loads only these paths, relative to cwd. */
+  skills?: boolean | string[];
   promptTemplates?: boolean;
   themes?: boolean;
   contextFiles?: boolean;
@@ -116,27 +124,13 @@ export interface AgentResourceOptions {
  */
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
-/** Safe provider lifecycle information; excludes upstream errors and request content. */
-export type AgentStatus =
-  | { type: 'retrying'; attempt: number; maxAttempts: number; delayMs: number }
-  | { type: 'blocked'; reason: 'provider_error' }
-  | { type: 'working' };
+/** A tool operation category for journal events. */
+type ToolOperation = 'read' | 'search' | 'edit' | 'command' | 'other';
+/** A safe tool failure category. Unknown means the tool did not provide a recognized cause. */
+type ToolFailure = 'not_found' | 'permission_denied' | 'invalid_arguments' | 'timeout' | 'unknown';
 
-/** Tool lifecycle facts without arguments, paths, commands, or tool output. */
-export interface AgentActivity {
-  type: 'tool';
-  /** Registered tool identifier; no arguments or output. */
-  toolName?: string;
-  operation: 'read' | 'search' | 'edit' | 'command' | 'other';
-  phase: 'started' | 'succeeded' | 'failed';
-  /** Failures since this operation last succeeded, within the current interaction. */
-  failures: number;
-  /** Safe failure category. Unknown means the tool did not provide a recognized cause. */
-  error?: 'not_found' | 'permission_denied' | 'invalid_arguments' | 'timeout' | 'unknown';
-}
-
-/** Categorize errors locally; never forward raw tool output to the supervisor. */
-export function toolFailureCategory(result: unknown): NonNullable<AgentActivity['error']> {
+/** Categorize tool errors for logs without their raw output. */
+export function toolFailureCategory(result: unknown): ToolFailure {
   const value = result as
     { content?: Array<{ type?: string; text?: string }>; details?: { code?: string } } | undefined;
   const message = [
@@ -183,24 +177,25 @@ export interface RunAgentOptions {
   /** Replace Pi's default coding-agent prompt. Instructions and Runling outcome rules still apply. */
   systemPrompt?: string;
   cwd: string;
-  /** Text agents finish naturally; report agents must call report_outcome (default). */
+  /** Text agents finish naturally and return their final text; report agents must call
+   * report_outcome (default). */
   output?: 'text' | 'report';
-  /** Deliver only normally stopped assistant messages, excluding tool-call preambles.
-   * Defaults to all completed assistant messages. Logs retain intermediate text. */
-  textDelivery?: 'all' | 'final';
-  /** Text mode only: accept a normally stopped assistant turn with no text. Provider errors still fail. */
-  allowEmptyResponse?: boolean;
-  /** Built-in and extension tools to expose. `report_outcome` is added in report mode. */
-  tools?: readonly string[];
+  /** In text mode, permit silence without an explicit terminating tool result.
+   * Defaults to false. Provider errors still fail the turn. */
+  allowEmptyText?: boolean;
+  /** Tool names to expose, or `extensions` for all extension tools without built-in tools.
+   * `report_outcome` is added in report mode. */
+  tools?: readonly string[] | 'extensions';
+  /** Execute tool calls sequentially when extensions share a lock or other serial resource. */
+  toolExecution?: 'parallel' | 'sequential';
+  /** Include model text, reasoning, tool arguments, and provider diagnostics in logs and
+   * progress events. Default: true. False does not redact private session transcripts. */
+  logContent?: boolean;
   resources?: AgentResourceOptions;
   /** Extensions instantiated only for this agent session. */
   extensions?: readonly AgentExtension[];
   /** Observe the raw pi event stream for this agent session. */
   onEvent?: (event: AgentSessionEvent) => void;
-  /** Observe provider retries and recovery without parsing raw provider errors. */
-  onStatus?: (status: AgentStatus) => void;
-  /** Observe safe tool activity independently of model-authored progress. */
-  onActivity?: (activity: AgentActivity) => void;
   /** Abort an active model turn. */
   signal?: AbortSignal;
   /** Block selected tools after untrusted content enters this agent's context. */
@@ -226,8 +221,9 @@ export interface RunAgentOptions {
 export type AgentOptions = Omit<RunAgentOptions, 'signal'>;
 
 export interface AgentRunOptions {
-  /** Observe completed assistant text messages during this interaction (not reasoning or tool output). */
-  onText?: (text: string) => void;
+  /** Receive completed assistant text (not reasoning or tool output). `hasToolCalls`
+   * identifies text before tool execution; it is not a guarantee that the turn has ended. */
+  onText?: (text: string, message: { hasToolCalls: boolean }) => void;
   /** Abort this model turn without disposing the agent. */
   signal?: AbortSignal;
 }
@@ -237,13 +233,13 @@ export interface RunlingAgent extends AsyncDisposable {
   readonly id: string;
   /** Run one turn and require it to complete successfully. */
   run(
-    ctx: WorkflowContext<unknown>,
+    ctx: TaskContext<any, any>,
     prompt: string,
     options?: AgentRunOptions
   ): Promise<CompletedAgentReport>;
   /** Run one turn and return any reported outcome. */
   runOutcome(
-    ctx: WorkflowContext<unknown>,
+    ctx: TaskContext<any, any>,
     prompt: string,
     options?: AgentRunOptions
   ): Promise<AgentResult>;
@@ -252,8 +248,8 @@ export interface RunlingAgent extends AsyncDisposable {
   steer(text: string): Promise<boolean>;
   /** Create an independent in-memory agent with a copy of this conversation. */
   fork(): Promise<RunlingAgent>;
-  /** Release the underlying in-memory session. */
-  dispose(): void;
+  /** Cancel active work, await extension shutdown, and release the session. Idempotent. */
+  dispose(): Promise<void>;
 }
 
 export class AgentOutcomeError extends Error {
@@ -288,19 +284,19 @@ function highlightToolAction(tool: string, description: string): string {
 }
 
 export async function runAgent(
-  ctx: WorkflowContext<unknown>,
+  ctx: TaskContext<any, any>,
   prompt: string,
   options: RunAgentOptions
 ): Promise<AgentResult> {
   const { signal, ...createOptions } = options;
   ctx.signal.throwIfAborted();
   signal?.throwIfAborted();
-  const instance = await agent(createOptions);
+  const instance = await createAgentSession(createOptions);
 
   try {
     return await instance.runOutcome(ctx, prompt, { signal });
   } finally {
-    instance.dispose();
+    await instance.dispose();
   }
 }
 
@@ -338,7 +334,9 @@ function commentaryText(content: readonly ContentPart[]): string {
     .join('\n');
 }
 
-export async function agent(options: AgentOptions): Promise<RunlingAgent> {
+/** Create a live agent session for a custom conversation loop. The caller owns disposal. */
+export async function createAgentSession(options: AgentOptions): Promise<RunlingAgent> {
+  await usePrivateTempDirectory();
   return createRunlingAgent(options);
 }
 
@@ -350,6 +348,8 @@ async function createRunlingAgent(
   const inheritedMessages = convertToLlm(structuredClone(history));
   const agentId = randomId();
   const color = takeAgentColor();
+  const diagnostic = (message?: string) =>
+    options.logContent === false ? 'Details omitted' : toSingleLine(message ?? 'Unknown error');
   const progress = (text: string) => {
     const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim();
     if (line) {
@@ -361,7 +361,8 @@ async function createRunlingAgent(
   const writeAgentLog = (
     level: 'debug' | 'error' | 'info' | 'success',
     message: string,
-    showProgress = true
+    showProgress = true,
+    markdown = false
   ) => {
     if (showProgress && level !== 'debug') progress(message);
     if (level !== 'debug' || log.level === 'debug') {
@@ -372,14 +373,24 @@ async function createRunlingAgent(
       });
     }
     withLogSource({ type: 'agent', id: agentId }, () =>
-      log.withColor(color, () => log[level](prefixLog(message)))
+      log.withColor(color, () =>
+        markdown ? logMarkdown(prefixLog('').trimEnd(), message) : log[level](prefixLog(message))
+      )
     );
   };
   const agentLog = {
     debug: (message: string) => writeAgentLog('debug', message),
     error: (message: string) => writeAgentLog('error', message),
     info: (message: string) => writeAgentLog('info', message),
+    markdown: (message: string) => writeAgentLog('info', message, true, true),
     success: (message: string) => writeAgentLog('success', message)
+  };
+  // Preserve reply events for journals and observers even when the host owns their display.
+  const logReply = (message: string, markdown = false) => {
+    if (options.logContent === false) return;
+    const write = () => writeAgentLog('info', message, true, markdown);
+    if (executionServices()?.printAgentReplies === false) log.withDestination('silent', write);
+    else write();
   };
   let activeReport: AgentReport | undefined;
   let reports: AgentReport[] = [];
@@ -413,7 +424,17 @@ async function createRunlingAgent(
   const agentDir = options.resources?.agentDir ?? getAgentDir();
   const modelRuntime = await ModelRuntime.create();
   const modelReference = parseModelReference(options.model);
-  const model = modelRuntime.getModel(modelReference.provider, modelReference.id);
+  let model = modelRuntime.getModel(modelReference.provider, modelReference.id);
+  // Refresh only the missing model's provider. Known models need no network lookup.
+  if (model === undefined && process.env.PI_OFFLINE === undefined) {
+    await modelRuntime.refresh({
+      providers: [modelReference.provider],
+      allowNetwork: true,
+      force: true,
+      signal: AbortSignal.timeout(5_000)
+    });
+    model = modelRuntime.getModel(modelReference.provider, modelReference.id);
+  }
 
   if (model === undefined) {
     throw new Error(`Model ${options.model} is unavailable`);
@@ -432,6 +453,7 @@ async function createRunlingAgent(
   const resources = options.resources;
   // Files with the complete output of long scripts, which the agent deletes when it ends.
   const codemodeFiles = new Set<string>();
+  let disposed = false;
   const extensionsEnabled = resources?.extensions !== false;
   const settingsManager = SettingsManager.create(cwd, agentDir);
   const retrySettings = settingsManager.getRetrySettings();
@@ -462,7 +484,8 @@ async function createRunlingAgent(
                   (options.codemode === true ? undefined : options.codemode.maxCalls) ??
                     DEFAULT_SCRIPT_MAX_CALLS
                 ),
-                keepFullOutput: (options.tools ?? ['read']).includes('read'),
+                keepFullOutput:
+                  options.tools !== 'extensions' && (options.tools ?? ['read']).includes('read'),
                 keptFiles: codemodeFiles,
                 ended: () => disposed
               })
@@ -472,7 +495,8 @@ async function createRunlingAgent(
       ...(options.extensions ?? [])
     ],
     noExtensions: !extensionsEnabled,
-    noSkills: resources?.skills === false,
+    noSkills: resources?.skills === false || Array.isArray(resources?.skills),
+    ...(Array.isArray(resources?.skills) ? { additionalSkillPaths: resources.skills } : {}),
     noPromptTemplates: resources?.promptTemplates === false,
     noThemes: resources?.themes === false,
     noContextFiles: resources?.contextFiles === false,
@@ -498,7 +522,7 @@ async function createRunlingAgent(
   for (const message of inheritedMessages) {
     sessionManager.appendMessage(message);
   }
-  const { session } = await createAgentSession({
+  const { session } = await createPiAgentSession({
     cwd,
     model,
     thinkingLevel: options.thinkingLevel,
@@ -507,24 +531,46 @@ async function createRunlingAgent(
     sessionManager,
     settingsManager,
     customTools: textOutput ? [] : [reportOutcome],
-    tools: [
-      ...new Set([
-        ...(options.tools ?? [
-          'read',
-          'bash',
-          'edit',
-          'write',
-          ...(extensionsEnabled ? ['web_fetch'] : [])
-        ]),
-        ...(options.codemode ? ['codemode'] : []),
-        ...(textOutput ? [] : ['report_outcome'])
-      ])
-    ]
+    ...(options.tools === 'extensions'
+      ? { noTools: 'builtin' as const }
+      : {
+          tools: [
+            ...new Set([
+              ...(options.tools ?? [
+                'read',
+                'bash',
+                'edit',
+                'write',
+                ...(extensionsEnabled ? ['web_fetch'] : [])
+              ]),
+              ...(options.codemode ? ['codemode'] : []),
+              ...(textOutput ? [] : ['report_outcome'])
+            ])
+          ]
+        })
   });
 
-  let disposed = false;
+  if (options.toolExecution) session.agent.toolExecution = options.toolExecution;
+  // Native extensions start their connections on session_start. Pair even a
+  // partially failed startup with shutdown before releasing the Pi session.
+  let shutdown: Promise<void> | undefined;
+  const shutdownExtensions = () =>
+    (shutdown ??= session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }));
+  try {
+    await session.bindExtensions({});
+  } catch (error) {
+    try {
+      await shutdownExtensions();
+    } finally {
+      session.dispose();
+    }
+    throw error;
+  }
+
   let running = false;
   let acceptingSteering = false;
+  let aborting: Promise<void> | undefined;
+  const abortModel = () => (aborting ??= session.abort());
   let interactionSignal: AbortSignal | undefined;
   const steering = new Map<object, (delivered: boolean) => void>();
   const finishSteering = () => {
@@ -533,13 +579,27 @@ async function createRunlingAgent(
     for (const resolve of steering.values()) resolve(false);
     steering.clear();
   };
-  const dispose = () => {
-    if (disposed) return;
+  let disposal: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    if (disposal) return disposal;
     disposed = true;
     finishSteering();
-    if (running) abortSession(session, agentLog);
-    session.dispose();
-    for (const file of codemodeFiles) void rm(file, { force: true }).catch(() => {});
+    return (disposal = (async () => {
+      try {
+        // Stop MCP transports as well as model work; tool calls can be waiting
+        // on a connection that only the extension can close.
+        const results = await Promise.allSettled([
+          running ? abortModel() : (aborting ?? Promise.resolve()),
+          shutdownExtensions()
+        ]);
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+      } finally {
+        session.dispose();
+        await Promise.all(
+          [...codemodeFiles].map((file) => rm(file, { force: true }).catch(() => {}))
+        );
+      }
+    })());
   };
 
   const runOutcome: RunlingAgent['runOutcome'] = async (
@@ -557,22 +617,24 @@ async function createRunlingAgent(
 
     signal?.throwIfAborted();
     running = true;
+    aborting = undefined;
     interactionSignal = signal;
     acceptingSteering = true;
     activeReport = undefined;
     reports = [];
     let finalText: string | undefined;
     let finalTextError: string | undefined;
-    let reportedProviderBlock = false;
-    let finalTextStopped = false;
+    // Match Pi's batch termination rule, but only successful results count as completion.
+    let toolsTerminated: boolean | undefined;
     const usage = emptyTokenUsage();
     let turn = 0;
+    // Pi starts its agent loop again after a provider retry. It is still the same interaction.
+    let started = false;
     let lastTextUpdate = -Infinity;
     let preparingReport = false;
     const toolStartedAt = new Map<string, number>();
-    const failures = new Map<AgentActivity['operation'], number>();
-    const activity = (tool: string, phase: AgentActivity['phase'], result?: unknown) => {
-      const operation: AgentActivity['operation'] =
+    const activity = (tool: string, phase: 'started' | 'succeeded' | 'failed') => {
+      const operation: ToolOperation =
         tool === 'read'
           ? 'read'
           : ['grep', 'find', 'ls'].includes(tool)
@@ -582,18 +644,8 @@ async function createRunlingAgent(
               : tool === 'bash'
                 ? 'command'
                 : 'other';
-      if (phase === 'failed') failures.set(operation, (failures.get(operation) ?? 0) + 1);
-      if (phase === 'succeeded') failures.set(operation, 0);
       const toolName = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(tool) ? tool : undefined;
       emitRunlingEvent({ type: 'agent.tool', agentId, operation, phase, toolName });
-      options.onActivity?.({
-        type: 'tool',
-        operation,
-        phase,
-        toolName,
-        failures: failures.get(operation) ?? 0,
-        ...(phase === 'failed' ? { error: toolFailureCategory(result) } : {})
-      });
     };
 
     const unsubscribe = session.subscribe(
@@ -605,7 +657,6 @@ async function createRunlingAgent(
           steering.delete(event.message);
           activeReport = undefined;
           finalText = undefined;
-          finalTextStopped = false;
           preparingReport = false;
           delivered(true);
         }
@@ -626,7 +677,10 @@ async function createRunlingAgent(
             }
           }
           if (update.type === 'text_start') lastTextUpdate = -Infinity;
-          if (update.type === 'text_delta' || update.type === 'text_end') {
+          if (
+            options.logContent !== false &&
+            (update.type === 'text_delta' || update.type === 'text_end')
+          ) {
             const now = performance.now();
             if (update.type === 'text_end' || now - lastTextUpdate >= 100) {
               const part = update.partial.content[update.contentIndex];
@@ -636,7 +690,8 @@ async function createRunlingAgent(
           }
         }
 
-        if (event.type === 'agent_start') {
+        if (event.type === 'agent_start' && !started) {
+          started = true;
           emitRunlingEvent({
             type: 'agent.started',
             agentId,
@@ -648,6 +703,7 @@ async function createRunlingAgent(
         }
 
         if (event.type === 'turn_start') {
+          toolsTerminated = undefined;
           turn++;
           agentLog.debug(`Turn ${turn} started`);
         }
@@ -662,15 +718,23 @@ async function createRunlingAgent(
           toolStartedAt.set(event.toolCallId, performance.now());
           // A codemode script reports as one call; the calls in it appear only in the log.
           if (!event.parentToolCallId) activity(event.toolName, 'started');
-          const action = describeTool(event.toolName, event.args, cwd);
+          const action =
+            options.logContent === false
+              ? `Using ${event.toolName}`
+              : describeTool(event.toolName, event.args, cwd);
           agentLog.info(highlightToolAction(event.toolName, action));
+        }
+
+        if (event.type === 'tool_execution_end' && !event.parentToolCallId) {
+          toolsTerminated =
+            (toolsTerminated ?? true) && !event.isError && event.result?.terminate === true;
         }
 
         if (event.type === 'tool_execution_end' && event.toolName !== 'report_outcome') {
           const startedAt = toolStartedAt.get(event.toolCallId);
           toolStartedAt.delete(event.toolCallId);
           if (!event.parentToolCallId)
-            activity(event.toolName, event.isError ? 'failed' : 'succeeded', event.result);
+            activity(event.toolName, event.isError ? 'failed' : 'succeeded');
           const duration =
             startedAt === undefined ? '' : ` in ${formatDuration(performance.now() - startedAt)}`;
 
@@ -691,9 +755,7 @@ async function createRunlingAgent(
           if (event.aborted) {
             agentLog.info('Context compaction aborted');
           } else if (event.result === undefined) {
-            agentLog.error(
-              `Context compaction failed: ${toSingleLine(event.errorMessage ?? 'Unknown error')}`
-            );
+            agentLog.error(`Context compaction failed: ${diagnostic(event.errorMessage)}`);
           } else {
             const estimatedAfter = event.result.estimatedTokensAfter;
             agentLog.success(
@@ -707,7 +769,7 @@ async function createRunlingAgent(
         if (event.type === 'summarization_retry_scheduled') {
           agentLog.info(
             `Retrying context summary in ${formatDelay(event.delayMs)} ` +
-              `(attempt ${event.attempt}/${event.maxAttempts}): ${toSingleLine(event.errorMessage)}`
+              `(attempt ${event.attempt}/${event.maxAttempts}): ${diagnostic(event.errorMessage)}`
           );
         }
 
@@ -724,113 +786,75 @@ async function createRunlingAgent(
         }
 
         if (event.type === 'auto_retry_start') {
-          options.onStatus?.({
-            type: 'retrying',
-            attempt: event.attempt,
-            maxAttempts: event.maxAttempts,
-            delayMs: event.delayMs
-          });
           agentLog.info(
             `Retrying agent in ${formatDelay(event.delayMs)} ` +
-              `(attempt ${event.attempt}/${event.maxAttempts}): ${toSingleLine(event.errorMessage)}`
+              `(attempt ${event.attempt}/${event.maxAttempts}): ${diagnostic(event.errorMessage)}`
           );
         }
 
         if (event.type === 'auto_retry_end') {
           if (event.success) {
             finalTextError = undefined;
-            reportedProviderBlock = false;
-            options.onStatus?.({ type: 'working' });
             agentLog.success(`Agent recovered after ${formatAttempts(event.attempt)}`);
           } else {
             finalTextError = 'Agent provider failed after retries';
-            reportedProviderBlock = true;
-            options.onStatus?.({ type: 'blocked', reason: 'provider_error' });
             agentLog.error(
-              `Agent retry failed after ${formatAttempts(event.attempt)}: ${toSingleLine(event.finalError ?? 'Unknown error')}`
+              `Agent retry failed after ${formatAttempts(event.attempt)}: ${diagnostic(event.finalError)}`
             );
           }
         }
 
         if (event.type === 'message_end' && event.message.role === 'assistant') {
-          finalTextStopped = event.message.stopReason === 'stop';
           finalTextError =
             event.message.stopReason === 'error' || event.message.stopReason === 'aborted'
               ? event.message.errorMessage || 'Agent response failed'
               : undefined;
           finalText = answerText(event.message.content);
           const commentary = commentaryText(event.message.content);
-          if (commentary) agentLog.debug(`Commentary: ${commentary}`);
+          if (commentary && options.logContent !== false)
+            agentLog.debug(`Commentary: ${commentary}`);
 
           // Reasoning summaries are often the only account of what the agent is doing.
           for (const part of event.message.content)
-            if (part.type === 'thinking' && !part.redacted && part.thinking.trim())
-              agentLog.info(`${log.highlight('Thinking')} ${part.thinking.trim()}`);
-          if (finalText.trim()) agentLog.info(finalText);
+            if (
+              options.logContent !== false &&
+              part.type === 'thinking' &&
+              !part.redacted &&
+              part.thinking.trim()
+            )
+              agentLog.markdown(`**Thinking**\n\n${part.thinking.trim()}`);
+          if (finalText.trim()) logReply(finalText, true);
 
           accumulateTokenUsage(usage, event.message.usage);
           ctx.recordUsage(event.message.usage);
           emitRunlingEvent({ type: 'agent.usage', agentId, usage: { ...usage } });
           agentLog.debug(`Tokens: ${formatTokenUsage(usage)}`);
-          if (
-            finalText.trim() &&
-            (options.textDelivery !== 'final' ||
-              (finalTextStopped && !event.message.content.some((part) => part.type === 'toolCall')))
-          )
-            onText?.(finalText);
+          // A message that failed or was aborted can hold partial text; a retry follows.
+          if (finalText.trim() && !finalTextError)
+            onText?.(finalText, {
+              hasToolCalls: event.message.content.some((part) => part.type === 'toolCall')
+            });
         }
       })
     );
 
-    const abort = () => abortSession(session, agentLog);
+    const abort = () => {
+      void abortModel().catch(() => agentLog.error('Agent cancellation failed'));
+    };
 
     signal?.addEventListener('abort', abort, { once: true });
     let result: AgentResult | undefined;
 
     try {
-      result = await log.withColor(color, async (): Promise<AgentResult> => {
-        signal?.throwIfAborted();
-        await session.prompt(prompt);
-        signal?.throwIfAborted();
-
-        // A transport failure is not a report-format error. Do not start a new
-        // model request after the provider has exhausted its retry budget.
-        if (finalTextError) {
-          if (!reportedProviderBlock)
-            options.onStatus?.({ type: 'blocked', reason: 'provider_error' });
-          return {
-            outcome: 'failed',
-            failureReason: 'provider_error',
-            summary: providerFailureSummary(finalTextError),
-            usage
-          };
-        }
-        if (textOutput) {
-          // Text delivery happens through onText. The result is for the caller,
-          // not a second message to send to the user.
-          if (!finalText?.trim()) {
-            if (options.allowEmptyResponse && finalTextStopped)
-              return { outcome: 'completed', summary: '', usage };
-            return { outcome: 'failed', summary: 'Agent finished without a text response', usage };
-          }
-          return { outcome: 'completed', summary: finalText, usage };
-        }
-
-        if (activeReport === undefined) {
-          agentLog.info(
-            finalText !== undefined && containsMalformedToolCall(finalText)
-              ? 'Retrying malformed outcome report'
-              : 'Retrying missing outcome report'
-          );
-          finalText = undefined;
-          acceptingSteering = true;
-          await session.prompt(
-            'Finish the original task by calling report_outcome with the truthful outcome. Use native tool calling; do not respond with plain text.'
-          );
+      result = await withLogSource({ type: 'agent', id: agentId }, () =>
+        log.withColor(color, async (): Promise<AgentResult> => {
           signal?.throwIfAborted();
+          await session.prompt(prompt);
+          signal?.throwIfAborted();
+
+          // A transport failure is not a report-format error. Do not start a new
+          // model request after the provider has exhausted its retry budget.
           if (finalTextError) {
-            if (!reportedProviderBlock)
-              options.onStatus?.({ type: 'blocked', reason: 'provider_error' });
             return {
               outcome: 'failed',
               failureReason: 'provider_error',
@@ -838,43 +862,75 @@ async function createRunlingAgent(
               usage
             };
           }
-        }
-
-        if (activeReport !== undefined) {
-          // Steering can reopen an interaction after a valid report. Preserve
-          // that evidence even if the next report only refers back to it.
-          let details = activeReport.details;
-          if (reports.length > 1) {
-            details = reports
-              .map((report, index) => {
-                const label =
-                  index === reports.length - 1
-                    ? 'latest; supersedes earlier conclusions'
-                    : 'earlier findings';
-                const body = report.details
-                  ? `${report.summary}\n\n${report.details}`
-                  : report.summary;
-
-                return `Report ${index + 1} (${label}):\n${body}`;
-              })
-              .join('\n\n');
+          if (textOutput) {
+            // The final text is the result. onText already delivered it during the turn.
+            if (!finalText?.trim() && !options.allowEmptyText && !toolsTerminated)
+              return {
+                outcome: 'failed',
+                summary: 'Agent finished without a text response',
+                usage
+              };
+            return { outcome: 'completed', summary: finalText ?? '', usage };
           }
 
-          agentLog.info(details?.trim() || activeReport.summary);
-          return { ...activeReport, ...(details !== undefined ? { details } : {}), usage };
-        }
+          if (activeReport === undefined) {
+            agentLog.info(
+              finalText !== undefined && containsMalformedToolCall(finalText)
+                ? 'Retrying malformed outcome report'
+                : 'Retrying missing outcome report'
+            );
+            finalText = undefined;
+            acceptingSteering = true;
+            await session.prompt(
+              'Finish the original task by calling report_outcome with the truthful outcome. Use native tool calling; do not respond with plain text.'
+            );
+            signal?.throwIfAborted();
+            if (finalTextError) {
+              return {
+                outcome: 'failed',
+                failureReason: 'provider_error',
+                summary: providerFailureSummary(finalTextError),
+                usage
+              };
+            }
+          }
 
-        if (finalText !== undefined && finalText.trim() !== '') {
-          agentLog.debug(`Discarding unreported final text: ${toSingleLine(finalText)}`);
-        }
+          if (activeReport !== undefined) {
+            // Steering can reopen an interaction after a valid report. Preserve
+            // that evidence even if the next report only refers back to it.
+            let details = activeReport.details;
+            if (reports.length > 1) {
+              details = reports
+                .map((report, index) => {
+                  const label =
+                    index === reports.length - 1
+                      ? 'latest; supersedes earlier conclusions'
+                      : 'earlier findings';
+                  const body = report.details
+                    ? `${report.summary}\n\n${report.details}`
+                    : report.summary;
 
-        return {
-          outcome: 'failed',
-          summary: 'Agent finished without a valid outcome report',
-          failureReason: 'missing_outcome',
-          usage
-        };
-      });
+                  return `Report ${index + 1} (${label}):\n${body}`;
+                })
+                .join('\n\n');
+            }
+
+            logReply(details?.trim() || activeReport.summary);
+            return { ...activeReport, ...(details !== undefined ? { details } : {}), usage };
+          }
+
+          if (options.logContent !== false && finalText !== undefined && finalText.trim() !== '') {
+            agentLog.debug(`Discarding unreported final text: ${toSingleLine(finalText)}`);
+          }
+
+          return {
+            outcome: 'failed',
+            summary: 'Agent finished without a valid outcome report',
+            failureReason: 'missing_outcome',
+            usage
+          };
+        })
+      );
       return result;
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -944,20 +1000,9 @@ async function createRunlingAgent(
     dispose,
 
     async [Symbol.asyncDispose]() {
-      dispose();
+      await dispose();
     }
   };
-}
-
-function abortSession(
-  session: { abort(): Promise<void> },
-  agentLog: { error(message: string): void }
-) {
-  void session.abort().catch((error) => {
-    agentLog.error(
-      `Failed to abort agent: ${error instanceof Error ? error.message : String(error)}`
-    );
-  });
 }
 
 function formatDelay(delayMs: number): string {

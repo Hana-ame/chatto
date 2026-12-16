@@ -2,6 +2,17 @@
 
 **Date:** 2026-07-14
 
+> **Amended 2026-11-28:** The mapper maps the viewer-independent part of a
+> message post once for each envelope and shares it with all sessions that get
+> the envelope. This shared value holds the decrypted body and the hydrated
+> mention rows in process memory only, never in a projection, a snapshot, a
+> log, NATS, or another store. It stays in memory until no session queue or
+> connection refers to the envelope; session queue limits and the WebSocket
+> write timeout bound this time for a slow session, and Go frees the memory at
+> a later garbage collection without clearing it. After an edit, a retraction,
+> or a key-shredding request, no viewer gets the shared body. The maintainer
+> accepted this retention.
+
 ## Context
 
 The realtime WebSocket receives durable facts from the `live.evt.>` EVT
@@ -25,8 +36,8 @@ presence stale.
 
 ## Decision
 
-Each Chatto process runs one `MyEventsHub` with one NATS Core subscription per
-live root. The hub processes incoming messages in order and performs shared
+Each Chatto process runs one `MyEventsHub` with one NATS Core subscription to
+`live.>`, which receives both live roots. The hub processes incoming messages in order and performs shared
 work before session fanout:
 
 1. Classify the NATS subject before protobuf decoding. Discard private and
@@ -60,9 +71,17 @@ Session queues are bounded by both event count and the encoded bytes referenced
 by that session. A session that exceeds either limit is disconnected without
 blocking other sessions. A process-wide NATS ingress loss or projection-wait
 failure disconnects all current sessions because the hub can no longer prove
-that their live stream is continuous. The hub quarantines new admission,
-unsubscribes and flushes the lossy live roots, drains their old backlog, and
-only then opens a fresh ingress generation. Reconnecting connections rebuild
+that their live stream is continuous. A lost `live.sync` message can also be a
+security control, such as session termination. The hub quarantines new
+admission, removes the lossy subscription and its old backlog, and only then
+opens a fresh ingress generation.
+
+Ingress loss must occur only when the replica is overloaded, not during a
+normal burst. One message post can publish one `live.sync` invalidation for
+each room member. Thus the subscription uses the NATS client's pending queue,
+bounded at 64 MiB, and its callback waits until the hub accepts each message.
+Do not use `ChanSubscribe` for this ingress: NATS drops a message immediately
+when that channel is full (issue #3828). Reconnecting connections rebuild
 visibility from current projections and register in that new generation.
 NATS transport reconnection is also an ingress-loss boundary, including a quick
 move to another member of the same NATS cluster. In that case, the NATS client

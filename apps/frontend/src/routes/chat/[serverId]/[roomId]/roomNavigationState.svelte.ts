@@ -1,5 +1,5 @@
 import type { QuoteInsertionContent } from '$lib/state/room';
-import type { PendingThreadReply, ThreadOpenOptions } from './threadOpenOptions';
+import type { PendingThreadReply, ThreadOpenOptions } from './thread/threadOpenOptions';
 import { PendingHighlightStore, type PendingHighlight } from '$lib/state/server/pendingHighlight';
 
 export type { PendingHighlight } from '$lib/state/server/pendingHighlight';
@@ -9,6 +9,8 @@ export type PendingComposerInput = {
   roomId: string;
   threadRootEventId: string;
   quote?: QuoteInsertionContent;
+  /** Focus the composer after the target thread pane is ready. */
+  focusComposer?: boolean;
   reply?: PendingThreadReply;
 };
 
@@ -46,8 +48,14 @@ export class RoomNavigationState {
       this.highlights.complete(this.highlight);
     }
     this.composerInput =
-      options.quoteText || options.reply
-        ? { roomId, threadRootEventId, quote: options.quoteText, reply: options.reply }
+      options.quoteText || options.focusComposer || options.reply
+        ? {
+            roomId,
+            threadRootEventId,
+            quote: options.quoteText,
+            focusComposer: options.focusComposer,
+            reply: options.reply
+          }
         : null;
   }
 

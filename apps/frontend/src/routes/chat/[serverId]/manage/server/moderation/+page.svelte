@@ -1,5 +1,8 @@
 <script lang="ts">
+  import RoomName from '$lib/components/chat/RoomName.svelte';
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
   import AccountName from '$lib/components/users/AccountName.svelte';
+  import { flattenUniquePages, nextOffset } from '$lib/query/pagination';
   import { onDestroy } from 'svelte';
   import {
     createRoomCommandAPI,
@@ -14,7 +17,6 @@
   import { getLocale } from '$lib/i18n/runtime';
   import { toast } from '$lib/ui/toast';
   import { useServerScope } from '$lib/state/server/scope.svelte';
-  import { SvelteSet } from 'svelte/reactivity';
   import { adminQueryKeys } from '$lib/query/admin';
   import { createInfiniteQuery, createMutation, queryClient } from '$lib/query/client';
   import { m } from '$lib/i18n/messages';
@@ -36,32 +38,26 @@
   });
 
   const bansQuery = createInfiniteQuery(() => {
-    const serverId = serverScope.serverId;
     const activeConnection = serverScope.connection;
     return {
-      queryKey: adminQueryKeys.suspensions(serverId, activeConnection),
+      queryKey: adminQueryKeys.suspensions(serverScope),
       queryFn: ({ pageParam, signal }) =>
         activeConnection
           .getAPI(createRoomCommandAPI)
           .listSuspensions({ limit: PAGE_SIZE, offset: pageParam }, { signal }),
       initialPageParam: 0,
-      getNextPageParam: (lastPage, _pages, lastPageParam) =>
-        lastPage.hasMore && lastPage.suspensions.length > 0
-          ? lastPageParam + lastPage.suspensions.length
-          : undefined
+      getNextPageParam: (lastPage, _pages, offset) =>
+        nextOffset(lastPage.hasMore, lastPage.suspensions.length, offset)
     };
   });
 
-  const bans = $derived.by(() => {
-    const seen = new SvelteSet<string>();
-    return (bansQuery.data?.pages ?? []).flatMap((page) =>
-      page.suspensions.filter((ban) => {
-        if (seen.has(ban.id)) return false;
-        seen.add(ban.id);
-        return true;
-      })
-    );
-  });
+  const bans = $derived(
+    flattenUniquePages(
+      bansQuery.data,
+      (page) => page.suspensions,
+      (ban) => ban.id
+    )
+  );
   const hasMore = $derived(bansQuery.hasNextPage);
   const loading = $derived(bansQuery.isPending);
   const loadingMore = $derived(bansQuery.isFetchingNextPage);
@@ -91,12 +87,8 @@
   }
 
   function formatDate(value: string | null | undefined): string {
-    if (!value) return m('admin.moderation.indefinite');
+    if (!value) return m('room.moderation.indefinite');
     return formatDateUtil(value, userSettings, activeLocale);
-  }
-
-  function roomLabel(ban: RoomSuspensionSummary): string {
-    return ban.room ? `#${ban.room.name}` : ban.roomId;
   }
 
   function openUnbanDialog(ban: RoomSuspensionSummary) {
@@ -112,13 +104,12 @@
   async function unban(ban: RoomSuspensionSummary, reason: string) {
     if (unbanMutation.isPending) return;
     const request = ++unbanRequest;
-    const serverId = serverScope.serverId;
     const activeConnection = serverScope.connection;
     unbanError = null;
     try {
       await unbanMutation.mutateAsync({
         api: activeConnection.getAPI(createRoomCommandAPI),
-        queryKey: adminQueryKeys.suspensions(serverId, activeConnection),
+        queryKey: adminQueryKeys.suspensions(serverScope),
         ban,
         reason
       });
@@ -167,7 +158,7 @@
           {#snippet header()}
             <th class="table-header-cell">{m('admin.common.user')}</th>
             <th class="table-header-cell">{m('admin.common.room')}</th>
-            <th class="table-header-cell">{m('admin.common.reason')}</th>
+            <th class="table-header-cell">{m('common.reason')}</th>
             <th class="table-header-cell">{m('admin.common.expires')}</th>
             <th class="table-header-cell"></th>
           {/snippet}
@@ -197,7 +188,13 @@
               </div>
             </td>
             <td class="max-w-56 px-3 py-2">
-              <div class="truncate">{roomLabel(ban)}</div>
+              <div class="truncate">
+                {#if ban.room?.format === RoomFormat.CALL}
+                  <RoomName name={ban.room.name} format={ban.room.format} truncate />
+                {:else}
+                  {ban.room ? `#${ban.room.name}` : ban.roomId}
+                {/if}
+              </div>
             </td>
             <td class="min-w-64 px-3 py-2">
               <div class="line-clamp-2 break-words whitespace-pre-wrap">{ban.reason}</div>
@@ -210,11 +207,11 @@
                 variant="secondary"
                 size="sm"
                 loading={unbanningBanId === ban.id}
-                loadingText={m('admin.moderation.lifting')}
+                loadingText={m('room.moderation.lifting')}
                 onclick={() => openUnbanDialog(ban)}
               >
                 <span class="iconify icon-[uil--unlock]" aria-hidden="true"></span>
-                <span>{m('admin.moderation.lift')}</span>
+                <span>{m('room.moderation.lift')}</span>
               </Button>
             </td>
           {/snippet}

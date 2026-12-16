@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Help",
     "toggle_sidebar": "Toggle sidebar",
     "notifications": "Notifications",
     "open_quick_switcher": "Open quick switcher",
-    "quick_switcher_shortcut": "Quick switcher (Cmd+K)",
     "realtime_paused": "Real-time updates paused. Reconnecting...",
     "update_available": "A new version is available",
     "reload": "Reload",
-    "sign_out": "Sign out",
     "close": "Close",
     "auth_status": {
       "origin_title": "Session expired",
@@ -65,12 +64,14 @@
       "loading": "Loading..."
     },
     "image_modal": {
+      "open_larger": "Open larger",
       "previous": "Previous image",
       "next": "Next image",
       "fallback_alt": "Image",
       "zoom_in": "Zoom in",
       "zoom_out": "Zoom out",
       "fit": "Fit",
+      "pause_animation": "Pause animation",
       "details": "Details",
       "file_type": "File type"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Loading...",
       "empty": "No matches",
-      "clear": "Clear"
+      "clear": "Clear",
+      "remove": "Remove {label}"
     },
     "expiry": {
       "24h": "24 hours",
@@ -93,8 +95,7 @@
       "error_future": "Expiry must be in the future."
     },
     "form": {
-      "required": "Required",
-      "max_bytes": "Maximum {max} bytes; some characters use more than one byte."
+      "required": "Required"
     },
     "dates": {
       "today": "Today",

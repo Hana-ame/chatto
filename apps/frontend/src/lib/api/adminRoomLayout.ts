@@ -18,8 +18,15 @@ export type AdminRoomInfo = {
   description?: string | null;
   archived: boolean;
   isUniversal: boolean;
+  /** True when access requires explicit membership. */
+  isPrivate?: boolean;
   slowModeSeconds: number;
+  threadSlowModeSeconds?: number;
   threadingMode: RoomThreadingMode;
+  /** Absent when the server cannot change membership event display. */
+  showMembershipEvents?: boolean;
+  /** Channel room format when the server supports it. */
+  format?: import('@chatto/client/api/rooms').RoomFormat;
 };
 
 export type AdminManagedRoom = AdminRoomInfo & {
@@ -249,8 +256,12 @@ function mapAdminRoom(room: Room): AdminRoomInfo {
     description: room.description || null,
     archived: room.archived ?? false,
     isUniversal: room.universal ?? false,
+    isPrivate: room.private,
     slowModeSeconds: room.slowModeSeconds ?? 0,
-    threadingMode: normalizeRoomThreadingMode(RoomKind.CHANNEL, room.threadingMode)
+    threadSlowModeSeconds: room.threadSlowModeSeconds,
+    threadingMode: normalizeRoomThreadingMode(RoomKind.CHANNEL, room.threadingMode),
+    showMembershipEvents: room.showMembershipEvents,
+    format: room.format || undefined
   };
 }
 

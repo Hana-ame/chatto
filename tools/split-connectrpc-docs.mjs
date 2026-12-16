@@ -143,6 +143,12 @@ const categories = [
           'Room lifecycle, timeline, read-state, membership, direct-message, typing indicator, and moderation RPCs.'
       },
       {
+        name: 'RoomInvitationService',
+        slug: 'room-invitations',
+        title: 'Room Invitations',
+        description: 'Invitations to channel rooms.'
+      },
+      {
         name: 'ServerService',
         slug: 'server',
         title: 'Server',
@@ -178,16 +184,22 @@ const categories = [
     title: 'chatto.admin.v1',
     services: [
       {
-        name: 'AdminInviteLinkService',
-        slug: 'admin-invite-links',
-        title: 'Admin Invite Links',
-        description: 'Invite-link administration RPCs.'
+        name: 'AdminInvitationCodeService',
+        slug: 'admin-invitation-codes',
+        title: 'Admin Invitation Codes',
+        description: 'Single-use invitation-code administration RPCs.'
       },
       {
         name: 'AdminOAuthClientService',
         slug: 'admin-oauth-clients',
         title: 'Admin OAuth Clients',
         description: 'Recorded OAuth-client authorization and policy administration RPCs.'
+      },
+      {
+        name: 'AdminJobService',
+        slug: 'admin-jobs',
+        title: 'Admin Jobs',
+        description: 'Background job inspection and retry RPCs.'
       },
       {
         name: 'AdminDiagnosticsService',
@@ -362,6 +374,24 @@ function renderLanding() {
     '```',
     '',
     '`chatto.discovery.v1` server discovery is unauthenticated. Most other documented ConnectRPC services require an `Authorization: Bearer <token>` header or a browser session when called by the bundled web client.',
+    '',
+    '### Public Discovery With GET',
+    '',
+    'Open this URL to get the public server discovery JSON. No authentication or query parameters are required:',
+    '',
+    '```txt',
+    'https://chat.example.com/.well-known/chatto',
+    '```',
+    '',
+    'This URL returns the same response as `ServerDiscoveryService.GetServer`. It supports cross-origin reads and `ETag` revalidation with `If-None-Match`.',
+    '',
+    'ConnectRPC methods that support GET also accept an omitted `message` parameter for an empty request when `encoding=json` or `encoding=proto` and no `compression` parameter is set:',
+    '',
+    '```txt',
+    'https://chat.example.com/api/connect/chatto.discovery.v1.ServerDiscoveryService/GetServer?connect=v1&encoding=json',
+    '```',
+    '',
+    'For request fields, supply the encoded `message` parameter. Required fields and authentication rules still apply. Methods that do not support GET still require POST.',
     '',
     '## Resource Updates',
     '',

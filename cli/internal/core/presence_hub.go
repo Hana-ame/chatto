@@ -3,13 +3,15 @@ package core
 import (
 	"context"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/cache_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	runtimestatev1 "hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 
 	"github.com/charmbracelet/log"
 	"github.com/nats-io/nats.go/jetstream"
@@ -161,7 +163,6 @@ func (h *PresenceHub) GetUserPresences(ctx context.Context, userIDs []string) (m
 // Run starts the KV watcher and fans out updates to subscribers.
 // Blocks until ctx is cancelled. Should be started in an errgroup.
 func (h *PresenceHub) Run(ctx context.Context) error {
-	h.logger.Debug("Presence hub started")
 	defer h.logger.Debug("Presence hub stopped")
 
 	var pendingResync chan error
@@ -422,6 +423,29 @@ func (h *PresenceHub) LivePresenceCount(ctx context.Context) (int, error) {
 		}
 	}
 	return count, nil
+}
+
+// ListPresences returns the effective public presence of each user who is
+// not offline, in ascending user ID order. It reads the same snapshot as
+// GetUserPresences, so a saved choice such as "Appear Offline" hides a user
+// here too. The call waits for the initial watcher snapshot.
+func (h *PresenceHub) ListPresences(ctx context.Context) ([]PresenceUpdate, error) {
+	select {
+	case <-h.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	h.mu.Lock()
+	presences := make([]PresenceUpdate, 0, len(h.snapshot))
+	for userID, status := range h.snapshot {
+		if status != PresenceStatusOffline {
+			presences = append(presences, PresenceUpdate{UserID: userID, Status: status})
+		}
+	}
+	h.mu.Unlock()
+	slices.SortFunc(presences, func(a, b PresenceUpdate) int { return strings.Compare(a.UserID, b.UserID) })
+	return presences, nil
 }
 
 // Unsubscribe removes a subscriber and closes its channel.

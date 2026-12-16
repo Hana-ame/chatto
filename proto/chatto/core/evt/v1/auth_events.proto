@@ -3,9 +3,9 @@ syntax = "proto3";
 package chatto.core.evt.v1;
 
 import "google/protobuf/timestamp.proto";
-import "chatto/core/evt/v1/models.proto";
+import "chatto/core/evt/v1/event_values.proto";
 
-option go_package = "hmans.de/chatto/internal/pb/chatto/core/evt/v1;evtv1";
+option go_package = "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1;evtv1";
 
 message RegistrationVerificationCodeIssuedEvent {
   string email_hash = 1;
@@ -93,6 +93,8 @@ message PrivilegedModeActivatedEvent {
   string user_id = 1;
   google.protobuf.Timestamp expires_at = 2;
   AuditRequestMetadata request = 3;
+  // Protected role names selected for this activation. Older events omit the selection.
+  repeated string role_names = 4;
 }
 
 // PrivilegedModeDeactivatedEvent records one explicit transition out of

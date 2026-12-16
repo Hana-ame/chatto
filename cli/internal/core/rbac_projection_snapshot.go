@@ -2,12 +2,14 @@ package core
 
 import (
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/projection/v1"
 	"sort"
+
+	projectionv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
 
 	"google.golang.org/protobuf/proto"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 var rbacSnapshotContractID = snapshotContractID("v2", &projectionv1.RBACProjectionSnapshot{})
@@ -19,10 +21,16 @@ func (p *RBACProjection) Snapshot() ([]byte, error) {
 	defer p.RUnlock()
 	snapshot := &projectionv1.RBACProjectionSnapshot{ReplayGuard: snapshotReplayGuard(p.replayGuard)}
 	for _, roleName := range sortedMapKeys(p.roles) {
-		snapshot.Roles = append(snapshot.Roles, proto.Clone(p.roles[roleName]).(*evtv1.Role))
+		snapshot.Roles = append(snapshot.Roles, snapshotRole(p.roles[roleName]))
 	}
 	for _, userID := range sortedMapKeys(p.assignments) {
-		snapshot.Assignments = append(snapshot.Assignments, &projectionv1.RBACAssignmentSnapshot{UserId: userID, RoleNames: sortedMapKeys(p.assignments[userID])})
+		row := &projectionv1.RBACAssignmentSnapshot{UserId: userID, RoleNames: sortedMapKeys(p.assignments[userID])}
+		for _, roleName := range row.RoleNames {
+			if issuer := p.assignments[userID][roleName]; issuer != "" {
+				row.ProviderAssignments = append(row.ProviderAssignments, &projectionv1.RBACProviderAssignmentSnapshot{RoleName: roleName, Issuer: issuer})
+			}
+		}
+		snapshot.Assignments = append(snapshot.Assignments, row)
 	}
 	keys := make([]rbacDecisionKey, 0, len(p.decisions))
 	for key := range p.decisions {
@@ -61,7 +69,7 @@ func (p *RBACProjection) Restore(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("RBAC snapshot replay guard: %w", err)
 	}
-	roles := make(map[string]*evtv1.Role, len(snapshot.GetRoles()))
+	roles := make(map[string]*readmodel.Role, len(snapshot.GetRoles()))
 	for _, role := range snapshot.GetRoles() {
 		if role.GetName() == "" {
 			return fmt.Errorf("RBAC snapshot has empty role name")
@@ -69,9 +77,9 @@ func (p *RBACProjection) Restore(data []byte) error {
 		if _, duplicate := roles[role.GetName()]; duplicate {
 			return fmt.Errorf("RBAC snapshot repeats role %q", role.GetName())
 		}
-		roles[role.GetName()] = proto.Clone(role).(*evtv1.Role)
+		roles[role.GetName()] = restoreRole(role)
 	}
-	assignments := make(map[string]map[string]struct{}, len(snapshot.GetAssignments()))
+	assignments := make(map[string]map[string]string, len(snapshot.GetAssignments()))
 	for _, assignment := range snapshot.GetAssignments() {
 		if assignment.GetUserId() == "" {
 			return fmt.Errorf("RBAC snapshot has empty assignment user ID")
@@ -79,7 +87,7 @@ func (p *RBACProjection) Restore(data []byte) error {
 		if _, duplicate := assignments[assignment.GetUserId()]; duplicate {
 			return fmt.Errorf("RBAC snapshot repeats assignments for user %q", assignment.GetUserId())
 		}
-		set := make(map[string]struct{}, len(assignment.GetRoleNames()))
+		set := make(map[string]string, len(assignment.GetRoleNames()))
 		for _, roleName := range assignment.GetRoleNames() {
 			if roleName == "" {
 				return fmt.Errorf("RBAC snapshot has empty assigned role")
@@ -87,7 +95,14 @@ func (p *RBACProjection) Restore(data []byte) error {
 			if _, duplicate := set[roleName]; duplicate {
 				return fmt.Errorf("RBAC snapshot repeats assigned role %q", roleName)
 			}
-			set[roleName] = struct{}{}
+			set[roleName] = ""
+		}
+		for _, owned := range assignment.GetProviderAssignments() {
+			owner, assigned := set[owned.GetRoleName()]
+			if !assigned || owned.GetIssuer() == "" || owner != "" {
+				return fmt.Errorf("RBAC snapshot has invalid provider assignment for role %q", owned.GetRoleName())
+			}
+			set[owned.GetRoleName()] = owned.GetIssuer()
 		}
 		assignments[assignment.GetUserId()] = set
 	}

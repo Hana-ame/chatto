@@ -10,17 +10,28 @@ afterEach(async () => {
   await page.viewport(1280, 720);
 });
 
+it('updates control density when the primary input changes without remounting', async () => {
+  const { container } = render(Frame, {
+    children: testSnippet('<button class="menu-entry">Command</button>')
+  });
+  const command = container.querySelector<HTMLElement>('.menu-entry')!;
+  for (const touch of [false, true, false]) {
+    await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: touch });
+    await expect.poll(() => command.getBoundingClientRect().height).toBe(touch ? 44 : 32);
+  }
+});
+
 it.each([false, true])(
   'keeps menu targets and hover controls accessible with touch=%s',
   async (touch) => {
     await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: touch });
     const { container } = render(Frame, {
       children: testSnippet(
-        '<div class="group/preview relative h-40 w-64"><button class="menu-entry">Command</button><button class="embed-control-button" aria-label="Open attachment">Open</button></div>'
+        '<div class="group/preview relative h-40 w-64"><button class="menu-entry">Command</button><div class="preview-actions"><button aria-label="Open attachment">Open</button></div></div>'
       )
     });
     const command = container.querySelector<HTMLElement>('.menu-entry')!;
-    const action = container.querySelector<HTMLElement>('.embed-control-button')!;
+    const action = container.querySelector<HTMLElement>('.preview-actions')!;
     for (const width of [320, 767, 768, 1280]) {
       await page.viewport(width, 800);
       expect(command.getBoundingClientRect().height).toBeGreaterThanOrEqual(touch ? 44 : 32);
@@ -54,36 +65,31 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  'keeps embed controls reachable with touch=%s at any width',
+  'shows preview actions on keyboard focus, and always for touch, with touch=%s',
   async (touch) => {
     await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: touch });
     expect(matchMedia('(any-pointer: coarse)').matches).toBe(touch);
-    // Disabling touch does not imply hover support (for example, in headless CI).
-    const hoverControls =
-      !touch && matchMedia('(any-hover: hover) and (any-pointer: fine)').matches;
-    const idleOpacity = hoverControls ? '0' : '1';
+    // A mouse hides the actions at rest; touch input always shows them. CI's
+    // headless browser reports no hover, so there they always show.
+    const hiddenAtRest = !touch && matchMedia('(any-hover: hover) and (any-pointer: fine)').matches;
     const { container } = render(Frame, {
       children: testSnippet(
-        '<div><div class="group/preview relative h-40 w-64"><button class="embed-control-button" aria-label="Open attachment">Open</button></div><button data-testid="outside-preview">Outside preview</button></div>'
+        '<div><div class="group/preview relative h-40 w-64"><div class="preview-actions"><button aria-label="Open attachment">Open</button></div></div><button data-testid="outside-preview">Outside preview</button></div>'
       )
     });
-    const button = container.querySelector<HTMLButtonElement>('.embed-control-button')!;
+    const actions = container.querySelector<HTMLElement>('.preview-actions')!;
+    const button = actions.querySelector<HTMLButtonElement>('button')!;
     const outside = container.querySelector<HTMLElement>('[data-testid="outside-preview"]')!;
-    // Start focused so the test also proves it clears keyboard reveal state.
-    button.focus();
-    await expect.poll(() => getComputedStyle(button).opacity).toBe('1');
     for (const width of [375, 1024]) {
       await page.viewport(width, 800);
-      // Both pointer and keyboard focus can reveal the preview controls.
       await userEvent.hover(outside);
       outside.focus();
-      expect(button.parentElement!.matches(':hover')).toBe(false);
-      expect(button.parentElement!.matches(':focus-within')).toBe(false);
-      await expect.poll(() => getComputedStyle(button).opacity).toBe(idleOpacity);
-      button.focus();
-      await expect.poll(() => getComputedStyle(button).opacity).toBe('1');
-      outside.focus();
-      await expect.poll(() => getComputedStyle(button).opacity).toBe(idleOpacity);
+      await expect.poll(() => getComputedStyle(actions).opacity).toBe(hiddenAtRest ? '0' : '1');
+      // Hidden actions stay reachable for pointer and keyboard input.
+      expect(getComputedStyle(button).pointerEvents).toBe('auto');
+      await userEvent.keyboard('{Shift>}{Tab}{/Shift}');
+      expect(document.activeElement).toBe(button);
+      await expect.poll(() => getComputedStyle(actions).opacity).toBe('1');
     }
   }
 );

@@ -9,6 +9,8 @@ import globals from 'globals';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript-eslint';
 import svelteConfig from './svelte.config.js';
+import { reactiveEscapeHatchesConfig } from './eslint/no-reactive-escape-hatches.js';
+import reactiveEscapeHatchesBaseline from './eslint/reactive-escape-hatches.json' with { type: 'json' };
 
 const gitignorePath = fileURLToPath(new URL('./.gitignore', import.meta.url));
 
@@ -50,6 +52,14 @@ export default ts.config(
     }
   },
   {
+    // Navigation helpers return ResolvedPathname; the navigation rule needs
+    // TypeScript information to check these paths without resolving them twice.
+    files: ['src/lib/navigation/*.ts', 'src/lib/dm/*.ts', 'src/lib/notifications/*.ts'],
+    languageOptions: {
+      parserOptions: { projectService: true }
+    }
+  },
+  {
     // Show failed operations through $lib/utils/errorMessage. It localizes
     // access, network, and conflict errors and removes the ConnectError code
     // prefix. An inline `error.message` conversion bypasses both.
@@ -66,6 +76,9 @@ export default ts.config(
       ]
     }
   },
+  // New $effect and untrack calls need a `// reactive-escape-hatch: <reason>`
+  // comment. scripts/reactive-escape-hatches.mjs keeps the baseline current.
+  reactiveEscapeHatchesConfig(reactiveEscapeHatchesBaseline),
   {
     // Queries and mutations use the shared client that $lib/query/client binds.
     files: ['src/**/*.ts', 'src/**/*.svelte'],

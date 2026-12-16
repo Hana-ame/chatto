@@ -7,23 +7,147 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/evtstream"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	authv1 "hmans.de/chatto/internal/pb/chatto/auth/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	discoveryv1 "hmans.de/chatto/internal/pb/chatto/discovery/v1"
-	"hmans.de/chatto/internal/pb/chatto/discovery/v1/discoveryv1connect"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	authv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1"
+	discoveryv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1/discoveryv1connect"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestServerDiscoveryReadsProjectedAdmissionWithoutNATS(t *testing.T) {
+	_, nc := testutil.StartNATS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// SetupRequired has its own broker reads. Disable setup to isolate discovery's
+	// policy hint; authoritative account creation still requires a current policy.
+	cfg := config.ChattoConfig{Core: config.CoreConfig{SkipSetupWizard: true, SecretKey: "test-core-secret"}}
+	c, err := core.NewChattoCore(ctx, nc, cfg.Core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := testutil.StartService(t, "ChattoCore", c.Run, c.WaitForBoot)
+	if err := c.ConfigModel().SetServerConfig(ctx, core.SystemActorID, &configv1.ServerConfig{
+		RegistrationAdmission: evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Stop the workers before removing their broker. This test checks that the
+	// discovery read uses the retained projection, not worker failure handling.
+	stop()
+	nc.Close()
+	service := &serverDiscoveryService{api: New(c, cfg, "test")}
+	response, err := service.GetServer(ctx, connect.NewRequest(&discoveryv1.GetServerRequest{}))
+	if err != nil {
+		t.Fatalf("discovery requires NATS for projected admission: %v", err)
+	}
+	if response.Msg.GetLogin().GetAccountCreationPolicy() != apiv1.AccountCreationPolicy_ACCOUNT_CREATION_POLICY_INVITE_ONLY {
+		t.Fatal("discovery lost the projected invite-only policy")
+	}
+}
+
+func TestExternalIdentityAccountCreationReplacesBoundInvitation(t *testing.T) {
+	for _, status := range []string{"active", "used", "revoked", "expired"} {
+		t.Run(status, func(t *testing.T) {
+			env := newConnectAPITestEnv(t)
+			if err := env.core.AssignAdminRole(env.ctx, env.viewer.Id); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.core.ConfigModel().SetServerConfig(env.ctx, core.SystemActorID, &configv1.ServerConfig{
+				RegistrationAdmission: evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var original core.InvitationState
+			var err error
+			if status == "expired" {
+				// Replay an already expired creation fact without a wall-clock sleep.
+				id := core.NewInvitationID()
+				event := &evtv1.Event{Id: core.NewEventID(), ActorId: env.viewer.Id, CreatedAt: timestamppb.New(time.Now().Add(-2 * time.Hour)),
+					Event: &evtv1.Event_InvitationCreated{InvitationCreated: &evtv1.InvitationCreatedEvent{
+						InvitationId: id, ExpiresAt: timestamppb.New(time.Now().Add(-time.Hour)),
+					}}}
+				if _, err := env.core.EventPublisher.AppendEventually(env.ctx, evtstream.InvitationAggregate(id).SubjectFor(event), event); err != nil {
+					t.Fatal(err)
+				}
+				original, err = env.core.GetInvitation(env.ctx, env.viewer.Id, id)
+			} else {
+				original, err = env.core.CreateInvitationCode(env.ctx, env.viewer.Id, "")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch status {
+			case "used":
+				_, err = env.core.CreateSelfServiceUser(env.ctx, core.SystemActorID, "earlier-user", "Earlier User", "password123", "earlier@example.test", original.ID)
+			case "revoked":
+				_, err = env.core.RevokeInvitation(env.ctx, env.viewer.Id, original.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := env.core.CreatePendingExternalIdentityCreateFlow(env.ctx, core.PendingExternalIdentityFlow{
+				ProviderID: "oidc-main", ProviderType: config.AuthProviderTypeOpenIDConnect,
+				Issuer: "https://id.example", Subject: "replacement-code", InvitationID: original.ID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending, err := env.externalAuth.GetPendingExternalIdentity(env.ctx, connect.NewRequest(&authv1.GetPendingExternalIdentityRequest{Token: token}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pending.Msg.GetPending().GetInvitationRequired() != (status != "active") {
+				t.Fatal("incorrect invitation-required hint")
+			}
+			// Explicit invalid input must not fall back to even an active bound code.
+			_, err = env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
+				Token: token, Login: "replacement-user", InvitationCode: "invalid",
+			}))
+			requireConnectCode(t, err, connect.CodeInvalidArgument)
+			flow, err := env.core.GetPendingExternalIdentityCreateFlow(env.ctx, token)
+			if err != nil || flow.InvitationID != original.ID {
+				t.Fatalf("failed replacement changed the stored flow: %v", err)
+			}
+			replacement, err := env.core.CreateInvitationCode(env.ctx, env.viewer.Id, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
+				Token: token, Login: "replacement-user", InvitationCode: env.core.InvitationCode(replacement.ID),
+			}))
+			if err != nil {
+				t.Fatalf("replacement signup: %v", err)
+			}
+			after, err := env.core.GetInvitation(env.ctx, env.viewer.Id, replacement.ID)
+			if err != nil || !after.Used {
+				t.Fatalf("replacement not consumed: %v", err)
+			}
+			old, err := env.core.GetInvitation(env.ctx, env.viewer.Id, original.ID)
+			if err != nil || string(core.InvitationStatusAt(old, time.Now())) != status {
+				t.Fatalf("original invitation changed: %v", err)
+			}
+		})
+	}
+}
 
 func TestServerDiscoveryServiceGetServerPublicMetadata(t *testing.T) {
 	autoProvision := true
@@ -101,9 +225,9 @@ func TestIsValidInternalRedirectPath(t *testing.T) {
 }
 
 func TestServerDiscoveryServiceGetServerReportsDisabledDirectLogin(t *testing.T) {
-	disabled := false
+	disabled, enabled := false, true
 	api := New(nil, config.ChattoConfig{
-		Auth: config.AuthConfig{DirectLogin: &disabled},
+		Auth: config.AuthConfig{DirectLogin: &disabled, DirectRegistration: &enabled},
 	}, "9.8.7")
 
 	resp, err := (&serverDiscoveryService{api: api}).GetServer(context.Background(), connect.NewRequest(&discoveryv1.GetServerRequest{}))
@@ -112,6 +236,9 @@ func TestServerDiscoveryServiceGetServerReportsDisabledDirectLogin(t *testing.T)
 	}
 	if resp.Msg.GetLogin().DirectLoginEnabled == nil || resp.Msg.GetLogin().GetDirectLoginEnabled() {
 		t.Fatal("DirectLoginEnabled is absent or true, want explicit false")
+	}
+	if resp.Msg.GetLogin().GetDirectRegistrationEnabled() {
+		t.Fatal("DirectRegistrationEnabled = true, want false while direct login is disabled")
 	}
 }
 
@@ -126,7 +253,9 @@ func TestExternalIdentityAccountCreationRechecksCurrentInvitationPolicy(t *testi
 	if err != nil {
 		t.Fatalf("CreatePendingExternalIdentityCreateFlow: %v", err)
 	}
-	env.api.config.Auth.AccountCreationPolicy = config.AccountCreationPolicyInviteOnly
+	if err := env.core.ConfigModel().SetServerConfig(env.ctx, "test", &configv1.ServerConfig{RegistrationAdmission: evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY}); err != nil {
+		t.Fatal(err)
+	}
 	_, err = env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
 		Token: createToken,
 		Login: "policy-change",
@@ -134,13 +263,47 @@ func TestExternalIdentityAccountCreationRechecksCurrentInvitationPolicy(t *testi
 	requireConnectCode(t, err, connect.CodeInvalidArgument)
 }
 
+func TestExternalIdentityAccountCreationAcceptsCodeAndReportsGate(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	if err := env.core.ConfigModel().SetServerConfig(env.ctx, "test", &configv1.ServerConfig{RegistrationAdmission: evtv1.RegistrationAdmission_REGISTRATION_ADMISSION_INVITE_ONLY}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.core.AssignAdminRole(env.ctx, env.viewer.Id); err != nil {
+		t.Fatal(err)
+	}
+	invitation, err := env.core.CreateInvitationCode(env.ctx, env.viewer.Id, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := env.core.CreatePendingExternalIdentityCreateFlow(env.ctx, core.PendingExternalIdentityFlow{
+		ProviderID: "oidc-main", ProviderType: config.AuthProviderTypeOpenIDConnect,
+		Issuer: "https://id.example", Subject: "needs-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := env.externalAuth.GetPendingExternalIdentity(env.ctx, connect.NewRequest(&authv1.GetPendingExternalIdentityRequest{Token: token}))
+	if err != nil || !pending.Msg.GetPending().GetInvitationRequired() {
+		t.Fatalf("missing code gate: %v", err)
+	}
+	_, err = env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
+		Token: token, Login: "with-code", InvitationCode: env.core.InvitationCode(invitation.ID),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := env.core.GetInvitation(env.ctx, env.viewer.Id, invitation.ID)
+	if err != nil || !state.Used {
+		t.Fatalf("SSO did not consume code: %v", err)
+	}
+}
+
 func TestOpenExternalIdentityAccountCreationDoesNotRedeemCapturedInvitation(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	if err := env.core.AssignAdminRole(env.ctx, env.viewer.Id); err != nil {
 		t.Fatalf("AssignAdminRole: %v", err)
 	}
-	maxUses := uint32(1)
-	invitation, err := env.core.CreateInvitation(env.ctx, env.viewer.Id, &maxUses, nil)
+	invitation, err := env.core.CreateInvitationCode(env.ctx, env.viewer.Id, "")
 	if err != nil {
 		t.Fatalf("CreateInvitation: %v", err)
 	}
@@ -154,7 +317,9 @@ func TestOpenExternalIdentityAccountCreationDoesNotRedeemCapturedInvitation(t *t
 	if err != nil {
 		t.Fatalf("CreatePendingExternalIdentityCreateFlow: %v", err)
 	}
-	env.api.config.Auth.AccountCreationPolicy = config.AccountCreationPolicyOpen
+	if err := env.core.ConfigModel().SetServerConfig(env.ctx, "test", &configv1.ServerConfig{}); err != nil {
+		t.Fatal(err)
+	}
 	_, err = env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
 		Token: createToken,
 		Login: "now-open",
@@ -166,8 +331,118 @@ func TestOpenExternalIdentityAccountCreationDoesNotRedeemCapturedInvitation(t *t
 	if err != nil {
 		t.Fatalf("GetInvitation: %v", err)
 	}
-	if state.UseCount != 0 {
-		t.Fatalf("invitation use count = %d, want 0", state.UseCount)
+	if state.Used {
+		t.Fatalf("invitation used = %t, want false", state.Used)
+	}
+}
+
+func TestExternalIdentityAccountCreationSyncsGroupRoles(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	env.api.config.Auth.Providers = []config.AuthProviderConfig{
+		{ID: "company", Type: config.AuthProviderTypeOpenIDConnect, Label: "Company", GroupRoles: "chat-mods:moderator"},
+	}
+	token, err := env.core.CreatePendingExternalIdentityCreateFlow(env.ctx, core.PendingExternalIdentityFlow{
+		ProviderID: "company", ProviderType: config.AuthProviderTypeOpenIDConnect, ProviderLabel: "Company",
+		Issuer: "https://id.example", Subject: "group-member", Groups: []string{"chat-mods"}, GroupsKnown: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
+		Token: token, Login: "group-member", DisplayName: "Group Member",
+	}))
+	if err != nil {
+		t.Fatalf("CreateExternalIdentityAccount: %v", err)
+	}
+	roles, err := env.core.GetUserRoles(env.ctx, created.Msg.GetUserId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(roles, core.RoleModerator) {
+		t.Fatalf("roles = %v, want moderator from group_roles", roles)
+	}
+}
+
+func TestAccountUnlinkRequiresEnabledSignInMethod(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		password    bool
+		directLogin bool
+		otherIssuer string
+		allowed     bool
+	}{
+		{name: "disabled stored password", password: true},
+		{name: "passwordless"},
+		{name: "enabled stored password", password: true, directLogin: true, allowed: true},
+		{name: "obsolete provider", password: true, otherIssuer: "https://obsolete.example"},
+		{name: "configured provider with renamed ID", password: true, otherIssuer: "https://alternate.example", allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newConnectAPITestEnv(t)
+			env.api.config.Auth.DirectLogin = &tc.directLogin
+			env.api.config.Auth.Providers = []config.AuthProviderConfig{
+				{ID: "company", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: "https://company.example"},
+				{ID: "renamed-alternate", Type: config.AuthProviderTypeOpenIDConnect, IssuerURL: "https://alternate.example"},
+			}
+			password := ""
+			if tc.password {
+				password = "password123"
+			}
+			user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "unlink-user", "Unlink User", password)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity, err := env.core.LinkExternalIdentityAs(env.ctx, core.SystemActorID, "company", "oidc", "https://company.example", "subject", user.Id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.otherIssuer != "" {
+				if err := env.core.LinkExternalIdentity(env.ctx, "old-alternate", "oidc", tc.otherIssuer, "other", user.Id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			token, err := env.core.CreateAuthTokenWithSource(env.ctx, user.Id, "oidc_login")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := withBearerCredential(env.ctx, user, token)
+			list, err := env.account.ListExternalIdentities(ctx, connect.NewRequest(&apiv1.ListExternalIdentitiesRequest{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, row := range list.Msg.LinkedIdentities {
+				if row.SubjectHash == identity.SubjectHash {
+					found = true
+					want := apiv1.DisconnectEligibility_DISCONNECT_ELIGIBILITY_LAST_ENABLED_SIGN_IN_METHOD
+					if tc.allowed {
+						want = apiv1.DisconnectEligibility_DISCONNECT_ELIGIBILITY_ALLOWED
+					}
+					if row.GetDisconnectEligibility() != want {
+						t.Fatalf("disconnect_eligibility = %v, want %v", row.GetDisconnectEligibility(), want)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("linked identity missing")
+			}
+			_, err = env.account.DisconnectExternalIdentity(ctx, connect.NewRequest(&apiv1.DisconnectExternalIdentityRequest{SubjectHash: identity.SubjectHash}))
+			if tc.allowed {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, core.ErrExternalIdentityLastMethod) {
+				t.Fatalf("unlink error = %v, want last-method rejection", err)
+			}
+			remaining, err := env.core.ExternalIdentitiesForUser(env.ctx, user.Id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stillLinked := slices.ContainsFunc(remaining, func(row core.ExternalIdentity) bool { return row.SubjectHash == identity.SubjectHash })
+			if stillLinked == tc.allowed {
+				t.Fatalf("identity retained = %v, allowed = %v", stillLinked, tc.allowed)
+			}
+		})
 	}
 }
 
@@ -187,6 +462,7 @@ func TestExternalIdentityFlowsAndAccountManagement(t *testing.T) {
 		Subject:         "12345",
 		LoginHint:       "sso-user",
 		DisplayNameHint: "SSO User",
+		AvatarURL:       "https://avatars.example.test/u/12345",
 	})
 	if err != nil {
 		t.Fatalf("CreatePendingExternalIdentityCreateFlow: %v", err)
@@ -200,6 +476,9 @@ func TestExternalIdentityFlowsAndAccountManagement(t *testing.T) {
 	}
 	if pending.Msg.Pending.GetKind() != authv1.ExternalIdentityFlowKind_EXTERNAL_IDENTITY_FLOW_KIND_CREATE_ACCOUNT || pending.Msg.Pending.GetProviderId() != "github-main" {
 		t.Fatalf("pending = %+v", pending.Msg.Pending)
+	}
+	if got, want := pending.Msg.Pending.GetAvatarUrl(), env.core.RemoteImagePath(remoteimage.PresetAvatar, "https://avatars.example.test/u/12345"); got != want {
+		t.Fatalf("pending avatar URL = %q", got)
 	}
 
 	created, err := env.externalAuth.CreateExternalIdentityAccount(env.ctx, connect.NewRequest(&authv1.CreateExternalIdentityAccountRequest{
@@ -281,7 +560,7 @@ func TestExternalIdentityFlowsAndAccountManagement(t *testing.T) {
 		t.Fatalf("fallback display name = %q, want login", fallbackUser.GetDisplayName())
 	}
 
-	createdUserRef := &evtv1.User{Id: created.Msg.GetUserId()}
+	createdUserRef := &readmodel.User{Id: created.Msg.GetUserId()}
 	createdCtx := withBearerCredential(env.ctx, createdUserRef, createdAuthToken)
 	list, err := env.account.ListExternalIdentities(createdCtx, connect.NewRequest(&apiv1.ListExternalIdentitiesRequest{}))
 	if err != nil {
@@ -510,8 +789,8 @@ func TestOperatorUserServiceLifecycle(t *testing.T) {
 
 	updateResp, err := operator.UpdateUser(env.ctx, connect.NewRequest(&operatorv1.UpdateUserRequest{
 		UserId:      user.GetId(),
-		Login:       stringPtr("operator-api-renamed"),
-		DisplayName: stringPtr("Operator API Renamed"),
+		Login:       new("operator-api-renamed"),
+		DisplayName: new("Operator API Renamed"),
 	}))
 	if err != nil {
 		t.Fatalf("UpdateUser: %v", err)
@@ -637,8 +916,8 @@ func TestOperatorUserServiceUpdateUserValidatesAllFieldsBeforeWriting(t *testing
 
 	_, err = operator.UpdateUser(env.ctx, connect.NewRequest(&operatorv1.UpdateUserRequest{
 		UserId:      user.GetId(),
-		DisplayName: stringPtr("Changed Display"),
-		Login:       stringPtr("bad login"),
+		DisplayName: new("Changed Display"),
+		Login:       new("bad login"),
 	}))
 	if errorCode(err) != connect.CodeInvalidArgument {
 		t.Fatalf("UpdateUser error = %v, want invalid argument", err)
@@ -667,8 +946,8 @@ func TestOperatorUserServiceUpdateUserEventsUseSystemActor(t *testing.T) {
 
 	if _, err := operator.UpdateUser(env.ctx, connect.NewRequest(&operatorv1.UpdateUserRequest{
 		UserId:      user.GetId(),
-		Login:       stringPtr("operator-api-actor-renamed"),
-		DisplayName: stringPtr("Operator Actor Renamed"),
+		Login:       new("operator-api-actor-renamed"),
+		DisplayName: new("Operator Actor Renamed"),
 	})); err != nil {
 		t.Fatalf("UpdateUser: %v", err)
 	}
@@ -771,7 +1050,7 @@ func TestOperatorUserServiceAssignRoleRejectsMissingUserWithoutPersistingRole(t 
 		t.Fatalf("missing user roles = %v after NotFound response, want none", roles)
 	}
 
-	beforeRevocations, _, err := env.core.EventPublisher.SubjectEvents(env.ctx, evtstream.RBACAggregate().Subject(evtstream.EventRBACRoleRevoked))
+	beforeRevocations, _, err := env.core.EventPublisher.SubjectEvents(env.ctx, evtstream.RBACServerAggregate().Subject(evtstream.EventRBACRoleRevoked))
 	if err != nil {
 		t.Fatalf("SubjectEvents role revoked before: %v", err)
 	}
@@ -782,7 +1061,7 @@ func TestOperatorUserServiceAssignRoleRejectsMissingUserWithoutPersistingRole(t 
 	if errorCode(err) != connect.CodeNotFound {
 		t.Fatalf("RevokeRole error = %v, want not found", err)
 	}
-	afterRevocations, _, err := env.core.EventPublisher.SubjectEvents(env.ctx, evtstream.RBACAggregate().Subject(evtstream.EventRBACRoleRevoked))
+	afterRevocations, _, err := env.core.EventPublisher.SubjectEvents(env.ctx, evtstream.RBACServerAggregate().Subject(evtstream.EventRBACRoleRevoked))
 	if err != nil {
 		t.Fatalf("SubjectEvents role revoked after: %v", err)
 	}
@@ -841,6 +1120,22 @@ func TestUserServiceGetUserReadsPublicUsers(t *testing.T) {
 	}
 	if roles := strings.Join(userRow.GetRoles(), ","); roles != "everyone,admin" {
 		t.Fatalf("GetUser roles = %q, want everyone,admin", roles)
+	}
+	// Batch reads use the presence watcher. The direct GetUser read above
+	// reads KV and does not guarantee that the batch snapshot has caught up.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		statuses, err := env.core.GetUserPresences(env.ctx, []string{env.viewer.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statuses[env.viewer.Id] == core.PresenceStatusOnline {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("presence watcher did not catch up")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	batchResp, err := env.users.BatchGetUsers(ctx, connect.NewRequest(&apiv1.BatchGetUsersRequest{
 		UserIds: []string{env.viewer.Id, "missing-user", env.viewer.Id},
@@ -913,6 +1208,11 @@ func TestAdminRoleServiceManagesRoles(t *testing.T) {
 		t.Fatalf("regular capabilities manage=%v assign=%v, want false/false", listResp.Msg.GetViewerCanManageRoles(), listResp.Msg.GetViewerCanAssignRoles())
 	}
 
+	for _, role := range listResp.Msg.GetRoles() {
+		if role.MemberCount != nil || role.PermissionGrantCount != nil || role.PermissionDenialCount != nil {
+			t.Fatal("regular viewer received administrative role totals")
+		}
+	}
 	if _, err := env.roles.CreateRole(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.CreateRoleRequest{
 		Name:        "helpdesk",
 		DisplayName: "Helpdesk",
@@ -922,6 +1222,16 @@ func TestAdminRoleServiceManagesRoles(t *testing.T) {
 
 	if err := env.core.AssignServerRole(env.ctx, core.SystemActorID, env.viewer.Id, core.RoleAdmin); err != nil {
 		t.Fatalf("AssignServerRole admin: %v", err)
+	}
+
+	adminList, err := env.roles.ListRoles(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.ListRolesRequest{}))
+	if err != nil {
+		t.Fatalf("admin ListRoles: %v", err)
+	}
+	for _, role := range adminList.Msg.GetRoles() {
+		if role.MemberCount == nil || role.PermissionGrantCount == nil || role.PermissionDenialCount == nil {
+			t.Fatal("admin role totals are absent, including zero values")
+		}
 	}
 
 	if _, err := env.roles.CreateRole(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.CreateRoleRequest{
@@ -1026,8 +1336,8 @@ func TestAdminRoleServiceManagesRoles(t *testing.T) {
 	pingable := false
 	updateResp, err := env.roles.UpdateRole(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.UpdateRoleRequest{
 		Name:        "helpdesk",
-		DisplayName: stringPtr("Support"),
-		Description: stringPtr("Support team"),
+		DisplayName: new("Support"),
+		Description: new("Support team"),
 		Pingable:    &pingable,
 	}))
 	if err != nil {
@@ -1038,7 +1348,7 @@ func TestAdminRoleServiceManagesRoles(t *testing.T) {
 	}
 	partialRoleResp, err := env.roles.UpdateRole(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.UpdateRoleRequest{
 		Name:        "helpdesk",
-		Description: stringPtr("Escalation queue"),
+		Description: new("Escalation queue"),
 	}))
 	if err != nil {
 		t.Fatalf("partial UpdateRole: %v", err)
@@ -1325,7 +1635,7 @@ func TestAdminPermissionServiceMatricesAndWrites(t *testing.T) {
 		t.Fatalf("GetRolePermissionTierMatrix room manager: %v", err)
 	}
 	everyone := findAPITierRole(roomTierResp.Msg.GetMatrix().GetRoles(), core.RoleEveryone)
-	if everyone == nil || !stringSliceContains(everyone.GetOverride().GetPermissionDenials(), string(core.PermMessageReact)) {
+	if everyone == nil || !slices.Contains(everyone.GetOverride().GetPermissionDenials(), string(core.PermMessageReact)) {
 		t.Fatalf("everyone room override = %+v, want message.react denial", everyone)
 	}
 	groupManager, err := env.core.CreateUser(env.ctx, core.SystemActorID, "permission-group-manager", "Permission Group Manager", "password")
@@ -1434,8 +1744,42 @@ func TestAdminDiagnosticsServiceGetSystemInfoRequiresOwner(t *testing.T) {
 	if resp.Msg.GetAssetCleanup() == nil {
 		t.Fatal("AssetCleanup = nil")
 	}
-	if len(resp.Msg.GetDurableWorkers()) != 7 {
-		t.Fatalf("DurableWorkers len = %d, want 7", len(resp.Msg.GetDurableWorkers()))
+	for _, key := range []string{"effect_handoff", "cleanup_jobs"} {
+		if !slices.ContainsFunc(resp.Msg.GetDurableWorkers(), func(worker *adminv1.AdminDurableWorkerStatus) bool {
+			return worker.GetKey() == key
+		}) {
+			t.Errorf("GetSystemInfo omitted worker %q", key)
+		}
+	}
+	if got := resp.Msg.GetLivekit().GetConnectionState(); got != adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_NOT_CONFIGURED {
+		t.Fatalf("Livekit.ConnectionState = %v, want not configured", got)
+	}
+}
+
+func TestAdminLiveKitStatusMapping(t *testing.T) {
+	webhookAt := time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC)
+	mapped := adminLiveKitStatus(core.LiveKitAdminStatus{
+		Enabled:            true,
+		Configured:         true,
+		URL:                "ws://livekit.example",
+		APIKey:             "key",
+		SeparateWebhookKey: true,
+		WebhookURL:         "https://chat.example/webhooks/livekit",
+		ConnectionState:    core.LiveKitConnectionUnauthorized,
+		ConnectionError:    "twirp error unauthenticated: invalid token",
+		InsecureURL:        true,
+		LastWebhookAt:      webhookAt,
+	})
+	if !mapped.GetEnabled() || !mapped.GetConfigured() || mapped.GetUrl() != "ws://livekit.example" || mapped.GetApiKey() != "key" ||
+		!mapped.GetSeparateWebhookKey() || mapped.GetWebhookUrl() != "https://chat.example/webhooks/livekit" ||
+		mapped.GetConnectionError() == "" || !mapped.GetInsecureUrl() {
+		t.Fatalf("mapped = %+v", mapped)
+	}
+	if mapped.GetConnectionState() != adminv1.AdminLiveKitConnectionState_ADMIN_LIVE_KIT_CONNECTION_STATE_UNAUTHORIZED {
+		t.Fatalf("ConnectionState = %v", mapped.GetConnectionState())
+	}
+	if !mapped.GetLastWebhookAt().AsTime().Equal(webhookAt) || mapped.LastRejectedWebhookAt != nil {
+		t.Fatalf("webhook times = %v, %v", mapped.GetLastWebhookAt(), mapped.LastRejectedWebhookAt)
 	}
 }
 
@@ -1585,7 +1929,7 @@ func TestAdminEventLogServiceListsFiltersAndReadsEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEventTypes: %v", err)
 	}
-	if !stringSliceContains(typesResp.Msg.GetEventTypes(), "UserJoinedRoomEvent") || !stringSliceContains(typesResp.Msg.GetEventTypes(), "decode-error") {
+	if !slices.Contains(typesResp.Msg.GetEventTypes(), "UserJoinedRoomEvent") || !slices.Contains(typesResp.Msg.GetEventTypes(), "decode-error") {
 		t.Fatalf("event types = %v, want joined-room and decode-error", typesResp.Msg.GetEventTypes())
 	}
 
@@ -1609,7 +1953,7 @@ func TestRoomDirectoryServiceListRoomGroupsIncludesSidebarItems(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 	groupID := env.defaultRoomGroupID(t)
 	room := env.createJoinedRoom("layout-room")
-	link, err := env.core.CreateSidebarLink(env.ctx, core.SystemActorID, groupID, "Docs", "/docs")
+	link, err := env.core.RoomLayout().CreateSidebarLink(env.ctx, core.SystemActorID, groupID, "Docs", "/docs")
 	if err != nil {
 		t.Fatalf("CreateSidebarLink: %v", err)
 	}
@@ -1684,7 +2028,7 @@ func TestAdminRoomLayoutServiceCreateRoomGroupRequiresRoomManage(t *testing.T) {
 	}
 	partialResp, err := env.adminLayout.UpdateRoomGroup(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.UpdateRoomGroupRequest{
 		GroupId:     resp.Msg.GetGroup().GetId(),
-		Description: stringPtr("Updated operations description"),
+		Description: new("Updated operations description"),
 	}))
 	if err != nil {
 		t.Fatalf("partial UpdateRoomGroup: %v", err)
@@ -1778,7 +2122,7 @@ func TestAdminRoomLayoutServiceCreateSidebarLinkRequiresRoomManage(t *testing.T)
 	}
 	partialResp, err := env.adminLayout.UpdateSidebarLink(withCaller(env.ctx, env.viewer), connect.NewRequest(&adminv1.UpdateSidebarLinkRequest{
 		LinkId: resp.Msg.GetSidebarLink().GetId(),
-		Url:    stringPtr("/health"),
+		Url:    new("/health"),
 	}))
 	if err != nil {
 		t.Fatalf("partial UpdateSidebarLink: %v", err)

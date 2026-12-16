@@ -1,31 +1,42 @@
 <script lang="ts">
-  import { errorMessage } from '$lib/utils/errorMessage';
+  import { getLocale } from '$lib/i18n/runtime';
+  import { MAX_LOGIN_LENGTH } from '$lib/validation/login';
+  import { page } from '$app/state';
   import { goto } from '$app/navigation';
+  import { passwordValidationError as validateNewPassword } from '$lib/passwordValidation';
+  import { errorMessage } from '$lib/utils/errorMessage';
   import { resolve } from '$app/paths';
   import { onDestroy } from 'svelte';
-  import { openProviderSignIn, verifyProviderSignIn } from '$lib/auth/providerSignIn';
-  import type { OAuthPopup } from '$lib/oauth/popup';
   import type { PublicAuthProvider } from '@chatto/client/api/server';
   import { browserCookieAuthenticationHeaders } from '@chatto/client/auth/authenticationMode';
+  import { returnPathQuery } from '$lib/auth/loginRoutes';
   import { completeOriginAuthentication } from '$lib/auth/originAuthentication';
+  import { acceptRegistrationInvitation } from '$lib/auth/registrationAdmission';
+  import { navigateAfterAuthentication } from '$lib/auth/returnNavigation';
+  import OriginProviderButtons from '$lib/components/auth/OriginProviderButtons.svelte';
   import AuthLayout from '$lib/components/AuthLayout.svelte';
   import { m } from '$lib/i18n/messages';
   import { Divider, Hint, PageTitle } from '$lib/ui';
   import { Button, FormError, TextInput, VerificationCodeInput, validate, z } from '$lib/ui/form';
 
   const { data } = $props();
+  const compact = $derived(data.redirectUrl.startsWith('/oauth/'));
 
   type Step = 'email' | 'code' | 'details';
 
   const registrationEnabled = $derived(data.serverInfo?.directRegistrationEnabled ?? true);
-  const invitationRequired = $derived(data.serverInfo?.accountCreationPolicy === 'invite_only');
+  const invitationRequired = $derived(data.invitationRequired);
   const authProviders = $derived(data.serverInfo?.authProviders ?? []);
   const registrationProviders = $derived(
-    authProviders.filter((provider) => provider.autoProvision !== false)
+    page.url.searchParams.get('method') === 'email' && registrationEnabled
+      ? []
+      : authProviders.filter((provider) => provider.autoProvision !== false)
   );
-  const selfServiceAvailable = $derived(registrationEnabled || registrationProviders.length > 0);
-  const inviteAccepted = $derived(data.inviteAccepted ?? false);
-  const inviteError = $derived(data.inviteError ?? false);
+  const selfServiceAvailable = $derived(
+    !!data.externalIdentityToken || registrationEnabled || registrationProviders.length > 0
+  );
+  let admissionId = $derived(data.admissionId ?? '');
+  let invitationCode = $state('');
 
   let step = $state<Step>('email');
   let email = $state('');
@@ -37,30 +48,25 @@
   let error = $state('');
   let isLoading = $state(false);
   let isResending = $state(false);
-  let selectedProviderId = $state<string | null>(null);
-  let providerError = $state('');
-  let providerPopup: OAuthPopup | null = null;
   let active = true;
   onDestroy(() => {
     active = false;
-    providerPopup?.close();
   });
 
   const emailSchema = z.string().email(m('common.validation.email'));
   const loginSchema = z
     .string()
     .min(2, m('common.validation.username_min'))
-    .max(32, m('common.validation.username_max'))
+    .max(MAX_LOGIN_LENGTH, m('common.validation.username_max', { max: MAX_LOGIN_LENGTH }))
     .regex(/^[a-zA-Z0-9._-]+$/, m('common.validation.username_charset'))
     .refine((val) => !val.endsWith('.'), m('common.validation.username_end_alphanumeric'))
     .refine((val) => !val.includes('..'), m('common.validation.username_no_consecutive_periods'));
-  const passwordSchema = z.string().min(8, m('common.validation.password_min'));
 
   const normalizedEmail = $derived(email.trim().toLowerCase());
   const emailError = $derived(email ? validate(emailSchema, email) : undefined);
   const codeComplete = $derived(code.length === 6);
   const loginError = $derived(login ? validate(loginSchema, login) : undefined);
-  const passwordError = $derived(password ? validate(passwordSchema, password) : undefined);
+  const passwordError = $derived(password ? validateNewPassword(password) : undefined);
   const confirmError = $derived(
     confirmPassword && password !== confirmPassword
       ? m('common.validation.passwords_match')
@@ -77,39 +83,40 @@
       !confirmError
   );
 
-  function providerIcon(type: string): string {
-    switch (type) {
-      case 'github':
-        return 'icon-[mdi--github]';
-      case 'gitlab':
-        return 'icon-[mdi--gitlab]';
-      case 'google':
-        return 'icon-[mdi--google]';
-      case 'discord':
-        return 'icon-[mdi--discord]';
-      default:
-        return 'icon-[mdi--shield-account]';
-    }
-  }
-
   function providerLoginHref(provider: PublicAuthProvider): string {
-    return `${provider.loginUrl}?redirect=${encodeURIComponent('/')}`;
+    const url = new URL(provider.loginUrl, window.location.origin);
+    url.searchParams.set('redirect', data.redirectUrl);
+    if (admissionId) url.searchParams.set('admission', admissionId);
+    return url.href;
   }
 
-  async function handleProviderClick(event: MouseEvent, provider: PublicAuthProvider) {
+  async function handleInvitationSubmit(event: Event) {
     event.preventDefault();
-    providerError = '';
-    selectedProviderId = provider.id;
+    error = '';
+    isLoading = true;
     try {
-      providerPopup = openProviderSignIn(provider.loginUrl);
-      await verifyProviderSignIn(providerPopup);
+      const accepted = await acceptRegistrationInvitation(
+        invitationCode,
+        data.externalIdentityToken ?? ''
+      );
       if (!active) return;
-      if (!(await completeOriginAuthentication())) await goto(resolve('/'));
+      if (!accepted) {
+        error = m('auth.register.invitation.invalid');
+        return;
+      }
+      invitationCode = '';
+      if (accepted.externalIdentityToken) {
+        await goto(
+          resolve(`/sso/confirm?token=${encodeURIComponent(accepted.externalIdentityToken)}`),
+          { replaceState: true }
+        );
+      } else {
+        admissionId = accepted.admissionId;
+      }
     } catch (err) {
-      if (active) providerError = errorMessage(err, m('auth.register.failed'));
+      if (active) error = errorMessage(err, m('auth.register.failed'));
     } finally {
-      selectedProviderId = null;
-      providerPopup = null;
+      isLoading = false;
     }
   }
 
@@ -131,9 +138,11 @@
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          // The server writes the registration email in this language.
+          'Accept-Language': getLocale(),
           ...browserCookieAuthenticationHeaders
         },
-        body: JSON.stringify({ email: normalizedEmail })
+        body: JSON.stringify({ email: normalizedEmail, admissionId })
       });
       const body = await response.json();
 
@@ -221,7 +230,7 @@
 
       const resumedReturnNavigation = await completeOriginAuthentication();
       if (!resumedReturnNavigation) {
-        goto(resolve('/'), { replaceState: true });
+        await navigateAfterAuthentication(data.redirectUrl);
       }
     } catch (err) {
       error = errorMessage(err, m('auth.register.failed'));
@@ -234,6 +243,7 @@
 <PageTitle title={m('auth.register.title')} />
 
 <AuthLayout
+  {compact}
   title={step === 'code'
     ? m('auth.register.code.title')
     : step === 'details'
@@ -242,18 +252,37 @@
 >
   {#if !selfServiceAvailable}
     <Hint>{m('auth.register.unavailable')}</Hint>
-  {:else if invitationRequired && !inviteAccepted}
-    <div class="flex flex-col gap-4 text-center">
+  {:else if invitationRequired && !admissionId}
+    <form onsubmit={handleInvitationSubmit} class="flex flex-col gap-4">
       <p class="text-muted">{m('auth.register.invitation.required')}</p>
-      {#if inviteError}
-        <FormError error={m('auth.register.invitation.invalid')} />
-      {/if}
-    </div>
+      <TextInput
+        id="invitation-code"
+        label={m('auth.register.invitation.label')}
+        bind:value={invitationCode}
+        required
+        autofocus
+        disabled={isLoading}
+        autocomplete="off"
+      />
+      <FormError {error} />
+      <Button type="submit" size="lg" loading={isLoading} disabled={!invitationCode.trim()}>
+        {m('common.continue')}
+      </Button>
+    </form>
   {:else if step === 'email'}
+    {#if registrationProviders.length > 0}
+      <OriginProviderButtons providers={registrationProviders} href={providerLoginHref} {compact} />
+    {/if}
+
+    {#if registrationEnabled && registrationProviders.length > 0}
+      <Divider label={m('common.or')} />
+    {/if}
+
     {#if registrationEnabled}
       <form onsubmit={handleEmailSubmit} class="flex flex-col gap-4">
         <TextInput
           id="email"
+          description={m('auth.register.email_help')}
           label={m('common.email')}
           type="email"
           bind:value={email}
@@ -279,36 +308,23 @@
         </Button>
       </form>
     {/if}
-
-    {#if registrationEnabled && registrationProviders.length > 0}
-      <Divider label={m('common.or')} />
-    {/if}
-
-    {#if registrationProviders.length > 0}
-      <div class="flex flex-col gap-3">
-        {#each registrationProviders as provider (provider.id)}
-          <Button
-            href={providerLoginHref(provider)}
-            variant="secondary"
-            size="lg"
-            fullWidth
-            disabled={selectedProviderId !== null && selectedProviderId !== provider.id}
-            loading={selectedProviderId === provider.id}
-            loadingText={m('auth.login.connecting_provider', { provider: provider.label })}
-            onclick={(event) => handleProviderClick(event, provider)}
-          >
-            <span aria-hidden="true" class={['iconify', providerIcon(provider.type)]}></span>
-            {m('auth.login.continue_with_provider', { provider: provider.label })}
-          </Button>
-        {/each}
-        <FormError error={providerError} />
-      </div>
-    {/if}
   {:else if step === 'code'}
     <form onsubmit={handleCodeSubmit} class="flex flex-col gap-5">
       <div class="text-center">
         <p class="text-muted">{m('auth.register.code.sent_to')}</p>
         <p class="mt-1 font-semibold break-words">{normalizedEmail}</p>
+        <button
+          type="button"
+          class="cursor-pointer link disabled:cursor-default disabled:opacity-60"
+          disabled={isLoading || isResending}
+          onclick={() => {
+            code = '';
+            error = '';
+            step = 'email';
+          }}
+        >
+          {m('auth.register.change_email')}
+        </button>
       </div>
 
       <VerificationCodeInput
@@ -319,7 +335,7 @@
         digitLabel={(number) => m('auth.register.code.digit_label', { number })}
       />
 
-      <div class="text-center text-sm text-muted">
+      <div class="text-center text-muted">
         {m('auth.register.code.did_not_receive')}
         <button
           type="button"
@@ -336,7 +352,7 @@
       <Button
         type="submit"
         size="lg"
-        disabled={!codeComplete}
+        disabled={!codeComplete || isResending}
         loading={isLoading}
         loadingText={m('auth.register.code.checking')}
       >
@@ -361,10 +377,9 @@
         label={m('common.password')}
         type="password"
         bind:value={password}
-        placeholder={m('common.password_min_placeholder')}
+        placeholder={m('common.password_bytes_placeholder')}
         disabled={isLoading}
         required
-        minlength={8}
         autocomplete="new-password"
         error={passwordError}
       />
@@ -396,9 +411,23 @@
     </form>
   {/if}
 
-  <Divider label={m('common.or')} />
+  {#if data.externalIdentityToken}
+    <p class="mt-6 mb-2 text-center text-muted">{m('auth.sso.existing_help')}</p>
 
-  <Button href={resolve('/login')} variant="secondary" size="lg" fullWidth>
-    {m('common.sign_in')}
-  </Button>
+    <Button
+      href={resolve('/sso/confirm') +
+        `?${new URLSearchParams({ token: data.externalIdentityToken, existing: '1' })}`}
+      variant="secondary"
+      size="lg"
+      fullWidth
+    >
+      {m('auth.sso.sign_in_existing')}
+    </Button>
+  {:else}
+    <p class="mt-6 text-center">
+      <a class="link" href={resolve(`/login${returnPathQuery(data.redirectUrl)}`)}>
+        {m('auth.register.sign_in_link')}
+      </a>
+    </p>
+  {/if}
 </AuthLayout>

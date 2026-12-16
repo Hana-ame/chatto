@@ -17,12 +17,13 @@ import (
 	"buf.build/go/protovalidate"
 	"connectrpc.com/connect"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/core/linkpreview"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	"hmans.de/chatto/internal/pb/chatto/api/v1/apiv1connect"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/core/linkpreview"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1/apiv1connect"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 func TestMessageServiceInteractionPostingCapability(t *testing.T) {
@@ -75,6 +76,8 @@ func TestMessageServiceInteractionPostingCapability(t *testing.T) {
 	check(false, true)
 }
 
+// This test does not call t.Parallel: linkpreview.AllowLocalhostForTesting
+// changes package state in linkpreview.
 func TestMessageServiceFetchLinkPreviewRequiresAuthMapsPreviewAndPostsToken(t *testing.T) {
 	env := newConnectAPITestEnv(t)
 
@@ -138,6 +141,35 @@ func TestMessageServiceFetchLinkPreviewRequiresAuthMapsPreviewAndPostsToken(t *t
 	}
 	if resp.Msg.GetPreviewToken() == "" {
 		t.Fatalf("PreviewToken is empty")
+	}
+
+	js, err := jetstream.New(env.nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeStream, err := js.Stream(env.ctx, "KV_RUNTIME_STATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := runtimeStream.GetLastMsgForSubject(env.ctx, "$KV.RUNTIME_STATE.link_preview_token.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	display, err := env.messages.FetchLinkPreview(withCaller(env.ctx, env.viewer), connect.NewRequest(&apiv1.FetchLinkPreviewRequest{
+		Url: server.URL + "/article", OmitPreviewToken: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if display.Msg.GetPreview().GetTitle() != "Connect Preview" || display.Msg.GetPreviewToken() != "" {
+		t.Fatal("display read must return metadata without a composer token")
+	}
+	after, err := runtimeStream.GetLastMsgForSubject(env.ctx, "$KV.RUNTIME_STATE.link_preview_token.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Sequence != before.Sequence {
+		t.Fatal("display read wrote an unused composer token")
 	}
 
 	room := env.createJoinedRoom("message-preview-token")
@@ -562,10 +594,53 @@ func TestMessageServiceValidatesEmoji(t *testing.T) {
 	_, err := env.messages.AddReaction(withCaller(env.ctx, env.viewer), connect.NewRequest(&apiv1.AddReactionRequest{
 		RoomId:         room.Id,
 		MessageEventId: event.Id,
-		Emoji:          "totally_bogus",
+		Emoji:          ":invalid:",
 	}))
 	if errorCode(err) != connect.CodeInvalidArgument {
 		t.Fatalf("invalid emoji AddReaction code = %v, want %v", errorCode(err), connect.CodeInvalidArgument)
+	}
+}
+
+func TestMessageServiceUnknownReactionName(t *testing.T) {
+	env := newConnectAPITestEnv(t)
+	room := env.createJoinedRoom("unknown-reaction")
+	event := env.post(room.Id, env.viewer.Id, "react to me", "")
+	ctx := withCaller(env.ctx, env.viewer)
+	for _, name := range []string{"Party_Parrot", "face_with_tears_of_joy"} {
+		_, err := env.messages.AddReaction(ctx, connect.NewRequest(&apiv1.AddReactionRequest{
+			RoomId: room.Id, MessageEventId: event.Id, Emoji: name,
+		}))
+		if errorCode(err) != connect.CodeInvalidArgument || err.Error() != "unsupported emoji" {
+			t.Fatalf("AddReaction(%q) error = %v, want invalid argument: unsupported emoji", name, err)
+		}
+	}
+	reactions, err := env.core.GetReactions(env.ctx, event.Id)
+	if err != nil || len(reactions) != 0 {
+		t.Fatalf("rejected reactions were stored: %v, %v", reactions, err)
+	}
+	added, err := env.core.ImportHistoricalReaction(env.ctx, core.HistoricalReactionInput{
+		RoomID: room.Id, MessageEventID: event.Id, UserID: env.viewer.Id, Emoji: "Party_Parrot",
+	})
+	if err != nil || !added {
+		t.Fatalf("import unknown reaction: %v, %v", added, err)
+	}
+	users, err := env.messages.ListReactionUsers(ctx, connect.NewRequest(&apiv1.ListReactionUsersRequest{
+		RoomId: room.Id, MessageEventId: event.Id, Emoji: "Party_Parrot",
+	}))
+	if err != nil || len(users.Msg.UserIds) != 1 || users.Msg.UserIds[0] != env.viewer.Id {
+		t.Fatalf("reaction users: %v, %v", users, err)
+	}
+	removed, err := env.messages.RemoveReaction(ctx, connect.NewRequest(&apiv1.RemoveReactionRequest{
+		RoomId: room.Id, MessageEventId: event.Id, Emoji: "Party_Parrot",
+	}))
+	if err != nil || !removed.Msg.Removed {
+		t.Fatalf("remove reaction: %v, %v", removed, err)
+	}
+	users, err = env.messages.ListReactionUsers(ctx, connect.NewRequest(&apiv1.ListReactionUsersRequest{
+		RoomId: room.Id, MessageEventId: event.Id, Emoji: "Party_Parrot",
+	}))
+	if err != nil || len(users.Msg.UserIds) != 0 {
+		t.Fatalf("removed reaction users: %v, %v", users, err)
 	}
 }
 
@@ -765,6 +840,9 @@ func TestMessageServiceCreateMessageReturnsCreatedEmptyThread(t *testing.T) {
 	}
 	if thread.GetReplyCount() != 0 {
 		t.Fatalf("reply count = %d, want 0", thread.GetReplyCount())
+	}
+	if thread.GetParticipantCount() != 0 || len(thread.GetParticipantPreviewUserIds()) != 0 {
+		t.Fatalf("empty thread participants = %v (count %d), want no reply authors", thread.GetParticipantPreviewUserIds(), thread.GetParticipantCount())
 	}
 	if state := thread.GetViewerState(); state == nil || !state.GetIsFollowing() {
 		t.Fatalf("viewer state = %+v, want following", state)
@@ -968,7 +1046,7 @@ func TestMessageServiceCreateMessageBroadMentionWithAttachment(t *testing.T) {
 	ctx := withCaller(env.ctx, env.viewer)
 
 	const targetCount = 12
-	for i := 0; i < targetCount; i++ {
+	for i := range targetCount {
 		user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "large-mention-target-"+strconv.Itoa(i), "Large Mention Target", "password")
 		if err != nil {
 			t.Fatalf("CreateUser target %d: %v", i, err)
@@ -1098,15 +1176,18 @@ func TestMessageServiceCreateMessageRejectsVideoUploadWhenProcessingDisabled(t *
 		t.Fatalf("GetAssetCount before video post: %v", err)
 	}
 	sum := sha256.Sum256([]byte("video"))
-	_, err = env.assetUploads.CreateUpload(ctx, connect.NewRequest(&apiv1.CreateUploadRequest{
-		RoomId:      room.Id,
-		Filename:    "clip.mp4",
-		ContentType: "video/mp4",
-		Size:        int64(len("video")),
-		Sha256:      hex.EncodeToString(sum[:]),
-	}))
-	if errorCode(err) != connect.CodeInvalidArgument {
-		t.Fatalf("video upload CreateUpload code = %v, want %v", errorCode(err), connect.CodeInvalidArgument)
+	// Uploads store canonical types, so the check must also reject other cases.
+	for _, contentType := range []string{"video/mp4", "Video/MP4"} {
+		_, err = env.assetUploads.CreateUpload(ctx, connect.NewRequest(&apiv1.CreateUploadRequest{
+			RoomId:      room.Id,
+			Filename:    "clip.mp4",
+			ContentType: contentType,
+			Size:        int64(len("video")),
+			Sha256:      hex.EncodeToString(sum[:]),
+		}))
+		if errorCode(err) != connect.CodeInvalidArgument {
+			t.Fatalf("CreateUpload(%q) code = %v, want %v", contentType, errorCode(err), connect.CodeInvalidArgument)
+		}
 	}
 	after, err := env.core.GetAssetCount(env.ctx)
 	if err != nil {
@@ -1357,7 +1438,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(env.ctx, connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:  room.Id,
 		EventId: original.Id,
-		Body:    stringPtr("ignored"),
+		Body:    new("ignored"),
 	})); errorCode(err) != connect.CodeUnauthenticated {
 		t.Fatalf("unauthenticated UpdateMessage code = %v, want %v", errorCode(err), connect.CodeUnauthenticated)
 	}
@@ -1369,7 +1450,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(withCaller(env.ctx, outsider), connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:  room.Id,
 		EventId: original.Id,
-		Body:    stringPtr("ignored"),
+		Body:    new("ignored"),
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("outsider UpdateMessage code = %v, want %v", errorCode(err), connect.CodePermissionDenied)
 	}
@@ -1384,7 +1465,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(withCaller(env.ctx, other), connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:  room.Id,
 		EventId: original.Id,
-		Body:    stringPtr("ignored"),
+		Body:    new("ignored"),
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("member without manage UpdateMessage code = %v, want %v", errorCode(err), connect.CodePermissionDenied)
 	}
@@ -1392,7 +1473,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	authorResp, err := env.messages.UpdateMessage(authorCtx, connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:  room.Id,
 		EventId: original.Id,
-		Body:    stringPtr("author edit"),
+		Body:    new("author edit"),
 	}))
 	if err != nil {
 		t.Fatalf("author UpdateMessage: %v", err)
@@ -1412,7 +1493,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(authorCtx, connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:  room.Id,
 		EventId: original.Id,
-		Body:    stringPtr("hidden edit"),
+		Body:    new("hidden edit"),
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("UpdateMessage without message.read code = %v, want %v", errorCode(err), connect.CodePermissionDenied)
 	}
@@ -1430,7 +1511,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(authorCtx, connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:            room.Id,
 		EventId:           original.Id,
-		Body:              stringPtr("invalid echo edit"),
+		Body:              new("invalid echo edit"),
 		AlsoSendToChannel: &echo,
 	})); errorCode(err) != connect.CodeInvalidArgument {
 		t.Fatalf("root echo-state UpdateMessage code = %v, want %v", errorCode(err), connect.CodeInvalidArgument)
@@ -1450,7 +1531,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(withCaller(env.ctx, moderator), connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:  room.Id,
 		EventId: moderated.Id,
-		Body:    stringPtr("moderator edit"),
+		Body:    new("moderator edit"),
 	})); err != nil {
 		t.Fatalf("moderator UpdateMessage: %v", err)
 	}
@@ -1462,7 +1543,7 @@ func TestMessageServiceUpdateMessageAuthorAndRBAC(t *testing.T) {
 	if _, err := env.messages.UpdateMessage(withCaller(env.ctx, moderator), connect.NewRequest(&apiv1.UpdateMessageRequest{
 		RoomId:            room.Id,
 		EventId:           moderated.Id,
-		Body:              stringPtr("moderator echo edit"),
+		Body:              new("moderator echo edit"),
 		AlsoSendToChannel: &echo,
 	})); errorCode(err) != connect.CodePermissionDenied {
 		t.Fatalf("moderator echo UpdateMessage code = %v, want %v", errorCode(err), connect.CodePermissionDenied)

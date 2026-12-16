@@ -10,11 +10,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/livekit/protocol/livekit"
 	"github.com/stretchr/testify/require"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestCallPermissionsAdmissionAndSources(t *testing.T) {
@@ -50,6 +57,73 @@ func TestCallPermissionsAdmissionAndSources(t *testing.T) {
 	require.NoError(t, c.RecordCallParticipantLeft(ctx, room.Id, user.Id, evtv1.CallParticipantEventSource_CALL_PARTICIPANT_EVENT_SOURCE_USER))
 }
 
+// Each replica starts a different room call for the same user. Both requests
+// can start a call, but only one can take the last server-wide place.
+func TestCallAdmissionAcrossReplicas(t *testing.T) {
+	ns, _ := testutil.StartNATS(t)
+	ctx := testContext(t)
+	start := func(limit int) *ChattoCore {
+		replica, err := NewChattoCore(ctx, newReplicaConn(t, ns), testCoreConfig())
+		require.NoError(t, err)
+		require.NoError(t, replica.ConfigureLiveKitCalls(config.LiveKitConfig{MaxGlobalParticipants: &limit}))
+		startCoreServices(t, replica)
+		return replica
+	}
+	first := start(1)
+	user, err := first.CreateUser(ctx, SystemActorID, "caller", "Caller", "password")
+	require.NoError(t, err)
+	other, err := first.CreateUser(ctx, SystemActorID, "listener", "Listener", "password")
+	require.NoError(t, err)
+	rooms := make([]string, 2)
+	for i := range rooms {
+		room, err := first.CreateRoom(ctx, SystemActorID, KindChannel, "", fmt.Sprintf("call-%d", i), "")
+		require.NoError(t, err)
+		rooms[i] = room.Id
+		for _, id := range []string{user.Id, other.Id} {
+			_, err = first.JoinRoom(ctx, id, KindChannel, id, room.Id)
+			require.NoError(t, err)
+		}
+	}
+	second := start(1)
+	replicas := []*ChattoCore{first, second}
+	var results [2]error
+	var group sync.WaitGroup
+	for i, replica := range replicas {
+		group.Go(func() { results[i] = replica.JoinVoiceCall(ctx, user.Id, rooms[i]) })
+	}
+	group.Wait()
+	winner := 0
+	if results[0] != nil {
+		winner = 1
+	}
+	require.NoError(t, results[winner])
+	require.ErrorIs(t, results[1-winner], ErrCallParticipantLimit)
+	active, empty := rooms[winner], rooms[1-winner]
+	require.NoError(t, second.JoinVoiceCall(ctx, user.Id, active))
+	_, _, err = second.CallTokenAccess(ctx, user.Id, active)
+	require.NoError(t, err)
+	_, _, err = first.CallTokenAccess(ctx, other.Id, active)
+	require.ErrorIs(t, err, ErrCallParticipantLimit)
+	_, _, err = first.CallTokenAccess(ctx, other.Id, empty)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, first.RecordCallParticipantLeft(ctx, active, user.Id, evtv1.CallParticipantEventSource_CALL_PARTICIPANT_EVENT_SOURCE_USER))
+	require.NoError(t, second.JoinVoiceCall(ctx, user.Id, empty))
+	// An existing call counts immediately when another replica enables a limit.
+	closed := start(0)
+	_, _, err = closed.CallTokenAccess(ctx, user.Id, empty)
+	require.NoError(t, err)
+	require.ErrorIs(t, closed.JoinVoiceCall(ctx, other.Id, active), ErrCallParticipantLimit)
+	// A direct token request reserves a place as well.
+	expanded := start(2)
+	_, _, err = expanded.CallTokenAccess(ctx, other.Id, empty)
+	require.NoError(t, err)
+	require.ErrorIs(t, expanded.JoinVoiceCall(ctx, other.Id, active), ErrCallParticipantLimit)
+	// Reconciliation clears a token request whose caller never connected.
+	require.NoError(t, expanded.callModel.ReconcileRoomParticipants(ctx, empty, []string{user.Id}))
+	require.NoError(t, expanded.JoinVoiceCall(ctx, other.Id, active))
+
+}
+
 func TestCallJoinRetryCannotStartWithoutPermission(t *testing.T) {
 	c, _ := setupTestCore(t)
 	ctx := testContext(t)
@@ -66,7 +140,7 @@ func TestCallJoinRetryCannotStartWithoutPermission(t *testing.T) {
 	require.NoError(t, c.JoinVoiceCall(ctx, other.Id, room.Id))
 	require.NoError(t, c.DenyUserRoomPermission(ctx, SystemActorID, room.Id, user.Id, PermCallStart))
 	attempts := 0
-	err = c.callModel.appendParticipantTransitionAuthorized(ctx, room.Id, user.Id, true, "", evtv1.CallParticipantEventSource_CALL_PARTICIPANT_EVENT_SOURCE_USER, func(snapshot CallRoomSnapshot) error {
+	err = c.callModel.appendParticipantTransitionAuthorized(ctx, room.Id, user.Id, true, "", evtv1.CallParticipantEventSource_CALL_PARTICIPANT_EVENT_SOURCE_USER, -1, func(snapshot CallRoomSnapshot) error {
 		attempts++
 		_, err := c.AuthorizeCall(ctx, user.Id, room.Id, snapshot.Call.CallID == "")
 		if err != nil {
@@ -99,7 +173,7 @@ func TestCallTokenPermissionCombinations(t *testing.T) {
 	for mask, sources := range expected {
 		t.Run(fmt.Sprintf("media_%03b", mask), func(t *testing.T) {
 			permissions := CallPermissions{Voice: mask&1 != 0, Camera: mask&2 != 0, ScreenShare: mask&4 != 0}
-			token, err := GenerateVoiceCallToken("key", "secret", "room", "user", "User", "user", "", false, "e2ee", permissions, time.Time{}, "call")
+			token, err := GenerateVoiceCallToken("key", "secret", "room", "user", "User", "user", "", false, "e2ee", permissions, "", "call")
 			require.NoError(t, err)
 			parsed, _, err := jwt.NewParser().ParseUnverified(token.Token, jwt.MapClaims{})
 			require.NoError(t, err)
@@ -127,7 +201,7 @@ func TestCallPermissionDefaultsDoNotReturnAfterClear(t *testing.T) {
 	require.NoError(t, c.DenyServerPermission(ctx, SystemActorID, RoleEveryone, PermCallCamera))
 	before, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.RBACSubjectFilter())
 	require.NoError(t, err)
-	require.NoError(t, c.seedCallPermissions(ctx))
+	require.NoError(t, c.seedUpgradePermissions(ctx))
 	after, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.RBACSubjectFilter())
 	require.NoError(t, err)
 	require.Equal(t, before, after)
@@ -235,6 +309,7 @@ func TestCallPermissionsDMScopeAndBotDelegation(t *testing.T) {
 	permissions, err := c.AuthorizeCall(ctx, owner.Id, dm.Id, false)
 	require.NoError(t, err)
 	require.False(t, permissions.Voice)
+	allowBotCreation(t, ctx, c, owner.Id)
 	bot, err := c.CreateBot(ctx, owner.Id, "call_bot", "Call Bot")
 	require.NoError(t, err)
 	room, err := c.CreateRoom(ctx, SystemActorID, KindChannel, "", "call-bot-room", "")
@@ -268,8 +343,7 @@ func TestCallPermissionUpgradeConcurrentAndRestart(t *testing.T) {
 		}
 	}
 	entries := rbacSeedEntries(defaultRBACRoles(), nil, oldDefaults)
-	entries[0].HasOCC = true
-	entries[0].FilterSubject = evtstream.RBACSubjectFilter()
+	entries[0].Expect = events.ExpectFilterSeq(evtstream.RBACSubjectFilter(), 0)
 	_, err := h.publisher.AppendBatch(ctx, entries)
 	require.NoError(t, err)
 	first := &ChattoCore{EventPublisher: h.publisher}
@@ -277,8 +351,7 @@ func TestCallPermissionUpgradeConcurrentAndRestart(t *testing.T) {
 	var group sync.WaitGroup
 	results := make(chan error, 2)
 	for _, replica := range []*ChattoCore{first, second} {
-		group.Add(1)
-		go func() { defer group.Done(); results <- replica.seedCallPermissions(ctx) }()
+		group.Go(func() { results <- replica.seedUpgradePermissions(ctx) })
 	}
 	group.Wait()
 	close(results)
@@ -294,7 +367,7 @@ func TestCallPermissionUpgradeConcurrentAndRestart(t *testing.T) {
 		}
 	}
 	require.Equal(t, 5, count)
-	require.NoError(t, second.seedCallPermissions(ctx))
+	require.NoError(t, second.seedUpgradePermissions(ctx))
 	_, after, err := h.publisher.SubjectEvents(ctx, evtstream.RBACSubjectFilter())
 	require.NoError(t, err)
 	require.Equal(t, seq, after)
@@ -317,9 +390,9 @@ func TestCallPermissionsScopeMatrix(t *testing.T) {
 			scope := PermissionTargetScope{Kind: scopeKind}
 			switch scopeKind {
 			case MatrixScopeGroup:
-				group, err := c.CreateRoomGroup(ctx, SystemActorID, "Call matrix", "")
+				group, err := c.roomLayout.CreateRoomGroup(ctx, SystemActorID, "Call matrix", "")
 				require.NoError(t, err)
-				require.NoError(t, c.MoveRoomToGroup(ctx, SystemActorID, room.Id, group.Id))
+				require.NoError(t, c.roomLayout.MoveRoomToGroup(ctx, SystemActorID, room.Id, group.Id))
 				scope.ID = group.Id
 			case MatrixScopeRoom:
 				scope.ID = room.Id
@@ -389,23 +462,71 @@ func TestCallPermissionReconciliationGatesOwnerOverride(t *testing.T) {
 	require.NoError(t, c.DenyRoomPermission(ctx, SystemActorID, room.Id, RoleEveryone, PermCallJoin))
 
 	name := LiveKitRoomName("", KindChannel, room.Id, snapshot.Call.CallID)
-	scan := func(privilegedUntil time.Time) *callPermissionRoomService {
+	deadline := time.Now().Add(time.Minute)
+	issueCtx := authctx.WithCredential(ctx, authctx.RuntimeCredential{
+		UserID: owner.Id, Kind: authctx.RuntimeCredentialKindBearerToken, Handle: "test-session",
+		PrivilegedRoles: []string{RoleOwner, "private-review-role"}, PrivilegedModeExpiresAt: deadline,
+	})
+	ref, err := c.StoreCallRoleSelection(issueCtx, name, owner.Id, owner.Id, time.Now())
+	require.NoError(t, err)
+	require.NotEmpty(t, ref)
+	assertRuntimeKVHasTTL(t, c, callSelectionKey(ref))
+	token, err := GenerateVoiceCallToken("key", "secret", name, owner.Id, "Display", "login", "", false, "", CallPermissions{}, ref, snapshot.Call.CallID)
+	require.NoError(t, err)
+	metadata := tokenMetadata(t, token)
+	require.NotContains(t, metadata, "private-review-role")
+	require.Equal(t, ref, ParseParticipantMetadata(metadata).SelectionRef)
+
+	publisher := NewCallMediaPublisherID()
+	companionRef, err := c.StoreCallRoleSelection(issueCtx, name, publisher, owner.Id, time.Now())
+	require.NoError(t, err)
+	companion, err := GenerateCallMediaPublisherToken("key", "secret", name, publisher, owner.Id, "Display", "", snapshot.Call.CallID, ParticipantPublisherKindGameShare, companionRef)
+	require.NoError(t, err)
+	md := tokenMetadata(t, companion)
+	require.NotContains(t, md, "private-review-role")
+	companionRef = ParseParticipantMetadata(md).SelectionRef
+	roles, err := c.callRoles(ctx, companionRef, name, publisher, owner.Id)
+	require.NoError(t, err)
+	require.Equal(t, []string{RoleOwner, "private-review-role"}, roles)
+	roles, err = c.callRoles(ctx, companionRef, name, owner.Id, owner.Id)
+	require.NoError(t, err)
+	require.Empty(t, roles)
+
+	scan := func(metadata string) *callPermissionRoomService {
 		t.Helper()
-		metadata, err := json.Marshal(participantMetadata{PrivilegedUntil: privilegedUntilUnix(privilegedUntil)})
-		require.NoError(t, err)
 		service := &callPermissionRoomService{fakeLiveKitRoomService: fakeLiveKitRoomService{
 			rooms:        []string{name},
 			participants: map[string][]string{name: {owner.Id}},
-			metadata:     map[string]string{owner.Id: string(metadata)},
+			metadata:     map[string]string{owner.Id: metadata},
 		}}
 		client := &liveKitRoomClient{service: service, core: c, apiKey: "key", apiSecret: "secret"}
 		_, err = client.ListCallParticipants(ctx)
 		require.NoError(t, err)
 		return service
 	}
-	require.Empty(t, scan(time.Now().Add(time.Minute)).removals, "active privileged mode keeps the owner override")
-	removed := scan(time.Now().Add(-time.Second)).removals
+	require.Empty(t, scan(metadata).removals, "active privileged mode keeps the owner override")
+	// Keep the record present to exercise logical expiry independently of KV cleanup.
+	key := callSelectionKey(ref)
+	entry, err := c.storage.runtimeStateKV.Get(ctx, key)
+	require.NoError(t, err)
+	var selection runtimestatev1.CallRoleSelection
+	require.NoError(t, proto.Unmarshal(entry.Value(), &selection))
+	require.True(t, deadline.Equal(selection.ExpiresAt.AsTime()))
+	selection.ExpiresAt = timestamppb.New(time.Now().Add(-time.Second))
+	value, err := proto.Marshal(&selection)
+	require.NoError(t, err)
+	_, err = c.storage.runtimeStateKV.Update(ctx, key, value, entry.Revision())
+	require.NoError(t, err)
+	removed := scan(metadata).removals
 	require.Len(t, removed, 1, "expired privileged mode removes the owner")
 	require.Equal(t, owner.Id, removed[0].Identity)
-	require.Len(t, scan(time.Time{}).removals, 1, "a token without privileged mode has no owner override")
+	require.Len(t, scan("").removals, 1, "a token without privileged mode has no owner override")
+
+}
+
+func tokenMetadata(t *testing.T, token *VoiceCallToken) string {
+	t.Helper()
+	parsed, _, err := jwt.NewParser().ParseUnverified(token.Token, jwt.MapClaims{})
+	require.NoError(t, err)
+	return parsed.Claims.(jwt.MapClaims)["metadata"].(string)
 }

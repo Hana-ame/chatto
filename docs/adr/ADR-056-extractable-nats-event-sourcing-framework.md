@@ -2,17 +2,32 @@
 
 **Date:** 2026-07-30
 
-**Updated:** 2026-10-04
+**Updated:** 2026-10-08
 
 ADR-088 extends the shared framework with prepared reducers, coordinated
-components, one apply barrier, and projection snapshot cohorts. The framework
-remains application-neutral and independently versioned.
+components, one apply barrier, and component-shaped projection snapshots. The
+framework remains application-neutral and independently versioned.
+
+The framework has one projection snapshot shape. Every snapshot contains
+components, and each component contains parts. A single-payload projection is
+one component with one part. The projector therefore has one configuration,
+one capture, and one restore path. An application can store single-payload
+snapshots in a different format. Chatto keeps its single-generation format for
+these projections and its cohort format for `ServerContentView`.
+
+`KeyValue` and the retried resource provisioning moved from `pkg/events` to
+the separate shared module `pkg/jetstreamutil`, together with the OCC conflict
+classifier from Chatto's `internal/jetstreamutil`. They are JetStream client helpers, not event-sourcing
+mechanics, and both applications can use them without the event framework.
+`pkg/events` keeps a private copy of the classifier so that it does not depend
+on another module. The sections below that describe `KeyValue` now describe
+`jetstreamutil.KeyValue`.
 
 ## Context
 
 [ADR-033](ADR-033-event-sourced-state-with-projections.md) deliberately chose a
 small internal Go package instead of a third-party event-sourcing framework.
-That package now owns proven NATS JetStream mechanics for mandatory OCC,
+That package now owns proven NATS JetStream mechanics for OCC,
 ordered projection replay, read-your-writes barriers, failure propagation, and
 optional restore capabilities.
 
@@ -35,18 +50,18 @@ read model with another projection's replay frontier.
 ## Decision
 
 Treat the nested `pkg/events/` module, imported as
-`hmans.de/chatto/pkg/events`, as the incubator for a small Event Sourcing on
-NATS framework that may later move to a standalone repository.
+`github.com/chattocorp/chatto/pkg/events`, as the incubator for a small Event
+Sourcing on NATS framework that may later move to a standalone repository.
 
 Framework-owned responsibilities are:
 
-- opaque-byte event-log reads, OCC-only publishing, and atomic append
-  mechanics, including duplicate-aware results and optional per-record broker
-  TTL;
+- optional ID interning and compact string storage through the standard-library-only
+  `intern` subpackage; applications retain table scope, sharing, and lifetime;
+- opaque-byte event-log reads, OCC-guarded publishing with an explicit
+  unguarded path for state-independent facts, and atomic append mechanics,
+  including duplicate-aware results and optional per-record broker TTL;
 - exact-sequence stream-message reads with bounded concurrency and an optional
   process-local cache with sliding idle expiry;
-- key-value reads through the stream leader, an explicit fast read from any
-  replica, and revision-checked TTL updates;
 - stream positions and projection readiness barriers;
 - ordered consumer, replay, startup batching, and failure lifecycles;
 - bounded durable pull-worker execution over application-configured consumers,
@@ -112,7 +127,8 @@ validation, aggregate command methods, and composition. This extraction
 follows the two-consumer rule above rather than a desire to shorten one
 application's wiring.
 
-`KeyValue` is the consistent-read boundary for key-value buckets. It wraps a
+`jetstreamutil.KeyValue` (formerly `events.KeyValue`) is the consistent-read
+boundary for key-value buckets. It wraps a
 bucket handle and keeps its interface. JetStream serves the bucket's `Get`
 through a direct get when the bucket allows it. Any replica can then answer,
 and a replica that lags behind a committed write returns an older revision or
@@ -123,9 +139,8 @@ right after a committed rotation and rejected the valid credential.
 removal markers. `GetAnyReplica` is the bucket's own read, for hot paths that
 accept a result quickly and decide a negative result again with `Get`.
 `UpdateWithTTL` adds the revision-checked TTL update that the bucket API does
-not have. Chatto binds all of its buckets through this type. Authling still
-uses plain `jetstream.KeyValue.Get` on buckets that allow direct gets, so the
-same lag can affect it. Authling is the expected second consumer. Applications keep
+not have. Chatto and Authling bind all of their buckets through this type.
+Applications keep
 bucket names, configuration, value codecs, and the choice of which hot reads
 accept an older revision.
 
@@ -179,13 +194,13 @@ bound to that projector run alongside its state and cutoff; application
 publication does not maintain a second identity value.
 
 The framework is exposed as the independently versioned incubation module
-`hmans.de/chatto/pkg/events`, so code outside Chatto's module can compile and
-test against the same exported surface Chatto uses. The module remains pre-1.0
-and does not promise API stability. Its repository path is `pkg/events/`, and
-its release tags use `pkg/events/v<version>`. ADR-059 licenses the complete
-shared module under Apache-2.0 without changing its pre-1.0 stability status.
-A future repository move should preserve the module identity unless a
-deliberate rename justifies an import migration.
+`github.com/chattocorp/chatto/pkg/events`, so code outside Chatto's module can
+compile and test against the same exported surface Chatto uses. The module
+remains pre-1.0 and does not promise API stability. Its repository path is
+`pkg/events/`, and its release tags use `pkg/events/v<version>`. ADR-059
+licenses the complete shared module under Apache-2.0 without changing its
+pre-1.0 stability status. A future repository move should preserve the module
+identity unless a deliberate rename justifies an import migration.
 
 Chatto declares the module dependency explicitly and uses a repository-local
 `replace` while the framework is co-developed here. This keeps `GOWORK=off`
@@ -228,8 +243,9 @@ existing projectors. It intentionally does not absorb registration metadata or
 snapshot policy, so some application composition remains explicit.
 
 Extraction still requires deliberate work. The reusable module does not depend
-on any Chatto production package: its production imports are
-limited to the Go standard library and `nats.go`. It privately classifies the
+on any Chatto production package: its production imports are limited to the
+Go standard library, `nats.go`, `ttlcache/v3`, and `golang.org/x/sync/errgroup`,
+the reviewed allowlist in `pkg/events/AGENTS.md`. It privately classifies the
 JetStream wrong-last-sequence errors needed to preserve `ErrConflict` rather
 than depending on Chatto's application-wide JetStream helpers. Generic
 projection replay can use another application envelope or another log in the
@@ -243,10 +259,9 @@ production event model or a promise that the current package API is stable.
 
 The framework test suite is portable with the module: it owns its in-process
 JetStream fixture and no-op logger instead of borrowing Chatto test helpers.
-Tests add only `nats-server/v2` to the standard library and `nats.go`
-dependencies allowed in production. The repository workspace composes the
-module for local development, while `mise test-events` also tests it with
-`GOWORK=off`.
+Tests add only `nats-server/v2` to the dependencies allowed in production. The
+repository workspace composes the module for local development, while
+`mise test-events` also tests it with `GOWORK=off`.
 
 ADR-057 temporarily places Authling in the same repository so it can drive
 this extraction without making either product part of the other.

@@ -2,15 +2,20 @@ package connectapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"errors"
+	"slices"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 const (
@@ -33,33 +38,19 @@ func (s *userService) ListUsers(ctx context.Context, req *connect.Request[apiv1.
 	}
 
 	limit, offset := userDirectoryPagination(req.Msg.GetPage())
-	members, totalCount, err := s.api.core.GetServerMembers(ctx, req.Msg.GetSearch(), limit, offset)
+	ids, totalCount, err := s.api.core.ListServerMemberIDs(ctx, req.Msg.GetSearch(), limit, offset)
 	if err != nil {
 		return nil, err
 	}
-
-	out := make([]*apiv1.DirectoryMember, 0, len(members))
-	skipped := 0
-	for _, member := range members {
-		user, err := s.api.core.GetUser(ctx, member.UserID)
-		if err != nil {
-			if errors.Is(err, core.ErrNotFound) {
-				skipped++
-				continue
-			}
-			return nil, err
-		}
-		apiMember, err := directoryMember(ctx, s.api, user, member.Roles)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, apiMember)
+	// The assembler reads the profiles of the page in parallel and omits an
+	// account that has no readable profile.
+	out, err := (&directoryUserAssembler{api: s.api}).assemble(ctx, ids)
+	if err != nil {
+		return nil, err
 	}
+	skipped := len(ids) - len(out)
 
-	visibleTotalCount := totalCount - skipped
-	if visibleTotalCount < len(out) {
-		visibleTotalCount = len(out)
-	}
+	visibleTotalCount := max(totalCount-skipped, len(out))
 	return connect.NewResponse(&apiv1.ListUsersResponse{
 		Users: out,
 		Page:  apiPageInfo(visibleTotalCount, offset+len(out) < visibleTotalCount),
@@ -71,7 +62,7 @@ func (s *userService) GetUser(ctx context.Context, req *connect.Request[apiv1.Ge
 		return nil, err
 	}
 
-	var user *evtv1.User
+	var user *readmodel.User
 	var err error
 	switch req.Msg.GetTarget().(type) {
 	case *apiv1.GetUserRequest_UserId:
@@ -88,7 +79,56 @@ func (s *userService) GetUser(ctx context.Context, req *connect.Request[apiv1.Ge
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&apiv1.GetUserResponse{User: member}), nil
+	out := &apiv1.GetUserResponse{User: member}
+	if req.Msg.GetIncludeVerifiedIdentities() && !user.IsBot && !user.Deleted {
+		links, err := s.api.core.ExternalIdentitiesForUser(ctx, user.Id)
+		if err != nil {
+			return nil, err
+		}
+		out.VerifiedIdentities = s.verifiedIdentities(ctx, links)
+	}
+	return connect.NewResponse(out), nil
+}
+
+// verifiedIdentities publishes only the public values resolved by supported
+// methods. Private provider subjects never appear in the response.
+func (s *userService) verifiedIdentities(ctx context.Context, links []core.ExternalIdentity) []*apiv1.VerifiedIdentity {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var identities []*apiv1.VerifiedIdentity
+	for _, link := range links {
+		if handle := s.api.atprotoHandle(ctx, link); handle != "" {
+			identities = append(identities, &apiv1.VerifiedIdentity{
+				Method:      config.AuthProviderTypeATProto,
+				MethodLabel: "AT Protocol",
+				Value:       handle,
+			})
+		}
+	}
+	slices.SortFunc(identities, func(a, b *apiv1.VerifiedIdentity) int {
+		return cmp.Or(strings.Compare(a.Method, b.Method), strings.Compare(a.Value, b.Value))
+	})
+	return slices.CompactFunc(identities, func(a, b *apiv1.VerifiedIdentity) bool {
+		return a.Method == b.Method && a.Value == b.Value
+	})
+}
+
+// atprotoHandle resolves the current public handle of an AT Protocol link,
+// without @. It returns an empty string for other provider types, invalid
+// DIDs, failed lookups, and invalid handles. The directory caches lookups.
+func (a *API) atprotoHandle(ctx context.Context, link core.ExternalIdentity) string {
+	if link.ProviderType != config.AuthProviderTypeATProto {
+		return ""
+	}
+	did, err := syntax.ParseDID(link.Subject)
+	if err != nil {
+		return ""
+	}
+	account, err := a.atprotoDirectory().LookupDID(ctx, did)
+	if err != nil || account.Handle == "" || account.Handle.IsInvalidHandle() {
+		return ""
+	}
+	return account.Handle.Normalize().String()
 }
 
 func (s *userService) BatchGetUsers(ctx context.Context, req *connect.Request[apiv1.BatchGetUsersRequest]) (*connect.Response[apiv1.BatchGetUsersResponse], error) {
@@ -183,14 +223,14 @@ func (s *roomService) ListMembers(ctx context.Context, req *connect.Request[apiv
 		return nil, err
 	}
 
-	ids, err := s.api.core.ListActiveRoomMemberIDs(ctx, caller.UserID, req.Msg.GetRoomId())
+	ids, err := s.api.core.RoomMemberships().ListActiveRoomMemberIDs(ctx, caller.UserID, req.Msg.GetRoomId())
 	if err != nil {
 		return nil, err
 	}
 
 	query := strings.ToLower(strings.TrimSpace(req.Msg.GetSearch()))
 	if query != "" {
-		users, err := s.api.core.ListRoomMemberReferencesForList(ctx, caller.UserID, req.Msg.GetRoomId())
+		users, err := s.api.core.RoomMemberships().ListRoomMemberReferencesForList(ctx, caller.UserID, req.Msg.GetRoomId())
 		if err != nil {
 			return nil, err
 		}
@@ -234,7 +274,7 @@ func (s *roomService) GetMember(ctx context.Context, req *connect.Request[apiv1.
 		return nil, err
 	}
 
-	users, err := s.api.core.GetRoomMemberReferencesForLookup(ctx, caller.UserID, req.Msg.GetRoomId(), []string{req.Msg.GetUserId()})
+	users, err := s.api.core.RoomMemberships().GetRoomMemberReferencesForLookup(ctx, caller.UserID, req.Msg.GetRoomId(), []string{req.Msg.GetUserId()})
 	if err != nil {
 		return nil, err
 	}
@@ -255,11 +295,11 @@ func (s *roomService) BatchGetMembers(ctx context.Context, req *connect.Request[
 		return nil, err
 	}
 
-	users, err := s.api.core.GetRoomMemberReferencesForLookup(ctx, caller.UserID, req.Msg.GetRoomId(), req.Msg.GetUserIds())
+	users, err := s.api.core.RoomMemberships().GetRoomMemberReferencesForLookup(ctx, caller.UserID, req.Msg.GetRoomId(), req.Msg.GetUserIds())
 	if err != nil {
 		return nil, err
 	}
-	usersByID := make(map[string]*evtv1.User, len(users))
+	usersByID := make(map[string]*readmodel.User, len(users))
 	for _, user := range users {
 		usersByID[user.GetId()] = user
 	}
@@ -285,7 +325,7 @@ func (s *roomService) BatchGetMembers(ctx context.Context, req *connect.Request[
 	return connect.NewResponse(&apiv1.BatchGetMembersResponse{Members: members}), nil
 }
 
-func serverMemberForUser(ctx context.Context, api *API, user *evtv1.User) (*apiv1.DirectoryMember, error) {
+func serverMemberForUser(ctx context.Context, api *API, user *readmodel.User) (*apiv1.DirectoryMember, error) {
 	assigned, err := api.core.GetUserRoles(ctx, user.GetId())
 	if err != nil {
 		return nil, err
@@ -297,7 +337,7 @@ func serverMemberForUser(ctx context.Context, api *API, user *evtv1.User) (*apiv
 	return directoryMember(ctx, api, user, roles)
 }
 
-func directoryMember(ctx context.Context, api *API, user *evtv1.User, roles []string) (*apiv1.DirectoryMember, error) {
+func directoryMember(ctx context.Context, api *API, user *readmodel.User, roles []string) (*apiv1.DirectoryMember, error) {
 	presence, err := api.core.GetUserPresence(ctx, user.GetId())
 	if err != nil {
 		return nil, err
@@ -305,14 +345,8 @@ func directoryMember(ctx context.Context, api *API, user *evtv1.User, roles []st
 	return directoryMemberWithPresence(ctx, api, user, roles, presence)
 }
 
-func directoryMemberWithPresence(ctx context.Context, api *API, user *evtv1.User, roles []string, presence string) (*apiv1.DirectoryMember, error) {
-	avatarSize := 96
-	avatar := &apiv1.ImageTransformOptions{
-		Width:  int32(avatarSize),
-		Height: int32(avatarSize),
-		Fit:    apiv1.ImageFitMode_IMAGE_FIT_MODE_COVER,
-	}
-	apiUser, err := userSummaryWithPresence(ctx, api, user, avatar, presence)
+func directoryMemberWithPresence(ctx context.Context, api *API, user *readmodel.User, roles []string, presence string) (*apiv1.DirectoryMember, error) {
+	apiUser, err := userSummaryWithPresence(ctx, api, user, squareAvatar(listAvatarSize), presence)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +359,7 @@ func directoryMemberWithPresence(ctx context.Context, api *API, user *evtv1.User
 	return member, nil
 }
 
-func findCoreUserByID(users []*evtv1.User, userID string) *evtv1.User {
+func findCoreUserByID(users []*readmodel.User, userID string) *readmodel.User {
 	for _, user := range users {
 		if user.GetId() == userID {
 			return user

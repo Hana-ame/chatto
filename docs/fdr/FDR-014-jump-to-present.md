@@ -1,7 +1,7 @@
 # FDR-014: Jump to Present
 
 **Status:** Active
-**Last reviewed:** 2026-09-25
+**Last reviewed:** 2026-11-27
 
 ## Overview
 
@@ -12,7 +12,7 @@ When a user is reading older messages in a room — either because they scrolled
 - The button appears in two situations:
   1. **Scrolled up from the bottom** — the user manually scrolled away from the latest messages in a room that has enough history to overflow the viewport.
   2. **Jumped mode** — the user clicked a reply-attribution link, a search result, or a notification, and the room loaded a window of messages around that historical target.
-- In either case, clicking the button returns the user to the latest messages.
+- In either case, clicking the button cancels any pending scroll to an older message and returns the user to the latest messages.
 - The button shows the date of the first visible message ("Yesterday | Jump to Present", "March 12 | Jump to Present").
 - When new messages arrive while the user is scrolled up, the button label switches from "Jump to Present" to "New messages".
 - The button auto-dismisses when the user is back near the bottom (within ~50px). In jumped mode, it also dismisses if the user has scrolled all the way to the bottom and all newer messages have loaded.
@@ -58,6 +58,18 @@ When a user is reading older messages in a room — either because they scrolled
 **Decision:** When the user opens a room or a thread, the timeline scrolls to the "New messages" separator when the separator first appears. This occurs one time for each entry. Opening a different thread is a new entry. A scroll, a jump to a message, a posted message, or a click on the button before the separator appears cancels it. An entry that targets a specific message does not scroll to the separator, also when the target message cannot be shown. A separator that appears while the user is away waits until the user returns. Until then, the timeline follows the latest message.
 **Why:** The user opens an unread room or thread to read the new messages, not only the latest one. A specific target message is a more precise request than the separator. The separator already marks the first unread message, so the timeline uses it as the landing position.
 **Tradeoff:** The separator position comes from the response to the entry read request. The timeline can show the latest messages for a short time and then move to the separator. The user's own action always has priority over this automatic movement. A separator that appears after this one-time scroll ran or was cancelled does not move the timeline.
+
+### 7. Preserve position when older messages arrive
+
+**Decision:** During older-page loading, keep the position from the end only when the loaded window changes at its start and keeps the same last event. New messages that arrive at the end during the request keep normal start anchoring. The timeline disables browser scroll anchoring so that only the virtualizer and the timeline's explicit scroll actions control the position.
+**Why:** A pending history request does not mean that every concurrent update adds older messages. Treating a new message as an older page can move the content that the user is reading.
+**Tradeoff:** This check does not treat window replacement or changes at both ends as a simple prepend.
+
+### 8. Trim a long window that follows the latest message
+
+**Decision:** When a room window follows the latest message and holds more than 500 events, the client removes its oldest events. It keeps at least the latest 300 events, and the kept window starts at a message. A window that shows older messages, a jumped window, and a thread are not trimmed. Removed messages that kept messages reply to stay available as reply previews. When the user scrolls up past the start of a trimmed window, the client reads the page around its first message and keeps the older events of that page. Then it continues with the cursor of that page. If that message is gone, the client tries the next kept message.
+**Why:** Without a limit, a room that stays open for days keeps every live message. Each new message, edit, or reaction then costs time for each kept row, and the client can become slow (issue #3852). Page cursors are opaque, so the client cannot make a cursor for the new start of the window. A read around a kept message gives a correct cursor without a change to the API.
+**Tradeoff:** The first older page after a trim needs a read around a message instead of a cursor read. This read occurs only when the user scrolls up. History that the user scrolled through earlier is read again.
 
 ## Related
 

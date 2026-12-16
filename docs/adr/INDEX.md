@@ -81,11 +81,11 @@ rollout decision whose implementation and cleanup are finished.
 | [ADR-063](ADR-063-deno-desktop-cef-client.md)                            | Package Chatto Desktop with Deno Desktop and CEF                 | Superseded           | 2026-08-02 |
 | [ADR-064](ADR-064-separate-server-catalog-and-sessions.md)               | Separate the Frontend Server Catalogue from Device Sessions      | Superseded           | 2026-08-02 |
 | [ADR-065](ADR-065-runtime-json-client-internationalization.md)           | Runtime JSON Client Internationalization                         | Accepted             | 2026-08-05 |
-| [ADR-066](ADR-066-durable-asset-processing-runtime-unit.md)              | Durable Asset Processing as a Runtime Unit                       | Accepted             | 2026-08-08 |
+| [ADR-066](ADR-066-durable-asset-processing-runtime-unit.md)              | Durable Asset Processing as a Runtime Unit                       | Partially superseded | 2026-08-08 |
 | [ADR-067](ADR-067-electron-desktop-client.md)                            | Package Chatto Desktop with Electron                             | Partially superseded | 2026-08-08 |
 | [ADR-068](ADR-068-selectable-event-mutation-consistency-boundaries.md)   | Select Event Mutation Consistency Boundaries Explicitly          | Partially superseded | 2026-08-10 |
 | [ADR-069](ADR-069-explicit-durable-consumer-lifecycle.md)                | Manage Durable Consumer Lifecycles Explicitly                    | Accepted             | 2026-08-11 |
-| [ADR-070](ADR-070-deterministic-invite-link-capabilities.md)             | Derive Invite-Link Capabilities from Durable EVT Identity        | Accepted             | 2026-08-11 |
+| [ADR-070](ADR-070-deterministic-invite-link-capabilities.md)             | Derive Invitation Capabilities from Durable EVT Identity         | Accepted             | 2026-08-11 |
 | [ADR-071](ADR-071-cimd-identified-open-oauth-clients.md)                 | Identify Open OAuth Clients through CIMD                         | Accepted             | 2026-08-11 |
 | [ADR-072](ADR-072-optional-host-capabilities-in-the-shared-frontend.md)  | Optional Host Capabilities in the Shared Frontend                | Accepted             | 2026-08-13 |
 | [ADR-073](ADR-073-define-the-loom-architecture.md)                       | Define the Loom Architecture                                     | Accepted             | 2026-08-14 |
@@ -111,7 +111,7 @@ rollout decision whose implementation and cleanup are finished.
 | [ADR-094](ADR-094-separate-durable-and-pubsub-event-envelopes.md)        | Separate Durable and Pubsub Event Envelopes                      | Accepted             | 2026-09-03 |
 | [ADR-095](ADR-095-direct-message-permission-scope-and-threads.md)        | Direct-Message Permission Scope and Threads                      | Accepted             | 2026-09-04 |
 | [ADR-096](ADR-096-session-scoped-privileged-mode.md)                     | Require Session-Scoped Privileged Mode                           | Accepted             | 2026-09-03 |
-| [ADR-097](ADR-097-durable-outbound-bot-webhooks.md)                      | Deliver Best-Effort Outbound Bot Webhooks from EVT               | Accepted             | 2026-09-05 |
+| [ADR-097](ADR-097-durable-outbound-bot-webhooks.md)                      | Deliver Best-Effort Outbound Bot Webhooks from EVT               | Partially superseded | 2026-09-05 |
 | [ADR-098](ADR-098-retained-operational-log.md)                           | Retain Operational Diagnostics in LOG                            | Accepted             | 2026-09-08 |
 | [ADR-099](ADR-099-capacitor-mobile-client.md)                            | Package Chatto Mobile with Capacitor                             | Accepted             | 2026-09-19 |
 | [ADR-100](ADR-100-shared-chatto-integration-client.md)                   | Share Chatto Integration Client Helpers                          | Superseded           | 2026-09-21 |
@@ -120,10 +120,28 @@ rollout decision whose implementation and cleanup are finished.
 | [ADR-103](ADR-103-cached-first-client-startup.md)                        | Open a Saved Chat View Before Client Connection                  | Superseded           | 2026-09-23 |
 | [ADR-104](ADR-104-checkpointed-client-projection-snapshots.md)           | Persist Checkpointed Client Projections                          | Superseded           | 2026-09-25 |
 | [ADR-105](ADR-105-privileged-mode-gates-owner-override.md)               | Gate the Effective-Owner Override with Privileged Mode           | Accepted             | 2026-09-25 |
-| [ADR-106](ADR-106-server-side-neighborhood-discovery.md)                 | Discover the Neighborhood on the Server                          | Accepted             | 2026-09-25 |
+| [ADR-106](ADR-106-server-side-neighborhood-discovery.md)                 | Discover the Neighborhood on the Server                          | Partially superseded | 2026-09-25 |
 | [ADR-107](ADR-107-keep-chat-data-out-of-device-storage.md)               | Keep Chat Data Out of Device Storage                             | Accepted             | 2026-09-26 |
 | [ADR-108](ADR-108-compiled-loopback-development-stack.md)                | Run a Compiled Development Stack on Loopback Hostnames           | Accepted             | 2026-09-26 |
 | [ADR-109](ADR-109-compute-badge-attention-from-projections.md)           | Compute Badge Attention from Projections                         | Accepted             | 2026-09-27 |
 | [ADR-110](ADR-110-share-process-local-event-id-interning.md)             | Share Process-Local Event ID Interning Across Projections        | Accepted             | 2026-09-29 |
 | [ADR-111](ADR-111-move-client-state-into-chatto-client.md)               | Move the Client State Layer into `@chatto/client`                | Partially superseded | 2026-09-28 |
 | [ADR-112](ADR-112-keep-the-server-catalogue-in-the-frontend.md)          | Keep the Server Catalogue in the Frontend                        | Accepted             | 2026-10-02 |
+| [ADR-113](ADR-113-grant-new-permissions-once-on-upgrade.md)              | Grant New Permissions Once on Upgrade                            | Accepted             | 2026-09-28 |
+| [ADR-114](ADR-114-jetstream-storage-conventions.md)                      | JetStream Storage Conventions                                    | Accepted             | 2026-10-08 |
+| [ADR-115](ADR-115-in-process-domain-services.md)                         | In-Process Domain Services                                       | Accepted             | 2026-10-12 |
+| [ADR-116](ADR-116-consume-internal-packages-from-source.md)              | Consume Internal TypeScript Packages from Source                 | Accepted             | 2026-10-18 |
+| [ADR-117](ADR-117-message-post-idempotency.md)                           | Message Post Idempotency in Runtime State                        | Accepted             | 2026-10-08 |
+| [ADR-118](ADR-118-synchronized-chatto-desktop-releases.md)               | Synchronize Chatto and Desktop Releases                          | Partially superseded | 2026-10-25 |
+| [ADR-119](ADR-119-portable-history-interchange.md)                       | CHIEF (Chatto Import/Export Format)                              | Accepted             | 2026-10-26 |
+| [ADR-120](ADR-120-resource-action-availability.md)                       | Resource Action Availability                                     | Accepted             | 2026-10-27 |
+| [ADR-121](ADR-121-github-desktop-updates.md)                             | Publish Complete GitHub Releases for Desktop Updates             | Accepted             | 2026-10-29 |
+| [ADR-122](ADR-122-changeset-driven-releases.md)                          | Changeset-Driven Releases                                        | Accepted             | 2026-11-09 |
+| [ADR-123](ADR-123-durable-background-jobs.md)                            | Durable Background Jobs                                          | Accepted             | 2026-11-14 |
+| [ADR-124](ADR-124-atproto-handle-verification-needs-an-issuer.md)        | Verified AT Protocol Handles Need an Independent Issuer          | Accepted             | 2026-11-12 |
+| [ADR-125](ADR-125-store-user-data-in-the-users-own-pds.md)               | Store User Data in the User's Own AT Protocol PDS                | Proposed             | 2026-11-19 |
+| [ADR-127](ADR-127-bounded-staleness-for-credential-validation.md)        | Bounded Staleness for Runtime Credential Validation              | Accepted             | 2026-11-22 |
+| [ADR-128](ADR-128-remote-image-proxy.md)                                 | Serve Remote Images Through a Signed Server Proxy                | Accepted             | 2026-11-23 |
+| [ADR-129](ADR-129-server-texts-use-the-frontend-catalogs.md)             | Server Texts Use the Frontend Translation Catalogs               | Accepted             | 2026-11-27 |
+| [ADR-130](ADR-130-sync-the-user-directory-by-changes.md)                 | Sync the User Directory by Changes and Keep a Device Copy        | Accepted             | 2026-12-01 |
+| [ADR-131](ADR-131-shared-rate-limiter.md)                                | One Rate Limiter With Named Buckets                              | Accepted             | 2026-12-02 |

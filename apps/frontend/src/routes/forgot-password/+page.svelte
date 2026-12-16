@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getLocale } from '$lib/i18n/runtime';
   import { errorMessage } from '$lib/utils/errorMessage';
   import { resolve } from '$app/paths';
   import AuthLayout from '$lib/components/AuthLayout.svelte';
@@ -29,7 +30,8 @@
     try {
       const response = await fetch('/auth/forgot-password', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // The server writes the reset email in this language.
+        headers: { 'Content-Type': 'application/json', 'Accept-Language': getLocale() },
         body: JSON.stringify({ email })
       });
 
@@ -62,10 +64,11 @@
     </Hint>
 
     <p class="mt-6 text-center">
-      <a href={resolve('/login')} class="link">{m('auth.forgot_password.back_to_login')}</a>
+      <a href={resolve('/login/password')} class="link">{m('auth.forgot_password.back_to_login')}</a
+      >
     </p>
   {:else}
-    <p class="mb-6 text-sm text-muted">
+    <p class="mb-6 text-muted">
       {m('auth.forgot_password.instructions')}
     </p>
 
@@ -98,7 +101,7 @@
 
     <p class="mt-6 text-center">
       {m('auth.forgot_password.remember_password')}
-      <a href={resolve('/login')} class="link">{m('common.sign_in')}</a>
+      <a href={resolve('/login/password')} class="link">{m('common.sign_in')}</a>
     </p>
   {/if}
 </AuthLayout>

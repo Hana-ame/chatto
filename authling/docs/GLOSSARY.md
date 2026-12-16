@@ -26,6 +26,17 @@ is released, but the account ID is never reused. Encrypted workflow records and
 external copies have separate retention limits. See
 [FDR-013](fdr/FDR-013-account-deletion.md).
 
+**Administrator** — An active Authling account with a stored administrator flag
+or a current verified email on the operator's administrator list. This grants
+access to Authling's administration area, not privileges in connected apps.
+See [FDR-015](fdr/FDR-015-administration.md).
+
+**Profile picture** — One optional image that represents an account. Authling
+publishes it as the OIDC `picture` claim, at a public URL with a random
+picture ID that changes with each upload. It is identity data, not application
+data. See [FDR-011](fdr/FDR-011-account-profile.md) and
+[ADR-011](adr/ADR-011-profile-pictures-in-nats-object-store.md).
+
 **Local credential** — An Authling login method based on a verified normalized
 email address and an Argon2id password verifier. Both values are retained only
 inside an encrypted credential payload.
@@ -54,18 +65,16 @@ the older credential stale.
 opaque browser cookie to one account after signup or login. A session is not a
 durable account fact and can be revoked independently from other sessions.
 Password reset, signed-in password change, and verified email change invalidate
-every session issued under the account's older authentication version. The
-account page enumerates active sessions through a disposable in-memory
-inventory and uses a separate opaque, non-bearer session ID for remote
-revocation; Authling does not retain browser, IP, or location metadata for the
-inventory.
+every session issued under the account's older authentication version.
+Sessions are not enumerated. Sign-ins and sign-outs are recorded as account
+events without browser, IP, or location metadata.
 
 **Issuer** — The immutable public URL identifying one Authling deployment as
 one OpenID Provider. Tokens and discovery use this exact value; changing it is
 an identity migration, not an ordinary listener reconfiguration.
 
 **OIDC signing key** — An asymmetric RS256 key whose private part signs
-Authling ID tokens and whose public part appears in JWKS under its fingerprint
+Authling ID and access tokens and whose public part appears in JWKS under its fingerprint
 `kid`. Authling automatically moves keys through prepared, active, retiring,
 and retired lifecycle states without changing the issuer or account subjects.
 
@@ -78,15 +87,35 @@ validated from Authling configuration or a CIMD document. Authling initially
 treats every client ID as a separate account-facing application; a future
 relying-party identity may deliberately group multiple clients.
 
+**First-party client** — A configured OIDC client that the operator marks
+with `first_party = true` because it is part of the same service. Authling
+records its authorization grant without the consent screen. A CIMD client is
+never a first-party client.
+
 **Authorization grant** — A durable, account-owned authorization for one exact
-OIDC client and scope set. It lets a covered future request skip repeated
+OIDC client, scope set, and API resource. It lets a covered future request skip repeated
 consent and can be revoked independently of Authling browser sessions. Grant
-revocation does not enumerate or terminate already issued short-lived tokens
+revocation blocks its refresh families but does not enumerate or terminate already issued short-lived tokens
 or the relying party's own sessions.
+
+**Refresh family** — The sequence of single-use refresh credentials issued from
+one explicit offline authorization. It has a fixed total lifetime and an idle
+limit. Reuse ends the family; revoking its grant ends every related family.
+The previous credential can repeat a rotation once within the reuse grace period.
+See [FDR-010](fdr/FDR-010-oidc-authorization-grants.md).
+
+**Resource** — An exact API audience selected during authorization and approved
+in the grant. Configured clients use operator allowlists; CIMD access requires
+explicit opt-in for each resource. See [ADR-010](adr/ADR-010-resource-access-and-refresh-tokens.md).
 
 **Client ID Metadata Document (CIMD)** — An HTTPS JSON document whose URL is
 also a public OIDC client's identifier. Authling uses CIMD for automatic,
 read-only client onboarding without a dynamic registration write API.
+
+**Localhost development client** — A public OpenID Connect client that uses
+`http://localhost` with optional callback and scope parameters as its client
+ID. Authling reads the metadata from that ID and asks for consent for each
+sign-in. See [FDR-004](fdr/FDR-004-openid-connect-provider.md#localhost-development-clients).
 
 ## Backend
 

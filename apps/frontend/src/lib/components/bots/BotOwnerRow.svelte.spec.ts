@@ -14,6 +14,8 @@ vi.mock('$lib/state/userProfiles.svelte', () => ({
   getLiveBotOwnerUserId: (_userId: string, fallback: string | null) => fallback,
   getLiveDisplayName: (_id: string, fallback: string) => fallback,
   getLiveAvatarUrl: (_id: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_id: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
   getLiveBio: (_id: string, fallback: string | null) => fallback,
   getLiveTimezone: (_id: string, fallback: string | null) => fallback,
   getLiveCustomStatus: () => null
@@ -62,7 +64,7 @@ it('shows the human owner as a compact profile button', async () => {
   mocks.batchGetUsers.mockResolvedValue([owner]);
   view = render(BotOwnerRow, { ownerId: 'owner' });
   await expect.element(page.getByText('Owned by')).toBeVisible();
-  await expect.element(page.getByRole('button', { name: 'View profile of Alice' })).toBeVisible();
+  await expect.element(page.getByRole('button', { name: 'Alice' })).toBeVisible();
   expect(mocks.batchGetUsers).toHaveBeenCalledWith(['owner']);
 });
 

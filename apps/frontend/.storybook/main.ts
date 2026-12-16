@@ -1,7 +1,9 @@
 import type { StorybookConfig } from '@storybook/sveltekit';
+import { fileURLToPath } from 'node:url';
 
 const config: StorybookConfig = {
-  stories: ['../src/**/*.mdx', '../src/**/*.stories.@(js|ts|svelte)'],
+  // Help .mdx files use MDsveX, not Storybook's React-based documentation format.
+  stories: ['../src/**/*.stories.mdx', '../src/**/*.stories.@(js|ts|svelte)'],
   addons: [
     '@storybook/addon-svelte-csf',
     '@storybook/addon-docs',
@@ -13,12 +15,24 @@ const config: StorybookConfig = {
     options: {}
   },
   viteFinal(config) {
-    // Lazy video imports must be optimized before browser tests start. A
+    // Storybook loads translations without the app's Vite server configuration.
+    config.server = {
+      ...config.server,
+      fs: {
+        ...config.server?.fs,
+        allow: [
+          ...(config.server?.fs?.allow ?? []),
+          fileURLToPath(new URL('../messages', import.meta.url))
+        ]
+      }
+    };
+    // Lazy media and diagram imports must be optimized before browser tests start. A
     // dependency reload during a test can leave the Storybook runner stalled.
     config.optimizeDeps = {
       ...config.optimizeDeps,
       include: [
         ...(config.optimizeDeps?.include ?? []),
+        'pele',
         'hls.js',
         'vidstack/player',
         'vidstack/player/layouts',

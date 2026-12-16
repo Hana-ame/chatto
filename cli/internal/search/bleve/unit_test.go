@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"io"
 	"strings"
 	"sync"
@@ -18,17 +17,19 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/dekstore"
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/internal/kms"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	searchv1 "hmans.de/chatto/internal/pb/chatto/search/v1"
-	"hmans.de/chatto/internal/runtimeunit"
-	"hmans.de/chatto/internal/search"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/dekstore"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	searchv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/search/v1"
+	"github.com/chattocorp/chatto/cli/internal/runtimeunit"
+	"github.com/chattocorp/chatto/cli/internal/search"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 type synchronizedBuffer struct {
@@ -67,9 +68,9 @@ func TestUnitReplaysEVTAndServesNATSContract(t *testing.T) {
 	require.NoError(t, err)
 	runtimeStateBucket, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "RUNTIME_STATE", Storage: jetstream.MemoryStorage})
 	require.NoError(t, err)
-	encryptionKeys, err := events.NewKeyValue(js, encryptionBucket)
+	encryptionKeys, err := jetstreamutil.NewKeyValue(js, encryptionBucket)
 	require.NoError(t, err)
-	runtimeState, err := events.NewKeyValue(js, runtimeStateBucket)
+	runtimeState, err := jetstreamutil.NewKeyValue(js, runtimeStateBucket)
 	require.NoError(t, err)
 	keyStore := kms.NewBuiltin(encryptionKeys, log.New(io.Discard))
 	wrappingKeyRef, err := keyStore.CreateKey(ctx, "U1")
@@ -162,13 +163,17 @@ func TestUnitReplaysEVTAndServesNATSContract(t *testing.T) {
 	}
 	require.NoError(t, err)
 	require.Equal(t, []string{"M1"}, hitIDs(response))
+	// Match the operator wrapper's JSON readiness marker, not the human log text.
+	require.Eventually(t, func() bool {
+		return strings.Contains(unitLogs.String(), `"stage":"service_ready"`)
+	}, time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool {
 		return strings.Contains(unitLogs.String(), "Projection startup complete")
 	}, time.Second, 10*time.Millisecond)
 	logged := unitLogs.String()
-	require.Contains(t, logged, "Starting bundled search provider")
-	require.Contains(t, logged, "Search index opened")
-	require.Contains(t, logged, "Search provider service registered")
+	require.NotContains(t, logged, "Starting bundled search provider")
+	require.NotContains(t, logged, "Search index opened")
+	require.NotContains(t, logged, "Search provider service registered")
 	require.Contains(t, logged, "Projection startup complete")
 	require.Contains(t, logged, `"projection":"message_search"`)
 
@@ -218,7 +223,7 @@ func TestUnitReplaysEVTAndServesNATSContract(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, searchv1.ProviderState_PROVIDER_STATE_READY, status.GetState())
 	require.Eventually(t, func() bool {
-		return strings.Contains(unitLogs.String(), "Projection checkpoint restored")
+		return strings.Contains(unitLogs.String(), `"restore":"checkpoint"`)
 	}, time.Second, 10*time.Millisecond)
 
 	// Upgrade an on-disk v10 checkpoint through the real startup/replay path.
@@ -263,11 +268,13 @@ func TestUnitFailsClosedWhenCheckpointPrecedesRetainedEVT(t *testing.T) {
 	require.NoError(t, err)
 	runtimeStateBucket, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "RUNTIME_STATE", Storage: jetstream.MemoryStorage})
 	require.NoError(t, err)
-	encryptionKeys, err := events.NewKeyValue(js, encryptionBucket)
+	encryptionKeys, err := jetstreamutil.NewKeyValue(js, encryptionBucket)
 	require.NoError(t, err)
-	runtimeState, err := events.NewKeyValue(js, runtimeStateBucket)
+	runtimeState, err := jetstreamutil.NewKeyValue(js, runtimeStateBucket)
 	require.NoError(t, err)
-	logger := log.New(io.Discard)
+	var unitLogs synchronizedBuffer
+	logger := log.New(&unitLogs)
+	logger.SetFormatter(log.JSONFormatter)
 	keyStore := kms.NewBuiltin(encryptionKeys, logger)
 
 	retraction := &evtv1.Event{
@@ -352,6 +359,7 @@ func TestUnitFailsClosedWhenCheckpointPrecedesRetainedEVT(t *testing.T) {
 	finished = true
 	require.ErrorContains(t, unitErr, "behind retained stream start")
 	require.ErrorContains(t, unitErr, "move or delete")
+	require.NotContains(t, unitLogs.String(), `"stage":"service_ready"`)
 	afterContext, cancelAfter := context.WithTimeout(context.Background(), time.Second)
 	defer cancelAfter()
 	_, err = client.GetStatus(afterContext)

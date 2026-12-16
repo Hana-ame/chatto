@@ -14,6 +14,7 @@ three for a text-only entry.
   import type { Snippet } from 'svelte';
   import type { ClassValue } from 'svelte/elements';
 
+  import MenuEntryContent from './MenuEntryContent.svelte';
   import { useMenuContext } from './menuContext.svelte';
 
   type MenuItemRole = 'menuitem' | 'menuitemcheckbox' | 'menuitemradio';
@@ -29,6 +30,7 @@ three for a text-only entry.
     busy = false,
     role,
     checked,
+    pressed,
     ariaLabel,
     title,
     dataTestid,
@@ -50,6 +52,8 @@ three for a text-only entry.
     role?: MenuItemRole;
     /** Checked state for checkbox and radio menu items. */
     checked?: boolean;
+    /** Toggle state for a button in a dialog or action sheet; keep its label stable. */
+    pressed?: boolean;
     ariaLabel?: string;
     title?: string;
     dataTestid?: string;
@@ -74,11 +78,6 @@ three for a text-only entry.
     tone === 'danger' && 'text-danger hover:text-danger',
     className
   ]);
-  const leadingClasses = $derived([
-    'menu-entry-leading',
-    'self-start',
-    isSheet ? 'menu-entry-leading-sheet' : 'menu-entry-leading-floating'
-  ]);
 
   function handleClick(event: MouseEvent): void {
     if (unavailable) {
@@ -91,18 +90,16 @@ three for a text-only entry.
 </script>
 
 {#snippet content()}
-  {#if icon}
-    <span
-      class={['iconify', leadingClasses, icon, mirrorIconInRtl && 'rtl:-scale-x-100']}
-      aria-hidden="true"
-    ></span>
-  {:else if leading}
-    <span class={leadingClasses} aria-hidden="true">{@render leading()}</span>
-  {/if}
-  <span class="min-w-0 flex-1">{@render children()}</span>
-  {#if trailing}
-    <span class="ms-auto shrink-0" aria-hidden="true">{@render trailing()}</span>
-  {/if}
+  <MenuEntryContent
+    {icon}
+    {mirrorIconInRtl}
+    sheet={isSheet}
+    mutedLeading={tone !== 'danger'}
+    {leading}
+    {trailing}
+  >
+    {@render children()}
+  </MenuEntryContent>
 {/snippet}
 
 {#if href}
@@ -127,6 +124,7 @@ three for a text-only entry.
     class={itemClasses}
     role={effectiveRole}
     aria-checked={checked}
+    aria-pressed={pressed}
     aria-busy={busy || undefined}
     aria-label={ariaLabel}
     {title}

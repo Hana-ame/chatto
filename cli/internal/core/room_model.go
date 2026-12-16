@@ -4,9 +4,11 @@ import (
 	"context"
 	"time"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // RoomModel owns the room-derived projections and their projectors.
@@ -88,8 +90,11 @@ func (m *RoomModel) waitForDirectoryAndTimeline(ctx context.Context, pos events.
 	)
 }
 
-func (m *RoomModel) waitForTimelineAndThreads(ctx context.Context, pos events.StreamPosition) error {
+// waitForPostingState covers every room component read by post authorization.
+// Production components share a projector; explicit waits cover isolated wiring.
+func (m *RoomModel) waitForPostingState(ctx context.Context, pos events.StreamPosition) error {
 	return waitForPositionAll(ctx, pos,
+		waitForProjection("room directory", m.directory.Projector()),
 		waitForProjection("room timeline", m.timeline.Projector()),
 		waitForProjection("threads", m.threads.Projector()),
 	)
@@ -117,11 +122,11 @@ func (m *RoomModel) waitForLiveEVTEvent(ctx context.Context, pos events.StreamPo
 	return nil
 }
 
-func (m *RoomModel) room(roomID string) (*evtv1.Room, bool) {
+func (m *RoomModel) room(roomID string) (*readmodel.Room, bool) {
 	return m.directory.Projection().Catalog.Get(roomID)
 }
 
-func (m *RoomModel) roomsByKind(kind evtv1.RoomKind) []*evtv1.Room {
+func (m *RoomModel) roomsByKind(kind evtv1.RoomKind) []*readmodel.Room {
 	return m.directory.Projection().Catalog.AllByKind(kind)
 }
 
@@ -137,6 +142,10 @@ func (m *RoomModel) hasExplicitRoomMembership(roomID, userID string) bool {
 	return m.directory.Projection().Membership.IsMember(roomID, userID)
 }
 
+func (m *RoomModel) roomHistoryCutoff(roomID, userID string) uint64 {
+	return m.directory.Projection().Membership.historyCutoff(roomID, userID)
+}
+
 func (m *RoomModel) explicitRoomIDsForUser(userID string) []string {
 	return m.directory.Projection().Membership.Rooms(userID)
 }
@@ -145,7 +154,7 @@ func (m *RoomModel) explicitRoomMemberIDs(roomID string) []string {
 	return m.directory.Projection().Membership.Members(roomID)
 }
 
-func (m *RoomModel) roomGroup(groupID string) (*evtv1.RoomGroup, bool) {
+func (m *RoomModel) roomGroup(groupID string) (*readmodel.RoomGroup, bool) {
 	return m.groupLayout.Projection().Groups.Get(groupID)
 }
 
@@ -153,7 +162,7 @@ func (m *RoomModel) roomGroupSnapshot(groupID string) RoomGroupSnapshot {
 	return m.groupLayout.Projection().Groups.Snapshot(groupID)
 }
 
-func (m *RoomModel) roomGroups() []*evtv1.RoomGroup {
+func (m *RoomModel) roomGroups() []*readmodel.RoomGroup {
 	return m.groupLayout.Projection().Groups.All()
 }
 
@@ -272,28 +281,32 @@ func (m *RoomModel) messageTombstoned(eventID string) bool {
 	return m.timeline.Projection().MessageTombstoned(eventID)
 }
 
-func (m *RoomModel) lastVisibleRoomEntry(roomID string, visible func(*TimelineEntry) bool) (*TimelineEntry, bool) {
-	return m.timeline.Projection().LastVisibleRoomEntry(roomID, visible)
+func (m *RoomModel) lastVisibleRoomEntry(roomID string, afterStreamSeq uint64, visible func(*TimelineEntry) bool) (*TimelineEntry, bool) {
+	return m.timeline.Projection().LastVisibleRoomEntry(roomID, afterStreamSeq, visible)
 }
 
 func (m *RoomModel) lastRoomMessageEntry(roomID string) (*TimelineEntry, bool) {
 	return m.timeline.Projection().LastRoomMessageEntry(roomID)
 }
 
-func (m *RoomModel) latestOriginalPostAt(roomID, actorID string) (time.Time, bool) {
-	return m.timeline.Projection().LatestOriginalPostAt(roomID, actorID)
+func (m *RoomModel) latestRootPostAt(roomID, actorID string) (time.Time, bool) {
+	return m.timeline.Projection().LatestRootPostAt(roomID, actorID)
 }
 
-func (m *RoomModel) visibleRoomTimeline(roomID string, limit int, beforeStreamSeq uint64, visible func(*TimelineEntry) bool) []*TimelineEntry {
-	return m.timeline.Projection().VisibleRoomTimeline(roomID, limit, beforeStreamSeq, visible)
+func (m *RoomModel) latestThreadPostAt(roomID, threadID, actorID string) (time.Time, bool) {
+	return m.threads.Projection().latestPostAt(m.timeline.Projection(), roomID, threadID, actorID)
+}
+
+func (m *RoomModel) visibleRoomTimeline(roomID string, limit int, beforeStreamSeq, afterStreamSeq uint64, visible func(*TimelineEntry) bool) []*TimelineEntry {
+	return m.timeline.Projection().VisibleRoomTimeline(roomID, limit, beforeStreamSeq, afterStreamSeq, visible)
 }
 
 func (m *RoomModel) visibleRoomTimelineAfter(roomID string, limit int, afterStreamSeq uint64, visible func(*TimelineEntry) bool) []*TimelineEntry {
 	return m.timeline.Projection().VisibleRoomTimelineAfter(roomID, limit, afterStreamSeq, visible)
 }
 
-func (m *RoomModel) visibleRoomTimelineAround(roomID, eventID string, limit int, visible func(*TimelineEntry) bool) ([]*TimelineEntry, int, bool, bool, bool) {
-	return m.timeline.Projection().VisibleRoomTimelineAround(roomID, eventID, limit, visible)
+func (m *RoomModel) visibleRoomTimelineAround(roomID, eventID string, limit int, afterStreamSeq uint64, visible func(*TimelineEntry) bool) ([]*TimelineEntry, int, bool, bool, bool) {
+	return m.timeline.Projection().VisibleRoomTimelineAround(roomID, eventID, limit, afterStreamSeq, visible)
 }
 
 func (m *RoomModel) threadExists(rootEventID string) bool {
@@ -320,7 +333,17 @@ func (m *RoomModel) threadEvents(rootEventID string) []*TimelineEntry {
 }
 
 func (m *RoomModel) threadMetadata(rootEventID string) *ThreadMetadata {
-	return m.threads.Projection().ThreadMetadata(rootEventID)
+	return m.threads.Projection().ThreadMetadata(rootEventID, m.threadRootAuthorID(rootEventID))
+}
+
+// threadRootAuthorID reads the displayed author, including mapped import authors.
+// The thread preview puts this author first only if they have replied.
+func (m *RoomModel) threadRootAuthorID(rootEventID string) string {
+	entry, ok := m.timelineEntry(rootEventID)
+	if !ok || !entry.IsMessagePost() || entry.InThreadEventID != "" || entry.EchoOfEventID != "" {
+		return ""
+	}
+	return timelineEntryMessageAuthorID(entry)
 }
 
 func (m *RoomModel) threadFollowState(userID, roomID, threadRootEventID string) ThreadFollowState {
@@ -339,8 +362,22 @@ func (m *RoomModel) threadRootForMessage(roomID, eventID string) (string, bool) 
 	return m.threads.Projection().ThreadRootForMessage(roomID, eventID)
 }
 
+func (m *RoomModel) threadStartedAfter(roomID, rootID string, cutoff uint64) bool {
+	return m.timeline.Projection().threadStartedAfter(roomID, rootID, cutoff)
+}
+
 func (m *RoomModel) hasThreadInteraction(userID, roomID, threadRootEventID string) bool {
 	return m.threads.Projection().HasInteraction(userID, roomID, threadRootEventID)
+}
+
+// canReadTimelineEntryLocked checks the history boundary and read permission
+// for a timeline row. The caller must hold this model's timeline read lock.
+func (m *RoomModel) canReadTimelineEntryLocked(access roomMessageReadAccess, userID, roomID string, entry *TimelineEntry) bool {
+	if entry == nil || !m.timeline.Projection().historyVisibleLocked(entry, access.historyCutoff) {
+		return false
+	}
+	return access.broad || (access.interactions && entry.ThreadRootEventID != "" &&
+		m.hasThreadInteraction(userID, roomID, entry.ThreadRootEventID))
 }
 
 func (m *RoomModel) reactionsForMessage(messageEventID string) []ReactionSummary {
@@ -368,49 +405,10 @@ func (m *RoomModel) appendDirectoryEventually(ctx context.Context, pub *evtstrea
 	return pos, nil
 }
 
-func (m *RoomModel) appendGroupLayout(ctx context.Context, pub *evtstream.Publisher, agg evtstream.Aggregate, event *evtv1.Event) (events.StreamPosition, error) {
-	subject := agg.SubjectFor(event)
-	seq, err := pub.Append(ctx, subject, event)
-	if err != nil {
-		return events.StreamPosition{}, err
-	}
-	pos := events.SubjectPosition(subject, seq)
-	if err := m.waitForGroupLayout(ctx, pos); err != nil {
-		return pos, err
-	}
-	return pos, nil
-}
-
-func (m *RoomModel) appendGroupLayoutEventually(ctx context.Context, pub *evtstream.Publisher, agg evtstream.Aggregate, event *evtv1.Event) (events.StreamPosition, error) {
-	subject := agg.SubjectFor(event)
-	seq, err := pub.AppendEventually(ctx, subject, event)
-	if err != nil {
-		return events.StreamPosition{}, err
-	}
-	pos := events.SubjectPosition(subject, seq)
-	if err := m.waitForGroupLayout(ctx, pos); err != nil {
-		return pos, err
-	}
-	return pos, nil
-}
-
-func (m *RoomModel) appendTimelineEventually(ctx context.Context, pub *evtstream.Publisher, agg evtstream.Aggregate, event *evtv1.Event) (events.StreamPosition, error) {
-	subject := agg.SubjectFor(event)
-	seq, err := pub.AppendEventually(ctx, subject, event)
-	if err != nil {
-		return events.StreamPosition{}, err
-	}
-	pos := events.SubjectPosition(subject, seq)
-	if err := m.waitForTimeline(ctx, pos); err != nil {
-		return pos, err
-	}
-	return pos, nil
-}
-
 // threadParticipantIDs waits for current thread state before reading the full set.
 func (m *RoomModel) threadParticipantIDs(ctx context.Context, rootID string) ([]string, error) {
 	if err := m.threads.Projector().WaitForCurrent(ctx); err != nil {
 		return nil, err
 	}
-	return m.threads.Projection().ParticipantIDs(rootID), nil
+	return m.threads.Projection().ParticipantIDs(rootID, m.threadRootAuthorID(rootID)), nil
 }

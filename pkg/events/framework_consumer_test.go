@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 const ledgerSubject = "evt.ledger.account-1.entry_recorded"
@@ -32,12 +32,7 @@ func (a ledgerAdapter) appendAt(
 	if err != nil {
 		return events.StreamPosition{}, err
 	}
-	sequence, err := a.log.AppendAt(
-		ctx,
-		ledgerSubject,
-		events.EncodedRecord{ID: entry.ID, Data: data},
-		expectedSequence,
-	)
+	sequence, err := a.log.AppendAt(ctx, ledgerSubject, events.EncodedRecord{ID: entry.ID, Data: data}, events.ExpectSubjectSeq(expectedSequence))
 	if err != nil {
 		return events.StreamPosition{}, err
 	}
@@ -115,13 +110,13 @@ func TestFrameworkSupportsAnExternalJSONConsumer(t *testing.T) {
 	ctx := testContext(t)
 
 	liveProjection := &ledgerBalanceProjection{}
-	liveHandle := events.NewDecodedProjectionHandle(
+	liveHandle := must(events.NewDecodedProjectionHandle(
 		js,
 		stream,
 		liveProjection,
 		decodeLedgerEntry,
-		testLogger(),
-	)
+		events.ProjectorOptions{Logger: testLogger()},
+	))
 	stopLiveProjector := runConsumerProjector(t, liveHandle.Projector())
 	waitFor(t, 2*time.Second, func() bool {
 		return liveHandle.Projector().Status().StartupComplete
@@ -186,13 +181,13 @@ func TestFrameworkSupportsAnExternalJSONConsumer(t *testing.T) {
 	stopLiveProjector()
 
 	replayedProjection := &ledgerBalanceProjection{}
-	replayedHandle := events.NewDecodedProjectionHandle(
+	replayedHandle := must(events.NewDecodedProjectionHandle(
 		js,
 		stream,
 		replayedProjection,
 		decodeLedgerEntry,
-		testLogger(),
-	)
+		events.ProjectorOptions{Logger: testLogger()},
+	))
 	runConsumerProjector(t, replayedHandle.Projector())
 	if err := replayedHandle.Projector().WaitFor(ctx, secondPosition); err != nil {
 		t.Fatalf("wait for replayed ledger history: %v", err)

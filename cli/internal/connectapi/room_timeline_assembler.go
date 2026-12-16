@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/parallel"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/internal/parallel"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
+
+// threadParticipantPreviewLimit bounds hydrated identities while supporting wide thread headers.
+const threadParticipantPreviewLimit = 12
 
 type roomTimelineAssembler struct {
 	api       *API
@@ -22,6 +27,23 @@ type roomTimelineAssembler struct {
 
 func newRoomTimelineAssembler(api *API) *roomTimelineAssembler {
 	return newRoomTimelineAssemblerWithThumbnail(api, defaultTimelineAttachmentThumbnail())
+}
+
+// threadViewerState hydrates deadlines even when the requested window has no
+// messages by the viewer, or the root has no replies yet.
+func (a *roomTimelineAssembler) threadViewerState(ctx context.Context, viewerID, roomID, threadID string, kind core.RoomKind) (*apiv1.ThreadViewerState, error) {
+	state := &apiv1.ThreadViewerState{}
+	if kind != core.KindChannel {
+		return state, nil
+	}
+	next, err := a.api.core.Messages().ThreadSlowModeNextPostAt(ctx, roomID, threadID, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	if !next.IsZero() {
+		state.SlowModeNextPostAt = timestamppb.New(next)
+	}
+	return state, nil
 }
 
 func defaultTimelineAttachmentThumbnail() attachmentThumbnailRequest {
@@ -73,12 +95,8 @@ func (a *roomTimelineAssembler) hydrateEvents(ctx context.Context, viewerID stri
 		if posted == nil || posted.GetInThread() != "" {
 			continue
 		}
-		metadata, err := a.api.core.GetThreadMetadata(ctx, kind, posted.GetRoomId(), event.Id)
-		if err != nil && !errors.Is(err, core.ErrNotFound) {
-			return nil, nil, err
-		}
 		key := timelineThreadKey(posted.GetRoomId(), event.Id)
-		threadMetadata[key] = metadata
+		threadMetadata[key] = a.api.core.GetThreadMetadata(event.Id)
 	}
 
 	reactionsByMessageID, err := a.api.core.GetReactionsBatch(ctx, messageIDs)
@@ -142,6 +160,39 @@ type timelineHydrator struct {
 	// owns this cache; projections never retain its plaintext.
 	bodyMu    sync.Mutex
 	bodyLoads map[string]func() (*core.DecryptedMessageBody, error)
+	// Slow-mode readers and deadlines are shared only within this response.
+	slowModeMu      sync.Mutex
+	slowModeRooms   map[string]func() (func(string) time.Time, error)
+	slowModeThreads map[string]func() (time.Time, error)
+}
+
+func (h *timelineHydrator) threadSlowModeNextPostAt(ctx context.Context, roomID, threadID string) (time.Time, error) {
+	h.slowModeMu.Lock()
+	if h.slowModeRooms == nil {
+		h.slowModeRooms = make(map[string]func() (func(string) time.Time, error))
+		h.slowModeThreads = make(map[string]func() (time.Time, error))
+	}
+	room := h.slowModeRooms[roomID]
+	if room == nil {
+		room = sync.OnceValues(func() (func(string) time.Time, error) {
+			return h.api.core.Messages().ThreadSlowModeReader(ctx, roomID, h.viewerID)
+		})
+		h.slowModeRooms[roomID] = room
+	}
+	key := timelineThreadKey(roomID, threadID)
+	thread := h.slowModeThreads[key]
+	if thread == nil {
+		thread = sync.OnceValues(func() (time.Time, error) {
+			read, err := room()
+			if err != nil {
+				return time.Time{}, err
+			}
+			return read(threadID), nil
+		})
+		h.slowModeThreads[key] = thread
+	}
+	h.slowModeMu.Unlock()
+	return thread()
 }
 
 func (h *timelineHydrator) messageBody(ctx context.Context, roomID, eventID string) (*core.DecryptedMessageBody, error) {
@@ -259,6 +310,15 @@ func (h *timelineHydrator) messagePosted(ctx context.Context, event *core.RoomEv
 			return nil, err
 		}
 		message.ViewerState = &apiv1.MessageViewerState{CanReplyInThread: &canReply}
+		if h.kind == core.KindChannel {
+			next, err := h.threadSlowModeNextPostAt(ctx, payload.GetRoomId(), rootID)
+			if err != nil {
+				return nil, err
+			}
+			if !next.IsZero() {
+				message.ViewerState.ThreadSlowModeNextPostAt = timestamppb.New(next)
+			}
+		}
 	}
 
 	var body *core.DecryptedMessageBody
@@ -291,11 +351,7 @@ func (h *timelineHydrator) messagePosted(ctx context.Context, event *core.RoomEv
 		key := timelineThreadKey(payload.GetRoomId(), event.Id)
 		metadata, metadataKnown := h.threadMetadata[key]
 		if !metadataKnown {
-			var err error
-			metadata, err = h.api.core.GetThreadMetadata(ctx, h.kind, payload.GetRoomId(), event.Id)
-			if err != nil && !errors.Is(err, core.ErrNotFound) {
-				return nil, err
-			}
+			metadata = h.api.core.GetThreadMetadata(event.Id)
 		}
 		if metadata != nil && metadata.Exists {
 			thread := &apiv1.ThreadSummary{
@@ -305,7 +361,7 @@ func (h *timelineHydrator) messagePosted(ctx context.Context, event *core.RoomEv
 			if metadata.LastReplyAt != nil {
 				thread.LastReplyAt = timestamppb.New(*metadata.LastReplyAt)
 			}
-			thread.ParticipantPreviewUserIds = firstN(metadata.ParticipantIDs, 5)
+			thread.ParticipantPreviewUserIds = firstN(metadata.ParticipantIDs, threadParticipantPreviewLimit)
 			thread.ParticipantCount = int32(metadata.ParticipantCount)
 			h.addUserIDs(thread.ParticipantPreviewUserIds)
 			following, err := h.api.core.IsFollowingThread(ctx, h.kind, h.viewerID, payload.GetRoomId(), event.Id)
@@ -321,6 +377,7 @@ func (h *timelineHydrator) messagePosted(ctx context.Context, event *core.RoomEv
 				hasUnreadReplies = lastOpened.IsZero() || metadata.LastReplyAt.After(lastOpened)
 			}
 			thread.ViewerState = apiThreadViewerState(following, hasUnreadReplies)
+			thread.ViewerState.SlowModeNextPostAt = message.GetViewerState().GetThreadSlowModeNextPostAt()
 			message.Thread = thread
 		}
 	}
@@ -330,6 +387,12 @@ func (h *timelineHydrator) messagePosted(ctx context.Context, event *core.RoomEv
 
 func (h *timelineHydrator) attachments(roomID, messageEventID string, attachments []*evtv1.Attachment, descriptions map[string]string) []*apiv1.MessageAttachment {
 	result := make([]*apiv1.MessageAttachment, 0, len(attachments))
+	// 【本地改动 2026-12-13 合并上游】上游把时间线附件改为统一走 apiAsset，
+	// 需要 thumbnail 请求参数；fork 此前删掉了这段默认值回退，本次补回。
+	thumbnail := h.thumbnail
+	if thumbnail.width <= 0 || thumbnail.height <= 0 || thumbnail.fit == "" {
+		thumbnail = defaultTimelineAttachmentThumbnail()
+	}
 	for _, attachment := range attachments {
 		if attachment == nil {
 			continue
@@ -342,25 +405,20 @@ func (h *timelineHydrator) attachments(roomID, messageEventID string, attachment
 		if attachment.MessageBodyId == "" {
 			attachment.MessageBodyId = messageEventID
 		}
-		// 【本地改动 2026-08-18】入口选择公开版 URL 生成：无 ticket、带
-		// {fn.ext} 尾段，浏览器/CDN 可长期缓存。
-		assetURL := h.api.core.GetPublicStableAttachmentAssetURL(attachment)
-		// 【本地改动 2026-09-12】fork 取消附件衍生图：时间线缩略图 URL 直接
-		// override 成原图链接，不再有 /image/{w}x{h}/{fit} 段。
-		//
-		// 【本地改动 2026-10-05】维度用零值而非透传请求参数：fork 的公开 URL
-		// override 忽略 width/height/fit，直接返回原图链接，传什么都得到同一
-		// 个 URL。保留零值是为了让「这一步不产衍生图」在代码里自明。
-		thumbnailURL := h.api.core.GetPublicStableTransformedAttachmentAssetURL(attachment, 0, 0, "")
+		// 【本地改动 2026-12-13 合并上游】采用上游的统一入口 apiAsset：它已经
+		// 返回 fork 的公开 URL（无 ticket、带 {fn.ext} 尾段；缩略图被
+		// GetPublicStableTransformedAttachmentAssetURL override 成原图链接，
+		// 忽略 width/height/fit），所以这里不再单独拼 URL。
+		asset := apiAsset(h.ctx, h.api, attachment, h.viewerID, thumbnail)
 		view := &apiv1.MessageAttachment{
 			Id:                attachment.Id,
 			Filename:          attachment.Filename,
 			ContentType:       attachment.ContentType,
 			Width:             attachment.Width,
 			Height:            attachment.Height,
-			AssetUrl:          assetURLView(h.api, h.ctx, assetURL),
-			ThumbnailAssetUrl: assetURLView(h.api, h.ctx, thumbnailURL),
-			VideoProcessing:   apiVideoProcessing(h.ctx, h.api, h.viewerID, attachment),
+			AssetUrl:          asset.GetAssetUrl(),
+			ThumbnailAssetUrl: asset.GetThumbnailAssetUrl(),
+			VideoProcessing:   asset.GetVideoProcessing(),
 		}
 		if description := descriptions[attachment.GetId()]; description != "" {
 			view.Description = &description
@@ -386,7 +444,7 @@ func (h *timelineHydrator) reactions(messageEventID string) []*apiv1.MessageReac
 		result = append(result, &apiv1.MessageReaction{
 			Emoji:          summary.Emoji,
 			Count:          int32(len(summary.UserIDs)),
-			HasReacted:     containsString(summary.UserIDs, h.viewerID),
+			HasReacted:     slices.Contains(summary.UserIDs, h.viewerID),
 			PreviewUserIds: previewUserIDs,
 		})
 	}
@@ -411,7 +469,6 @@ func (h *timelineHydrator) users() (map[string]*apiv1.User, error) {
 	}
 
 	result := make(map[string]*apiv1.User, len(ids))
-	avatarWidth, avatarHeight := 96, 96
 	for i, id := range ids {
 		user := coreUsers[i]
 		if user == nil {
@@ -419,11 +476,7 @@ func (h *timelineHydrator) users() (map[string]*apiv1.User, error) {
 			// projection can identify an account-deletion tombstone.
 			continue
 		}
-		summary, err := userSummaryWithPresence(h.ctx, h.api, user, &apiv1.ImageTransformOptions{
-			Width:  int32(avatarWidth),
-			Height: int32(avatarHeight),
-			Fit:    apiv1.ImageFitMode_IMAGE_FIT_MODE_COVER,
-		}, presences[id])
+		summary, err := userSummaryWithPresence(h.ctx, h.api, user, squareAvatar(listAvatarSize), presences[id])
 		if err != nil {
 			return nil, err
 		}

@@ -28,18 +28,37 @@ test.describe('Notification policy', () => {
     await chatPage.goto();
     await page.goto(routes.settingsNotifications);
 
-    await expect(page.getByRole('heading', { name: 'Notifications' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Notifications', exact: true })).toBeVisible();
     await expect(page.getByText('Notification policy')).toBeVisible();
 
     const directMessages = page.locator(
       'td[data-notification-scope="server"][data-notification-field="directMessages"] button'
     );
     await expect(directMessages).toBeVisible();
-    await expect(page.locator('[data-notification-field="roomInvitations"]')).toHaveCount(0);
+    const roomInvitations = page.locator(
+      'td[data-notification-scope="server"][data-notification-field="roomInvitations"] button'
+    );
+    await expect(roomInvitations).toBeVisible();
+    await expect(roomInvitations).toHaveAttribute('aria-label', /Default: Push notification/);
     await expect(page.locator('[data-notification-field="followedRooms"]')).toHaveCount(0);
     await expect(
       page.locator('td[data-notification-scope="server"] [data-notification-field]')
-    ).toHaveCount(9);
+    ).toHaveCount(12);
+    for (const [field, defaultMode] of [
+      ['directCalls', 'Push notification'],
+      ['roomCalls', 'Off']
+    ]) {
+      await expect(
+        page.locator(
+          `td[data-notification-scope="server"][data-notification-field="${field}"] button`
+        )
+      ).toHaveAttribute('aria-label', new RegExp(`Default: ${defaultMode}`));
+    }
+    const roomCalls = page.locator(
+      'td[data-notification-scope="server"][data-notification-field="roomCalls"] button'
+    );
+    await roomCalls.click();
+    await expect(roomCalls).toHaveAttribute('aria-label', /Override: In-app notification/);
     await expect(directMessages).toHaveAttribute('aria-label', /Default: Push notification/);
     await expect(
       page.locator(
@@ -66,18 +85,18 @@ test.describe('Notification policy', () => {
     // The label updates before the inherited-policy refresh enables the cell.
     await expect(directMessages).toBeEnabled();
     await directMessages.press('Enter');
-    await expect(directMessages).toHaveAttribute('aria-label', /Override: Badge/);
+    await expect(directMessages).toHaveAttribute('aria-label', /Override: Unread dot/);
 
     await expect(directMessages).toBeEnabled();
     await directMessages.press('Enter');
-    await expect(directMessages).toHaveAttribute('aria-label', /Override: Notification/);
+    await expect(directMessages).toHaveAttribute('aria-label', /Override: In-app notification/);
     await expect(directMessages).toBeEnabled();
 
     await page.reload();
-    await expect(directMessages).toHaveAttribute('aria-label', /Override: Notification/);
+    await expect(directMessages).toHaveAttribute('aria-label', /Override: In-app notification/);
   });
 
-  test('Badge adds only neutral unread attention and clears when the room is read', async ({
+  test('Unread dot adds only neutral unread attention and clears when the room is read', async ({
     page,
     chatPage,
     notificationsPage,
@@ -93,7 +112,7 @@ test.describe('Notification policy', () => {
     const messageEventId = await postMessageViaConnect(
       page,
       roomId,
-      `Badge reaction target ${Date.now()}`
+      `Unread dot reaction target ${Date.now()}`
     );
     await waitForRoomReadViaConnect(page, roomId);
     await updateScopedNotificationPolicy(page, { server: {} }, { reactions: 'UNREAD_BADGE' });
@@ -112,7 +131,7 @@ test.describe('Notification policy', () => {
     const roomLink = chatPage.getRoomLink('general');
     const unreadDot = roomLink.getByTestId('room-unread-dot');
     await expect(unreadDot).toBeVisible({ timeout: 10_000 });
-    await expect(unreadDot).toHaveClass(/bg-neutral-action/);
+    await expect(unreadDot).toHaveClass(/bg-text/);
     await expect(roomLink.getByTestId('room-notification-badge')).not.toBeVisible();
     await expect(roomLink.getByTestId('room-ambient-notification-badge')).not.toBeVisible();
     await notificationsPage.expectBellIndicatorNotVisible();
@@ -144,7 +163,7 @@ test.describe('Notification policy', () => {
     await updateScopedNotificationPolicy(page, { roomId }, { roomMessages: 'OFF' });
     await chatPage.enterRoom('announcements');
 
-    const newMessage = `No Badge, cursor retained ${Date.now()}`;
+    const newMessage = `No unread dot, cursor retained ${Date.now()}`;
     const newMessageEventId = await withServerUser(
       browser!,
       serverURL,

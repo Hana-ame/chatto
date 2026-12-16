@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AssignRoleRequest, AssignRoleResponse, BatchGetMembersRequest, BatchGetMembersResponse, ChangeUserPasswordRequest, ChangeUserPasswordResponse, ClearUsernameCooldownRequest, ClearUsernameCooldownResponse, DeleteUserRequest, DeleteUserResponse, GetMemberRequest, GetMemberResponse, ListMembersRequest, ListMembersResponse, RevokeRoleRequest, RevokeRoleResponse } from "./members_pb.js";
+import { AssignRoleRequest, AssignRoleResponse, BatchGetMembersRequest, BatchGetMembersResponse, ChangeUserPasswordRequest, ChangeUserPasswordResponse, ClearUsernameCooldownRequest, ClearUsernameCooldownResponse, DeleteUserRequest, DeleteUserResponse, GetMemberRequest, GetMemberResponse, GetUserRoleAssignmentsRequest, GetUserRoleAssignmentsResponse, ListMembersRequest, ListMembersResponse, RevokeRoleRequest, RevokeRoleResponse, SetUserDeactivatedRequest, SetUserDeactivatedResponse } from "./members_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -47,6 +47,20 @@ export const AdminUserService = {
       name: "BatchGetMembers",
       I: BatchGetMembersRequest,
       O: BatchGetMembersResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * Gets explicit roles and current assignment limits for one human user.
+     * Requires effective role.assign;
+     * admin.view-users is not required. Returns NOT_FOUND for an unknown or
+     * deleted user, and FAILED_PRECONDITION for a bot account.
+     *
+     * @generated from rpc chatto.admin.v1.AdminUserService.GetUserRoleAssignments
+     */
+    getUserRoleAssignments: {
+      name: "GetUserRoleAssignments",
+      I: GetUserRoleAssignmentsRequest,
+      O: GetUserRoleAssignmentsResponse,
       kind: MethodKind.Unary,
     },
     /**
@@ -108,6 +122,25 @@ export const AdminUserService = {
       name: "DeleteUser",
       I: DeleteUserRequest,
       O: DeleteUserResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * Deactivates or reactivates a human or bot account. Requires
+     * user.manage-accounts. The caller cannot target their own account or an
+     * owner account.
+     * Deactivation invalidates existing sessions within one minute in the worst
+     * case and prevents sign-in. For a bot, it also rejects its API keys and
+     * incoming webhooks.
+     * Reactivation permits new sign-ins; old sessions remain invalid. A
+     * reactivated bot can use its retained API keys and webhooks again.
+     * Repeating the current state succeeds without changing it.
+     *
+     * @generated from rpc chatto.admin.v1.AdminUserService.SetUserDeactivated
+     */
+    setUserDeactivated: {
+      name: "SetUserDeactivated",
+      I: SetUserDeactivatedRequest,
+      O: SetUserDeactivatedResponse,
       kind: MethodKind.Unary,
     },
   }

@@ -8,9 +8,11 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/evtstream"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/logbridge"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // AssetProcessingRuntime is the deliberately small core boundary needed by
@@ -42,11 +44,11 @@ func NewAssetProcessingRuntime(
 		logger = log.WithPrefix("core.AssetProcessingRuntime")
 	}
 
-	evt, err := js.Stream(ctx, "EVT")
+	evt, err := js.Stream(ctx, natsresources.EVT)
 	if err != nil {
 		return nil, fmt.Errorf("open EVT stream: %w", err)
 	}
-	serverAssets, err := js.ObjectStore(ctx, "SERVER_ASSETS")
+	serverAssets, err := js.ObjectStore(ctx, natsresources.ServerAssets)
 	if err != nil {
 		return nil, fmt.Errorf("open SERVER_ASSETS object store: %w", err)
 	}
@@ -56,9 +58,13 @@ func NewAssetProcessingRuntime(
 	}
 	publisher := evtstream.NewPublisher(js, evt, logger)
 	projection := NewAssetProjection()
-	assets := evtstream.NewProjectionHandle(js, evt, projection, logger.WithPrefix("AssetsProjector"))
-	if err := assets.Projector().ConfigureConsumerIdentity("asset_processing", "Asset processing worker state"); err != nil {
-		return nil, fmt.Errorf("configure asset processing consumer identity: %w", err)
+	assets, err := evtstream.NewProjectionHandle(js, evt, projection, events.ProjectorOptions{
+		Logger:              logbridge.Slog(logger.WithPrefix("AssetsProjector")),
+		ConsumerName:        "asset_processing",
+		ConsumerDescription: "Asset processing worker state",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("construct asset processing projector: %w", err)
 	}
 
 	workerCore := &ChattoCore{
@@ -88,14 +94,4 @@ func (r *AssetProcessingRuntime) Run(ctx context.Context) error {
 // WaitForStartup waits until historical EVT replay has completed.
 func (r *AssetProcessingRuntime) WaitForStartup(ctx context.Context) error {
 	return r.assets.Projector().WaitForStartup(ctx)
-}
-
-// WaitForEvent waits until the asset projection has observed a queue delivery.
-func (r *AssetProcessingRuntime) WaitForEvent(ctx context.Context, subject string, seq uint64) error {
-	return r.assets.Projector().WaitFor(ctx, events.SubjectPosition(subject, seq))
-}
-
-// AssetState returns the worker's projected lifecycle view.
-func (r *AssetProcessingRuntime) AssetState(assetID string) AssetState {
-	return r.core.GetAssetState(assetID)
 }

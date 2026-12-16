@@ -1,54 +1,52 @@
 {
   "name": "@chatto/client",
-  "private": true,
-  "version": "0.1.0",
+  "version": "0.6.0",
   "description": "Framework-neutral Chatto client: connections, realtime projection, and reactive stores",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "sideEffects": [
-    "./src/svelte/index.ts",
-    "./dist/svelte/index.js"
+    "./src/svelte/index.ts"
   ],
   "exports": {
-    ".": {
-      "@chatto/source": "./src/index.ts",
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./svelte": {
-      "@chatto/source": "./src/svelte/index.ts",
-      "types": "./dist/svelte/index.d.ts",
-      "import": "./dist/svelte/index.js"
-    },
-    "./reactivity": {
-      "@chatto/source": "./src/reactivity/index.ts",
-      "types": "./dist/reactivity/index.d.ts",
-      "import": "./dist/reactivity/index.js"
-    },
-    "./*": {
-      "@chatto/source": "./src/*.ts",
-      "types": "./dist/*.d.ts",
-      "import": "./dist/*.js"
-    },
+    ".": "./src/index.ts",
+    "./svelte": "./src/svelte/index.ts",
+    "./reactivity": "./src/reactivity/index.ts",
+    "./*": "./src/*.ts",
     "./package.json": "./package.json"
   },
   "files": [
-    "dist",
+    "src",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "check": "tsc -p tsconfig.json --noEmit && node scripts/generate-types.mjs --check",
+    "build": "node scripts/build.mjs",
+    "prepack": "pnpm run build",
+    "test:package": "node scripts/test-package.mjs",
+    "check:release": "node scripts/check-release.mjs",
+    "check": "tsc -p tsconfig.json && tsc -p tsconfig.strict.json && node scripts/generate-types.mjs --check && node --test scripts/check-release.test.mjs",
     "test": "vitest run --coverage",
     "lint": "eslint ."
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chattocorp/chatto.git",
+    "directory": "packages/chatto-client"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org",
+    "directory": "dist",
+    "linkDirectory": false
   },
   "dependencies": {
     "@bufbuild/protobuf": "^1.10.1",
     "@chatto/api-types": "workspace:*",
     "@connectrpc/connect": "^1.7.0",
     "@connectrpc/connect-web": "^1.7.0",
+    "gemoji": "^8.1.0",
     "js-sha256": "^1.0.0",
+    "lru-cache": "^11.5.1",
     "semver": "^7.8.5"
   },
   "peerDependencies": {
@@ -69,7 +67,7 @@
     "eslint-config-prettier": "^10.1.8",
     "globals": "^17.12.0",
     "happy-dom": "^20.14.5",
-    "svelte": "^5.57.1",
+    "svelte": "^5.57.2",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.70.1",
     "vitest": "^4.1.10"

@@ -9,16 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/evtstream"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/natsruntime"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/jobs"
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/evtstream"
-	"hmans.de/authling/internal/keyvault"
-	"hmans.de/authling/internal/logging"
-	"hmans.de/authling/internal/natsruntime"
-	corev1 "hmans.de/authling/internal/pb/authling/core/v1"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/chatto/pkg/events"
 )
 
 func created(id, user, data string) *corev1.Event {
@@ -32,6 +32,60 @@ func released(id, request string) *corev1.Event {
 }
 func completed(id, request string) *corev1.Event {
 	return &corev1.Event{Id: "evt_complete", CreatedAt: timestamppb.Now(), Event: &corev1.Event_AccountErased{AccountErased: &corev1.AccountErasedEvent{AccountId: id, ErasureRequestEventId: request}}}
+}
+
+func TestErasureInternedAccountsStayAlignedAcrossReplay(t *testing.T) {
+	history := []*corev1.Event{
+		created("acc_a", "uk_a", "dk_a"),
+		created("acc_b", "uk_b", "dk_b"),
+		requested("acc_a", "uk_a", "dk_a"),
+		released("acc_a", "evt_request"),
+		completed("acc_a", "evt_request"),
+	}
+	var wantA, wantB State
+	for replay := range 2 {
+		p := NewProjection()
+		if _, found := p.Get("acc_unknown"); found || p.accountIDs.Len() != 0 {
+			t.Fatal("unknown read allocated an account")
+		}
+		if err := p.Apply(requested("acc_unknown", "uk_unknown", "dk_unknown"), 1); err == nil {
+			t.Fatal("accepted erasure of an unknown account")
+		}
+		if p.accountIDs.Len() != 0 || len(p.accounts) != 0 {
+			t.Fatal("rejected history allocated an account")
+		}
+		for i, event := range history {
+			if err := p.Apply(event, uint64(i+2)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.Apply(created("acc_b", "uk_b", "dk_b"), 10); err == nil {
+			t.Fatal("accepted duplicate account")
+		}
+		a, foundA := p.Get("acc_a")
+		b, foundB := p.Get("acc_b")
+		if !foundA || !foundB || !a.Complete || b.Complete ||
+			a.AccountID != "acc_a" || b.AccountID != "acc_b" ||
+			p.accountIDs.Len() != 2 || len(p.accounts) != 2 {
+			t.Fatal("typed account handles lost or aliased erasure state")
+		}
+		if replay == 0 {
+			wantA, wantB = a, b
+		} else if a != wantA || b != wantB {
+			t.Fatal("replay changed the public erasure state")
+		}
+	}
+}
+
+func TestErasureRejectsMisalignedAccountsWithoutAllocating(t *testing.T) {
+	p := NewProjection()
+	p.accounts = append(p.accounts, State{AccountID: "acc_orphan"})
+	if err := p.Apply(created("acc_a", "uk_a", "dk_a"), 1); err == nil {
+		t.Fatal("accepted an account while handles and records were out of step")
+	}
+	if _, found := p.Get("acc_a"); found || p.accountIDs.Len() != 0 {
+		t.Fatal("rejected account creation allocated a handle")
+	}
 }
 
 func TestErasureIndexRejectsSubstitutionAndInvalidOrder(t *testing.T) {
@@ -100,7 +154,7 @@ func TestDurableWorkerResumesPartialDestructionAndDuplicateDelivery(t *testing.T
 		t.Fatal(err)
 	}
 	clear(key)
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	pub := evtstream.NewPublisher(events.NewEncodedEventLog(js, stream, logger))
 	// The index validates key ownership without decrypting protected fields.
 	creation := created("acc_test", user, data)
@@ -116,7 +170,10 @@ func TestDurableWorkerResumesPartialDestructionAndDuplicateDelivery(t *testing.T
 		t.Fatal(err)
 	}
 	projection := NewProjection()
-	handle := events.NewDecodedProjectionHandle(js, stream, projection, evtstream.Decode, logger)
+	handle, err := events.NewDecodedProjectionHandle(js, stream, projection, evtstream.Decode, events.ProjectorOptions{Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	runErr := make(chan error, 1)
@@ -132,14 +189,26 @@ func TestDurableWorkerResumesPartialDestructionAndDuplicateDelivery(t *testing.T
 	if _, err := pub.AppendAccountErasure(ctx, requested("acc_test", user, data), released("acc_test", "evt_request"), tail, 0); err != nil {
 		t.Fatal(err)
 	}
+	jobStream, err := storage.OpenJobs(ctx, js, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, err := jobs.New(js, jobStream, jobs.Options{SubjectPrefix: storage.JobSubjectPrefix, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobsConsumer, err := jobStream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: storage.JobsConsumerName, FilterSubjects: queue.FilterSubjects(JobType), AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	service := New(pub, handle, vault)
-	if err := service.ConfigureWorker(ctx, stream, logger, func(context.Context, State) error { return nil }); err != nil {
+	if err := service.ConfigureWorker(ctx, stream, queue, logger, func(context.Context, State) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.Complete(ctx, "acc_test"); err == nil {
 		t.Fatal("purge failure not observed")
 	}
-	if _, err := stores.Keys.Get(ctx, user); !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+	if _, err := stores.Keys.Get(ctx, user); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("user key remained: %v", err)
 	}
 	if _, err := stores.Keys.Get(ctx, data); err != nil {
@@ -147,13 +216,14 @@ func TestDurableWorkerResumesPartialDestructionAndDuplicateDelivery(t *testing.T
 	}
 	// A fresh service shares the durable consumer and processes the unacked request.
 	replacement := New(pub, handle, keyvault.New(stores.Keys))
-	if err := replacement.ConfigureWorker(ctx, stream, logger, func(context.Context, State) error { return nil }); err != nil {
+	if err := replacement.ConfigureWorker(ctx, stream, queue, logger, func(context.Context, State) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	workerCtx, stopWorker := context.WithCancel(ctx)
-	workerErr := make(chan error, 1)
+	workerErr := make(chan error, 2)
 	go func() { workerErr <- replacement.Run(workerCtx) }()
-	defer func() { stopWorker(); <-workerErr }()
+	go func() { workerErr <- queue.Work(workerCtx, jobsConsumer, replacement.Effect().Handle, 1) }()
+	defer func() { stopWorker(); <-workerErr; <-workerErr }()
 	for {
 		state, _ := projection.Get("acc_test")
 		if state.Complete {
@@ -165,7 +235,7 @@ func TestDurableWorkerResumesPartialDestructionAndDuplicateDelivery(t *testing.T
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if _, err := stores.Keys.Get(ctx, data); !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+	if _, err := stores.Keys.Get(ctx, data); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("data key remained: %v", err)
 	}
 	tail, err = pub.AccountTail(ctx, "acc_test")

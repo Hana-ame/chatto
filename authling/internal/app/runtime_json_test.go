@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/pkg/datacrypto"
 	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/authling/internal/keyvault"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/chatto/pkg/datacrypto"
 )
 
 // This test uses the pre-codec envelope and primitive directly. It checks both
@@ -138,7 +138,7 @@ func TestRuntimeServicesReadLegacyJSONEnvelopes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := storage.UpdateKeyWithTTL(t.Context(), js, storage.RuntimeStateBucket, storageKey, legacy, entry.Revision(), time.Minute); err != nil {
+				if _, err := stores.RuntimeState.UpdateWithTTL(t.Context(), storageKey, legacy, entry.Revision(), time.Minute); err != nil {
 					t.Fatal(err)
 				}
 				rewritten++

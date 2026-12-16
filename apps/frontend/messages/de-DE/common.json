@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "Quelltext",
+    "code_render": "Darstellung",
+    "code_render_failed": "Vorschau nicht verfügbar. Der Quelltext ist weiterhin verfügbar.",
+    "keyboard_shortcuts": {
+      "description": "Wähle Tasten für häufige Aktionen",
+      "system": "Systemweite Tastenkürzel",
+      "push_to_talk": "Push-to-Talk",
+      "toggle_mute": "Mikrofon stummschalten oder aktivieren",
+      "record": "Drücke {modifier} oder {alternative} mit einer Taste",
+      "unavailable": "Tastenkürzel nicht verfügbar. Wähle eine andere Kombination.",
+      "reset": "Zurücksetzen",
+      "title": "Tastenkürzel",
+      "app": "App",
+      "undo": "Rückgängig",
+      "redo": "Wiederholen",
+      "new_line": "Neue Zeile",
+      "edit_last": "Letzte Nachricht bearbeiten (leerer Entwurf)",
+      "complete": "Erwähnung oder Emoji vervollständigen"
+    },
+    "action_unavailable": "Diese Aktion ist derzeit nicht verfügbar.",
+    "edit": "Bearbeiten",
+    "copy_failed": "Kopieren in die Zwischenablage fehlgeschlagen. Markiere den Text und kopiere ihn manuell.",
     "cancel": "Abbrechen",
     "close_sidebar": "Seitenleiste schließen",
     "or": "oder",
@@ -21,13 +43,14 @@
     "password_placeholder": "Dein Passwort",
     "email_placeholder": "du@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "Mindestens 8 Zeichen",
+    "password_bytes_placeholder": "Passwort wählen",
     "password_confirm_placeholder": "Passwort erneut eingeben",
     "validation": {
       "email": "Bitte gib eine gültige E-Mail-Adresse ein",
-      "password_min": "Muss mindestens 8 Zeichen lang sein",
+      "password_min_bytes": "Das Passwort ist zu kurz",
+      "password_max": "Das Passwort ist zu lang",
       "username_min": "Muss mindestens 2 Zeichen lang sein",
-      "username_max": "Darf höchstens 32 Zeichen lang sein",
+      "username_max": "Darf höchstens {max} Zeichen lang sein",
       "username_charset": "Nur Buchstaben, Zahlen, Punkte, Bindestriche und Unterstriche",
       "username_end_alphanumeric": "Muss mit einem Buchstaben oder einer Zahl enden",
       "username_no_consecutive_periods": "Keine aufeinanderfolgenden Punkte erlaubt",
@@ -53,6 +76,11 @@
     "saved": "Gespeichert!",
     "rooms": "Räume",
     "copy_to_clipboard": "In Zwischenablage kopieren",
-    "copied_to_clipboard": "In Zwischenablage kopiert"
+    "copied_to_clipboard": "In Zwischenablage kopiert",
+    "user_search_placeholder": "Nach Login oder Anzeigename suchen...",
+    "no_users": "Keine Benutzer gefunden",
+    "user_id": "Benutzer-ID",
+    "reason": "Grund",
+    "message_of_the_day": "Nachricht des Tages"
   }
 }

@@ -3,9 +3,14 @@
 `@chatto/client` is the Chatto client: isolated client instances with their
 servers, realtime transports, and runtime; server data and its boundary
 events; ConnectRPC facades and sessions; and the request helpers and message
-loop for bots. The bundled frontend, ChattoBot, and the Runling
-examples use it. See
+loop for bots. The bundled frontend, Botto, and the Runling
+bot example use it. See
 [ADR-111](../../docs/adr/ADR-111-move-client-state-into-chatto-client.md).
+
+[docs/realtime.md](docs/realtime.md) records how the client and the bundled
+frontend use the realtime protocol. Keep it current when you change the
+transport, the projection, recovery, or resource reads. The server side is in
+[FDR-045](../../docs/fdr/FDR-045-realtime-event-stream.md).
 
 ## Boundary
 
@@ -64,9 +69,31 @@ examples use it. See
 ## Modules And Exports
 
 - Relative imports use `.js` extensions (NodeNext).
-- Every module is importable as `@chatto/client/<path>`. The `@chatto/source`
-  export condition resolves to TypeScript source for workspace consumers; Node
-  hosts use `dist/`. Run `mise build-chatto-client` before Node consumers.
+- Every module is importable as `@chatto/client/<path>`. The exports point to
+  TypeScript source in the workspace (ADR-116). Workspace consumers load it
+  through a compiling tool; plain Node cannot load it. Consumers type-check
+  the source with their own settings. `tsconfig.strict.json` applies
+  stricter settings, such as `noUncheckedIndexedAccess`, to the production
+  source, so that strict consumers such as Botto can check it; the package check runs it.
+- npm releases contain compiled JavaScript and declarations. `build` includes
+  the private API types and rewrites their imports in the output. `prepack`
+  builds the publication directory. `test:package` checks the tarball outside
+  the workspace. See `MAINTAINING.md` for release instructions.
+- Consumers and how they load the source:
+
+  | Consumer                                | Loader              |
+  | --------------------------------------- | ------------------- |
+  | `apps/frontend`: app, Vitest, Storybook | Vite                |
+  | `apps/frontend`: type checks            | svelte-check        |
+  | `apps/frontend/e2e`: Node bot test      | `node --import tsx` |
+  | Client package tests                    | Vitest              |
+  | Botto: `runling serve`                  | jiti                |
+  | Botto: tests                            | Vitest              |
+  | Runling bot example: `runling serve`    | jiti                |
+  | Runling bot example: tests              | `node --import tsx` |
+
+  Before you add a consumer, make sure that it uses a tool that compiles
+  TypeScript.
 - The root entry has the public API: `createClient`, `Server`,
   `createApi`, the request helpers, and their types. `src/types.ts` and
   `src/types/admin.ts` re-export `@chatto/api-types`; regenerate them with

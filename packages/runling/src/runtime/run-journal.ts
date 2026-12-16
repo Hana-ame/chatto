@@ -16,11 +16,10 @@ export type RunSource = 'webhook' | 'web' | 'source' | 'cli';
 
 export interface RunSummary {
   id: string;
+  /** Optional plain-text display title, updated by run.title events. */
+  title?: string;
   /** Human-readable, journal-local reference. Older journals use their UUID. */
   reference?: string;
-  /** Read-only compatibility with journals written by the removed resume feature. */
-  recovery?: { name: string; version: number };
-  attempt?: number;
   /** Webhook or source name; `cli` for command-line runs. */
   webhook: string;
   workflow: string;
@@ -32,9 +31,14 @@ export interface RunSummary {
   pid?: number;
   status: RunStatus;
   startedAt: number;
+  /** Console projection only: current execution start when startedAt covers the full history. */
+  executionStartedAt?: number;
   finishedAt?: number;
   durationMs?: number;
+  /** Total usage across all execution attempts. */
   usage: TokenUsage;
+  /** Usage before the current attempt; added once to attempt-scoped journal records. */
+  previousUsage?: TokenUsage;
 }
 
 export interface RunDetail extends RunSummary {
@@ -44,11 +48,10 @@ export interface RunDetail extends RunSummary {
   events: RunlingEvent[];
 }
 
-/** One journal line. The first line is always `started`. Event timestamps are milliseconds
- * since the run started. */
+/** One journal line. Each execution attempt starts with `started`, also after recovery under
+ * the same run ID. Event timestamps are milliseconds since that attempt started. */
 export type RunRecord =
   | { type: 'started'; run: RunDetail }
-  | { type: 'resumed'; attempt: number; resumedAt: number }
   | { type: 'event'; event: RunlingEvent }
   | {
       type: 'finished';
@@ -60,9 +63,11 @@ export type RunRecord =
       error: string | null;
     };
 
-/** Journal directory for a project. Projects that still have only the legacy `.factory/runs`
- * directory keep using it. */
+/** Journal directory for an explicit instance or a project. Without RUNLING_DATA_DIRECTORY,
+ * projects that still have only the legacy `.factory/runs` directory keep using it. */
 export async function runJournalDirectory(cwd: string): Promise<string> {
+  if (process.env.RUNLING_DATA_DIRECTORY)
+    return resolve(cwd, process.env.RUNLING_DATA_DIRECTORY, 'runs');
   const current = resolve(cwd, '.runling/runs');
   const legacy = resolve(cwd, '.factory/runs');
   for (const path of [current, legacy]) {
@@ -111,12 +116,17 @@ export const eventRecord = (event: RunlingEvent, base: number): RunRecord => ({
   event: { ...event, timestamp: Math.max(0, event.timestamp - base) }
 });
 
-/** Create the journal file with its `started` record. Fails if the file exists. */
-export async function createRunJournal(directory: string, run: RunDetail): Promise<RunJournal> {
+/** Create a journal with its `started` record. Recovery appends another attempt to an existing
+ * journal after its caller repairs any truncated tail. Normal creation requires a new file. */
+export async function createRunJournal(
+  directory: string,
+  run: RunDetail,
+  resume = false
+): Promise<RunJournal> {
   await mkdir(directory, { recursive: true });
   const path = resolve(directory, `${run.id}.jsonl`);
   await writeFile(path, `${JSON.stringify({ type: 'started', run } satisfies RunRecord)}\n`, {
-    flag: 'wx',
+    flag: resume ? 'a' : 'wx',
     mode: 0o600
   });
   let queue = Promise.resolve();
@@ -133,9 +143,17 @@ export async function createRunJournal(directory: string, run: RunDetail): Promi
 
 /** Read journal records with their byte lengths. An incomplete final line is skipped, and its
  * offset is kept, so that a reader can truncate it. */
-export async function* readRunJournal(path: string) {
+export async function* readRunJournal(
+  path: string,
+  options: { end?: number; signal?: AbortSignal } = {}
+) {
+  if (options.end === 0) return;
   let buffer = '';
-  for await (const chunk of createReadStream(path, { encoding: 'utf8' })) {
+  for await (const chunk of createReadStream(path, {
+    encoding: 'utf8',
+    signal: options.signal,
+    end: options.end === undefined ? undefined : options.end - 1
+  })) {
     buffer += chunk;
     let end: number;
     while ((end = buffer.indexOf('\n')) !== -1) {

@@ -1,6 +1,7 @@
 package assets
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -21,9 +22,13 @@ import (
 const (
 	// DefaultMaxUploadSize is the default maximum size for uploaded files (25 MB).
 	DefaultMaxUploadSize int64 = 25 * 1024 * 1024
-	// MaxAvatarDim is the maximum dimension for avatar images.
+	// MaxAvatarDim is the maximum dimension of the remote provider-avatar
+	// preview preset.
 	MaxAvatarDim = 256
-	// MaxLogoDim is the maximum dimension for space logo images.
+	// MaxAvatarStoreDim is the maximum dimension of a stored avatar. Clients
+	// get smaller sizes through signed transform URLs.
+	MaxAvatarStoreDim = 512
+	// MaxLogoDim is the maximum dimension for server logo images.
 	MaxLogoDim = 512
 	// MaxBannerWidth is the maximum width for space banner images (4:3 aspect ratio).
 	MaxBannerWidth = 768
@@ -92,84 +97,147 @@ func readAndValidateImage(input io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 func validateDecodedImageSize(data []byte) error {
-	// 【本地改动 2026-09-12】改用 imageDimensions 而不是 image.DecodeConfig:
-	// 本包的 nativewebp 会向 image 包注册 WebP 解码器,但 AVIF/HEIC 在 Go 里
-	// 仍然没有解码器,旧实现在这里一律报 "image: unknown format"——用户上传
-	// 的 AVIF(2026-09-02 前本仓库附件的存储格式)或 iPhone 的 HEIC 就直接
-	// 传不上去,这是本次策略重写要修的根因。imageDimensions 先试注册解码器,
-	// 失败再手写读 ISO-BMFF 头。解析不出尺寸仍然是硬错误:尺寸/像素上限是
-	// 资源上限(防压缩炸弹),不能因为格式新就跳过。
-	width, height, ok := imageDimensions(data)
-	if !ok {
-		return fmt.Errorf("failed to decode image configuration: unrecognized image format")
+	_, err := InspectImage(bytes.NewReader(data))
+	return err
+}
+
+// ImageInfo describes an image from its headers, without its pixel data.
+type ImageInfo struct {
+	// Width and Height are the display dimensions after EXIF orientation.
+	Width  int
+	Height int
+	// Format is the name of the decoder, for example "jpeg", "png", or "gif".
+	Format string
+	// Frames is the number of GIF frames. It is 0 for other formats.
+	Frames int
+}
+
+// InspectImage reads the image headers from r and applies the decoded-size
+// limits. It does not decode pixel data, so its memory use does not increase
+// with the image dimensions. It starts at the beginning of r and leaves the
+// read position undefined.
+//
+// InspectImage does not prove that the pixel data is valid. A decoder that
+// later reads the pixels can still fail.
+func InspectImage(r io.ReadSeeker) (ImageInfo, error) {
+	return inspectImage(r, true)
+}
+
+// InspectImageForVideo inspects headers like InspectImage, but does not apply
+// the GIF frame-count and cumulative-pixel limits used by image decoders.
+// Canvas and per-frame size limits still apply. It does not decode pixels or
+// retain frames. Callers must bound the input bytes and send animated GIFs to
+// the video processor, which applies its own processing time limit.
+func InspectImageForVideo(r io.ReadSeeker) (ImageInfo, error) {
+	return inspectImage(r, false)
+}
+
+func inspectImage(r io.ReadSeeker, enforceAnimationLimits bool) (ImageInfo, error) {
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return ImageInfo{}, fmt.Errorf("rewind image: %w", err)
 	}
-	if width > MaxDecodedImageDimension || height > MaxDecodedImageDimension {
-		return fmt.Errorf("image dimensions %dx%d exceed the supported limit", width, height)
+	config, format, err := imageorient.DecodeConfig(bufio.NewReader(r))
+	if err != nil {
+		// 【本地改动 2026-12-13 合并上游】上游的 inspectImage 用
+		// imageorient.DecodeConfig 只读文件头，Go 没有 AVIF 解码器，AVIF（含动画
+		// avis）会在这里硬失败——而 AVIF 正是 fork room 附件的存储格式
+		// （attachment_image.go 产出的原尺寸 AVIF），把聊天里的图存下来再传回去
+		// 就会被拒。兜底：回到开头读全字节（调用方已限制上传体积），用 fork 的
+		// imageDimensions（注册解码器 → ISO-BMFF ispe 解析）取尺寸，仍然执行同样的
+		// 尺寸/像素上限；读不出尺寸保持硬错误。这条路径上不再调用 validateHEICStill
+		// （fork 一直允许 HEIC 原样存储）。
+		if _, serr := r.Seek(0, io.SeekStart); serr == nil {
+			if data, rerr := io.ReadAll(r); rerr == nil {
+				if width, height, ok := imageDimensions(data); ok {
+					if width > MaxDecodedImageDimension || height > MaxDecodedImageDimension {
+						return ImageInfo{}, fmt.Errorf("image dimensions %dx%d exceed the supported limit", width, height)
+					}
+					if pixels := int64(width) * int64(height); pixels > MaxDecodedImagePixels {
+						return ImageInfo{}, fmt.Errorf("image contains %d pixels, exceeding the supported limit of %d", pixels, MaxDecodedImagePixels)
+					}
+					format := "unknown"
+					switch DetectContentType(data) {
+					case "image/avif":
+						format = "avif"
+					case "image/heic":
+						format = "heic"
+					}
+					return ImageInfo{Width: width, Height: height, Format: format}, nil
+				}
+			}
+		}
+		return ImageInfo{}, fmt.Errorf("failed to decode image configuration: %w", err)
 	}
-	pixels := int64(width) * int64(height)
-	if pixels > MaxDecodedImagePixels {
-		return fmt.Errorf("image contains %d pixels, exceeding the supported limit of %d", pixels, MaxDecodedImagePixels)
-	}
-	if len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a") {
-		if _, err := inspectGIFFrames(data); err != nil {
-			return err
+	if format == "heic" {
+		if err := validateHEICStill(r); err != nil {
+			return ImageInfo{}, err
 		}
 	}
-	return nil
+	if config.Width <= 0 || config.Height <= 0 || config.Width > MaxDecodedImageDimension || config.Height > MaxDecodedImageDimension {
+		return ImageInfo{}, fmt.Errorf("image dimensions %dx%d exceed the supported limit", config.Width, config.Height)
+	}
+	pixels := int64(config.Width) * int64(config.Height)
+	if pixels > MaxDecodedImagePixels {
+		return ImageInfo{}, fmt.Errorf("image contains %d pixels, exceeding the supported limit of %d", pixels, MaxDecodedImagePixels)
+	}
+	info := ImageInfo{Width: config.Width, Height: config.Height, Format: format}
+	if format == "gif" {
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			return ImageInfo{}, fmt.Errorf("rewind image: %w", err)
+		}
+		if info.Frames, err = inspectGIFFrames(r, enforceAnimationLimits); err != nil {
+			return ImageInfo{}, err
+		}
+	}
+	return info, nil
+}
+
+// IsAnimatedWebP reports whether data is an extended WebP file with the
+// animation flag set. The flags are the first byte of the VP8X chunk payload.
+// The registered WebP decoder (golang.org/x/image/webp, through nativewebp)
+// reads the canvas size of such a file but cannot decode its frames.
+func IsAnimatedWebP(data []byte) bool {
+	const animationFlag = 1 << 1
+	return len(data) > 20 && string(data[12:16]) == "VP8X" && data[20]&animationFlag != 0
 }
 
 // inspectGIFFrames walks GIF block framing without decompressing image data,
-// allowing frame and per-frame dimension limits to be enforced before DecodeAll.
-func inspectGIFFrames(data []byte) (int, error) {
-	if len(data) < 13 {
+// allowing size limits to be enforced before decoding. Video admission keeps
+// canvas and per-frame limits but does not retain all frames in memory.
+func inspectGIFFrames(input io.Reader, enforceAnimationLimits bool) (int, error) {
+	r := bufio.NewReader(input)
+	var header [13]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return 0, fmt.Errorf("invalid GIF header")
 	}
-	offset := 13
-	packed := data[10]
-	if packed&0x80 != 0 {
-		offset += 3 * (1 << ((packed & 0x07) + 1))
-	}
-	if offset > len(data) {
+	if err := skipGIFColorTable(r, header[10]); err != nil {
 		return 0, fmt.Errorf("invalid GIF color table")
 	}
 
 	frames := 0
 	var cumulativePixels int64
-	skipSubBlocks := func() error {
-		for {
-			if offset >= len(data) {
-				return io.ErrUnexpectedEOF
-			}
-			size := int(data[offset])
-			offset++
-			if size == 0 {
-				return nil
-			}
-			if size > len(data)-offset {
-				return io.ErrUnexpectedEOF
-			}
-			offset += size
+	for {
+		marker, err := r.ReadByte()
+		if err != nil {
+			return 0, io.ErrUnexpectedEOF
 		}
-	}
-
-	for offset < len(data) {
-		switch data[offset] {
+		switch marker {
 		case 0x3b: // trailer
 			return frames, nil
 		case 0x21: // extension
-			offset += 2 // introducer and label
-			if offset > len(data) {
+			if _, err := r.ReadByte(); err != nil { // label
 				return 0, io.ErrUnexpectedEOF
 			}
-			if err := skipSubBlocks(); err != nil {
+			if err := skipGIFSubBlocks(r); err != nil {
 				return 0, fmt.Errorf("invalid GIF extension: %w", err)
 			}
 		case 0x2c: // image descriptor
-			if offset+10 > len(data) {
+			var descriptor [9]byte
+			if _, err := io.ReadFull(r, descriptor[:]); err != nil {
 				return 0, io.ErrUnexpectedEOF
 			}
-			width := int(binary.LittleEndian.Uint16(data[offset+5 : offset+7]))
-			height := int(binary.LittleEndian.Uint16(data[offset+7 : offset+9]))
+			width := int(binary.LittleEndian.Uint16(descriptor[4:6]))
+			height := int(binary.LittleEndian.Uint16(descriptor[6:8]))
 			if width <= 0 || height <= 0 || width > MaxDecodedImageDimension || height > MaxDecodedImageDimension {
 				return 0, fmt.Errorf("GIF frame dimensions %dx%d exceed the supported limit", width, height)
 			}
@@ -179,26 +247,47 @@ func inspectGIFFrames(data []byte) (int, error) {
 			}
 			frames++
 			cumulativePixels += framePixels
-			if frames > MaxAnimatedImageFrames || cumulativePixels > MaxAnimatedImageCumulativePixels {
+			if enforceAnimationLimits && (frames > MaxAnimatedImageFrames || cumulativePixels > MaxAnimatedImageCumulativePixels) {
 				return 0, fmt.Errorf("animated image exceeds supported frame limits")
 			}
-			packed := data[offset+9]
-			offset += 10
-			if packed&0x80 != 0 {
-				offset += 3 * (1 << ((packed & 0x07) + 1))
-			}
-			if offset >= len(data) {
+			if err := skipGIFColorTable(r, descriptor[8]); err != nil {
 				return 0, io.ErrUnexpectedEOF
 			}
-			offset++ // LZW minimum code size
-			if err := skipSubBlocks(); err != nil {
+			if _, err := r.ReadByte(); err != nil { // LZW minimum code size
+				return 0, io.ErrUnexpectedEOF
+			}
+			if err := skipGIFSubBlocks(r); err != nil {
 				return 0, fmt.Errorf("invalid GIF image data: %w", err)
 			}
 		default:
-			return 0, fmt.Errorf("invalid GIF block marker 0x%x", data[offset])
+			return 0, fmt.Errorf("invalid GIF block marker 0x%x", marker)
 		}
 	}
-	return 0, io.ErrUnexpectedEOF
+}
+
+// skipGIFColorTable skips the color table that the packed field declares.
+func skipGIFColorTable(r *bufio.Reader, packed byte) error {
+	if packed&0x80 == 0 {
+		return nil
+	}
+	_, err := r.Discard(3 * (1 << ((packed & 0x07) + 1)))
+	return err
+}
+
+// skipGIFSubBlocks skips a chain of data sub-blocks, including its terminator.
+func skipGIFSubBlocks(r *bufio.Reader) error {
+	for {
+		size, err := r.ReadByte()
+		if err != nil {
+			return io.ErrUnexpectedEOF
+		}
+		if size == 0 {
+			return nil
+		}
+		if _, err := r.Discard(int(size)); err != nil {
+			return io.ErrUnexpectedEOF
+		}
+	}
 }
 
 func decodeBoundedImage(input io.Reader, cfg Config) (image.Image, error) {
@@ -264,7 +353,7 @@ func DetectImageContentType(data []byte) string {
 
 // IsAnimatedGIF checks if the given bytes represent an animated GIF (more than 1 frame).
 func IsAnimatedGIF(data []byte) bool {
-	frames, err := inspectGIFFrames(data)
+	frames, err := inspectGIFFrames(bytes.NewReader(data), true)
 	return err == nil && frames > 1
 }
 
@@ -275,13 +364,29 @@ func ProcessAvatarImage(input io.Reader) (io.Reader, error) {
 	return ProcessAvatarImageWithConfig(input, DefaultConfig())
 }
 
-// ProcessAvatarImageWithConfig 从输入 reader 读图,缩放到 MaxAvatarDim 范围内
+// ProcessAvatarImageWithConfig 从输入 reader 读图,缩放到 MaxAvatarStoreDim 范围内
 // 并保持宽高比,编码为 WebP。输入超过 cfg.MaxUploadSize 时报错。
 // 【本地改动 32e1f566 + 2026-09-02 + 2026-09-13】此路径刻意与 room 附件的
 // AVIF 管线分开(附件原尺寸存储,服务端资产缩放到上限后存储),但同属
 // 「上传期编码一次」这条策略:头像在上传时就压缩好,请求期不再缩放重编码。
+// 【本地改动 2026-12-13 合并上游 · 修正】上游新增 MaxAvatarStoreDim = 512 作为
+// 存储头像上限，MaxAvatarDim = 256 只用于远程 provider 头像预览 preset。合并时
+// 误用 MaxAvatarDim，导致 TestProcessAvatarImage_PreservesAspectRatio 期望
+// 512x256 实得 256x128。改用 MaxAvatarStoreDim（编码管线仍走 fork 的
+// processServerAssetImage）。
 func ProcessAvatarImageWithConfig(input io.Reader, cfg Config) (io.Reader, error) {
-	return processServerAssetImage(input, MaxAvatarDim, MaxAvatarDim, cfg)
+	return processServerAssetImage(input, MaxAvatarStoreDim, MaxAvatarStoreDim, cfg)
+}
+
+// ProcessAvatarImageToDim works like ProcessAvatarImageWithConfig, but fits the
+// image within maxDim x maxDim. Callers with a byte budget, such as the
+// development seed, use a smaller dimension.
+// 【本地改动 2026-12-13 合并上游】上游的实现是 decodeBoundedImage + resizeToFit +
+// nativewebp 无损编码；fork 的服务端资产统一走 processServerAssetImage（上传期
+// 缩放 + 有损 WebP，ffmpeg libwebp 优先，失败回退 Go + nativewebp），所以这里只
+// 借上游的 maxDim 参数，编码管线保持 fork 行为。
+func ProcessAvatarImageToDim(input io.Reader, cfg Config, maxDim int) (io.Reader, error) {
+	return processServerAssetImage(input, maxDim, maxDim, cfg)
 }
 
 // ProcessLogoImage reads an image from the input reader, resizes it to fit
@@ -485,6 +590,23 @@ func ProcessAttachmentImageWithConfig(input io.Reader, cfg Config) (*AttachmentI
 	}, nil
 }
 
+// ProcessLinkPreviewPoster encodes the first frame of data as a still WebP
+// image within MaxLinkPreviewWidth x MaxLinkPreviewHeight. Callers must bound
+// the input bytes and check data with InspectImageForVideo first. The GIF
+// decoder reads only the first frame, so the GIF frame-count and
+// cumulative-pixel limits of InspectImage do not apply here.
+func ProcessLinkPreviewPoster(data []byte) ([]byte, error) {
+	img, _, err := imageorient.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode image: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := nativewebp.Encode(&buf, resizeToFit(img, MaxLinkPreviewWidth, MaxLinkPreviewHeight), nil); err != nil {
+		return nil, fmt.Errorf("failed to encode to webp: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 // resizeToFit resizes an image to fit within the specified maximum width and height
 // while maintaining aspect ratio. If the image is already smaller, it's returned as-is.
 func resizeToFit(img image.Image, maxWidth, maxHeight int) image.Image {
@@ -547,9 +669,8 @@ func TransformImageWithOptions(data []byte, width, height int, fit FitMode, opti
 	if options.JPEGQuality < 1 || options.JPEGQuality > 100 {
 		return nil, fmt.Errorf("invalid JPEG quality: %d", options.JPEGQuality)
 	}
-	if int64(len(data)) > DefaultMaxUploadSize {
-		return nil, fmt.Errorf("image exceeds maximum size of %d bytes", DefaultMaxUploadSize)
-	}
+	// Stored assets already passed their upload byte limit. Decoder work is
+	// bounded by dimensions, pixels, and frames, not by the encoded file size.
 	if err := validateDecodedImageSize(data); err != nil {
 		return nil, err
 	}
@@ -769,10 +890,7 @@ func convertGIFLoopCount(gifLoop int) uint16 {
 	case gifLoop < 0:
 		return 1 // play once
 	default:
-		n := gifLoop + 1
-		if n > 65535 {
-			n = 65535
-		}
+		n := min(gifLoop+1, 65535)
 		return uint16(n)
 	}
 }

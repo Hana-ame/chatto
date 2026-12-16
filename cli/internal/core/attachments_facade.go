@@ -2,11 +2,17 @@ package core
 
 import (
 	"context"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
+	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"time"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 func (c *ChattoCore) UploadAttachment(
@@ -90,12 +96,12 @@ func (c *ChattoCore) GetTransformedServerAssetURL(key string, width, height int,
 }
 
 // 【本地改动 2026-08-23】带 {fn.ext} 尾段的 server 资产 transform URL。
+// 【本地改动 2026-12-13 合并上游】上游删除了 MediaModel.ImageCacheEnabled，
+// 本 facade 里的同名转发已无被调用方且会编译失败，随之删除；
+// GetTransformedServerAssetURLWithFilename 仍被 connectapi/link_previews.go
+// 使用，保留。
 func (c *ChattoCore) GetTransformedServerAssetURLWithFilename(key, filename string, width, height int, fit string) string {
 	return c.mediaModel.GetTransformedServerAssetURLWithFilename(key, filename, width, height, fit)
-}
-
-func (c *ChattoCore) ImageCacheEnabled() bool {
-	return c.mediaModel.ImageCacheEnabled()
 }
 
 func (c *ChattoCore) GetCachedResize(ctx context.Context, key string) ([]byte, error) {
@@ -104,6 +110,10 @@ func (c *ChattoCore) GetCachedResize(ctx context.Context, key string) ([]byte, e
 
 func (c *ChattoCore) StoreCachedResize(ctx context.Context, key string, data []byte) error {
 	return c.mediaModel.StoreCachedResize(ctx, key, data)
+}
+
+func (c *ChattoCore) StoreCachedResizeIfAbsent(ctx context.Context, key string, data []byte) error {
+	return c.mediaModel.StoreCachedResizeIfAbsent(ctx, key, data)
 }
 
 func (c *ChattoCore) RecordAssetProcessingStarted(ctx context.Context, actorID, roomID, messageEventID, assetID string) error {
@@ -192,11 +202,34 @@ func (c *ChattoCore) AssetMessageTarget(assetID string) (roomID, messageEventID 
 				return owner.RoomID, owner.MessageEventID, true
 			}
 		}
-		for _, hlsAssetID := range hlsDerivativeAssetIDs(video.GetHls()) {
-			if hlsAssetID == assetID {
-				return owner.RoomID, owner.MessageEventID, true
-			}
+		if slices.Contains(hlsDerivativeAssetIDs(video.GetHls()), assetID) {
+			return owner.RoomID, owner.MessageEventID, true
 		}
 	}
 	return "", "", false
+}
+
+// GetAssetCount returns the number of assets (attachments) on the server.
+func (c *ChattoCore) GetAssetCount(ctx context.Context) (int, error) {
+	store, err := c.mediaModel.GetAttachmentsStore(ctx)
+	if err != nil {
+		// If the bucket doesn't exist, return 0
+		return 0, nil
+	}
+
+	objects, err := store.List(ctx)
+	if err != nil {
+		// ErrNoObjectsFound means empty bucket, not an error
+		if errors.Is(err, jetstream.ErrNoObjectsFound) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("failed to list objects: %w", err)
+	}
+
+	count := 0
+	for range objects {
+		count++
+	}
+
+	return count, nil
 }

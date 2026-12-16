@@ -1,6 +1,6 @@
 package connectapi
 
-import apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+import apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 
 func apiPagination(page *apiv1.PageRequest, defaultLimit, maxLimit int) (int, int) {
 	limitVal := defaultLimit
@@ -29,9 +29,6 @@ func apiSlicePage[T any](items []T, limit, offset int) ([]T, int, bool) {
 	if offset >= total {
 		return []T{}, total, false
 	}
-	end := offset + limit
-	if end > total {
-		end = total
-	}
+	end := min(offset+limit, total)
 	return items[offset:end], total, end < total
 }

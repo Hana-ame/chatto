@@ -1,13 +1,12 @@
 {
   "ui": {
+    "help": "Hulp",
     "toggle_sidebar": "Zijbalk aan-/uitzetten",
     "notifications": "Meldingen",
     "open_quick_switcher": "Open snelwisselaar",
-    "quick_switcher_shortcut": "Snelle overstap (Cmd+K)",
     "realtime_paused": "Realtime updates onderbroken. Opnieuw verbinding maken...",
     "update_available": "Er is een nieuwe versie beschikbaar",
     "reload": "Opnieuw laden",
-    "sign_out": "Meld u af",
     "close": "Sluiten",
     "auth_status": {
       "origin_title": "Sessie verlopen",
@@ -65,12 +64,14 @@
       "loading": "Laden..."
     },
     "image_modal": {
+      "open_larger": "Groter openen",
       "previous": "Vorige afbeelding",
       "next": "Volgende afbeelding",
       "fallback_alt": "Afbeelding",
       "zoom_in": "Inzoomen",
       "zoom_out": "Uitzoomen",
       "fit": "Passend maken",
+      "pause_animation": "Animatie pauzeren",
       "details": "Details",
       "file_type": "Bestandstype"
     },
@@ -80,7 +81,8 @@
     "combobox": {
       "loading": "Laden...",
       "empty": "Geen overeenkomsten",
-      "clear": "Duidelijk"
+      "clear": "Duidelijk",
+      "remove": "{label} verwijderen"
     },
     "expiry": {
       "24h": "24 uur",
@@ -93,8 +95,7 @@
       "error_future": "De vervaldatum moet in de toekomst liggen."
     },
     "form": {
-      "required": "Vereist",
-      "max_bytes": "Maximaal {max} bytes; sommige tekens gebruiken meer dan één byte."
+      "required": "Vereist"
     },
     "dates": {
       "today": "Vandaag",

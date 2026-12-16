@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"hmans.de/chatto/internal/assets"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/assets"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -99,14 +99,12 @@ func TestApplyBlueskyEmbedIncludesQuotedPostMedia(t *testing.T) {
 	fetcher := &Fetcher{
 		logger:       log.New(io.Discard),
 		assetsConfig: &assetsConfig,
-		newAssetID: func() string {
-			assetNumber++
-			return fmt.Sprintf("asset-%d", assetNumber)
-		},
 		imageClient: &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			return response(http.StatusOK, "image/png", pngData.String()), nil
 		})},
-		storeImage: func(_ context.Context, assetID string, _ []byte, _ string) (*evtv1.AssetRecord, error) {
+		storeImage: func(_ context.Context, _ []byte, _, _ string) (*evtv1.AssetRecord, error) {
+			assetNumber++
+			assetID := fmt.Sprintf("asset-%d", assetNumber)
 			return &evtv1.AssetRecord{
 				Id:      assetID,
 				Storage: &evtv1.AssetRecord_Nats{Nats: &evtv1.NATSAsset{Key: assetID}},
@@ -192,12 +190,12 @@ func TestApplyBlueskyEmbedUsesVideoThumbnail(t *testing.T) {
 			fetcher := &Fetcher{
 				logger:       log.New(io.Discard),
 				assetsConfig: &assetsConfig,
-				newAssetID:   func() string { return "asset-1" },
 				imageClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					fetchedURLs = append(fetchedURLs, req.URL.String())
 					return response(http.StatusOK, "image/png", pngData.String()), nil
 				})},
-				storeImage: func(_ context.Context, assetID string, _ []byte, _ string) (*evtv1.AssetRecord, error) {
+				storeImage: func(_ context.Context, _ []byte, _, _ string) (*evtv1.AssetRecord, error) {
+					assetID := "asset-1"
 					return &evtv1.AssetRecord{
 						Id:      assetID,
 						Storage: &evtv1.AssetRecord_Nats{Nats: &evtv1.NATSAsset{Key: assetID}},
@@ -271,6 +269,7 @@ func TestFetchBlueskyPostFallsBackToOpenGraph(t *testing.T) {
 			}
 			assert.Equal(t, postURL, req.URL.String())
 			return response(http.StatusOK, "text/html", `<html><head>
+				<link rel="alternate" type="application/json+oembed" href="https://other.example/preview">
 				<meta property="og:title" content="Fallback title">
 				<meta property="og:description" content="Fallback description">
 				<meta property="og:site_name" content="Bluesky Social">

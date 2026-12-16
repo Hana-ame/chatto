@@ -2,6 +2,7 @@ package http_server
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/url"
@@ -9,10 +10,11 @@ import (
 	"connectrpc.com/authn"
 	"connectrpc.com/connect"
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/discovery/v1/discoveryv1connect"
+	"github.com/chattocorp/chatto/cli/internal/search"
 	"github.com/gin-gonic/gin"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/search"
 )
 
 const connectAPIPrefix = connectapi.Prefix
@@ -40,7 +42,7 @@ func (s *HTTPServer) newOperatorAPIServer() *http.Server {
 func (s *HTTPServer) setupConnectAPIOnRouter(router gin.IRouter) {
 	api := s.connectAPI
 	if api == nil {
-		api = connectapi.New(s.core, s.config, s.version, connectapi.WithMessageSearchProviderClient(search.NewClient(s.nc)), connectapi.WithEmailSender(s.mailer))
+		api = connectapi.New(s.core, s.config, s.version, connectapi.WithMessageSearchProviderClient(search.NewClient(s.nc)), connectapi.WithEmailQueue(s.mailer))
 		s.connectAPI = api
 	}
 	authMiddleware := authn.NewMiddleware(authenticateConnectRequest, connectapi.HandlerOptionsForWebserver(s.config.Webserver)...)
@@ -54,6 +56,16 @@ func (s *HTTPServer) setupConnectAPIOnRouter(router gin.IRouter) {
 			panic("unknown ConnectRPC auth policy for " + handler.ServicePath)
 		}
 		s.mountConnectHandler(router, handler.ServicePath, serviceHandler)
+		if handler.ServicePath == "/"+discoveryv1connect.ServerDiscoveryServiceName+"/" {
+			// Serve the canonical response through the same codec and cache logic,
+			// without session hydration or caller-controlled RPC parameters.
+			router.GET(serverDiscoveryWellKnownPath, func(c *gin.Context) {
+				req := c.Request.Clone(connectapi.WithRequestBaseURL(c.Request.Context(), s.requestBaseURL(c.Request)))
+				req.URL.Path = discoveryv1connect.ServerDiscoveryServiceGetServerProcedure
+				req.URL.RawQuery = "connect=v1&encoding=json&message=%7B%7D"
+				serviceHandler.ServeHTTP(c.Writer, req)
+			})
+		}
 	}
 }
 
@@ -65,9 +77,12 @@ func (s *HTTPServer) setupOperatorConnectAPI(router gin.IRouter) {
 }
 
 func (s *HTTPServer) mountConnectHandler(router gin.IRouter, servicePath string, serviceHandler http.Handler) {
-	handler := http.StripPrefix(connectAPIPrefix, serviceHandler)
+	handler := http.StripPrefix(connectAPIPrefix, withEmptyConnectGETMessage(serviceHandler))
 	router.Any(connectAPIPrefix+servicePath+"*connectPath", func(c *gin.Context) {
 		req := s.injectUserIntoContext(c)
+		if s.requestIsSameOrigin(c.Request) {
+			req = req.WithContext(connectapi.WithRegistrationAdmissionCompleter(req.Context(), func(invitationID string) { clearRegistrationAdmission(c, invitationID) }))
+		}
 		req = req.WithContext(connectapi.WithRequestBaseURL(req.Context(), s.requestBaseURL(c.Request)))
 		req = req.WithContext(connectapi.WithBrowserSessionCreator(req.Context(), func(ctx context.Context, userID, source string) (connectapi.BrowserSession, error) {
 			return s.createConnectBrowserSession(c, userID, source)
@@ -81,6 +96,37 @@ func (s *HTTPServer) mountOperatorConnectHandler(router gin.IRouter, servicePath
 	router.Any(connectAPIPrefix+servicePath+"*connectPath", func(c *gin.Context) {
 		req := c.Request.WithContext(connectapi.WithRequestBaseURL(c.Request.Context(), s.requestBaseURL(c.Request)))
 		handler.ServeHTTP(c.Writer, req)
+	})
+}
+
+// withEmptyConnectGETMessage supplies an empty request when a caller omits
+// message on an uncompressed GET. Connect still enforces method safety and
+// request validation. Explicit messages and compressed requests pass unchanged.
+func withEmptyConnectGETMessage(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			next.ServeHTTP(w, r)
+			return
+		}
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err == nil && !query.Has("message") && !query.Has("compression") {
+			var message string
+			switch query.Get("encoding") {
+			case "json":
+				message = "{}"
+			case "proto":
+			default:
+				next.ServeHTTP(w, r)
+				return
+			}
+			if query.Get("base64") == "1" {
+				message = base64.RawURLEncoding.EncodeToString([]byte(message))
+			}
+			query.Set("message", message)
+			r = r.Clone(r.Context())
+			r.URL.RawQuery = query.Encode()
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

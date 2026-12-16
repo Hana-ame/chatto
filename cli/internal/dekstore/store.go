@@ -12,11 +12,10 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/encryption"
-	"hmans.de/chatto/internal/jetstreamutil"
-	"hmans.de/chatto/internal/kms"
-	runtimestatev1 "hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 const (
@@ -31,11 +30,11 @@ type Reader interface {
 }
 
 type Store struct {
-	kv     *events.KeyValue
+	kv     *jetstreamutil.KeyValue
 	logger *log.Logger
 }
 
-func New(kv *events.KeyValue, logger *log.Logger) *Store {
+func New(kv *jetstreamutil.KeyValue, logger *log.Logger) *Store {
 	if logger == nil {
 		logger = log.WithPrefix("dekstore")
 	}
@@ -94,7 +93,7 @@ func (s *Store) Create(ctx context.Context, dek *runtimestatev1.UserDataEncrypti
 	if err != nil {
 		return "", fmt.Errorf("failed to encode content key: %w", err)
 	}
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		ref, err := newRef()
 		if err != nil {
 			return "", err

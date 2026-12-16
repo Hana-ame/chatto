@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/cache_state/v1"
 	"strings"
 	"time"
+
+	cachestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/cache_state/v1"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 
-	"hmans.de/chatto/internal/jetstreamutil"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 )
 
 // Presence status constants used by public API and storage mappings.
@@ -187,7 +188,7 @@ func (s *PresenceModel) refreshPresence(ctx context.Context, userID string) erro
 }
 
 func (s *PresenceModel) writePresence(ctx context.Context, key string, data []byte, forceOverwrite bool) error {
-	for attempt := 0; attempt < maxPresenceWriteRetries; attempt++ {
+	for range maxPresenceWriteRetries {
 		entry, err := s.memoryCacheKV.Get(ctx, key)
 		if err != nil {
 			if errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -247,6 +248,14 @@ func (c *ChattoCore) GetUserPresence(ctx context.Context, userID string) (string
 // any replica.
 func (c *ChattoCore) GetUserPresences(ctx context.Context, userIDs []string) (map[string]string, error) {
 	return c.presenceModel.GetUserPresences(ctx, userIDs)
+}
+
+// ListPresences returns the effective public presence of each user who is
+// not offline, in ascending user ID order. It reads the process-wide watcher
+// state and applies the same privacy rules as GetUserPresences.
+// Authorization: the caller must verify that the user is authenticated.
+func (c *ChattoCore) ListPresences(ctx context.Context) ([]PresenceUpdate, error) {
+	return c.presenceModel.ListPresences(ctx)
 }
 
 // SetPresence writes/refreshes a user's live presence in MEMORY_CACHE.

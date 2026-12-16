@@ -5,9 +5,9 @@ import (
 	"errors"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type messageService struct {
@@ -16,11 +16,6 @@ type messageService struct {
 
 func (s *messageService) CreateMessage(ctx context.Context, req *connect.Request[apiv1.CreateMessageRequest]) (*connect.Response[apiv1.CreateMessageResponse], error) {
 	caller, err := requireCaller(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	linkPreview, err := s.api.core.ResolveLinkPreviewToken(ctx, req.Msg.GetLinkPreviewToken())
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +39,8 @@ func (s *messageService) CreateMessage(ctx context.Context, req *connect.Request
 		InReplyTo:              req.Msg.InReplyTo,
 		AlsoSendToChannel:      req.Msg.AlsoSendToChannel,
 		CreateThread:           req.Msg.CreateThread,
-		LinkPreview:            linkPreview,
+		LinkPreviewToken:       req.Msg.GetLinkPreviewToken(),
+		IdempotencyKey:         req.Msg.GetIdempotencyKey(),
 	})
 	if err != nil {
 		return nil, err

@@ -94,8 +94,10 @@ message MessageAttachment {
   // Signed URL for the original asset, when available.
   MessageAssetUrl asset_url = 6;
   // Signed URL for a thumbnail image, when available.
+  // GIFs routed to video processing use the generated video thumbnail. The URL
+  // is absent when that thumbnail is unavailable.
   MessageAssetUrl thumbnail_asset_url = 7;
-  // Video-specific processing metadata, when this attachment is a video.
+  // Video processing metadata for videos and animated GIFs.
   MessageVideoProcessing video_processing = 8;
   // User-provided description for accessibility and attachment details.
   // Absent when the attachment has no description.
@@ -127,6 +129,9 @@ message ThreadViewerState {
   // True when the thread contains replies after the current user's read
   // cursor, when known.
   optional bool has_unread_replies = 2;
+  // Earliest time the viewer may reply. Absent when disabled, expired, or
+  // bypassed. The root message starts its author's thread cooldown.
+  google.protobuf.Timestamp slow_mode_next_post_at = 4;
 }
 
 // Aggregated state for one message thread.
@@ -137,11 +142,10 @@ message ThreadSummary {
   int32 reply_count = 2;
   // Creation time of the most recent reply in this message's thread.
   google.protobuf.Timestamp last_reply_at = 3;
-  // Preview of up to five user IDs that have participated in this message's
-  // thread.
+  // Preview of up to twelve distinct current reply authors, excluding erased users.
+  // The root author appears first only if they have a current reply.
   repeated string participant_preview_user_ids = 4;
-  // Total number of distinct users that have participated in this message's
-  // thread.
+  // Total number of distinct current reply authors, excluding erased users.
   int32 participant_count = 5;
   // State resolved for the current user.
   ThreadViewerState viewer_state = 6;
@@ -154,6 +158,9 @@ message MessageViewerState {
   // starting the first reply to a root. Includes read access, room policy, and
   // broad or interaction-scoped posting authority. Absent when not resolved.
   optional bool can_reply_in_thread = 1;
+  // Earliest reply time in this message's canonical thread, including when
+  // the root has no replies. Absent when disabled, expired, or bypassed.
+  google.protobuf.Timestamp thread_slow_mode_next_post_at = 2;
 }
 
 // Renderable message data.

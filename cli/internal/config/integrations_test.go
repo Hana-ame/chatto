@@ -18,6 +18,7 @@ func TestReadConfig_SMTPPolicyFromEnv(t *testing.T) {
 	t.Cleanup(func() { os.Chdir(originalDir) })
 
 	t.Setenv("CHATTO_WEBSERVER_PORT", "4000")
+	t.Setenv("CHATTO_WEBSERVER_URL", "http://localhost:4000")
 	t.Setenv("CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	t.Setenv("CHATTO_CORE_SECRET_KEY", "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
 	t.Setenv("CHATTO_CORE_ASSETS_SIGNING_SECRET", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
@@ -83,73 +84,11 @@ func TestSMTPConfig_TLSPolicyOrDefault(t *testing.T) {
 	}
 }
 
-func TestChattoConfig_Validate_EnabledIntegrationsRequireWebserverURL(t *testing.T) {
-	tests := []struct {
-		name      string
-		modify    func(*ChattoConfig)
-		wantError string
-	}{
-		{
-			name: "SMTP",
-			modify: func(c *ChattoConfig) {
-				c.SMTP.Enabled = true
-				c.SMTP.Host = "smtp.example.com"
-				c.SMTP.Port = 587
-				c.SMTP.From = "noreply@example.com"
-			},
-			wantError: "webserver.url is required when SMTP is enabled",
-		},
-		{
-			name: "auth provider",
-			modify: func(c *ChattoConfig) {
-				c.Auth.Providers = []AuthProviderConfig{{
-					ID:           "hub",
-					Type:         AuthProviderTypeOpenIDConnect,
-					IssuerURL:    "https://id.example",
-					ClientID:     "chatto",
-					ClientSecret: "secret",
-				}}
-			},
-			wantError: "webserver.url is required when auth providers are configured",
-		},
-		{
-			name: "push",
-			modify: func(c *ChattoConfig) {
-				c.Push.Enabled = true
-				c.Push.VAPIDPublicKey = "public-key"
-				c.Push.VAPIDPrivateKey = "private-key"
-				c.Push.VAPIDSubject = "mailto:admin@example.com"
-			},
-			wantError: "webserver.url is required when push is enabled",
-		},
-		{
-			name: "LiveKit",
-			modify: func(c *ChattoConfig) {
-				c.LiveKit.Enabled = true
-				c.LiveKit.URL = "wss://livekit.example"
-				c.LiveKit.APIKey = "key"
-				c.LiveKit.APISecret = "secret"
-			},
-			wantError: "webserver.url is required when LiveKit is enabled",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := validTestConfig()
-			tt.modify(&cfg)
-			err := cfg.Validate()
-			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
-				t.Fatalf("Validate() error = %v, want to contain %q", err, tt.wantError)
-			}
-		})
-	}
-}
-
 func TestChattoConfig_Validate_SMTP(t *testing.T) {
 	baseConfig := func() ChattoConfig {
 		return ChattoConfig{
 			Webserver: WebserverConfig{
+				URL:                 "http://localhost:4000",
 				Port:                4000,
 				CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
@@ -372,6 +311,7 @@ func TestChattoConfig_Validate_Push(t *testing.T) {
 	baseConfig := func() ChattoConfig {
 		return ChattoConfig{
 			Webserver: WebserverConfig{
+				URL:                 "http://localhost:4000",
 				Port:                4000,
 				CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},

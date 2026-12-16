@@ -12,10 +12,10 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 
-	"hmans.de/chatto/internal/lease"
-	"hmans.de/chatto/internal/projectionsnapshot"
-	"hmans.de/chatto/internal/testutil"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/lease"
+	"github.com/chattocorp/chatto/cli/internal/projectionsnapshot"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 type fakeSnapshotWorkerLease struct {
@@ -338,8 +338,8 @@ func TestProjectionSnapshotWorkersDoNotOverlapPassesAndReleaseLease(t *testing.T
 		t.Fatal(err)
 	}
 	newLease := func(owner string) *lease.Lease {
-		result, err := lease.New(js, kv, lease.Options{
-			Name: "snapshot-worker-test", OwnerID: owner, Bucket: "SNAPSHOT_WORKER_LEASE_TEST",
+		result, err := lease.New(bindTestKeyValue(t, js, kv), lease.Options{
+			Name: "snapshot-worker-test", OwnerID: owner,
 			TTL: 2 * time.Second, RenewEvery: 200 * time.Millisecond, RetryEvery: 10 * time.Millisecond,
 		})
 		if err != nil {
@@ -411,8 +411,8 @@ func TestProjectionSnapshotWorkersShareS3ExpiryCooldown(t *testing.T) {
 	})
 	require.NoError(t, err)
 	newLease := func(name, owner string) *lease.Lease {
-		result, err := lease.New(js, kv, lease.Options{
-			Name: name, OwnerID: owner, Bucket: "SNAPSHOT_EXPIRY_COOLDOWN_TEST",
+		result, err := lease.New(bindTestKeyValue(t, js, kv), lease.Options{
+			Name: name, OwnerID: owner,
 			TTL: 2 * time.Second, RenewEvery: 200 * time.Millisecond,
 		})
 		require.NoError(t, err)

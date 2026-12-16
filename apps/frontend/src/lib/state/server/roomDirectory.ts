@@ -11,7 +11,15 @@ export type DirectoryRoom = {
   description?: string | null;
   archived: boolean;
   isUniversal: boolean;
+  /** True when access requires explicit membership. */
+  isPrivate?: boolean;
+  /** Default channel experience used to render the room icon. */
+  format?: RoomsListItem['format'];
   viewerCanJoinRoom: boolean;
+  /** Pending invitation from the canonical room projection; cleared when handled or expired. */
+  viewerInvitation?: RoomsListItem['viewerInvitation'];
+  /** When the room was created, as an ISO 8601 timestamp; null when unknown. */
+  createdAt?: string | null;
 };
 
 export type DirectoryRoomJoinPreview = {
@@ -66,7 +74,11 @@ export class RoomDirectoryStore {
         description: room.description,
         archived: false,
         isUniversal: room.isUniversal,
-        viewerCanJoinRoom: room.viewerCanJoinRoom
+        isPrivate: room.isPrivate,
+        format: room.format,
+        viewerCanJoinRoom: room.viewerCanJoinRoom,
+        viewerInvitation: room.viewerInvitation,
+        createdAt: room.createdAt
       }));
   }
 

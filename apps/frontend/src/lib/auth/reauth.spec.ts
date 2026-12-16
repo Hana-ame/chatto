@@ -34,6 +34,7 @@ const {
   getPublicServerInfoMock,
   initServerInfoMock,
   gotoMock,
+  invalidateAllMock,
   registered,
   replaceServerAuthenticationMock,
   updateRegistrationMock
@@ -42,12 +43,13 @@ const {
   getPublicServerInfoMock: vi.fn(),
   initServerInfoMock: vi.fn(() => Promise.resolve()),
   gotoMock: vi.fn(() => Promise.resolve()),
+  invalidateAllMock: vi.fn(() => Promise.resolve()),
   registered: { servers: [] as RegisteredServer[] },
   replaceServerAuthenticationMock: vi.fn(() => true),
   updateRegistrationMock: vi.fn()
 }));
 
-vi.mock('$app/navigation', () => ({ goto: gotoMock }));
+vi.mock('$app/navigation', () => ({ goto: gotoMock, invalidateAll: invalidateAllMock }));
 vi.mock('$app/paths', () => ({
   resolve: (route: string, params?: { serverId?: string }) =>
     params?.serverId ? `/chat/${params.serverId}` : route
@@ -160,7 +162,6 @@ describe('remote server OAuth popup', () => {
     vi.resetModules();
     FakeBroadcastChannel.instances = [];
     vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
-    vi.stubGlobal('sessionStorage', memoryStorage());
     vi.stubGlobal('localStorage', memoryStorage());
     registered.servers = [remote];
     activeServer.id = 'origin';
@@ -178,46 +179,155 @@ describe('remote server OAuth popup', () => {
     vi.unstubAllGlobals();
   });
 
-  it('completes native PKCE without opening a popup and persists the mobile session', async () => {
-    native.available = true;
-    native.authorize.mockImplementation(async (raw: string, state: string) => {
-      const url = new URL(raw);
-      expect(url.searchParams.get('client_id')).toBe('eu.chattocorp.chatto.mobile');
-      expect(url.searchParams.get('redirect_uri')).toBe(
-        'eu.chattocorp.chatto.mobile:/oauth/callback'
+  it.each([undefined, 'chatto-id', 'signup'])(
+    'completes native PKCE with provider hint %s and persists the mobile session',
+    async (providerId) => {
+      native.available = true;
+      native.authorize.mockImplementation(async (raw: string, state: string) => {
+        const url = new URL(raw);
+        expect(url.searchParams.get('client_id')).toBe('eu.chattocorp.chatto.mobile');
+        expect(url.searchParams.get('redirect_uri')).toBe(
+          'eu.chattocorp.chatto.mobile:/oauth/callback'
+        );
+        expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+        expect(url.searchParams.get('code_challenge')).toBeTruthy();
+        expect(url.searchParams.get('state')).toBe(state);
+        expect(url.searchParams.get('provider_id')).toBe(
+          providerId === 'signup' ? null : (providerId ?? null)
+        );
+        expect(url.searchParams.get('screen_hint')).toBe(providerId === 'signup' ? 'signup' : null);
+        return { state, code: 'native-code', iss: 'https://remote.example' };
+      });
+      const open = vi.fn();
+      vi.stubGlobal('window', { open });
+      const exchange = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        tokenResponse()
       );
-      expect(url.searchParams.get('code_challenge_method')).toBe('S256');
-      expect(url.searchParams.get('code_challenge')).toBeTruthy();
-      expect(url.searchParams.get('state')).toBe(state);
-      return { state, code: 'native-code' };
+      vi.stubGlobal('fetch', exchange);
+      const { startRemoteReauthentication } = await import('./reauth');
+      await startRemoteReauthentication(
+        remote,
+        providerId === 'signup' ? undefined : providerId,
+        providerId === 'signup' ? 'signup' : undefined
+      );
+      expect(open).not.toHaveBeenCalled();
+      expect(FakeBroadcastChannel.instances).toHaveLength(0);
+      expect(JSON.parse(exchange.mock.calls[0]?.[1]?.body as string)).toMatchObject({
+        code: 'native-code',
+        client_id: 'eu.chattocorp.chatto.mobile',
+        redirect_uri: 'eu.chattocorp.chatto.mobile:/oauth/callback'
+      });
+      expect(replaceServerAuthenticationMock).toHaveBeenCalledWith(
+        'remote',
+        expect.objectContaining({ token: 'cht_ATtoken' })
+      );
+      expect(gotoMock).toHaveBeenCalledWith('/chat/remote');
+    }
+  );
+
+  it.each(['valid', 'wrong issuer', 'wrong state', 'duplicate code'])(
+    'checks the Desktop browser callback before exchanging the code (%s)',
+    async (variant) => {
+      const redirect = 'chatto://desktop/servers/callback?mode=popup';
+      const start = vi.fn(async (origin: string, raw: string) => {
+        const url = new URL(raw);
+        expect(origin).toBe(remote.url);
+        expect(url.origin).toBe(origin);
+        expect(url.searchParams.get('redirect_uri')).toBe(redirect);
+        expect(url.searchParams.get('provider_id')).toBe('pocket-id');
+        expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+        const callback = new URL(redirect);
+        callback.searchParams.set(
+          'state',
+          variant === 'wrong state' ? 'wrong' : url.searchParams.get('state')!
+        );
+        callback.searchParams.set(
+          'iss',
+          variant === 'wrong issuer' ? 'https://other.example' : origin
+        );
+        callback.searchParams.set('code', 'desktop-code');
+        if (variant === 'duplicate code') callback.searchParams.append('code', 'another');
+        return callback.href;
+      });
+      vi.stubGlobal('window', {
+        chattoDesktop: { browserAuthorization: { start, cancel: vi.fn() } }
+      });
+      const exchange = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        tokenResponse()
+      );
+      vi.stubGlobal('fetch', exchange);
+      const { startRemoteReauthentication } = await import('./reauth');
+      const result = startRemoteReauthentication(remote, 'pocket-id');
+      if (variant === 'valid') {
+        await result;
+        expect(JSON.parse(exchange.mock.calls[0]?.[1]?.body as string)).toMatchObject({
+          code: 'desktop-code',
+          client_id: 'chatto://desktop',
+          redirect_uri: redirect,
+          code_verifier: expect.any(String)
+        });
+        expect(gotoMock).toHaveBeenCalledWith('/chat/remote');
+      } else {
+        await expect(result).rejects.toThrow();
+        expect(exchange).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each([
+    [
+      'install-in-applications',
+      'Move Chatto Desktop to Applications, open it there and try signing in again.'
+    ],
+    [
+      'callback-registration',
+      'Set Chatto Desktop as the app for chatto: links in your system settings, then try signing in again.'
+    ],
+    [
+      'missing-xdg-mime',
+      'Install xdg-utils so Desktop can register chatto: links, then try signing in again.'
+    ]
+  ])('explains how to recover from %s', async (error, message) => {
+    vi.stubGlobal('window', {
+      chattoDesktop: { browserAuthorization: { start: async () => ({ error }), cancel: vi.fn() } }
     });
-    const open = vi.fn();
-    vi.stubGlobal('window', { open });
-    const exchange = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      tokenResponse()
-    );
-    vi.stubGlobal('fetch', exchange);
     const { startRemoteReauthentication } = await import('./reauth');
-    await startRemoteReauthentication(remote);
-    expect(open).not.toHaveBeenCalled();
-    expect(FakeBroadcastChannel.instances).toHaveLength(0);
-    expect(JSON.parse(exchange.mock.calls[0]?.[1]?.body as string)).toMatchObject({
-      code: 'native-code',
-      client_id: 'eu.chattocorp.chatto.mobile',
-      redirect_uri: 'eu.chattocorp.chatto.mobile:/oauth/callback'
-    });
-    expect(replaceServerAuthenticationMock).toHaveBeenCalledWith(
-      'remote',
-      expect.objectContaining({ token: 'cht_ATtoken' })
+    const { popupErrorMessage } = await import('$lib/oauth/popupError');
+    const result = startRemoteReauthentication(remote);
+    await expect(result).rejects.toMatchObject({ reason: error });
+    expect(await result.catch((cause) => popupErrorMessage(cause, 'Failed'))).toBe(message);
+  });
+
+  it('cancels a Desktop sign-in while the browser is open and ignores its late callback', async () => {
+    const pending = Promise.withResolvers<string>();
+    const start = vi.fn((_origin: string, _url: string) => pending.promise);
+    const cancel = vi.fn();
+    vi.stubGlobal('window', { chattoDesktop: { browserAuthorization: { start, cancel } } });
+    const exchange = vi.fn();
+    vi.stubGlobal('fetch', exchange);
+    const { startRemoteReauthentication, cancelServerOAuthFlow } = await import('./reauth');
+    const result = startRemoteReauthentication(remote);
+    await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+    const state = new URL(start.mock.calls[0][1]).searchParams.get('state');
+    cancelServerOAuthFlow(remote.url);
+    await expect(result).rejects.toMatchObject({ reason: 'cancelled' });
+    expect(cancel).toHaveBeenCalledWith(state);
+    pending.resolve(
+      'chatto://desktop/servers/callback?mode=popup&code=late&state=' +
+        state +
+        '&iss=' +
+        encodeURIComponent(remote.url)
     );
-    expect(gotoMock).toHaveBeenCalledWith('/chat/remote');
+    await pending.promise;
+    expect(exchange).not.toHaveBeenCalled();
   });
 
   it('stays on the route of the server that the user signs in to', async () => {
     native.available = true;
     native.authorize.mockImplementation(async (_raw: string, state: string) => ({
       state,
-      code: 'native-code'
+      code: 'native-code',
+      iss: 'https://remote.example'
     }));
     vi.stubGlobal('window', { open: vi.fn() });
     vi.stubGlobal(
@@ -231,6 +341,7 @@ describe('remote server OAuth popup', () => {
 
     expect(replaceServerAuthenticationMock).toHaveBeenCalledOnce();
     expect(gotoMock).not.toHaveBeenCalled();
+    expect(invalidateAllMock).toHaveBeenCalledOnce();
   });
 
   it('does not exchange credentials or store a session after native cancellation', async () => {
@@ -296,78 +407,145 @@ describe('remote server OAuth popup', () => {
     ).toBe('https://chat.example/oauth/frontend-client-metadata.json');
   });
 
-  it('keeps the main client mounted while completing PKCE through a popup', async () => {
-    const popup = fakePopup();
-    const { owner, open } = browserHarness(popup);
-    vi.stubGlobal('window', owner);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () =>
-        tokenResponse({ user: { id: 'user-1', login: 'alice', displayName: 'Alice' } })
-      )
-    );
+  it.each([undefined, 'chatto-id', 'signup'])(
+    'keeps the main client mounted while completing popup PKCE with provider hint %s',
+    async (providerId) => {
+      const popup = fakePopup();
+      const { owner, open } = browserHarness(popup);
+      vi.stubGlobal('window', owner);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          tokenResponse({ user: { id: 'user-1', login: 'alice', displayName: 'Alice' } })
+        )
+      );
 
-    const { startRemoteReauthentication } = await import('./reauth');
-    const completion = startRemoteReauthentication(remote);
+      const { startRemoteReauthentication } = await import('./reauth');
+      const completion = startRemoteReauthentication(
+        remote,
+        providerId === 'signup' ? undefined : providerId,
+        providerId === 'signup' ? 'signup' : undefined
+      );
 
-    // window.open happens before the first asynchronous PKCE operation, so it
-    // remains associated with the user's click and avoids popup blocking.
-    expect(open).toHaveBeenCalledOnce();
-    expect(open).toHaveBeenCalledWith(
-      expect.stringMatching(/^https:\/\/app\.example\/servers\/authorize#.+/),
-      expect.stringMatching(/^chatto-oauth-/),
-      expect.stringContaining('width=560,height=760')
-    );
-    await vi.waitFor(() => expect(authorizationLaunchTarget(open)).toContain('/oauth/authorize?'));
-    expect(popup.opener).toBeNull();
+      // window.open happens before the first asynchronous PKCE operation, so it
+      // remains associated with the user's click and avoids popup blocking.
+      expect(open).toHaveBeenCalledOnce();
+      expect(open).toHaveBeenCalledWith(
+        expect.stringMatching(/^https:\/\/app\.example\/servers\/authorize#.+/),
+        expect.stringMatching(/^chatto-oauth-/),
+        expect.stringContaining('width=560,height=800')
+      );
+      await vi.waitFor(() =>
+        expect(authorizationLaunchTarget(open)).toContain('/oauth/authorize?')
+      );
+      expect(popup.opener).toBeNull();
 
-    const authorizeURL = new URL(authorizationLaunchTarget(open)!);
-    const state = authorizeURL.searchParams.get('state');
-    expect(state).toBeTruthy();
-    expect(authorizeURL.searchParams.get('redirect_uri')).toBe(
-      'https://app.example/servers/callback?mode=popup'
-    );
-    expect(authorizeURL.searchParams.get('client_id')).toBe(
-      'https://app.example/oauth/frontend-client-metadata.json'
-    );
-    expect(authorizeURL.searchParams.has('provider_id')).toBe(false);
+      const authorizeURL = new URL(authorizationLaunchTarget(open)!);
+      const state = authorizeURL.searchParams.get('state');
+      expect(state).toBeTruthy();
+      expect(authorizeURL.searchParams.get('redirect_uri')).toBe(
+        'https://app.example/servers/callback?mode=popup'
+      );
+      expect(authorizeURL.searchParams.get('client_id')).toBe(
+        'https://app.example/oauth/frontend-client-metadata.json'
+      );
+      expect(authorizeURL.searchParams.get('provider_id')).toBe(
+        providerId === 'signup' ? null : (providerId ?? null)
+      );
+      expect(authorizeURL.searchParams.get('screen_hint')).toBe(
+        providerId === 'signup' ? 'signup' : null
+      );
 
-    const responseChannel = FakeBroadcastChannel.instances.find(
-      (channel) => channel.name === `chatto:oauth-popup:${state}`
-    );
-    expect(responseChannel).toBeDefined();
-    responseChannel!.emit({
-      type: 'chatto:oauth-popup-response',
-      state,
-      code: 'cht_ACcode'
-    });
+      const responseChannel = FakeBroadcastChannel.instances.find(
+        (channel) => channel.name === `chatto:oauth-popup:${state}`
+      );
+      expect(responseChannel).toBeDefined();
+      responseChannel!.emit({
+        type: 'chatto:oauth-popup-response',
+        state,
+        code: 'cht_ACcode',
+        iss: 'https://remote.example'
+      });
 
-    await completion;
+      await completion;
 
-    expect(fetch).toHaveBeenCalledWith(
-      'https://remote.example/oauth/token',
-      expect.objectContaining({
+      const [tokenUrl, tokenRequest] = vi.mocked(fetch).mock.calls[0]!;
+      expect(String(tokenUrl)).toBe('https://remote.example/oauth/token');
+      // The exchange sends no cookies and follows no redirect.
+      expect(tokenRequest).toMatchObject({
         method: 'POST',
+        credentials: 'omit',
+        redirect: 'error',
         body: expect.stringContaining(
           '"redirect_uri":"https://app.example/servers/callback?mode=popup"'
         )
-      })
-    );
-    expect(JSON.parse(vi.mocked(fetch).mock.calls[0]![1]!.body as string)).toMatchObject({
-      client_id: 'https://app.example/oauth/frontend-client-metadata.json'
-    });
-    expect(updateRegistrationMock).toHaveBeenCalledWith('remote', {
-      name: 'Remote',
-      iconUrl: null
-    });
-    expect(replaceServerAuthenticationMock).toHaveBeenCalledWith(
-      'remote',
-      expect.objectContaining({ token: 'cht_ATtoken', userId: 'user-1', reauthRequiredAt: null })
-    );
-    expect(initServerInfoMock).toHaveBeenCalledOnce();
-    expect(gotoMock).toHaveBeenCalledWith('/chat/remote');
-    expect(popup.close).toHaveBeenCalledOnce();
-    expect(localStorage.length).toBe(0);
+      });
+      expect(JSON.parse(vi.mocked(fetch).mock.calls[0]![1]!.body as string)).toMatchObject({
+        client_id: 'https://app.example/oauth/frontend-client-metadata.json'
+      });
+      expect(updateRegistrationMock).toHaveBeenCalledWith('remote', {
+        name: 'Remote',
+        iconUrl: null
+      });
+      expect(replaceServerAuthenticationMock).toHaveBeenCalledWith(
+        'remote',
+        expect.objectContaining({ token: 'cht_ATtoken', userId: 'user-1', reauthRequiredAt: null })
+      );
+      expect(initServerInfoMock).toHaveBeenCalledOnce();
+      expect(gotoMock).toHaveBeenCalledWith('/chat/remote');
+      expect(popup.close).toHaveBeenCalledOnce();
+      expect(localStorage.length).toBe(0);
+    }
+  );
+
+  it('does not exchange a native code that a different server issued', async () => {
+    native.available = true;
+    native.authorize.mockImplementation(async (_raw: string, state: string) => ({
+      state,
+      code: 'native-code',
+      iss: 'https://other.example'
+    }));
+    const exchange = vi.fn();
+    vi.stubGlobal('fetch', exchange);
+    const { startRemoteReauthentication } = await import('./reauth');
+
+    await expect(startRemoteReauthentication(remote)).rejects.toThrow('different server');
+
+    expect(exchange).not.toHaveBeenCalled();
+    expect(replaceServerAuthenticationMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { iss: 'https://other.example', accepted: false },
+    { iss: 'not a URL', accepted: false },
+    { iss: 'https://remote.example', accepted: true },
+    // A response without an issuer can come from a different server.
+    { iss: '', accepted: false },
+    { iss: undefined, accepted: false }
+  ])('exchanges a popup code from issuer $iss: $accepted', async ({ iss, accepted }) => {
+    const popup = fakePopup();
+    const { owner, open } = browserHarness(popup);
+    vi.stubGlobal('window', owner);
+    const exchange = vi.fn(async () => tokenResponse());
+    vi.stubGlobal('fetch', exchange);
+    const { startRemoteReauthentication } = await import('./reauth');
+    const completion = startRemoteReauthentication(remote);
+    completion.catch(() => {});
+
+    await vi.waitFor(() => expect(authorizationLaunchTarget(open)).toContain('/oauth/authorize?'));
+    const state = new URL(authorizationLaunchTarget(open)!).searchParams.get('state');
+    FakeBroadcastChannel.instances
+      .find((channel) => channel.name === `chatto:oauth-popup:${state}`)
+      ?.emit({ type: 'chatto:oauth-popup-response', state, code: 'cht_ACcode', iss });
+
+    if (accepted) {
+      await completion;
+      expect(replaceServerAuthenticationMock).toHaveBeenCalledOnce();
+    } else {
+      await expect(completion).rejects.toThrow('different server');
+      expect(exchange).not.toHaveBeenCalled();
+      expect(replaceServerAuthenticationMock).not.toHaveBeenCalled();
+    }
   });
 
   it('opens before server discovery completes', async () => {
@@ -402,7 +580,12 @@ describe('remote server OAuth popup', () => {
     const state = new URL(authorizationLaunchTarget(open)!).searchParams.get('state');
     FakeBroadcastChannel.instances
       .find((channel) => channel.name === `chatto:oauth-popup:${state}`)
-      ?.emit({ type: 'chatto:oauth-popup-response', state, code: 'cht_ACcode' });
+      ?.emit({
+        type: 'chatto:oauth-popup-response',
+        state,
+        code: 'cht_ACcode',
+        iss: 'https://remote.example'
+      });
 
     await completion;
     expect(updateRegistrationMock).toHaveBeenCalledWith(
@@ -421,7 +604,6 @@ describe('remote server OAuth popup', () => {
     await expect(startRemoteReauthentication(remote)).rejects.toThrow('discovery failed');
 
     expect(popup.close).toHaveBeenCalledOnce();
-    expect(sessionStorage.getItem('chatto:oauth:flow')).toBeNull();
   });
 
   it('fails without navigating the main window when the popup is blocked', async () => {
@@ -429,10 +611,9 @@ describe('remote server OAuth popup', () => {
     vi.stubGlobal('window', owner);
 
     const { startRemoteReauthentication } = await import('./reauth');
-    await expect(startRemoteReauthentication(remote)).rejects.toThrow('could not be opened');
+    await expect(startRemoteReauthentication(remote)).rejects.toMatchObject({ reason: 'blocked' });
 
     expect(gotoMock).not.toHaveBeenCalled();
-    expect(sessionStorage.getItem('chatto:oauth:flow')).toBeNull();
   });
 
   it('handles a sign-in window that closes while server data still loads', async () => {
@@ -452,10 +633,10 @@ describe('remote server OAuth popup', () => {
     const { startRemoteReauthentication } = await import('./reauth');
     const completion = startRemoteReauthentication(remote);
 
-    (popup as unknown as { closed: boolean }).closed = true;
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    const cancelled = expect(completion).rejects.toMatchObject({ reason: 'cancelled' });
+    popup.close();
+    await cancelled;
     rejectServerInfo?.(new Error('discovery failed'));
-    await expect(completion).rejects.toThrow('discovery failed');
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     process.off('unhandledRejection', unhandled);
@@ -475,6 +656,41 @@ describe('remote server OAuth popup', () => {
 
     process.off('unhandledRejection', unhandled);
     expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it('keeps waiting when a provider page hides the window, until the user cancels', async () => {
+    const popup = fakePopup();
+    const { owner } = browserHarness(popup);
+    vi.stubGlobal('window', owner);
+    const { startRemoteReauthentication, cancelServerOAuthFlow } = await import('./reauth');
+    const completion = startRemoteReauthentication(remote);
+    let settled = false;
+    completion.then(
+      () => (settled = true),
+      () => (settled = true)
+    );
+    // A Cross-Origin-Opener-Policy page makes the handle report `closed`.
+    (popup as unknown as { closed: boolean }).closed = true;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(settled).toBe(false);
+
+    const rejected = expect(completion).rejects.toMatchObject({ reason: 'cancelled' });
+    cancelServerOAuthFlow(remote.url);
+    await rejected;
+    expect(gotoMock).not.toHaveBeenCalled();
+  });
+
+  it('without a channel, identifies a closed remote sign-in window as cancellation', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const popup = fakePopup();
+    const { owner } = browserHarness(popup);
+    vi.stubGlobal('window', owner);
+    const { startRemoteReauthentication } = await import('./reauth');
+    const completion = startRemoteReauthentication(remote);
+    const rejected = expect(completion).rejects.toMatchObject({ reason: 'cancelled' });
+    (popup as unknown as { closed: boolean }).closed = true;
+    await rejected;
+    expect(gotoMock).not.toHaveBeenCalled();
   });
 });
 
@@ -562,5 +778,12 @@ describe('authorization window dimensions', () => {
     const { owner } = browserHarness(null);
     Object.assign(owner.screen, { availWidth: 500, availHeight: 700 });
     expect(authorizationWindowFeatures(owner)).toContain('width=468,height=600');
+  });
+
+  it('fits provider sign-in pages on larger screens', async () => {
+    const { authorizationWindowFeatures } = await import('../oauth/authorizationWindow');
+    const { owner } = browserHarness(null);
+    Object.assign(owner.screen, { availWidth: 1920, availHeight: 1080 });
+    expect(authorizationWindowFeatures(owner)).toContain('width=560,height=800');
   });
 });

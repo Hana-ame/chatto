@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { copyFile, mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, dirname, delimiter } from 'node:path';
 import { createServer } from 'node:net';
@@ -16,10 +16,29 @@ const directory = await mkdtemp(resolve(tmpdir(), 'runling-consumer-'));
 let server;
 let serverOutput = '';
 try {
-  const { stdout } = await exec('npm', ['pack', '--json', '--pack-destination', directory], {
+  // pnpm applies publishConfig exports, keeping the workspace on TypeScript source.
+  await exec('pnpm', ['pack', '--pack-destination', directory], {
     cwd: root
   });
-  const [packed] = JSON.parse(stdout);
+  const archives = (await readdir(directory)).filter((file) => file.endsWith('.tgz'));
+  assert.equal(archives.length, 1);
+  const filename = archives[0];
+  const { stdout: contents } = await exec('tar', ['-tzf', resolve(directory, filename)]);
+  const { stdout: packedManifest } = await exec('tar', [
+    '-xOf',
+    resolve(directory, filename),
+    'package/package.json'
+  ]);
+  const packed = {
+    ...JSON.parse(packedManifest),
+    filename,
+    files: contents
+      .trim()
+      .split('\n')
+      .map((path) => ({ path: path.replace(/^package\//, '') }))
+  };
+  assert.equal(packed.exports['.'].default, './dist/src/runtime/index.js');
+  assert.equal(packed.exports['./docker'].default, './dist/src/runtime/docker.js');
   assert.equal(packed.name, 'runling');
   const manifest = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
   assert.equal(packed.version, manifest.version);
@@ -56,49 +75,65 @@ try {
     resolve(project, 'channels.mjs'),
     `
 import assert from "node:assert/strict";
-import { createWorkflowContext, createChannel, spawn, task, Type, agent as rootAgent } from "runling";
-import { connectAgent, agent, taskTool, runAgentConversation, observeAgentTasks, createAgentTasks, agentTasksExtension } from "runling/agents";
-assert.equal(agent, rootAgent);
-const echo = task({ name: "Echo", input: Type.String(), output: Type.String() }, (_ctx, input) => input);
-assert.equal(typeof runAgentConversation, "function");
-assert.equal(createAgentTasks, observeAgentTasks);
-const context = createWorkflowContext();
-const delegated = observeAgentTasks(context);
-assert.equal(typeof agentTasksExtension(delegated), "function");
-const notifications = delegated.notifications[Symbol.asyncIterator]();
-const run = context.spawn(ctx => echo(ctx, "background"));
-const handle = delegated.observe("Echo", run);
-assert.equal(handle.id, run.id);
-assert.equal(handle.status, "running");
-assert.equal(JSON.parse((await notifications.next()).value).type, "task.completed");
-assert.equal(delegated.get(handle.id).result, "background");
-assert.equal(await run.result, "background");
-assert.equal(run.status, "completed");
-assert.equal(run.output, run.updates);
-await run[Symbol.asyncDispose]();
-await delegated.dispose();
-const echoTool = taskTool(createWorkflowContext(), {
-  name: "echo", label: "Echo", description: "Echo input", parameters: echo.input,
-}, echo);
-assert.equal((await echoTool.execute("id", "hello")).content[0].text, "hello");
-const connected = connectAgent(createWorkflowContext(), {
-  async runOutcome() { return { outcome: "completed", summary: "connected", usage: createWorkflowContext().usage }; },
-});
-assert.equal((await connected.runOutcome("hello")).summary, "connected");
-await connected.dispose();
-const worker = task(async ctx => {
-  let total = 0;
-  for await (const value of ctx.inbox) { total += value; await ctx.emit(total); }
+import * as runling from "runling";
+import * as dockerModule from "runling/docker";
+const { docker, DockerOperationError, DockerExitError, DockerTimeoutError } = dockerModule;
+assert.equal(typeof docker.run, "function");
+assert.equal(typeof docker.build, "function");
+assert.equal(typeof docker.start, "function");
+assert.equal(typeof docker.network, "function");
+assert.equal("createDocker" in dockerModule, false);
+assert.equal("Docker" in dockerModule, false);
+const cancelledDocker = { ...runling.createTaskContext(), signal: AbortSignal.abort(new Error("Docker task cancelled")) };
+await assert.rejects(docker.run(cancelledDocker, { image: "alpine" }), /Docker task cancelled/);
+await assert.rejects(docker.build(cancelledDocker, { contextDirectory: process.cwd() }), /Docker task cancelled/);
+await assert.rejects(docker.network(cancelledDocker), /Docker task cancelled/);
+assert.equal(new DockerExitError("container", 7).exitCode, 7);
+assert.equal(new DockerOperationError("image pull", 1).exitCode, 1);
+assert.equal(new DockerTimeoutError().name, "DockerTimeoutError");
+const { createTaskContext, createChannel, task, taskTool, awaitWithSignal, Type } = runling;
+assert.equal(await awaitWithSignal(async () => 42, new AbortController().signal), 42);
+const notifier = runling.createNotifier();
+notifier.notify();
+notifier.notify();
+assert.equal(await notifier.wait(), true);
+assert.equal(await notifier.wait({ timeoutMs: 0 }), false);
+for (const removed of ["spawn", "input", "createWorkflowContext", "isSchemaTask", "getPwd", "randomId"])
+  assert.equal(removed in runling, false, removed + " must not be exported");
+await assert.rejects(import("runling/agents"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+const echo = task({ name: "Echo", input: Type.String(), result: Type.String() }, (_ctx, input) => input);
+assert.equal(await echo(createTaskContext(), "direct"), "direct");
+const choose = runling.createChoiceClassifier({
+  name: "Choose", input: Type.String(), model: "test/decisions", apiKey: "fixture",
+  instructions: "Choose a route", choices: { accept: "Report", ignore: "Other" }
+}, async () => Response.json({ answers: { decision: {
+  type: "choice", choice: "accept", confidence: 0.9, probabilities: { accept: 0.9, ignore: 0.1 }
+} } }));
+assert.equal((await choose(createTaskContext(), "report")).choice, "accept");
+const worker = task({
+  name: "Worker", input: Type.Number(), result: Type.Number(), steering: Type.Number(), output: Type.Number(),
+}, async (ctx, initial) => {
+  let total = initial;
+  for await (const value of ctx.steering) { total += value; await ctx.emit(total); }
   return total;
 });
-const child = spawn(createWorkflowContext(), worker);
-await child.send(2);
-await child.send(3);
-child.closeInput();
+const child = createTaskContext().start(worker, 0);
+assert.equal(child.status, "running");
+await child.steer(2);
+await child.steer(3);
+await assert.rejects(child.steer("four"), { name: "TypeError" });
+child.closeSteering();
 const updates = [];
-for await (const update of child.updates) updates.push(update);
+for await (const update of child.output) updates.push(update);
 assert.deepEqual(updates, [2, 5]);
 assert.equal(await child.result, 5);
+assert.equal(child.status, "completed");
+await child[Symbol.asyncDispose]();
+const echoTool = taskTool(createTaskContext(), echo, { name: "echo", description: "Echo input" });
+assert.equal(echoTool.parameters, echo.input);
+assert.equal((await echoTool.execute("id", "hello", undefined, undefined, {})).content[0].text, "hello");
+const execution = await runling.runWorkflow(worker, { input: 1, messages: (async function* () { yield 4; })() });
+assert.equal(execution.output, 5);
 const channel = createChannel({ capacity: 1 });
 channel.close();
 await assert.rejects(channel.send(1), { name: "ChannelClosedError" });
@@ -111,13 +146,17 @@ await assert.rejects(channel.send(1), { name: "ChannelClosedError" });
   await writeFile(
     resolve(project, 'workflow.ts'),
     `import { task, exec, step, log } from "runling";
+import { docker } from "runling/docker";
 import { z } from "zod";
 import { suffix } from "./helper.ts";
-export default task({ name: "Consumer echo", input: z.object({ topic: z.string(), directory: z.string() }), output: z.string() }, async (ctx, input) => {
+export default task({ name: "Consumer echo", input: z.object({ topic: z.string(), directory: z.string() }), result: z.string() }, async (ctx, input) => {
   return step("Echo input", async () => {
+    await docker.run(ctx, { image: "unused-probe-image", signal: AbortSignal.abort(new Error("Probe cancelled")) })
+      .catch(error => { if (error.message !== "Probe cancelled") throw error; });
     await new Promise(resolve => setTimeout(resolve, input.topic === "slow" ? 2000 : 250));
     const cwd = await exec\`node -e \${"process.stdout.write(require('node:fs').readFileSync('message.txt', 'utf8'))"}\`.cwd(input.directory).text();
     log.info(input.topic);
+    if (input.topic === "bulk") for (let i = 0; i < 3000; i++) log.info("output-line-" + i);
     return input.topic + ": " + cwd + suffix;
   });
 });
@@ -125,23 +164,15 @@ export default task({ name: "Consumer echo", input: z.object({ topic: z.string()
   );
   await writeFile(
     resolve(project, 'cli.ts'),
-    `import { task, Type, exec, step, log, createWorkflowContext } from "runling";
+    `import { task, Type, exec, step, log, agent, createAgentSession, isTask, runAgent, defineAgentExtension, taskTool, createTaskContext } from "runling";
 import * as git from "runling/git";
-import { connectAgent, agent, runAgent, defineAgentExtension } from "runling/agents";
 import { createTrustExtension } from "runling/extensions/trust";
-async function checkAgents() {
-const connection = connectAgent(createWorkflowContext(), {
-  async runOutcome() { return { outcome: "completed", summary: "ok", usage: createWorkflowContext().usage }; },
-});
-if ((await connection.runOutcome("test")).summary !== "ok") throw new Error("Agent connection failed");
-await connection.dispose();
-}
-if ([agent, runAgent, defineAgentExtension, createTrustExtension].some(value => typeof value !== "function")) throw new Error("Missing agent exports");
-export default task({ name: "CLI echo", input: Type.String(), output: Type.String() }, async (ctx, input) => {
-  await checkAgents();
-  if (typeof git.getPwd !== "function" || typeof git.workingTreeHash !== "function" || typeof git.WorkingDirectory.create !== "function") throw new Error("Git helpers were not exported");
+if ([agent, createAgentSession, runAgent, defineAgentExtension, taskTool, createTrustExtension].some(value => typeof value !== "function")) throw new Error("Missing agent exports");
+if (!isTask(agent({ name: "Consumer agent", model: "test/model", cwd: "." }))) throw new Error("An agent must be a task");
+export default task({ name: "CLI echo", input: Type.String(), result: Type.String() }, async (ctx, input) => {
+  if (typeof git.getPwd !== "function" || typeof git.workingTreeHash !== "function" || typeof git.WorkingDirectory.create !== "function" || typeof git.workingTreeManifest !== "function") throw new Error("Git helpers were not exported");
   if (process.env.RUNLING_PACKAGE_TEST_ENV !== "loaded") throw new Error("Project .env was not loaded");
-  if (createWorkflowContext().usage.input !== 0 || "cwd" in ctx) throw new Error("Invalid workflow context");
+  if (createTaskContext().usage.input !== 0 || "cwd" in ctx) throw new Error("Invalid task context");
   ctx.recordUsage({ input: 10, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0.25 });
   return input;
 });
@@ -306,7 +337,60 @@ export default defineWebConfig({ webhooks: { echo: startWorkflow(echo) }, source
   };
   const webhookRun = await waitForRun((await webhook.json()).runs[0].id);
   assert.equal(webhookRun.output, 'webhook: consumer cwd');
+  assert(
+    webhookRun.events.some(
+      (event) =>
+        event.type === 'command.started' &&
+        event.command === 'Docker unused-probe-image' &&
+        event.activityId
+    ),
+    'Server-loaded Docker commands must reach the host journal with their parent task'
+  );
+  assert(
+    webhookRun.events.some(
+      (event) =>
+        event.type === 'log' &&
+        event.source === 'command' &&
+        event.message === 'Docker unused-probe-image'
+    ),
+    'Server-loaded Docker logs must reach the host journal'
+  );
   const workflowPath = resolve(project, 'workflow.ts');
+  const bulkResponse = await post('/api/runs/start/echo', { topic: 'bulk' });
+  const bulkId = (await bulkResponse.json()).runs[0].id;
+  const bulk = await waitForRun(bulkId);
+  const metadata = await (await fetch(`${origin}/api/runs/${bulkId}?view=console`)).json();
+  assert(metadata.events.length < 20, 'Console metadata must not contain bulk output');
+  assert(!metadata.events.some((event) => event.type === 'log'));
+  const bulkRoot = bulk.events.find((event) => event.type === 'step.started');
+  const logsUrl = `${origin}/api/runs/${bulkId}/logs?activity=${bulkRoot.id}`;
+  const tail = await (await fetch(logsUrl + '&limit=3')).json();
+  assert.equal(tail.entries.length, 3);
+  assert(tail.hasEarlier);
+  assert(tail.entries.some((entry) => entry.text.includes('output-line-2999')));
+  const earlier = await (await fetch(logsUrl + '&before=' + tail.entries[0].cursor)).json();
+  assert(earlier.entries.every((entry) => entry.cursor < tail.entries[0].cursor));
+  const later = await (
+    await fetch(logsUrl + '&limit=3&after=' + earlier.entries.at(-1).cursor)
+  ).json();
+  assert.deepEqual(later.entries, tail.entries);
+  const download = await (await fetch(logsUrl + '&download=1')).text();
+  assert(download.includes('output-line-0\n') && download.includes('output-line-2999\n'));
+  for (const query of ['after=-1', 'before=1&after=1', 'limit=501'])
+    assert.equal((await fetch(`${origin}/api/runs/${bulkId}/logs?${query}`)).status, 400);
+  const compactStream = await fetch(`${origin}/api/runs/${bulkId}/events?view=console`);
+  const compactReader = compactStream.body.getReader();
+  let compactSnapshot = '';
+  try {
+    while (!compactSnapshot.includes('\n\n'))
+      compactSnapshot += new TextDecoder().decode((await compactReader.read()).value);
+  } finally {
+    await compactReader.cancel();
+  }
+  assert(
+    !compactSnapshot.includes('output-line-'),
+    'Reconnect sends metadata without replaying output'
+  );
   const originalWorkflow = await readFile(workflowPath, 'utf8');
   await writeFile(workflowPath, originalWorkflow.replace('Consumer echo', 'Reloaded echo'));
   const waitForPage = async (text) => {
@@ -419,18 +503,21 @@ export default defineWebConfig({ webhooks: { echo: startWorkflow(echo) }, source
   assert(streamed.includes('command.started'), 'Workflow and web UI share the event runtime');
   const history = await readFile(resolve(project, '.runling/runs', `${id}.jsonl`), 'utf8');
   assert(history.includes('console: consumer cwd'));
+  // The finished SSE record precedes the final state save and run.finished log.
+  // Shutdown waits for those executions before we inspect their complete logs.
+  await stopConsumer(server);
+  server = undefined;
   const serverLog = (await readFile(resolve(project, '.runling/logs/server.jsonl'), 'utf8'))
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
   assert(serverLog.some((record) => record.event === 'server.listening'));
-  assert(serverLog.some((record) => record.event === 'http.response' && record.status === 200));
+  assert(!serverLog.some((record) => record.event === 'http.response' && record.status === 200));
+  assert(serverLog.some((record) => record.event === 'http.response' && record.status === 404));
   assert(serverLog.some((record) => record.event === 'run.finished' && record.runId === id));
   assert(serverLog.some((record) => record.event === 'config.reload_failed'));
   assert(serverLog.some((record) => record.event === 'run.started' && record.source === 'source'));
 
-  await stopConsumer(server);
-  server = undefined;
   const sourceLifecyclePath = resolve(project, 'source-lifecycle.txt');
   const stoppedLifecycle = await readFile(sourceLifecyclePath, 'utf8');
   const sourceLifecycle = stoppedLifecycle.trim().split('\n');
@@ -493,11 +580,13 @@ export default defineWebConfig({ webhooks: { echo: startWorkflow(echo) }, source
   await writeFile(
     configPath,
     `
+    import { task, Type } from "runling";
     import { defineWebConfig } from "runling/web";
-    const work = async (ctx, input) => {
+    const work = task({ name: "Example", input: Type.Any(), result: Type.Any() }, async (ctx, input) => {
       if (!input.wait) return input.message;
       await new Promise(resolve => ctx.signal.addEventListener("abort", resolve, { once: true }));
-    };
+      return null;
+    });
     export default defineWebConfig({
       webhooks: { example: (ctx, input) => ctx.start(work, { input }) },
     });

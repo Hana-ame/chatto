@@ -2,22 +2,25 @@ package core
 
 import (
 	"bytes"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/projection/v1"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	projectionv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/projection/v1"
+
 	"github.com/stretchr/testify/require"
 
+	"github.com/chattocorp/chatto/cli/internal/encryption"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/chatto/internal/encryption"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type snapshotProjection interface {
@@ -71,13 +74,13 @@ func TestProjectionSnapshotContractsIncludeCurrentSchema(t *testing.T) {
 		{configSnapshotContractID, "v3", &projectionv1.ConfigProjectionSnapshot{}},
 		{contentKeySnapshotContractID, "v1", &projectionv1.ContentKeyProjectionSnapshot{}},
 		{mentionablesSnapshotContractID, "v2", &projectionv1.MentionablesProjectionSnapshot{}},
-		{notificationDecisionSnapshotContractID, "v2", &projectionv1.NotificationDecisionProjectionSnapshot{}},
+		{notificationDecisionSnapshotContractID, "v4", &projectionv1.NotificationDecisionProjectionSnapshot{}},
 		{notificationSnapshotContractID, "v2", &projectionv1.NotificationProjectionSnapshot{}},
 		{rbacSnapshotContractID, "v2", &projectionv1.RBACProjectionSnapshot{}},
-		{reactionSnapshotContractID, "v1", &projectionv1.ReactionProjectionSnapshot{}},
-		{roomDirectorySnapshotContractID, "v2", &projectionv1.RoomDirectoryProjectionSnapshot{}},
+		{reactionSnapshotContractID, "v2", &projectionv1.ReactionProjectionSnapshot{}},
+		{roomDirectorySnapshotContractID, "v3", &projectionv1.RoomDirectoryProjectionSnapshot{}},
 		{roomGroupLayoutSnapshotContractID, "v1", &projectionv1.RoomGroupLayoutProjectionSnapshot{}},
-		{roomTimelineSnapshotContractID, "v9", &projectionv1.RoomTimelineProjectionSnapshot{}},
+		{roomTimelineSnapshotContractID, "v11", &projectionv1.RoomTimelineProjectionSnapshot{}},
 		{threadSnapshotContractID, "v3", &projectionv1.ThreadProjectionSnapshot{}},
 		{userSnapshotContractID, "v4", &projectionv1.UserProfileProjectionSnapshot{}},
 	}
@@ -113,28 +116,28 @@ func TestProjectionSnapshotSchemaFingerprintIncludesReferencedType(t *testing.T)
 		messageType := descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
 		field := func(name string, number int32, typeName string) *descriptorpb.FieldDescriptorProto {
 			return &descriptorpb.FieldDescriptorProto{
-				Name:     proto.String(name),
-				Number:   proto.Int32(number),
+				Name:     new(name),
+				Number:   new(number),
 				Label:    &optional,
 				Type:     &messageType,
-				TypeName: proto.String(typeName),
+				TypeName: new(typeName),
 			}
 		}
 		file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
-			Name:    proto.String("snapshot_fingerprint_test.proto"),
-			Package: proto.String("snapshot_fingerprint_test"),
-			Syntax:  proto.String("proto3"),
+			Name:    new("snapshot_fingerprint_test.proto"),
+			Package: new("snapshot_fingerprint_test"),
+			Syntax:  new("proto3"),
 			MessageType: []*descriptorpb.DescriptorProto{
-				{Name: proto.String("A"), Field: []*descriptorpb.FieldDescriptorProto{{
-					Name: proto.String("value"), Number: proto.Int32(1), Label: &optional,
+				{Name: new("A"), Field: []*descriptorpb.FieldDescriptorProto{{
+					Name: new("value"), Number: proto.Int32(1), Label: &optional,
 					Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
 				}}},
-				{Name: proto.String("B"), Field: []*descriptorpb.FieldDescriptorProto{{
-					Name: proto.String("value"), Number: proto.Int32(1), Label: &optional,
+				{Name: new("B"), Field: []*descriptorpb.FieldDescriptorProto{{
+					Name: new("value"), Number: proto.Int32(1), Label: &optional,
 					Type: descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
 				}}},
 				{
-					Name: proto.String("Root"),
+					Name: new("Root"),
 					Field: []*descriptorpb.FieldDescriptorProto{
 						field("a", 1, ".snapshot_fingerprint_test.A"),
 						field("b", 2, ".snapshot_fingerprint_test.B"),
@@ -213,6 +216,78 @@ func TestRoomDirectorySnapshotPreservesUnknownThreadingMode(t *testing.T) {
 	assertRawMode(roundTrip)
 }
 
+func TestRoomDirectorySnapshotPreservesThreadSlowModePresence(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		p := NewRoomDirectoryProjection()
+		require.NoError(t, p.Catalog.Apply(&evtv1.Event{Event: &evtv1.Event_RoomCreated{RoomCreated: &evtv1.RoomCreatedEvent{
+			RoomId: "R", Name: "slow-mode", Kind: evtv1.RoomKind_ROOM_KIND_CHANNEL,
+		}}}, 1))
+		event := roomSlowModeChangedEvent("R", 30)
+		if explicit {
+			event.GetRoomSlowModeChanged().ThreadSlowModeSeconds = new(uint32(0))
+		}
+		require.NoError(t, p.Catalog.Apply(event, 2))
+		data, err := p.Snapshot()
+		require.NoError(t, err)
+		restored := NewRoomDirectoryProjection()
+		require.NoError(t, restored.Restore(data))
+		room, ok := restored.Catalog.Get("R")
+		require.True(t, ok)
+		require.Equal(t, explicit, room.ThreadSlowModeSeconds != nil)
+		if explicit {
+			require.Zero(t, EffectiveThreadSlowModeSeconds(room))
+		} else {
+			require.Equal(t, uint32(30), EffectiveThreadSlowModeSeconds(room))
+		}
+	}
+}
+
+func TestRoomGroupSnapshotLinkOrderDoesNotChangeLayout(t *testing.T) {
+	original := NewRoomGroupLayoutProjection()
+	original.Layout.groupIDs = []string{"G1"}
+	original.Groups.groups["G1"] = &roomGroupEntry{
+		name: "Lobby", roomIDs: []string{"R1"},
+		entries: []*evtv1.SidebarGroupEntry{
+			{Kind: evtv1.SidebarGroupEntry_SIDEBAR_LINK, Id: "L2"},
+			{Kind: evtv1.SidebarGroupEntry_ROOM, Id: "R1"},
+			{Kind: evtv1.SidebarGroupEntry_SIDEBAR_LINK, Id: "L1"},
+		},
+		links: map[string]*readmodel.SidebarLink{
+			"L1": {Id: "L1", Label: "First", Url: "/first"},
+			"L2": {Id: "L2", Label: "Second", Url: "/second"},
+			// Retained links need not occur in the display entries.
+			"L3": {Id: "L3", Label: "Orphan", Url: "/orphan"},
+		},
+	}
+	want, ok := original.Groups.Get("G1")
+	require.True(t, ok)
+	payload, err := original.Snapshot()
+	require.NoError(t, err)
+	snapshot := &projectionv1.RoomGroupLayoutProjectionSnapshot{}
+	require.NoError(t, proto.Unmarshal(payload, snapshot))
+	links := snapshot.Groups[0].Group.SidebarLinks
+	require.Len(t, links, 3)
+	require.Equal(t, []string{"L1", "L2", "L3"}, []string{links[0].Id, links[1].Id, links[2].Id})
+
+	for _, previousOrder := range []bool{false, true} {
+		if previousOrder {
+			// Older snapshots stored link payloads in display order, then orphans.
+			links[0], links[1] = links[1], links[0]
+		}
+		encoded, err := proto.Marshal(snapshot)
+		require.NoError(t, err)
+		restored := NewRoomGroupLayoutProjection()
+		require.NoError(t, restored.Restore(encoded))
+		got, ok := restored.Groups.Get("G1")
+		require.True(t, ok)
+		require.Equal(t, want, got)
+		require.Equal(t, original.Layout.groupIDs, restored.Layout.groupIDs)
+		canonical, err := restored.Snapshot()
+		require.NoError(t, err)
+		require.Equal(t, payload, canonical)
+	}
+}
+
 func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 	now := time.Unix(1_700_000_000, 123).UTC()
 	tests := []struct {
@@ -222,9 +297,11 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 	}{
 		{"room_directory", func() snapshotProjection { return NewRoomDirectoryProjection() }, func(raw snapshotProjection) {
 			p := raw.(*RoomDirectoryProjection)
-			p.Catalog.rooms["R1"] = &roomCatalogEntry{name: "General", kind: evtv1.RoomKind_ROOM_KIND_CHANNEL, universal: true}
+			p.Catalog.rooms["R1"] = &roomCatalogEntry{name: "General", purpose: "Imported purpose", kind: evtv1.RoomKind_ROOM_KIND_CHANNEL, universal: true}
+			p.Catalog.rooms["R2"] = &roomCatalogEntry{name: "Private", kind: evtv1.RoomKind_ROOM_KIND_CHANNEL, private: true}
 			p.Catalog.seq = 41
-			p.Membership.addLocked("R1", "U1")
+			p.Membership.addLocked("R1", "U1", 0)
+			p.Membership.addLocked("R2", "U2", 40)
 			expires := now.Add(time.Hour)
 			p.Bans.byRoom["R1"] = map[string]RoomBan{"U2": {EventID: "B1", RoomID: "R1", UserID: "U2", ModeratorID: "U1", Reason: "spam", CreatedAt: now, ExpiresAt: &expires}}
 		}},
@@ -248,7 +325,7 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 		}},
 		{"room_group_layout", func() snapshotProjection { return NewRoomGroupLayoutProjection() }, func(raw snapshotProjection) {
 			p := raw.(*RoomGroupLayoutProjection)
-			p.Groups.groups["G1"] = &roomGroupEntry{name: "Lobby", roomIDs: []string{"R1"}, entries: []*evtv1.SidebarGroupEntry{{Kind: evtv1.SidebarGroupEntry_ROOM, Id: "R1"}}, links: map[string]*evtv1.SidebarLink{"L1": {Id: "L1", Label: "Docs", Url: "https://example.test"}}}
+			p.Groups.groups["G1"] = &roomGroupEntry{name: "Lobby", roomIDs: []string{"R1"}, entries: []*evtv1.SidebarGroupEntry{{Kind: evtv1.SidebarGroupEntry_ROOM, Id: "R1"}}, links: map[string]*readmodel.SidebarLink{"L1": {Id: "L1", Label: "Docs", Url: "https://example.test"}}}
 			p.Groups.seq = 42
 			p.Layout.groupIDs = []string{"G1"}
 		}},
@@ -260,7 +337,7 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 			}
 		}},
 		{"notifications", func() snapshotProjection {
-			p := NewNotificationProjection()
+			p := NewNotificationProjection(nil)
 			p.now = func() time.Time { return now }
 			return p
 		}, func(raw snapshotProjection) {
@@ -275,8 +352,7 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 				ExpiresAt:                  timestamppb.New(expiresAt),
 				NotificationStreamSequence: 41,
 			}
-			p.byID[occurrence.GetId()] = occurrence
-			p.idsByUser[occurrence.GetRecipientId()] = map[string]struct{}{occurrence.GetId(): {}}
+			p.addLocked(occurrence)
 			p.tombstones["N2"] = notificationProjectionTombstone{recipientID: "U1", expiresAt: expiresAt, signalSequence: 42}
 		}},
 		{"room_timeline", func() snapshotProjection { return NewRoomTimelineProjection() }, func(raw snapshotProjection) {
@@ -326,11 +402,11 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 		}},
 		{"reactions", func() snapshotProjection { return NewReactionProjection() }, func(raw snapshotProjection) {
 			p := raw.(*ReactionProjection)
-			message := p.messages.intern("M1")
-			p.byMessage[message] = []reactionProjectionEntry{{addedAtNanos: now.UnixNano(), emoji: p.ids.intern("+1"), user: p.ids.intern("U1"), source: "E-reaction"}}
+			message := p.messages.Intern("M1")
+			p.byMessage[message] = []reactionProjectionEntry{{addedAtNanos: now.UnixNano(), emoji: p.ids.Intern("+1"), user: p.ids.Intern("U1"), source: "E-reaction"}}
 			p.roomSeq["R1"] = 41
-			p.messageRooms.set(message, p.ids.intern("R1"))
-			p.echoOriginal[p.messages.intern("M2")] = message
+			p.messageRooms.set(message, p.ids.Intern("R1"))
+			p.echoOriginal[p.messages.Intern("M2")] = message
 			p.assetRoom["A1"] = "R1"
 			p.replayGuard.highestSeq = 41
 			p.replayGuard.completeReplay()
@@ -343,8 +419,8 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 		}},
 		{"rbac", func() snapshotProjection { return NewRBACProjection() }, func(raw snapshotProjection) {
 			p := raw.(*RBACProjection)
-			p.roles["member"] = &evtv1.Role{Name: "member", DisplayName: "Member"}
-			p.assignments["U1"] = map[string]struct{}{"member": {}}
+			p.roles["member"] = &readmodel.Role{Name: "member", DisplayName: "Member"}
+			p.assignments["U1"] = map[string]string{"member": "", "moderator": "company"}
 			p.decisions[rbacDecisionKey{scope: ScopeServer, subjectKind: evtv1.RbacPermissionSubjectKind_RBAC_PERMISSION_SUBJECT_KIND_ROLE, subject: "member", permission: PermMessagePost}] = DecisionAllow
 			p.decisions[rbacDecisionKey{scope: ScopeDM, subjectKind: evtv1.RbacPermissionSubjectKind_RBAC_PERMISSION_SUBJECT_KIND_ROLE, subject: "member", permission: PermMessageRead}] = DecisionDeny
 			p.replayGuard.highestSeq = 41
@@ -356,16 +432,16 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 		}},
 		{"users", func() snapshotProjection { return NewUserProjection(nil, nil) }, func(raw snapshotProjection) {
 			p := raw.(*UserProjection)
-			p.users["U1"] = &projectedUser{user: &evtv1.User{Id: "U1", CreatedAt: timestamppb.New(now)}, deleted: true, verifiedEmail: make(map[string]projectedVerifiedEmail)}
+			p.users["U1"] = &projectedUser{user: &readmodel.User{Id: "U1", CreatedAt: timestamppb.New(now)}, deleted: true, verifiedEmail: make(map[string]projectedVerifiedEmail)}
 			p.replayGuard.highestSeq = 41
 			p.replayGuard.completeReplay()
 		}},
 	}
 
 	expectedContractPrefix := map[string]string{
-		"room_directory": "v2-", "server_config": "v3-", "room_group_layout": "v1-",
-		"notification_decisions": "v2-", "notifications": "v2-",
-		"room_timeline": "v9-", "threads": "v3-", "call_state": "v1-", "assets": "v3-", "reactions": "v1-",
+		"room_directory": "v3-", "server_config": "v3-", "room_group_layout": "v1-",
+		"notification_decisions": "v4-", "notifications": "v2-",
+		"room_timeline": "v11-", "threads": "v3-", "call_state": "v1-", "assets": "v3-", "reactions": "v2-",
 		"content_keys": "v1-", "rbac": "v2-", "mentionables": "v2-", "users": "v4-",
 	}
 	for _, tt := range tests {
@@ -419,5 +495,38 @@ func TestProjectionSnapshotsRoundTripTransactionally(t *testing.T) {
 				t.Fatalf("contract ID = %q, want prefix %q", id, expectedContractPrefix[tt.name])
 			}
 		})
+	}
+}
+
+func TestCallSnapshotRestoresNotificationEligibility(t *testing.T) {
+	p := NewCallStateProjection()
+	for i, event := range []*evtv1.Event{
+		callStartedTimelineEvent("start", "room", "host", "call", 1),
+		callParticipantJoinedTimelineEvent("host-join", "room", "host", "call", 2),
+		callParticipantJoinedTimelineEvent("guest-join", "room", "guest", "call", 3),
+		callParticipantLeftTimelineEvent("guest-leave", "room", "guest", "call", 4),
+	} {
+		if err := p.Apply(event, uint64(41+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := p.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := NewCallStateProjection()
+	if err := restored.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	call := restored.RoomSnapshot("room").Call
+	if call.StartSequence != 41 {
+		t.Fatalf("restored call started at sequence %d", call.StartSequence)
+	}
+	if bytes.Contains(data, []byte("guest")) {
+		t.Fatal("snapshot retained the departed participant")
+	}
+	participants := restored.Participants("room")
+	if len(participants) != 1 || participants[0].UserID != "host" {
+		t.Fatalf("restored participants = %v", participants)
 	}
 }

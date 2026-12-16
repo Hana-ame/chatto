@@ -1,3 +1,4 @@
+import { roomHeaderAction } from './pages/RoomPage';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { createAndLoginTestUser, loginAsAdmin, openServer } from './fixtures/testUser';
 import { withServerUser } from './fixtures/serverUser';
@@ -114,43 +115,52 @@ test.describe('Message Threading', () => {
     await roomPage.expectThreadPaneFollowing();
   });
 
-  test('recent threaded root offers to receive the next message', async ({
+  test('latest threaded root hint moves another user’s draft into its thread', async ({
     page,
     chatPage,
-    roomPage
+    roomPage,
+    browser,
+    serverURL
   }) => {
     await createAndLoginTestUser(page);
     await chatPage.goto();
     await chatPage.enterRoom('general');
 
-    const rootMessage = `Recent thread ${Date.now()}`;
+    const rootMessage = `Latest thread ${Date.now()}`;
     await roomPage.waitForInputEditable();
     await page.getByRole('button', { name: 'Post as thread' }).click();
     await roomPage.messageInput.fill(rootMessage);
     await roomPage.messageInput.press('Control+Enter');
-    await roomPage.expectThreadRouteClosed();
-    await expect(roomPage.threadPane).not.toBeVisible();
     await expect(
       roomPage.getMessage(rootMessage).locator.getByRole('link', { name: 'Thread' })
     ).toBeVisible();
 
-    const followup = `Recent follow-up ${Date.now()}`;
-    await roomPage.messageInput.fill(followup);
-    await roomPage.messageInput.press('Control+Enter');
+    await withServerUser(
+      browser!,
+      serverURL,
+      async ({ page: page2, chatPage: chatPage2, roomPage: roomPage2 }) => {
+        await chatPage2.enterRoom('general');
+        await waitForRoomReady(page2, 'general');
+        await page2.clock.setFixedTime(new Date(Date.now() + 10 * 60 * 1000));
+        const followup = `Follow-up from another author ${Date.now()}`;
+        await roomPage2.waitForInputEditable();
+        await roomPage2.messageInput.fill(followup);
+        await roomPage2.latestThreadHint.getByRole('button', { name: 'Reply there' }).click();
 
-    await expect(roomPage.recentThreadConfirmationDialog).toBeVisible();
-    await expect(roomPage.messageInput).toHaveText(followup);
-    await roomPage.recentThreadConfirmationDialog
-      .getByRole('button', { name: 'Continue in thread' })
-      .click();
-
-    await expect(roomPage.recentThreadConfirmationDialog).toBeHidden();
-    await roomPage.expectThreadPaneVisible();
-    await roomPage.expectTextInThreadPane(rootMessage);
-    await roomPage.expectTextInThreadPane(followup);
+        await roomPage2.expectThreadPaneVisible();
+        await roomPage2.expectTextInThreadPane(rootMessage);
+        const threadInput = roomPage2.threadReplyInput;
+        await expect(threadInput).toHaveText(followup);
+        await threadInput.press('Control+Enter');
+        await roomPage2.expectTextInThreadPane(followup);
+        await expect(
+          roomPage.getMessage(rootMessage).locator.getByRole('link', { name: '1 reply' })
+        ).toBeVisible();
+      }
+    );
   });
 
-  test('another user attaching a thread triggers the safeguard for the root author', async ({
+  test('another user attaching a thread shows the hint without blocking a room post', async ({
     page,
     chatPage,
     roomPage,
@@ -185,13 +195,8 @@ test.describe('Message Threading', () => {
 
     const followup = `Separate root after external thread ${Date.now()}`;
     await roomPage.messageInput.fill(followup);
+    await expect(roomPage.latestThreadHint).toBeVisible();
     await roomPage.messageInput.press('Control+Enter');
-
-    await expect(roomPage.recentThreadConfirmationDialog).toBeVisible();
-    await expect(roomPage.messageInput).toHaveText(followup);
-    await roomPage.recentThreadConfirmationDialog
-      .getByRole('button', { name: 'Post as new message' })
-      .click();
 
     await expect(roomPage.getMessage(followup).locator).toBeVisible();
     await root.openThread();
@@ -227,10 +232,14 @@ test.describe('Message Threading', () => {
       const threadingModes = adminPage.getByRole('radiogroup', { name: 'Threading Mode' });
       const setThreadingMode = async (mode: 'Encouraged' | 'Required' | 'Disabled') => {
         await threadingModes.getByRole('radio', { name: new RegExp(`^${mode}`) }).click();
+        await adminPage
+          .locator('form', { has: threadingModes })
+          .getByRole('button', { name: 'Save changes' })
+          .click();
       };
 
       await setThreadingMode('Encouraged');
-      await expect(page.getByText(/changed threading mode to Encouraged/)).toBeVisible({
+      await expect(page.getByText(/changed Threading Mode to Encouraged/)).toBeVisible({
         timeout: TIMEOUTS.REALTIME_EVENT
       });
       await expect(threadToggle).toHaveAttribute('aria-pressed', 'true');
@@ -239,14 +248,14 @@ test.describe('Message Threading', () => {
       await expect(threadToggle).toHaveAttribute('aria-pressed', 'false');
 
       await setThreadingMode('Required');
-      await expect(page.getByText(/changed threading mode to Required/)).toBeVisible({
+      await expect(page.getByText(/changed Threading Mode to Required/)).toBeVisible({
         timeout: TIMEOUTS.REALTIME_EVENT
       });
       await expect(threadToggle).toHaveAttribute('aria-pressed', 'true');
       await expect(threadToggle).toBeDisabled();
 
       await setThreadingMode('Disabled');
-      await expect(page.getByText(/changed threading mode to Disabled/)).toBeVisible({
+      await expect(page.getByText(/changed Threading Mode to Disabled/)).toBeVisible({
         timeout: TIMEOUTS.REALTIME_EVENT
       });
       await expect(threadToggle).toHaveCount(0);
@@ -734,6 +743,10 @@ test.describe('Message Threading', () => {
     // Thread should be closed and URL should not contain thread
     await roomPage.expectThreadRouteClosed();
     await expect(page.getByRole('heading', { name: /^Thread in #/ })).not.toBeVisible();
+
+    await page.goForward();
+    await roomPage.expectThreadRouteActive();
+    await roomPage.expectTextInThreadPane(rootMessage);
   });
 
   test('direct thread URL navigation opens the thread pane', async ({
@@ -1015,7 +1028,9 @@ test.describe('Message Threading', () => {
     await createAndLoginTestUser(page);
     await chatPage.goto();
     await chatPage.enterRoom('general');
-    await page.getByRole('button', { name: 'Members', exact: true, pressed: true }).click();
+    const members = await roomHeaderAction(page, 'Members');
+    await expect(members).toHaveAttribute('aria-pressed', 'true');
+    await members.click();
     await expect(roomPage.memberList).not.toBeVisible();
     await page.evaluate(() => {
       const stored = JSON.parse(localStorage.getItem('chatto:preferences') ?? '{}');
@@ -1082,6 +1097,11 @@ test.describe('Message Threading', () => {
       .toBe(true);
 
     await serverResizeTarget.dblclick();
+    // The resize handle belongs to the left sidebar, so pressing it also
+    // dismisses an overlay. Reopen the thread to check the restored layout.
+    await expect(roomPage.threadPane).not.toBeVisible();
+    await message.openThread();
+    await roomPage.expectThreadPaneVisible();
     await expect(roomRegion).toHaveAttribute('data-thread-presentation', 'split');
 
     await roomPage.openMembersPanel();
@@ -1532,7 +1552,7 @@ test.describe('Message Threading', () => {
     await roomPage.expectThreadRouteClosed();
   });
 
-  test('clicking the room list keeps the thread open', async ({ page, chatPage, roomPage }) => {
+  test('clicking the room list closes the thread overlay', async ({ page, chatPage, roomPage }) => {
     await createAndLoginTestUser(page);
     await chatPage.goto();
     await chatPage.enterRoom('general');
@@ -1542,15 +1562,21 @@ test.describe('Message Threading', () => {
     const message = await roomPage.sendMessage(rootMessage);
     await message.openThread();
     await roomPage.expectThreadPaneVisible();
+    await expect(page.getByTestId('room-view-region')).toHaveAttribute(
+      'data-thread-presentation',
+      'overlay'
+    );
+    // A closing context menu blocks overlay dismissal until its outro finishes.
+    await expect(page.locator('[role="menu"]:popover-open')).toHaveCount(0);
 
     // Click on the room list sidebar area (not on a link or button)
     // The sidebar container is always visible on desktop viewports
     const sidebar = page.locator('.room-list');
     await sidebar.click({ position: { x: 10, y: 10 } });
 
-    // App navigation is outside the thread's dimmed room dismissal surface.
-    await roomPage.expectThreadRouteActive();
-    await roomPage.expectThreadPaneVisible();
+    // The left sidebar is a dismissal surface for the thread overlay.
+    await roomPage.expectThreadRouteClosed();
+    await expect(roomPage.threadPane).not.toBeVisible();
   });
 
   test('thread reply does not scroll main chat to bottom', async ({ page, chatPage, roomPage }) => {

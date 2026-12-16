@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Experimente",
+      "title": "Experimentelle Funktionen",
+      "new_message_header": "Neue Nachrichtenkopfzeile"
+    },
+    "desktop": {
+      "title": "Updates",
+      "subtitle": "Updates für diese Installation",
+      "updates": "App-Updates",
+      "unavailable": "Automatische Updates sind in dieser Installation nicht verfügbar.",
+      "version": "Installierte Version: {version}",
+      "ready_link": "Update bereit",
+      "restart_warning": "Ein Neustart beendet aktive Anrufe und die Bildschirmfreigabe.",
+      "restart": "Für Update neu starten",
+      "check": "Nach Updates suchen",
+      "preferences": "Update-Einstellungen",
+      "automatic": "Automatisch suchen und herunterladen",
+      "channel": "Release-Kanal",
+      "stable": "Stabil",
+      "beta": "Beta",
+      "channel_help": "Automatische stabile Updates werden über 36 Stunden verteilt. Manuelle Prüfungen und Beta umgehen diese Verzögerung. Der Wechsel zu Stabil installiert nie eine ältere Version.",
+      "privacy": "Updates kontaktieren GitHub. GitHub erhält deine IP-Adresse und Update-Anfragen. Chatto sendet keine Konto- oder verbundenen Serverinformationen.",
+      "status": {
+        "idle": "Bereit, nach Updates zu suchen.",
+        "checking": "Suche nach Updates…",
+        "downloading": "Update wird heruntergeladen…",
+        "ready": "Bereit zum Neustart.",
+        "current": "In diesem Kanal ist kein neueres Update verfügbar.",
+        "error": "Die Update-Aktion ist fehlgeschlagen. Versuch es erneut.",
+        "changed": "Die verfügbare Version hat sich geändert. Prüfe erneut.",
+        "installing": "Neustart wird vorbereitet…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Verwalte dein Passwort, deine E-Mail-Adressen und Anmeldemethoden.",
+        "profile": "Ändere deinen Namen, Avatar und deine Profilangaben.",
+        "time": "Lege fest, wie dieser Server Datum und Uhrzeit für dich anzeigt",
+        "notifications": "Lege fest, wie du Benachrichtigungen erhältst",
+        "language": "Wähle Sprache und regionale Formulierungen für diesen Browser.",
+        "bots": "Erstelle API-Konten und lege genau fest, was sie tun dürfen",
+        "general": "Serveridentität, Branding und Nachrichten",
+        "neighbors": "Bewirb befreundete Chatto-Server in deinem öffentlichen Verzeichnis",
+        "members": "Servermitglieder und ihre Rollen anzeigen und verwalten",
+        "registration": "Lege fest, wie neue Konten diesem Server beitreten.",
+        "invitations": "Erstelle und verwalte Einladungscodes.",
+        "rooms": "Räume erstellen, bearbeiten, organisieren und archivieren",
+        "moderation": "Aktive Raumsperren prüfen",
+        "roles": "Verwalte Rollen und ihre Mitglieder.",
+        "permissions": "Serverweite Rollenvorgaben verwalten",
+        "security": "Registrierungsbeschränkungen und Kontoschutz",
+        "appearance": "Gestalte die App mit Farben, Designs und Anzeigeoptionen.",
+        "composer": "Wähle deinen Nachrichteneditor und wie du Nachrichten sendest.",
+        "voice": "Richte Mikrofon, Lautsprecher und Anrufeinstellungen ein.",
+        "system": "Prüfe Serverzustand, Speicher und Hintergrundaufgaben.",
+        "event_log": "Sieh dir Serverereignisse an und untersuche Änderungen.",
+        "jobs": "Sieh dir Hintergrundaufträge an und wiederhole fehlgeschlagene Aufträge."
+      },
+      "title": "Übersicht",
+      "shield_active": "Privilegierter Modus aktiv",
+      "shield_notice": "Aktiviere den privilegierten Modus mit der Schild-Schaltfläche neben deinem Namen, um deine zusätzlichen Berechtigungen auf diesem Server zu nutzen."
+    },
     "nav": {
       "title": "Einstellungen",
       "back_to_server": "Zurück zum Server",
@@ -31,7 +93,7 @@
         "drop_title": "Bild ablegen",
         "drop_subtitle": "Als Avatar hochladen",
         "alt": "Dein Avatar",
-        "description": "Lade einen Avatar hoch. Bilder werden auf 256x256 Pixel verkleinert.",
+        "description": "Lade einen Avatar hoch. Bilder werden auf 512x512 Pixel verkleinert.",
         "uploading": "Wird hochgeladen...",
         "upload": "Avatar hochladen",
         "change": "Avatar ändern",
@@ -118,10 +180,10 @@
       "conflict": "Dieses Profil wurde geändert, während du es bearbeitet hast. Lade die Seite neu und speichere deine Änderungen dann erneut.",
       "save_button": "Änderungen speichern",
       "bio": {
-        "label": "Bio",
+        "label": "Über",
         "description": "Bis zu {max} Zeichen, sichtbar in deinem Profil.",
         "placeholder": "Erzähle anderen kurz etwas über dich",
-        "too_long": "Die Bio darf höchstens {max} Zeichen lang sein."
+        "too_long": "Der Text darf höchstens {max} Zeichen lang sein."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Dunkel",
           "description": "Die dunkle Oberfläche in diesem Browser verwenden"
+        }
+      },
+      "animations": {
+        "title": "Animationen",
+        "automatic": {
+          "label": "Automatisch",
+          "description": "Die Systemeinstellung für reduzierte Bewegung übernehmen"
+        },
+        "enabled": {
+          "label": "Aktiviert",
+          "description": "Animationen immer anzeigen"
+        },
+        "disabled": {
+          "label": "Deaktiviert",
+          "description": "Änderungen ohne Animationen anzeigen"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Push-Benachrichtigungen",
         "not_supported": "Push-Benachrichtigungen werden in diesem Browser nicht unterstützt.",
+        "server_unconfigured": "Push-Benachrichtigungen sind auf diesem Server nicht verfügbar. Die Serveradministration hat sie nicht eingerichtet.",
         "ios_home_screen_title": "Füge Chatto zum Home-Bildschirm hinzu",
         "ios_home_screen_description": "Auf unterstützten iOS-/iPadOS-Versionen kannst du Push-Benachrichtigungen aktivieren, nachdem du Chatto zum Home-Bildschirm hinzugefügt und über das App-Symbol geöffnet hast.",
         "blocked_title": "Push-Benachrichtigungen blockiert",
@@ -283,13 +361,6 @@
         "label": "Push-Benachrichtigungen auf diesem Gerät",
         "description": "{device} · Gilt für alle Server auf diesem Gerät.",
         "setup_failed": "Push-Benachrichtigungen konnten nicht eingerichtet werden: {reason}"
-      },
-      "push_prompt": {
-        "title": "Push-Benachrichtigungen aktivieren",
-        "message": "Erhalte Benachrichtigungen über DMs, Erwähnungen und Antworten, auch wenn Chatto geschlossen ist.",
-        "enable": "Aktivieren",
-        "enabled": "Push-Benachrichtigungen aktiviert",
-        "not_now": "Jetzt nicht"
       },
       "sound": {
         "title": "Benachrichtigungston",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Vererben",
           "off": "Aus",
-          "badge": "Markierung",
+          "badge": "Ungelesen-Punkt",
           "badge_hint": "Fügt nur einen neutralen Punkt für ungelesene Inhalte hinzu. Erstellt keine Benachrichtigung, spielt keinen Ton ab und sendet keine Push-Benachrichtigung.",
-          "notification": "Benachrichtigung",
+          "notification": "In-App-Benachrichtigung",
           "push_notification": "Push-Benachrichtigung"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Verfolgte Threads",
           "reaction": "Reaktionen auf deine Nachrichten",
           "activity": "Aktivität",
+          "direct_call": "Direktanrufe",
+          "room_call": "Raumanrufe",
           "room_invitation": "Raumeinladungen"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Nachrichten mit @here, wenn dein Anwesenheitsstatus nicht offline ist.",
           "all": "Nachrichten mit @all in einem Raum, dem du angehörst.",
           "followed_thread": "Neue Antworten in Threads, denen du folgst.",
-          "reaction": "Reaktionen, die andere Mitglieder zu deinen Nachrichten hinzufügen."
+          "reaction": "Reaktionen, die andere Mitglieder zu deinen Nachrichten hinzufügen.",
+          "direct_call": "Anrufe in einer Direktnachrichten-Unterhaltung.",
+          "room_call": "Anrufe in einem Kanalraum.",
+          "room_invitation": "Einladungen zum Beitritt zu Räumen."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Passwort",
         "add_description": "Füge ein Passwort hinzu, damit du dich direkt anmelden und deinen letzten SSO-Anbieter trennen kannst.",
         "change_description": "Ändere das Passwort für die direkte Anmeldung.",
+        "sso_managed": "Du kannst kein Passwort hinzufügen oder ändern, da dieser Server Single Sign-On (SSO) verwendet. Verwalte deine Anmeldedaten bei deinem Identitätsanbieter.",
         "current_label": "Aktuelles Passwort",
         "current_required": "Gib dein aktuelles Passwort ein.",
         "add_button": "Passwort hinzufügen",
@@ -442,6 +519,9 @@
         "already_set": "Dieses Konto hat bereits ein Passwort."
       },
       "sso": {
+        "username_unavailable": "Der Benutzername deines Anmeldeanbieters kann nicht zugewiesen werden. Wende dich an den Serverbetreiber.",
+        "username_managed": "Dein Benutzername wird von deinem Anmeldeanbieter verwaltet und kann hier nicht geändert werden.",
+        "unlink_disabled": "Der Serverbetreiber erlaubt es nicht, diesen Anbieter zu trennen.",
         "popup_blocked": "Erlaube Pop-ups für diese Website und versuche die Verknüpfung erneut.",
         "account_mismatch": "Melde dich auf diesem Server mit dem richtigen Konto an und starte die Verknüpfung im ursprünglichen Fenster erneut.",
         "provider_unavailable": "Dieser Anmeldeanbieter ist nicht mehr verfügbar.",
@@ -453,7 +533,19 @@
         "not_linked": "Nicht verknüpft",
         "link_button": "Verknüpfen",
         "link_failed": "Anmeldeanbieter konnte nicht verknüpft werden",
+        "linked_close": "{provider} ist jetzt verknüpft. Du kannst dieses Fenster schließen.",
+        "link_confirm_body": "Nach der Verknüpfung kannst du dich mit {provider} bei Chatto anmelden.",
+        "close_window": "Fenster schließen",
         "fresh_auth_required": "Melde dich erneut an, bevor du einen weiteren Anbieter verknüpfst.",
+        "sso_fresh_auth_required": "Melde dich zu deiner Sicherheit erneut an, bevor du deine Anmeldemethoden änderst. Melde dich ab, melde dich über deinen Anmeldeanbieter wieder an und versuche es dann erneut.",
+        "reverification_failed": "Chatto konnte deine Anmeldung nicht bestätigen. Versuche es erneut.",
+        "reverification_mismatch": "Du hast dich mit einer Identität angemeldet, die zu einem anderen Konto gehört. Verwende eine Identität, die mit diesem Konto verknüpft ist.",
+        "reverify_modal": {
+          "title": "Bestätige, dass du es bist",
+          "link_body": "Um {provider} zu verknüpfen, muss Chatto zuerst bestätigen, dass du es bist. Melde dich erneut mit einem Anbieter an, der bereits mit diesem Konto verknüpft ist. Danach fährt Chatto mit {provider} fort.",
+          "disconnect_body": "Um {provider} zu trennen, muss Chatto zuerst bestätigen, dass du es bist. Melde dich erneut mit einem Anbieter an, der bereits mit diesem Konto verknüpft ist. Danach kannst du das Trennen bestätigen.",
+          "action": "Erneut mit {provider} anmelden"
+        },
         "provider_unconfigured": "Anbieter ist nicht mehr konfiguriert",
         "disconnect_button": "Trennen",
         "disconnecting": "Wird getrennt...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Anbieter kann nicht getrennt werden",
-          "body": "{provider} ist deine einzige Anmeldemethode. Füge zuerst ein Passwort hinzu oder verknüpfe einen weiteren Anbieter."
+          "body": "Richte eine weitere von diesem Server unterstützte Anmeldemethode ein, bevor du {provider} trennst."
         },
         "fresh_auth_modal": {
-          "title": "Passwort bestätigen",
-          "body": "Gib dein aktuelles Passwort ein, bevor du {provider} verknüpfst.",
-          "action": "Weiter"
+          "title": "{provider} verknüpfen?",
+          "body": "Nach der Verknüpfung kannst du dich mit {provider} bei Chatto anmelden. Gib dein aktuelles Chatto-Passwort ein, um fortzufahren.",
+          "password": "Chatto-Passwort"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Passwort bestätigen",
@@ -499,6 +591,8 @@
       "subtitle": "Erstelle API-Konten und lege genau fest, was sie tun dürfen",
       "singular": "Bot",
       "list_title": "Bot-Konten",
+      "deactivated": "Deaktiviert",
+      "deactivated_notice": "Dieser Bot ist deaktiviert. Der Server lehnt seine API-Schlüssel und eingehenden Webhooks ab, bis ein Administrator ihn reaktiviert.",
       "loading": "Bots werden geladen...",
       "empty_title": "Noch keine Bots",
       "empty_body": "Erstelle einen Bot, wenn eine Integration eine eigene Identität und eigene Berechtigungen braucht.",

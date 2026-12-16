@@ -3,10 +3,12 @@ package connectapi
 import (
 	"context"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type adminRoomLayoutService struct {
@@ -18,7 +20,7 @@ func (s *adminRoomLayoutService) GetRoom(ctx context.Context, req *connect.Reque
 	if err != nil {
 		return nil, err
 	}
-	details, err := s.api.core.GetAdminRoom(ctx, caller.UserID, req.Msg.GetRoomId())
+	details, err := s.api.core.RoomLayout().GetAdminRoom(ctx, caller.UserID, req.Msg.GetRoomId())
 	if err != nil {
 		return nil, err
 	}
@@ -34,15 +36,20 @@ func (s *adminRoomLayoutService) GetRoomGroup(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
-	details, err := s.api.core.GetAdminRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId())
+	details, err := s.api.core.RoomLayout().GetAdminRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId())
+	if err != nil {
+		return nil, err
+	}
+	canCreateRoom, err := s.api.core.CanCreateRoom(ctx, caller.UserID, core.KindChannel, details.Group.GetId())
 	if err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&adminv1.GetRoomGroupResponse{
 		Group: &adminv1.AdminRoomLayoutGroup{
-			Id:          details.Group.GetId(),
-			Name:        details.Group.GetName(),
-			Description: details.Group.GetDescription(),
+			Id:            details.Group.GetId(),
+			Name:          details.Group.GetName(),
+			Description:   details.Group.GetDescription(),
+			CanCreateRoom: canCreateRoom,
 		},
 		ViewerCanManageGroup:       details.CanManageGroup,
 		ViewerCanManagePermissions: details.CanManagePermissions,
@@ -75,12 +82,16 @@ func (s *adminRoomLayoutService) CreateRoomGroup(ctx context.Context, req *conne
 		return nil, err
 	}
 
-	group, err := s.api.core.AdminCreateRoomGroup(ctx, caller.UserID, req.Msg.GetName(), req.Msg.GetDescription())
+	group, err := s.api.core.RoomLayout().AdminCreateRoomGroup(ctx, caller.UserID, req.Msg.GetName(), req.Msg.GetDescription())
+	if err != nil {
+		return nil, err
+	}
+	apiGroup, err := s.adminRoomLayoutGroupForViewer(ctx, caller.UserID, group, nil)
 	if err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&adminv1.CreateRoomGroupResponse{
-		Group: apiAdminRoomLayoutGroup(group, nil),
+		Group: apiGroup,
 	}), nil
 }
 
@@ -94,7 +105,7 @@ func (s *adminRoomLayoutService) UpdateRoomGroup(ctx context.Context, req *conne
 		return nil, err
 	}
 
-	group, err := s.api.core.AdminUpdateRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId(), req.Msg.Name, req.Msg.Description)
+	group, err := s.api.core.RoomLayout().AdminUpdateRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId(), req.Msg.Name, req.Msg.Description)
 	if err != nil {
 		return nil, err
 	}
@@ -102,8 +113,12 @@ func (s *adminRoomLayoutService) UpdateRoomGroup(ctx context.Context, req *conne
 	if err != nil {
 		return nil, err
 	}
+	apiGroup, err := s.adminRoomLayoutGroupForViewer(ctx, caller.UserID, group, roomsByID)
+	if err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&adminv1.UpdateRoomGroupResponse{
-		Group: apiAdminRoomLayoutGroup(group, roomsByID),
+		Group: apiGroup,
 	}), nil
 }
 
@@ -113,7 +128,7 @@ func (s *adminRoomLayoutService) DeleteRoomGroup(ctx context.Context, req *conne
 		return nil, err
 	}
 
-	if err := s.api.core.AdminDeleteRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId()); err != nil {
+	if err := s.api.core.RoomLayout().AdminDeleteRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId()); err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&adminv1.DeleteRoomGroupResponse{}), nil
@@ -125,7 +140,7 @@ func (s *adminRoomLayoutService) ReorderRoomGroups(ctx context.Context, req *con
 		return nil, err
 	}
 
-	if err := s.api.core.AdminReorderRoomGroups(ctx, caller.UserID, req.Msg.GetOrderedGroupIds()); err != nil {
+	if err := s.api.core.RoomLayout().AdminReorderRoomGroups(ctx, caller.UserID, req.Msg.GetOrderedGroupIds()); err != nil {
 		return nil, err
 	}
 	groups, err := s.getAdminRoomLayoutGroups(ctx, caller.UserID)
@@ -144,7 +159,7 @@ func (s *adminRoomLayoutService) MoveRoomGroup(ctx context.Context, req *connect
 	if req.Msg.BeforeGroupId != nil {
 		beforeGroupID = req.Msg.GetBeforeGroupId()
 	}
-	if err := s.api.core.AdminMoveRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId(), beforeGroupID); err != nil {
+	if err := s.api.core.RoomLayout().AdminMoveRoomGroup(ctx, caller.UserID, req.Msg.GetGroupId(), beforeGroupID); err != nil {
 		return nil, err
 	}
 	groups, err := s.getAdminRoomLayoutGroups(ctx, caller.UserID)
@@ -160,7 +175,7 @@ func (s *adminRoomLayoutService) MoveRoomToGroup(ctx context.Context, req *conne
 		return nil, err
 	}
 
-	moved, err := s.api.core.AdminMoveRoomToGroup(ctx, caller.UserID, req.Msg.GetRoomId(), req.Msg.GetGroupId())
+	moved, err := s.api.core.RoomLayout().AdminMoveRoomToGroup(ctx, caller.UserID, req.Msg.GetRoomId(), req.Msg.GetGroupId())
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +188,7 @@ func (s *adminRoomLayoutService) ReorderSidebarItemsInGroup(ctx context.Context,
 		return nil, err
 	}
 
-	group, err := s.api.core.AdminReorderSidebarItemsInGroup(ctx, caller.UserID, req.Msg.GetGroupId(), adminRoomLayoutItemInputsToCore(req.Msg.GetItems()))
+	group, err := s.api.core.RoomLayout().AdminReorderSidebarItemsInGroup(ctx, caller.UserID, req.Msg.GetGroupId(), adminRoomLayoutItemInputsToCore(req.Msg.GetItems()))
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +196,12 @@ func (s *adminRoomLayoutService) ReorderSidebarItemsInGroup(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	apiGroup, err := s.adminRoomLayoutGroupForViewer(ctx, caller.UserID, group, roomsByID)
+	if err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&adminv1.ReorderSidebarItemsInGroupResponse{
-		Group: apiAdminRoomLayoutGroup(group, roomsByID),
+		Group: apiGroup,
 	}), nil
 }
 
@@ -191,7 +210,7 @@ func (s *adminRoomLayoutService) MoveSidebarItem(ctx context.Context, req *conne
 	if err != nil {
 		return nil, err
 	}
-	group, err := s.api.core.AdminMoveSidebarItem(
+	group, err := s.api.core.RoomLayout().AdminMoveSidebarItem(
 		ctx,
 		caller.UserID,
 		adminRoomLayoutItemInputToCore(req.Msg.GetItem()),
@@ -205,8 +224,12 @@ func (s *adminRoomLayoutService) MoveSidebarItem(ctx context.Context, req *conne
 	if err != nil {
 		return nil, err
 	}
+	apiGroup, err := s.adminRoomLayoutGroupForViewer(ctx, caller.UserID, group, roomsByID)
+	if err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&adminv1.MoveSidebarItemResponse{
-		Group: apiAdminRoomLayoutGroup(group, roomsByID),
+		Group: apiGroup,
 	}), nil
 }
 
@@ -216,7 +239,7 @@ func (s *adminRoomLayoutService) CreateSidebarLink(ctx context.Context, req *con
 		return nil, err
 	}
 
-	link, err := s.api.core.AdminCreateSidebarLink(ctx, caller.UserID, req.Msg.GetGroupId(), req.Msg.GetLabel(), req.Msg.GetUrl())
+	link, err := s.api.core.RoomLayout().AdminCreateSidebarLink(ctx, caller.UserID, req.Msg.GetGroupId(), req.Msg.GetLabel(), req.Msg.GetUrl())
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +256,7 @@ func (s *adminRoomLayoutService) UpdateSidebarLink(ctx context.Context, req *con
 		return nil, err
 	}
 
-	link, err := s.api.core.AdminUpdateSidebarLink(ctx, caller.UserID, req.Msg.GetLinkId(), req.Msg.Label, req.Msg.Url)
+	link, err := s.api.core.RoomLayout().AdminUpdateSidebarLink(ctx, caller.UserID, req.Msg.GetLinkId(), req.Msg.Label, req.Msg.Url)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +269,7 @@ func (s *adminRoomLayoutService) DeleteSidebarLink(ctx context.Context, req *con
 		return nil, err
 	}
 
-	if err := s.api.core.AdminDeleteSidebarLink(ctx, caller.UserID, req.Msg.GetLinkId()); err != nil {
+	if err := s.api.core.RoomLayout().AdminDeleteSidebarLink(ctx, caller.UserID, req.Msg.GetLinkId()); err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&adminv1.DeleteSidebarLinkResponse{}), nil
@@ -258,7 +281,7 @@ func (s *adminRoomLayoutService) MoveSidebarLinkToGroup(ctx context.Context, req
 		return nil, err
 	}
 
-	link, err := s.api.core.AdminMoveSidebarLinkToGroup(ctx, caller.UserID, req.Msg.GetLinkId(), req.Msg.GetGroupId())
+	link, err := s.api.core.RoomLayout().AdminMoveSidebarLinkToGroup(ctx, caller.UserID, req.Msg.GetLinkId(), req.Msg.GetGroupId())
 	if err != nil {
 		return nil, err
 	}
@@ -276,30 +299,40 @@ func (s *adminRoomLayoutService) getAdminRoomLayoutGroups(ctx context.Context, u
 	}
 	apiGroups := make([]*adminv1.AdminRoomLayoutGroup, 0, len(groups))
 	for _, group := range groups {
-		apiGroup := apiAdminRoomLayoutGroup(group, roomsByID)
-		canCreateRoom, err := s.api.core.CanCreateRoom(ctx, userID, core.KindChannel, group.GetId())
+		apiGroup, err := s.adminRoomLayoutGroupForViewer(ctx, userID, group, roomsByID)
 		if err != nil {
 			return nil, err
 		}
-		apiGroup.CanCreateRoom = canCreateRoom
 		apiGroups = append(apiGroups, apiGroup)
 	}
 	return apiGroups, nil
 }
 
-func (s *adminRoomLayoutService) channelRoomsByID(ctx context.Context) (map[string]*evtv1.Room, error) {
+// adminRoomLayoutGroupForViewer keeps capabilities consistent in list and
+// mutation responses. The capability is advisory; commands authorize again.
+func (s *adminRoomLayoutService) adminRoomLayoutGroupForViewer(ctx context.Context, userID string, group *readmodel.RoomGroup, roomsByID map[string]*readmodel.Room) (*adminv1.AdminRoomLayoutGroup, error) {
+	apiGroup := apiAdminRoomLayoutGroup(group, roomsByID)
+	canCreateRoom, err := s.api.core.CanCreateRoom(ctx, userID, core.KindChannel, group.GetId())
+	if err != nil {
+		return nil, err
+	}
+	apiGroup.CanCreateRoom = canCreateRoom
+	return apiGroup, nil
+}
+
+func (s *adminRoomLayoutService) channelRoomsByID(ctx context.Context) (map[string]*readmodel.Room, error) {
 	rooms, err := s.api.core.ListRooms(ctx, core.KindChannel)
 	if err != nil {
 		return nil, err
 	}
-	roomsByID := make(map[string]*evtv1.Room, len(rooms))
+	roomsByID := make(map[string]*readmodel.Room, len(rooms))
 	for _, room := range rooms {
 		roomsByID[room.GetId()] = room
 	}
 	return roomsByID, nil
 }
 
-func apiAdminRoomLayoutGroup(group *evtv1.RoomGroup, roomsByID map[string]*evtv1.Room) *adminv1.AdminRoomLayoutGroup {
+func apiAdminRoomLayoutGroup(group *readmodel.RoomGroup, roomsByID map[string]*readmodel.Room) *adminv1.AdminRoomLayoutGroup {
 	if group == nil {
 		return nil
 	}
@@ -308,7 +341,7 @@ func apiAdminRoomLayoutGroup(group *evtv1.RoomGroup, roomsByID map[string]*evtv1
 		Name:        group.GetName(),
 		Description: group.GetDescription(),
 	}
-	sidebarLinksByID := make(map[string]*evtv1.SidebarLink, len(group.GetSidebarLinks()))
+	sidebarLinksByID := make(map[string]*readmodel.SidebarLink, len(group.GetSidebarLinks()))
 	for _, link := range group.GetSidebarLinks() {
 		sidebarLinksByID[link.GetId()] = link
 	}

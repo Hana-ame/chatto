@@ -27,16 +27,18 @@ Permissions pages through `botDetailContext`.
   const botId = $derived(page.params.botId!);
   const canManageBots = $derived(serverScope.store.permissions.canManageBots);
   const canManageAccounts = $derived(serverScope.store.permissions.canAdminManageAccounts);
+  const isPermissionsSection = $derived(
+    page.route.id === '/chat/[serverId]/manage/server/bots/[botId]/permissions'
+  );
   const viewerId = $derived(serverScope.store.accountId);
   const serverSegment = serverIdToSegment(serverScope.serverId);
   const backHref = resolve('/chat/[serverId]/manage/server/bots', { serverId: serverSegment });
 
   const botQuery = createQuery(() => {
-    const serverId = serverScope.serverId;
     const connection = serverScope.connection;
     const targetBotId = botId;
     return {
-      queryKey: settingsQueryKeys.bot(serverId, connection, targetBotId),
+      queryKey: settingsQueryKeys.bot(serverScope, targetBotId),
       queryFn: ({ signal }) => connection.getAPI(createBotAPI).getBot(targetBotId, { signal }),
       enabled: !!targetBotId
     };
@@ -53,7 +55,7 @@ Permissions pages through `botDetailContext`.
 
   function invalidateBots() {
     void queryClient.invalidateQueries({
-      queryKey: settingsQueryKeys.botsRoot(serverScope.serverId, serverScope.connection)
+      queryKey: settingsQueryKeys.botsRoot(serverScope)
     });
   }
 
@@ -77,10 +79,7 @@ Permissions pages through `botDetailContext`.
       return layoutActive && serverScope.isCurrent() && mutationTarget === botId;
     },
     cacheBot(updated: Bot) {
-      queryClient.setQueryData(
-        settingsQueryKeys.bot(serverScope.serverId, serverScope.connection, updated.id),
-        updated
-      );
+      queryClient.setQueryData(settingsQueryKeys.bot(serverScope, updated.id), updated);
       invalidateBots();
     },
     refreshBot: invalidateBots
@@ -110,7 +109,7 @@ Permissions pages through `botDetailContext`.
           href: resolve('/chat/[serverId]/manage/server/bots/[botId]/permissions', params),
           label: m('settings.bots.tabs.permissions'),
           icon: 'icon-[uil--shield-check]',
-          current: routeId === '/chat/[serverId]/manage/server/bots/[botId]/permissions'
+          current: isPermissionsSection
         }
       );
     }
@@ -141,11 +140,14 @@ Permissions pages through `botDetailContext`.
     {/snippet}
   </PaneHeader>
 
-  <PaneContent>
+  <PaneContent fillHeight={isPermissionsSection}>
     {#if botQuery.error}
       <Hint tone="danger">{errorMessage(botQuery.error)}</Hint>
     {:else}
-      <div class="flex flex-col gap-6">
+      <div class={['flex flex-col gap-6', isPermissionsSection && 'min-h-0 flex-1']}>
+        {#if bot?.deactivated}
+          <Hint tone="warning">{m('settings.bots.deactivated_notice')}</Hint>
+        {/if}
         {@render children()}
       </div>
     {/if}

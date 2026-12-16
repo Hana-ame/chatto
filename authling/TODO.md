@@ -12,6 +12,7 @@ current runtime in `docs/architecture/`.
 
 ## Product foundations
 
+- [ ] Make the site footer configurable. It is hardcoded to ChattoCorp's copyright line, legal notice, and privacy policy for chatto.id
 - [ ] Establish canonical identity, relying-party, client, and account terminology
 - [ ] Add standalone diagnostics and backup behavior
 
@@ -30,15 +31,21 @@ current runtime in `docs/architecture/`.
 - [ ] Define authenticated relying-party grouping and exact-client grant migration across one or more OIDC clients
 - [ ] Track CIMD Internet-Draft evolution and define compatibility policy before upgrading from draft-02
 - [ ] Add authenticated emergency signing-key rotation and compromise-response controls
-- [ ] Add rotating refresh tokens bound to durable authorization-grant generations
 - [ ] Add token-revocation and RP-initiated logout behavior
-- [ ] Define release policies before adding scopes beyond `openid`, `profile`, and `email`
+- [ ] Define release policies before adding scopes beyond `openid`, `profile`, `email`, and `offline_access`
 - [ ] Assess conformance warnings for extra ID Token claims, requested claims, and token revocation after code reuse
 - [ ] Extend automated official-suite coverage to the remaining Basic OP modules and screenshot-review flows
 - [ ] Add version-skew fixtures for CIMD-aware Chatto consumers
 
+## Profile pictures
+
+- [ ] Reconcile orphaned picture objects whose event never committed, without deleting an object of an upload that is still in progress
+
 ## Later user interface work
 
+- [ ] Extend the read-only admin directory with user management
+- [ ] Let selected administrators show unmasked user data after additional verification, with an audit record
+- [ ] Before exposing administrator-flag changes, add recent-authentication checks, last-admin protection, and actor audit records
 - [ ] Design MFA-recovery, consent, and account-linking experiences
 
 ## Documentation

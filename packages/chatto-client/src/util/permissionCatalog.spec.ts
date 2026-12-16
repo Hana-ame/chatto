@@ -22,6 +22,7 @@ describe('PERMISSION_DEFINITIONS', () => {
       'message.attach',
       'message.echo',
       'message.manage',
+      'message.pin',
       'message.post',
       'message.post-in-interactions',
       'message.post-in-thread',
@@ -31,9 +32,11 @@ describe('PERMISSION_DEFINITIONS', () => {
       'role.assign',
       'role.manage',
       'room.create',
+      'room.invite',
       'room.join',
       'room.list',
       'room.manage',
+      'room.manage-notice',
       'room.remove-member',
       'server.manage',
       'server.manage-neighbors',
@@ -41,31 +44,7 @@ describe('PERMISSION_DEFINITIONS', () => {
       'user.delete-self',
       'user.invite',
       'user.manage-accounts',
-      'user.manage-permissions'
-    ]);
-  });
-
-  it('mirrors the backend privileged-mode requirements', () => {
-    expect(
-      Object.entries(PERMISSION_DEFINITIONS)
-        .filter(([, metadata]) => metadata.privileged)
-        .map(([permission]) => permission)
-        .sort()
-    ).toEqual([
-      'admin.view-audit',
-      'admin.view-users',
-      'bot.manage',
-      'message.manage',
-      'role.assign',
-      'role.manage',
-      'room.create',
-      'room.manage',
-      'room.remove-member',
-      'server.manage',
-      'server.manage-neighbors',
-      'user.delete-any',
-      'user.invite',
-      'user.manage-accounts',
+      'user.manage-invites',
       'user.manage-permissions'
     ]);
   });

@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"golang.org/x/crypto/bcrypt"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // SetPasswordHash hashes and stores a password for a user.
@@ -79,8 +81,31 @@ func (c *ChattoCore) AdminSetUserPasswordAuthorized(ctx context.Context, actorID
 	return c.setPasswordHash(ctx, actorID, targetUserID, password, true, nil)
 }
 
+// userPasswordAuthSubjects returns the subjects of the events of one user that
+// can change the result of UserAuthProjection.PasswordHash for that user: the
+// password change and the events that delete the account. Keep this list
+// complete when an event gets this effect. A missing subject lets a replica
+// accept an old password, or reject a new one, until its projection applies
+// the event.
+func userPasswordAuthSubjects(userID string) []string {
+	agg := evtstream.UserAggregate(userID)
+	return []string{
+		agg.Subject(evtstream.EventUserPasswordHashChanged),
+		agg.Subject(evtstream.EventUserAccountDeleted),
+		agg.Subject(evtstream.EventUserKeyShreddingRequested),
+		agg.Subject(evtstream.EventUserKeyShredded),
+	}
+}
+
+// waitForUserPasswordCurrent waits for the account state and the password of
+// one user.
+func (c *ChattoCore) waitForUserPasswordCurrent(ctx context.Context, userID string) error {
+	return c.userModel.waitForUserProjectionsCurrent(ctx, "user password",
+		[]string{evtstream.UserAggregate(userID).AllEventsFilter()}, userPasswordAuthSubjects(userID))
+}
+
 func (c *ChattoCore) HasPassword(ctx context.Context, userID string) (bool, error) {
-	if err := c.userModel.waitForUsersCurrent(ctx, "user password", evtstream.UserAggregate(userID).AllEventsFilter()); err != nil {
+	if err := c.waitForUserPasswordCurrent(ctx, userID); err != nil {
 		return false, err
 	}
 	_, ok, err := c.userModel.user(ctx, userID)
@@ -95,7 +120,7 @@ func (c *ChattoCore) HasPassword(ctx context.Context, userID string) (bool, erro
 }
 
 func (c *ChattoCore) VerifyUserPassword(ctx context.Context, userID, password string) error {
-	if err := c.userModel.waitForUsersCurrent(ctx, "user password", evtstream.UserAggregate(userID).AllEventsFilter()); err != nil {
+	if err := c.waitForUserPasswordCurrent(ctx, userID); err != nil {
 		return err
 	}
 	return c.verifyUserPasswordCurrent(ctx, userID, password)
@@ -168,14 +193,38 @@ func (c *ChattoCore) setPasswordHash(ctx context.Context, actorID, userID string
 }
 
 // VerifyPassword verifies a user's password by login name or email and returns the user if valid.
-func (c *ChattoCore) VerifyPassword(ctx context.Context, identifier string, password string) (*evtv1.User, error) {
+func (c *ChattoCore) VerifyPassword(ctx context.Context, identifier string, password string) (*readmodel.User, error) {
 	user, _, err := c.VerifyPasswordWithAuthGeneration(ctx, identifier, password)
 	return user, err
 }
 
+// LoginWithPassword checks a password login from clientAddress, the address
+// that the HTTP server resolved through its trusted proxies. Each attempt
+// uses a unit of two login-attempt limits before the password check
+// (FDR-023):
+//
+//   - a strict limit per submitted identifier and client network. One network
+//     can throttle an identifier only for itself.
+//   - a looser limit per submitted identifier on all replicas. It bounds
+//     guesses that come from many networks.
+//
+// The units are taken before the check, so concurrent requests cannot check
+// more passwords than the limits permit. When a limit has no free unit, it
+// returns a *RateLimitedError. A storage error of a limit is returned, and the
+// login fails. Wrong credentials return an error that matches
+// ErrInvalidCredentials.
+func (c *ChattoCore) LoginWithPassword(ctx context.Context, identifier, password, clientAddress string) (*readmodel.User, uint64, error) {
+	if err := c.allowLoginAttempt(ctx, identifier, clientAddress); err != nil {
+		return nil, 0, err
+	}
+	return c.VerifyPasswordWithAuthGeneration(ctx, identifier, password)
+}
+
 // VerifyPasswordWithAuthGeneration verifies a password and returns the user
-// auth generation that was current when the password hash was checked.
-func (c *ChattoCore) VerifyPasswordWithAuthGeneration(ctx context.Context, identifier string, password string) (*evtv1.User, uint64, error) {
+// auth generation that was current when the password hash was checked. It
+// applies no rate limit; a login uses LoginWithPassword. Wrong credentials
+// return an error that matches ErrInvalidCredentials.
+func (c *ChattoCore) VerifyPasswordWithAuthGeneration(ctx context.Context, identifier string, password string) (*readmodel.User, uint64, error) {
 	// Timing attack protection: Always run bcrypt comparison even for non-existent users.
 	// Without this, attackers could enumerate valid logins by measuring response times:
 	// - Non-existent login: fast return (~1μs)
@@ -195,18 +244,18 @@ func (c *ChattoCore) VerifyPasswordWithAuthGeneration(ctx context.Context, ident
 	if err != nil || user == nil {
 		// User doesn't exist - run dummy bcrypt to match timing
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
-		return nil, 0, fmt.Errorf("invalid credentials")
+		return nil, 0, ErrInvalidCredentials
 	}
 	if user.GetIsBot() {
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
-		return nil, 0, fmt.Errorf("invalid credentials")
+		return nil, 0, ErrInvalidCredentials
 	}
 
 	return c.verifyUserPassword(ctx, user, password, dummyHash)
 }
 
 // verifyUserPassword is an internal helper that verifies a password for an already-fetched user.
-func (c *ChattoCore) verifyUserPassword(ctx context.Context, user *evtv1.User, password string, dummyHash []byte) (*evtv1.User, uint64, error) {
+func (c *ChattoCore) verifyUserPassword(ctx context.Context, user *readmodel.User, password string, dummyHash []byte) (*readmodel.User, uint64, error) {
 	authGeneration, err := c.CurrentAuthGeneration(ctx, user.Id)
 	if err != nil {
 		return nil, 0, err
@@ -217,12 +266,12 @@ func (c *ChattoCore) verifyUserPassword(ctx context.Context, user *evtv1.User, p
 	if !ok {
 		// No password set (OAuth-only user) - run dummy bcrypt to match timing
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
-		return nil, 0, fmt.Errorf("password not set for this user")
+		return nil, 0, fmt.Errorf("password not set for this user: %w", ErrInvalidCredentials)
 	}
 
 	err = bcrypt.CompareHashAndPassword(passwordHash, []byte(password))
 	if err != nil {
-		return nil, 0, fmt.Errorf("invalid credentials")
+		return nil, 0, ErrInvalidCredentials
 	}
 
 	return user, authGeneration, nil

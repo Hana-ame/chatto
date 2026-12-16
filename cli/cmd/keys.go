@@ -13,14 +13,16 @@ import (
 
 	"filippo.io/age"
 	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/cli/internal/kms"
+	"github.com/chattocorp/chatto/cli/internal/natsresources"
+	"github.com/chattocorp/chatto/cli/pkg/natsauth"
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/kms"
-	"hmans.de/chatto/pkg/events"
-	"hmans.de/chatto/pkg/natsauth"
 )
 
 // KeyExport is the plaintext format inside age-encrypted key export files.
@@ -127,11 +129,11 @@ func runKeysExport(cmd *cobra.Command, args []string) {
 		log.Fatal("Failed to create JetStream context", "error", err)
 	}
 
-	bucket, err := js.KeyValue(ctx, "ENCRYPTION_KEYS")
+	bucket, err := js.KeyValue(ctx, natsresources.EncryptionKeys)
 	if err != nil {
 		log.Fatal("Failed to open ENCRYPTION_KEYS bucket", "error", err)
 	}
-	kv, err := events.NewKeyValue(js, bucket)
+	kv, err := jetstreamutil.NewKeyValue(js, bucket)
 	if err != nil {
 		log.Fatal("Failed to open ENCRYPTION_KEYS bucket", "error", err)
 	}
@@ -191,13 +193,7 @@ func runKeysImport(cmd *cobra.Command, args []string) {
 		log.Fatal("Failed to create JetStream context", "error", err)
 	}
 
-	encryptionKV, err := openOrCreateKeyValue(ctx, js, jetstream.KeyValueConfig{
-		Bucket:      "ENCRYPTION_KEYS",
-		Description: "KMS key-encryption keys (excluded from backups)",
-		Storage:     jetstream.FileStorage,
-		History:     1,
-		Replicas:    cfg.NATS.ReplicasOrDefault(),
-	})
+	encryptionKV, err := openOrCreateKeyValue(ctx, js, core.EncryptionKeysConfig(cfg.NATS.ReplicasOrDefault()))
 	if err != nil {
 		log.Fatal("Failed to open ENCRYPTION_KEYS bucket", "error", err)
 	}
@@ -214,7 +210,7 @@ func runKeysImport(cmd *cobra.Command, args []string) {
 }
 
 // openOrCreateKeyValue opens or creates a bucket and binds leader-routed reads.
-func openOrCreateKeyValue(ctx context.Context, js jetstream.JetStream, cfg jetstream.KeyValueConfig) (*events.KeyValue, error) {
+func openOrCreateKeyValue(ctx context.Context, js jetstream.JetStream, cfg jetstream.KeyValueConfig) (*jetstreamutil.KeyValue, error) {
 	bucket, err := js.KeyValue(ctx, cfg.Bucket)
 	if errors.Is(err, jetstream.ErrBucketNotFound) {
 		bucket, err = js.CreateOrUpdateKeyValue(ctx, cfg)
@@ -222,7 +218,7 @@ func openOrCreateKeyValue(ctx context.Context, js jetstream.JetStream, cfg jetst
 	if err != nil {
 		return nil, err
 	}
-	return events.NewKeyValue(js, bucket)
+	return jetstreamutil.NewKeyValue(js, bucket)
 }
 
 func keyRefForImport(key ExportedKey) string {
@@ -275,11 +271,17 @@ func importKeys(ctx context.Context, kv jetstream.KeyValue, keys []ExportedKey) 
 	for _, key := range importable {
 		_, err := kv.Create(ctx, key.ref, key.key)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyExists) {
-				skippedExisting++
-				continue
+			if !jetstreamutil.IsSequenceConflict(err) {
+				return imported, skippedExisting, skippedWrappedDEKs, fmt.Errorf("failed to import key %s: %w", key.ref, err)
 			}
-			return imported, skippedExisting, skippedWrappedDEKs, fmt.Errorf("failed to import key %s: %w", key.ref, err)
+			// A conflict can come from a write that is still in progress and
+			// can still fail. Count the key as existing only after a read
+			// confirms it.
+			if _, getErr := kv.Get(ctx, key.ref); getErr != nil {
+				return imported, skippedExisting, skippedWrappedDEKs, fmt.Errorf("failed to import key %s: %w", key.ref, errors.Join(err, getErr))
+			}
+			skippedExisting++
+			continue
 		}
 		imported++
 	}
@@ -310,8 +312,8 @@ func exportAllKeys(ctx context.Context, kv jetstream.KeyValue) ([]ExportedKey, e
 			KeyRef: key,
 			Key:    entry.Value(),
 		}
-		if strings.HasPrefix(key, "user.") {
-			exportedKey.UserID = strings.TrimPrefix(key, "user.")
+		if after, ok := strings.CutPrefix(key, "user."); ok {
+			exportedKey.UserID = after
 		}
 		exported = append(exported, exportedKey)
 	}

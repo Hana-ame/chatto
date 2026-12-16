@@ -1,10 +1,11 @@
 package exporter
 
 import (
+	"maps"
 	"sort"
 	"sync"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 type evtStats struct {
@@ -179,9 +180,7 @@ func (s *evtStats) snapshot(presence map[string]int) statsSnapshot {
 	}
 
 	presenceCopy := make(map[string]int, len(presence))
-	for status, count := range presence {
-		presenceCopy[status] = count
-	}
+	maps.Copy(presenceCopy, presence)
 
 	return statsSnapshot{
 		Users:          users,

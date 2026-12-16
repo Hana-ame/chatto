@@ -5,9 +5,9 @@ import (
 	"errors"
 
 	"connectrpc.com/connect"
-	"hmans.de/chatto/internal/core"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 )
 
 type roleService struct {
@@ -76,7 +76,7 @@ func (s *roleService) ListRoles(ctx context.Context, _ *connect.Request[adminv1.
 	if err != nil {
 		return nil, err
 	}
-	catalog, err := s.api.core.ListServerRolesForUser(ctx, caller.UserID)
+	catalog, err := s.api.core.AdminListServerRoles(ctx, caller.UserID)
 	if err != nil {
 		return nil, err
 	}
@@ -113,10 +113,11 @@ func (s *roleService) CreateRole(ctx context.Context, req *connect.Request[admin
 	}
 	pingable := req.Msg.GetPingable()
 	role, err := s.api.core.AdminCreateServerRole(ctx, caller.UserID, core.AdminRoleInput{
-		Name:        req.Msg.GetName(),
-		DisplayName: req.Msg.GetDisplayName(),
-		Description: req.Msg.GetDescription(),
-		Pingable:    &pingable,
+		Name:               req.Msg.GetName(),
+		DisplayName:        req.Msg.GetDisplayName(),
+		Description:        req.Msg.GetDescription(),
+		Pingable:           &pingable,
+		RequiresShieldMode: req.Msg.RequiresShieldMode,
 	})
 	if err != nil {
 		return nil, err
@@ -134,10 +135,11 @@ func (s *roleService) UpdateRole(ctx context.Context, req *connect.Request[admin
 		return nil, err
 	}
 	role, err := s.api.core.AdminUpdateServerRole(ctx, caller.UserID, core.AdminRoleUpdateInput{
-		Name:        req.Msg.GetName(),
-		DisplayName: req.Msg.DisplayName,
-		Description: req.Msg.Description,
-		Pingable:    req.Msg.Pingable,
+		Name:               req.Msg.GetName(),
+		DisplayName:        req.Msg.DisplayName,
+		Description:        req.Msg.Description,
+		Pingable:           req.Msg.Pingable,
+		RequiresShieldMode: req.Msg.RequiresShieldMode,
 	})
 	if err != nil {
 		return nil, err
@@ -181,12 +183,13 @@ func publicAPIRole(role *core.RoleWithPermissions) *apiv1.Role {
 		return nil
 	}
 	return &apiv1.Role{
-		Name:        role.Name,
-		DisplayName: role.DisplayName,
-		Description: role.Description,
-		IsSystem:    role.IsSystem,
-		Position:    role.Position,
-		Pingable:    role.Pingable,
+		Name:               role.Name,
+		DisplayName:        role.DisplayName,
+		Description:        role.Description,
+		IsSystem:           role.IsSystem,
+		Position:           role.Position,
+		Pingable:           role.Pingable,
+		RequiresShieldMode: role.RequiresShieldMode,
 	}
 }
 
@@ -202,11 +205,15 @@ func adminAPIRole(role *core.RoleWithPermissions) *adminv1.AdminRole {
 	if role == nil {
 		return nil
 	}
-	return &adminv1.AdminRole{
-		Role:              publicAPIRole(role),
-		Permissions:       corePermissionsToStrings(role.Permissions),
-		PermissionDenials: corePermissionsToStrings(role.PermissionDenials),
+	result := &adminv1.AdminRole{
+		Role: publicAPIRole(role),
 	}
+	if counts := role.Counts; counts != nil {
+		result.MemberCount = &counts.MemberCount
+		result.PermissionGrantCount = &counts.PermissionGrantCount
+		result.PermissionDenialCount = &counts.PermissionDenialCount
+	}
+	return result
 }
 
 func (s *roleService) ListMembers(ctx context.Context, req *connect.Request[adminv1.AdminRoleServiceListMembersRequest]) (*connect.Response[adminv1.AdminRoleServiceListMembersResponse], error) {

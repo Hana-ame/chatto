@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/chattocorp/chatto/pkg/jetstreamutil"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -29,18 +30,13 @@ type DeliveryPolicy struct {
 // A lost write acknowledgement fails closed and can leave an allowance consumed
 // until expiry. No uncertain write is retried or automatically refunded.
 type DeliveryBudget struct {
-	kv     jetstream.KeyValue
-	js     jetstream.JetStream
+	kv     KeyValue
 	policy DeliveryPolicy
 }
 
 // NewDeliveryBudget constructs a budget over Authling's runtime-state bucket.
-func NewDeliveryBudget(kv jetstream.KeyValue, js jetstream.JetStream, policy DeliveryPolicy) *DeliveryBudget {
-	return &DeliveryBudget{kv: kv, js: js, policy: policy}
-}
-
-type deliveryCounter struct {
-	Count int `json:"count"`
+func NewDeliveryBudget(kv KeyValue, policy DeliveryPolicy) *DeliveryBudget {
+	return &DeliveryBudget{kv: kv, policy: policy}
 }
 
 // Reserve consumes the global allowance before the recipient allowance.
@@ -69,58 +65,40 @@ func (b *DeliveryBudget) Rollback(ctx context.Context, recipientKey string) erro
 }
 
 func (b *DeliveryBudget) reserveCounter(ctx context.Context, key string, limit int) error {
-	for range 16 {
-		entry, err := b.kv.Get(ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
-			_, err = b.kv.Create(ctx, key, []byte(`{"count":1}`), jetstream.KeyTTL(b.policy.Window))
-		} else if err != nil {
-			return fmt.Errorf("read email delivery limit: %w", err)
-		} else {
-			var counter deliveryCounter
-			if json.Unmarshal(entry.Value(), &counter) != nil || counter.Count < 1 {
-				return fmt.Errorf("invalid email delivery counter")
-			}
-			if counter.Count >= limit {
-				return ErrDeliveryLimited
-			}
-			counter.Count++
-			data, _ := json.Marshal(counter)
-			_, err = UpdateKeyWithTTL(ctx, b.js, RuntimeStateBucket, key, data, entry.Revision(), b.policy.Window)
-		}
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, jetstream.ErrKeyExists) {
-			return fmt.Errorf("reserve email delivery: %w", err)
-		}
+	limited, err := IncrementCounter(ctx, b.kv, key, limit, b.policy.Window)
+	if err != nil {
+		return fmt.Errorf("reserve email delivery: %w", err)
 	}
-	return fmt.Errorf("email delivery reservation conflicted repeatedly")
+	if limited {
+		return ErrDeliveryLimited
+	}
+	return nil
 }
 
 func (b *DeliveryBudget) rollbackCounter(ctx context.Context, key string) error {
-	for range 16 {
+	for range maxCounterAttempts {
 		entry, err := b.kv.Get(ctx, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("read email delivery rollback: %w", err)
 		}
-		var counter deliveryCounter
-		if json.Unmarshal(entry.Value(), &counter) != nil || counter.Count < 1 {
-			return fmt.Errorf("invalid email delivery counter for rollback")
+		counter, err := decodeCounter(entry.Value())
+		if err != nil {
+			return fmt.Errorf("rollback email delivery: %w", err)
 		}
 		if counter.Count == 1 {
 			err = b.kv.Delete(ctx, key, jetstream.LastRevision(entry.Revision()))
 		} else {
 			counter.Count--
 			data, _ := json.Marshal(counter)
-			_, err = UpdateKeyWithTTL(ctx, b.js, RuntimeStateBucket, key, data, entry.Revision(), b.policy.Window)
+			_, err = b.kv.UpdateWithTTL(ctx, key, data, entry.Revision(), b.policy.Window)
 		}
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, jetstream.ErrKeyExists) {
+		if !jetstreamutil.IsSequenceConflict(err) {
 			return fmt.Errorf("rollback email delivery: %w", err)
 		}
 	}

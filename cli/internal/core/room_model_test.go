@@ -1,12 +1,82 @@
 package core
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
+	"github.com/stretchr/testify/require"
 )
+
+func TestRoomModelThreadParticipantsOnlyIncludeReplyAuthors(t *testing.T) {
+	for _, replyCount := range []int{0, 2, 60} {
+		t.Run(fmt.Sprintf("replies-%d", replyCount), func(t *testing.T) {
+			timeline := NewRoomTimelineProjection()
+			threads := NewThreadProjection()
+			model := &RoomModel{timeline: detachedTestProjectionHandle(timeline), threads: detachedTestProjectionHandle(threads)}
+			// Historical imports use the mapped message author, not the operator.
+			root := postedEvent(postedOpts{envelopeID: "ROOT", eventID: "ROOT", roomID: "R1", actorID: "OPERATOR", at: 1})
+			root.GetMessagePosted().AuthorId = "AUTHOR"
+			facts := []*evtv1.Event{root, threadCreatedEvent("THREAD", "R1", "ROOT", "AUTHOR", 2)}
+			for i := range replyCount {
+				id := fmt.Sprintf("REPLY-%02d", i)
+				facts = append(facts, postedEvent(postedOpts{envelopeID: id, eventID: id, roomID: "R1", actorID: fmt.Sprintf("U%02d", i), inThread: "ROOT", at: i + 3}))
+			}
+			applyAll(t, timeline, facts)
+			applyAll(t, threads, facts)
+			check := func(wantCount, wantReplies int) {
+				t.Helper()
+				metadata := model.threadMetadata("ROOT")
+				require.True(t, metadata.Exists)
+				require.Equal(t, wantReplies, metadata.ReplyCount)
+				require.Equal(t, wantCount, metadata.ParticipantCount)
+				require.Len(t, metadata.ParticipantIDs, min(wantCount, maxThreadParticipants))
+				if wantReplies > replyCount {
+					require.Equal(t, "AUTHOR", metadata.ParticipantIDs[0])
+				} else {
+					require.NotContains(t, metadata.ParticipantIDs, "AUTHOR")
+				}
+				ids := threads.ParticipantIDs("ROOT", model.threadRootAuthorID("ROOT"))
+				require.Len(t, ids, wantCount)
+				if wantReplies > replyCount {
+					require.Equal(t, "AUTHOR", ids[0])
+				} else {
+					require.NotContains(t, ids, "AUTHOR")
+				}
+			}
+			check(replyCount, replyCount)
+			// A late root-author reply adds the author once,
+			// including when other authors fill the reply preview.
+			seq := uint64(len(facts) + 1)
+			reply := postedEvent(postedOpts{envelopeID: "AUTHOR-REPLY", eventID: "AUTHOR-REPLY", roomID: "R1", actorID: "AUTHOR", inThread: "ROOT", at: 100})
+			require.NoError(t, threads.Apply(reply, seq))
+			check(replyCount+1, replyCount+1)
+			for _, projection := range []interface {
+				Snapshot() ([]byte, error)
+				Restore([]byte) error
+			}{timeline, threads} {
+				snapshot, err := projection.Snapshot()
+				require.NoError(t, err)
+				require.NoError(t, projection.Restore(snapshot))
+			}
+			check(replyCount+1, replyCount+1)
+			require.NoError(t, threads.Apply(retractedEvent("RETRACT", "AUTHOR-REPLY", "R1", "AUTHOR", "removed", 101), seq+1))
+			check(replyCount, replyCount)
+			shred := userKeyShreddedSnapshotTestEvent("SHRED", "AUTHOR")
+			require.NoError(t, timeline.Apply(shred, seq+2))
+			require.NoError(t, threads.Apply(shred, seq+2))
+			metadata := model.threadMetadata("ROOT")
+			require.Equal(t, replyCount, metadata.ParticipantCount)
+			require.NotContains(t, metadata.ParticipantIDs, "AUTHOR")
+			require.NotContains(t, threads.ParticipantIDs("ROOT", model.threadRootAuthorID("ROOT")), "AUTHOR")
+			require.False(t, model.threadMetadata("MISSING").Exists)
+		})
+	}
+}
 
 func TestNewRoomModelWiresDependencies(t *testing.T) {
 	directory := NewRoomDirectoryProjection()
@@ -60,39 +130,10 @@ func TestNewRoomModelWiresDependencies(t *testing.T) {
 	}
 }
 
-func TestRoomModelAppendTimelineEventuallyPublishesAndWaits(t *testing.T) {
-	harness := newTestEventHarness(t)
-	timeline := NewRoomTimelineProjection()
-	timelineProjector := harness.projector(timeline)
-	startTestProjector(t, timelineProjector)
-	service := newTestRoomModel(t, nil, nil, nil, nil, timeline, timelineProjector, nil, nil, nil, nil)
-	ctx := testContext(t)
-
-	event := newEvent(SystemActorID, roomCreatedEvent("R-service", "service-room", "", evtv1.RoomKind_ROOM_KIND_CHANNEL))
-	pos, err := service.appendTimelineEventually(ctx, harness.publisher, evtstream.RoomAggregate("R-service"), event)
-	if err != nil {
-		t.Fatalf("appendTimelineEventually returned error: %v", err)
-	}
-
-	if pos.Seq == 0 {
-		t.Fatal("appendTimelineEventually returned zero stream sequence")
-	}
-	if got := timeline.RoomEventCount("R-service"); got != 1 {
-		t.Fatalf("RoomEventCount = %d, want 1", got)
-	}
-	entry, ok := timeline.Get(event.GetId())
-	if !ok {
-		t.Fatal("timeline did not project appended event")
-	}
-	if entry.StreamSeq != pos.Seq {
-		t.Fatalf("projected stream seq = %d, want %d", entry.StreamSeq, pos.Seq)
-	}
-}
-
 func TestRoomModelAppendDirectoryEventuallyPublishesAndWaits(t *testing.T) {
 	harness := newTestEventHarness(t)
 	directory := NewRoomDirectoryProjection()
-	directoryProjector := harness.projector(directory)
+	directoryProjector := testProjector(harness, directory)
 	startTestProjector(t, directoryProjector)
 	service := newTestRoomModel(t, directory, directoryProjector, nil, nil, nil, nil, nil, nil, nil, nil)
 	ctx := testContext(t)
@@ -115,51 +156,13 @@ func TestRoomModelAppendDirectoryEventuallyPublishesAndWaits(t *testing.T) {
 	}
 }
 
-func TestRoomModelAppendGroupLayoutPublishesAndWaits(t *testing.T) {
-	harness := newTestEventHarness(t)
-	groupLayout := NewRoomGroupLayoutProjection()
-	groupLayoutProjector := harness.projector(groupLayout)
-	startTestProjector(t, groupLayoutProjector)
-	service := newTestRoomModel(t, nil, nil, groupLayout, groupLayoutProjector, nil, nil, nil, nil, nil, nil)
-	ctx := testContext(t)
-
-	created := newEvent(SystemActorID, &evtv1.Event{
-		Event: &evtv1.Event_RoomGroupCreated{
-			RoomGroupCreated: &evtv1.RoomGroupCreatedEvent{GroupId: "G-service", Name: "Service Group"},
-		},
-	})
-	if _, err := service.appendGroupLayoutEventually(ctx, harness.publisher, evtstream.GroupAggregate("G-service"), created); err != nil {
-		t.Fatalf("appendGroupLayoutEventually returned error: %v", err)
-	}
-	group, ok := groupLayout.Groups.Get("G-service")
-	if !ok {
-		t.Fatal("room group projection did not project appended group")
-	}
-	if group.GetName() != "Service Group" {
-		t.Fatalf("group name = %q, want %q", group.GetName(), "Service Group")
-	}
-
-	reordered := newEvent(SystemActorID, &evtv1.Event{
-		Event: &evtv1.Event_RoomGroupsReordered{
-			RoomGroupsReordered: &evtv1.RoomGroupsReorderedEvent{GroupIds: []string{"G-service", "G-other"}},
-		},
-	})
-	if _, err := service.appendGroupLayout(ctx, harness.publisher, evtstream.LayoutAggregate(), reordered); err != nil {
-		t.Fatalf("appendGroupLayout returned error: %v", err)
-	}
-	gotOrder := groupLayout.Layout.Order()
-	if len(gotOrder) != 2 || gotOrder[0] != "G-service" || gotOrder[1] != "G-other" {
-		t.Fatalf("layout order = %#v, want [G-service G-other]", gotOrder)
-	}
-}
-
 func TestRoomModelWaitForDirectoryAndTimeline(t *testing.T) {
 	harness := newTestEventHarness(t)
 	directory := NewRoomDirectoryProjection()
-	directoryProjector := harness.projector(directory)
+	directoryProjector := testProjector(harness, directory)
 	startTestProjector(t, directoryProjector)
 	timeline := NewRoomTimelineProjection()
-	timelineProjector := harness.projector(timeline)
+	timelineProjector := testProjector(harness, timeline)
 	startTestProjector(t, timelineProjector)
 	service := newTestRoomModel(t, directory, directoryProjector, nil, nil, timeline, timelineProjector, nil, nil, nil, nil)
 	ctx := testContext(t)
@@ -185,10 +188,10 @@ func TestRoomModelWaitForDirectoryAndTimeline(t *testing.T) {
 func TestRoomModelWaitForTimelineAndThreads(t *testing.T) {
 	harness := newTestEventHarness(t)
 	timeline := NewRoomTimelineProjection()
-	timelineProjector := harness.projector(timeline)
+	timelineProjector := testProjector(harness, timeline)
 	startTestProjector(t, timelineProjector)
 	threads := NewThreadProjection()
-	threadsProjector := harness.projector(threads)
+	threadsProjector := testProjector(harness, threads)
 	startTestProjector(t, threadsProjector)
 	service := newTestRoomModel(t, nil, nil, nil, nil, timeline, timelineProjector, threads, threadsProjector, nil, nil)
 	ctx := testContext(t)
@@ -218,13 +221,13 @@ func TestRoomModelWaitForTimelineAndThreads(t *testing.T) {
 func TestRoomModelWaitForLiveEVTEventSkipsThreadsForReaction(t *testing.T) {
 	harness := newTestEventHarness(t)
 	timeline := NewRoomTimelineProjection()
-	timelineProjector := harness.projector(timeline)
+	timelineProjector := testProjector(harness, timeline)
 	startTestProjector(t, timelineProjector)
 	threads := NewThreadProjection()
-	threadsProjector := harness.projector(threads)
+	threadsProjector := testProjector(harness, threads)
 	startTestProjector(t, threadsProjector)
 	reactions := NewReactionProjection()
-	reactionsProjector := harness.projector(reactions)
+	reactionsProjector := testProjector(harness, reactions)
 	startTestProjector(t, reactionsProjector)
 	service := newTestRoomModel(t, nil, nil, nil, nil, timeline, timelineProjector, threads, threadsProjector, reactions, reactionsProjector)
 	ctx := testContext(t)
@@ -251,10 +254,10 @@ func TestRoomModelWaitForLiveEVTEventSkipsThreadsForReaction(t *testing.T) {
 func TestRoomModelWaitForLiveEVTEventSkipsThreadsForCall(t *testing.T) {
 	harness := newTestEventHarness(t)
 	timeline := NewRoomTimelineProjection()
-	timelineProjector := harness.projector(timeline)
+	timelineProjector := testProjector(harness, timeline)
 	startTestProjector(t, timelineProjector)
 	threads := NewThreadProjection()
-	threadsProjector := harness.projector(threads)
+	threadsProjector := testProjector(harness, threads)
 	startTestProjector(t, threadsProjector)
 	service := newTestRoomModel(t, nil, nil, nil, nil, timeline, timelineProjector, threads, threadsProjector, nil, nil)
 	ctx := testContext(t)
@@ -278,7 +281,7 @@ func TestRoomModelWaitForLiveEVTEventSkipsThreadsForCall(t *testing.T) {
 func TestRoomModelWaitForThreads(t *testing.T) {
 	harness := newTestEventHarness(t)
 	threads := NewThreadProjection()
-	threadsProjector := harness.projector(threads)
+	threadsProjector := testProjector(harness, threads)
 	startTestProjector(t, threadsProjector)
 	service := newTestRoomModel(t, nil, nil, nil, nil, nil, nil, threads, threadsProjector, nil, nil)
 	ctx := testContext(t)
@@ -305,7 +308,7 @@ func TestRoomModelWaitForThreads(t *testing.T) {
 func TestRoomModelWaitForReactionsCurrent(t *testing.T) {
 	harness := newTestEventHarness(t)
 	reactions := NewReactionProjection()
-	reactionsProjector := harness.projector(reactions)
+	reactionsProjector := testProjector(harness, reactions)
 	startTestProjector(t, reactionsProjector)
 	service := newTestRoomModel(t, nil, nil, nil, nil, nil, nil, nil, nil, reactions, reactionsProjector)
 	ctx := testContext(t)
@@ -330,7 +333,7 @@ func TestRoomModelWaitForReactionsCurrent(t *testing.T) {
 func TestRoomModelWaitForReactions(t *testing.T) {
 	harness := newTestEventHarness(t)
 	reactions := NewReactionProjection()
-	reactionsProjector := harness.projector(reactions)
+	reactionsProjector := testProjector(harness, reactions)
 	startTestProjector(t, reactionsProjector)
 	service := newTestRoomModel(t, nil, nil, nil, nil, nil, nil, nil, nil, reactions, reactionsProjector)
 	ctx := testContext(t)
@@ -352,4 +355,55 @@ func TestRoomModelWaitForReactions(t *testing.T) {
 	if !reactions.HasReaction("E-message", "sparkles", "U-reactor") {
 		t.Fatal("reaction projection did not catch up")
 	}
+}
+
+// Catalog reads must work with only their projection owner and return detached
+// values, so a caller cannot change state observed by another service.
+func TestRoomModelCatalogReadsWithoutCore(t *testing.T) {
+	directory := NewRoomDirectoryProjection()
+	groups := NewRoomGroupLayoutProjection()
+	model := newRoomModel(detachedTestProjectionHandle(directory), detachedTestProjectionHandle(groups), events.ProjectionHandle[*RoomTimelineProjection]{}, events.ProjectionHandle[*ThreadProjection]{}, events.ProjectionHandle[*ReactionProjection]{})
+	ctx := testContext(t)
+	if err := directory.Apply(newEvent("actor", roomCreatedEvent("R-one", "original", "", evtv1.RoomKind_ROOM_KIND_CHANNEL)), 1); err != nil {
+		t.Fatal(err)
+	}
+	for i, event := range []*evtv1.Event{
+		groupCreatedEvent("G-one", "Group", ""),
+		roomAddedToGroupEvent("G-one", "R-one"),
+	} {
+		if err := groups.Apply(newEvent("actor", event), uint64(i+2)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	room, err := model.GetRoom(ctx, KindChannel, "R-one")
+	if err != nil || room.GetGroupId() != "G-one" {
+		t.Fatalf("group hydration: room=%v err=%v", room, err)
+	}
+	room.Name = "changed by caller"
+	listed, err := model.ListRooms(ctx, KindChannel)
+	if err != nil || len(listed) != 1 || listed[0].GetName() != "original" || listed[0].GetGroupId() != "G-one" {
+		t.Fatalf("detached room reads: rooms=%v err=%v", listed, err)
+	}
+	if _, err := model.GetRoom(ctx, KindDM, "R-one"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("wrong kind: %v", err)
+	}
+	if _, err := model.FindRoomByID(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing room: %v", err)
+	}
+	group, err := model.GetRoomGroup(ctx, "G-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	group.Name = "changed by caller"
+	ordered, err := model.ListRoomGroupsOrdered(ctx, KindChannel)
+	if err != nil || len(ordered) != 1 || ordered[0].GetName() != "Group" {
+		t.Fatalf("detached group reads: groups=%v err=%v", ordered, err)
+	}
+}
+
+func (m *RoomModel) waitForTimelineAndThreads(ctx context.Context, pos events.StreamPosition) error {
+	return waitForPositionAll(ctx, pos,
+		waitForProjection("room timeline", m.timeline.Projector()),
+		waitForProjection("threads", m.threads.Projector()),
+	)
 }

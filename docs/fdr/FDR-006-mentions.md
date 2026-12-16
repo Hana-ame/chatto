@@ -1,7 +1,7 @@
 # FDR-006: @Mentions
 
 **Status:** Active
-**Last reviewed:** 2026-09-30
+**Last reviewed:** 2026-11-11
 
 ## Overview
 
@@ -13,10 +13,10 @@ the message body.
 ## Behavior
 
 - Typing `@` followed by at least one character opens the autocomplete popup in the composer.
-- Matching is fuzzy against room-member logins, room-member display names, the virtual handles `all` and `here`, and pingable role names. Prefix matches rank higher than substring matches.
+- Matching is fuzzy against room-member logins, room-member display names, the virtual handles `all` and `here`, and pingable role names. An exact room-wide handle ranks above partial member matches. A room-wide prefix ranks above substring and fuzzy member matches, except for prioritized thread participants.
 - While the room list loads, autocomplete combines loaded members with server search results.
 - In a thread composer, thread participants rank above other matching members. An exact login or display-name match ranks first. The current user does not get this priority. Tab completion uses the same order as the popup.
-- Pressing Enter confirms the highlighted autocomplete result and appends a space. Pressing Tab completes the first match, appends a space, and pressing Tab again cycles to the next candidate.
+- Arrow keys move the selection. Tab, Shift+Tab, Enter, or a click confirms the highlighted match with a trailing space without sending the message. The space can be removed with Backspace. Space remains available for typing and closes the suggestions.
 - `@username` mentions select that human or bot account when it is a current
   room member. Universal room implicit members count as room members;
   notification policy still decides whether to create an occurrence.
@@ -28,6 +28,10 @@ the message body.
 - `@everyone` is not a message mention handle. Use `@all` for room-wide delivery; `everyone` remains the implicit RBAC role.
 - Valid user, role, and virtual mentions render with highlight styling in the posted message. User mentions show the current display name, with `@` before it; role and virtual mentions keep their handles. Self-mentions get additional styling.
 - Clicking or right-clicking a user mention opens that user's menu.
+- Resolved user mentions stay visible while a connection recovers. Unchanged
+  profiles do not require another mention lookup. After a recovery gap, the
+  client checks membership again and removes matches that are no longer valid.
+  Access loss and privacy resets clear retained matches.
 - Mentions inside code spans, code blocks, pre-formatted text, and blockquotes do not resolve, notify, or receive mention styling.
 - Mentions inside links and URLs do not resolve, notify, or receive mention styling. This includes link labels, link destinations, and URLs that the renderer converts to links, with or without a scheme. For example, `https://social.example.com/@alice/123` keeps its literal text.
 - An `@` directly after a letter or digit, as in `user@example.com`, does not start a mention. Other characters before `@` do not block a mention, so `@alice/@bob` mentions both users.

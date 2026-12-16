@@ -1,16 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import AppHeader from './AppHeader.svelte';
+import AppHeaderTestHarness from './AppHeaderTestHarness.svelte';
+import { createTestServerScope } from '$lib/test-utils/serverScope.svelte';
+import type { ServerStateStore } from '@chatto/client/server/store';
 import { cdp, page } from 'vitest/browser';
 import '../../app.css';
+import { desktopUpdates } from '$lib/desktop/updates.svelte';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     servers: [] as Array<{ id: string }>,
     activeServer: '',
+    routeId: '/login',
+    callStore: null as ServerStateStore | null,
     activeStore: undefined as
       | {
           serverInfo: { motd: string };
+          currentUser: { user: { id: string } | null };
+          voiceCall: { connected: boolean };
           attention: {
             counts: {
               unreadNotificationCount: number;
@@ -20,6 +28,10 @@ const { mocks } = vi.hoisted(() => ({
         }
       | undefined,
     authenticated: {} as Record<string, boolean>,
+    connections: {} as Record<
+      string,
+      { status: string; showConnectionLostIcon: boolean; showConnectionLostBanner: boolean }
+    >,
     getStore: vi.fn(),
     pushState: vi.fn(),
     // 【本地改动 2026-10-05】AppHeader 的移动端 hamburger 分支会导航到
@@ -56,13 +68,20 @@ vi.mock('$lib/client', async () => ({
         ? { id, url: `https://${id}.example.com` }
         : undefined,
     getStore: mocks.getStore,
-    tryGetStore: (id: string) => (id === mocks.activeServer ? mocks.activeStore : undefined)
+    tryGetStore: (id: string) =>
+      id === mocks.callStore?.serverId
+        ? mocks.callStore
+        : id === mocks.activeServer
+          ? mocks.activeStore
+          : undefined
   },
   serverConnectionManager: {
-    originClient: {
-      showConnectionLostIcon: false,
-      showConnectionLostBanner: false
-    }
+    getClient: (id: string) =>
+      mocks.connections[id] ?? {
+        status: 'connected',
+        showConnectionLostIcon: false,
+        showConnectionLostBanner: false
+      }
   }
 }));
 
@@ -71,6 +90,19 @@ vi.mock('$lib/serverCatalogue', () => ({
     mocks.servers.find((server) => mocks.authenticated[server.id])?.id
 }));
 
+vi.mock('$app/state', () => ({
+  page: {
+    route: {
+      get id() {
+        return mocks.routeId;
+      }
+    }
+  }
+}));
+
+// 【本地改动 2026-12-13 合并上游】上游新增 $app/state 的 page mock（showSidebarToggle
+// 依赖 page.route.id），fork 的 handleHamburger 仍需要 navigation mock 提供 goto，
+// 因此保留 mocks.goto（上游此处写死 vi.fn()）。
 vi.mock('$app/navigation', () => ({ pushState: mocks.pushState, goto: mocks.goto }));
 vi.mock('$app/paths', () => ({
   base: '',
@@ -92,6 +124,191 @@ vi.mock('$lib/state/globals.svelte', () => ({
   }
 }));
 describe('AppHeader', () => {
+  it('updates native window button alignment on page zoom and stops on unmount', async () => {
+    const minimumHeaderHeight = vi.fn(() => Number.NaN);
+    const alignToHeader = vi.fn();
+    vi.stubGlobal('chattoDesktop', { windowButtons: { minimumHeaderHeight, alignToHeader } });
+    const { container, unmount } = render(AppHeader);
+    const header = container.querySelector('header')!;
+    try {
+      await vi.waitFor(() => expect(minimumHeaderHeight).toHaveBeenCalled());
+      expect(alignToHeader).not.toHaveBeenCalled();
+
+      minimumHeaderHeight.mockReturnValue(22);
+      window.dispatchEvent(new Event('resize'));
+      expect(alignToHeader).toHaveBeenLastCalledWith(header.getBoundingClientRect().height);
+
+      minimumHeaderHeight.mockReturnValue(44);
+      window.dispatchEvent(new Event('resize'));
+      expect(header.style.getPropertyValue('--app-header-native-min-height')).toBe('44px');
+      expect(alignToHeader).toHaveBeenCalledTimes(2);
+    } finally {
+      unmount();
+      vi.unstubAllGlobals();
+    }
+
+    window.dispatchEvent(new Event('resize'));
+    expect(alignToHeader).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([320, 375, 420, 1280])(
+    'keeps the other server call accessible at %i pixels',
+    async (width) => {
+      const leave = vi.fn();
+      const call = createTestServerScope({
+        serverId: 'call-server',
+        store: {
+          voiceCall: { connected: true, roomId: 'room-1', isMuted: true, participants: [], leave },
+          serverInfo: { name: 'Call Server', iconUrl: null },
+          navigation: { rooms: [] },
+          attention: { counts: { unreadNotificationCount: 0, importantUnreadNotificationCount: 0 } }
+        }
+      });
+      mocks.activeServer = 'other-server';
+      mocks.servers = [{ id: 'other-server' }, { id: 'call-server' }];
+      mocks.callStore = call.scope.store;
+      await page.viewport(width, 480);
+      try {
+        const { container, getByRole } = render(AppHeaderTestHarness);
+        const header = container.querySelector('header')!;
+        const bounds = header.getBoundingClientRect();
+        const controls = header.querySelector('[data-testid="app-header-call-card"]')!;
+        expect(controls).not.toBeNull();
+        // With several registered servers, the room button names the call's server.
+        expect(
+          controls.querySelector('[data-testid="app-header-call-link"]')!.getAttribute('aria-label')
+        ).toBe('Open Current call on Call Server');
+        for (const button of controls.querySelectorAll('button')) {
+          const rect = button.getBoundingClientRect();
+          expect(rect.width).toBeGreaterThanOrEqual(28);
+          expect(rect.height).toBeGreaterThanOrEqual(30);
+          expect(rect.left).toBeGreaterThanOrEqual(bounds.left);
+          expect(rect.right).toBeLessThanOrEqual(bounds.right);
+          expect(rect.top).toBeGreaterThanOrEqual(bounds.top);
+          expect(rect.bottom).toBeLessThanOrEqual(bounds.bottom);
+        }
+        expect(getComputedStyle(header.firstElementChild!).gap).toBe('12px');
+        if (width >= 420) {
+          expect(header.scrollWidth).toBeLessThanOrEqual(header.clientWidth);
+        } else {
+          // With Help beside About, narrow screens use the header's scroll fallback.
+          // Preserve navigation spacing and the call controls' minimum target sizes.
+          const about = header.querySelector<HTMLButtonElement>('button[title="About Chatto"]')!;
+          const help = header.querySelector<HTMLAnchorElement>('a[href="/help"]')!;
+          help.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          expect(about.getBoundingClientRect().left).toBeGreaterThanOrEqual(bounds.left);
+          expect(help.getBoundingClientRect().right).toBeLessThanOrEqual(bounds.right);
+          expect(help.getBoundingClientRect().left).toBeGreaterThan(
+            about.getBoundingClientRect().left
+          );
+          expect(about.getBoundingClientRect().right).toBeLessThanOrEqual(bounds.right);
+        }
+        await getByRole('button', { name: 'Leave call', exact: true }).click();
+        expect(leave).toHaveBeenCalledOnce();
+      } finally {
+        mocks.callStore = null;
+        await page.viewport(1280, 720);
+      }
+    }
+  );
+  it('shows an update-ready link only while a host update is ready', async () => {
+    const { getByRole } = render(AppHeader);
+    await expect.element(getByRole('link', { name: 'Update ready' })).not.toBeInTheDocument();
+    desktopUpdates.status = {
+      revision: 1,
+      version: '0.5.0',
+      status: 'ready',
+      busy: false,
+      progress: null,
+      availableVersion: '0.6.0',
+      automatic: true,
+      channel: 'stable'
+    };
+    await expect
+      .element(getByRole('link', { name: 'Update ready' }))
+      .toHaveAttribute('href', '/chat/preferences/desktop');
+    desktopUpdates.status = null;
+    await expect.element(getByRole('link', { name: 'Update ready' })).not.toBeInTheDocument();
+  });
+  it('keeps the current server when opening cross-server notifications', () => {
+    mocks.activeServer = 'remote';
+    mocks.servers = [{ id: 'remote' }];
+    mocks.authenticated = { remote: true };
+    const { container } = render(AppHeader);
+    expect(
+      container.querySelector('a[href="/chat/remote.example.com/notifications"]')
+    ).not.toBeNull();
+    mocks.activeServer = '';
+  });
+
+  describe('connection warning', () => {
+    const signedInStore = {
+      serverInfo: { motd: '' },
+      currentUser: { user: { id: 'viewer' } },
+      voiceCall: { connected: false },
+      attention: { counts: { unreadNotificationCount: 0, importantUnreadNotificationCount: 0 } }
+    };
+
+    function renderWithConnection(connection: (typeof mocks.connections)[string]) {
+      mocks.activeServer = 'remote';
+      mocks.servers = [{ id: 'remote' }];
+      mocks.activeStore = signedInStore;
+      mocks.connections = { remote: connection };
+      return render(AppHeader);
+    }
+
+    it('shows no warning while the active server connection is healthy', () => {
+      const { container } = renderWithConnection({
+        status: 'connected',
+        showConnectionLostIcon: false,
+        showConnectionLostBanner: false
+      });
+      expect(container.querySelector('[role="img"]')).toBeNull();
+    });
+
+    it('warns when the realtime connection of the active server failed', async () => {
+      const { getByRole } = renderWithConnection({
+        status: 'disconnected',
+        showConnectionLostIcon: true,
+        showConnectionLostBanner: false
+      });
+      const warning = getByRole('img', { name: 'Real-time updates paused. Reconnecting...' });
+      await expect.element(warning).toHaveClass('animate-pulse');
+    });
+
+    it('warns urgently when API requests fail while realtime stays connected', async () => {
+      const { getByRole } = renderWithConnection({
+        status: 'connected',
+        showConnectionLostIcon: true,
+        showConnectionLostBanner: true
+      });
+      const warning = getByRole('img', { name: 'Connection unavailable' });
+      await expect.element(warning).toHaveClass('text-warning');
+    });
+
+    it('shows no warning for a server without a signed-in user', () => {
+      mocks.activeServer = 'remote';
+      mocks.servers = [{ id: 'remote' }];
+      mocks.activeStore = { ...signedInStore, currentUser: { user: null } };
+      mocks.connections = {
+        remote: {
+          status: 'disconnected',
+          showConnectionLostIcon: true,
+          showConnectionLostBanner: true
+        }
+      };
+      const { container } = render(AppHeader);
+      expect(container.querySelector('[role="img"]')).toBeNull();
+    });
+  });
+
+  it('keeps global notifications available when the origin is signed out', () => {
+    mocks.activeServer = 'origin';
+    mocks.servers = [{ id: 'origin' }, { id: 'remote' }];
+    mocks.authenticated = { remote: true };
+    const { container } = render(AppHeader);
+    expect(container.querySelector('a[href="/chat/notifications"]')).not.toBeNull();
+  });
   it('hides on mobile with the keyboard and returns when it closes', async () => {
     await cdp().send('Emulation.setTouchEmulationEnabled', { enabled: true });
     await page.viewport(390, 800);
@@ -117,12 +334,37 @@ describe('AppHeader', () => {
 
   beforeEach(() => {
     mocks.servers = [];
+    mocks.routeId = '/login';
     mocks.activeServer = '';
     mocks.activeStore = undefined;
     mocks.authenticated = {};
+    mocks.connections = {};
     mocks.getStore.mockReset();
     mocks.pushState.mockReset();
   });
+
+  it.each([
+    [false, false, '/login', false, false],
+    [false, false, '/help', true, false],
+    [false, false, '/chat/preferences/appearance', true, false],
+    [false, true, '/chat/[serverId]', true, true],
+    [true, false, '/login', true, true]
+  ] as const)(
+    'shows the available controls with gutter=%s, signedIn=%s on %s',
+    (gutter, signedIn, route, sidebar, chat) => {
+      mocks.authenticated = { origin: signedIn };
+      mocks.servers = [{ id: 'origin' }];
+      mocks.activeServer = 'origin';
+      mocks.routeId = route;
+      const { container } = render(AppHeader, { gutterEnabled: gutter });
+      const has = (selector: string) => container.querySelector(selector) !== null;
+      expect(has('button[aria-expanded]')).toBe(sidebar);
+      expect(has('a[href$="/notifications"]')).toBe(chat);
+      expect(has('button[aria-label="Open quick switcher"]')).toBe(chat);
+      expect(has('a[href="/help"]')).toBe(true);
+      if (!signedIn) expect(has('a[href="/chat/preferences"]')).toBe(true);
+    }
+  );
 
   it('hides notifications when no servers are registered', () => {
     const { container } = render(AppHeader);
@@ -150,6 +392,17 @@ describe('AppHeader', () => {
 
     expect(container.querySelector('a[href="/chat/notifications"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="notifications-unread-dot"]')).toBeNull();
+  });
+
+  it.each(['ctrlKey', 'metaKey'] as const)('opens Settings with %s and comma', (modifier) => {
+    const { container } = render(AppHeader);
+    const link = container.querySelector<HTMLAnchorElement>('a[href="/chat/preferences"]')!;
+    const activate = vi.fn((event: Event) => event.preventDefault());
+    link.addEventListener('click', activate);
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: ',', [modifier]: true, cancelable: true })
+    );
+    expect(activate).toHaveBeenCalledOnce();
   });
 
   it('opens the canonical Settings entry point for the active authenticated server', () => {
@@ -195,7 +448,8 @@ describe('AppHeader', () => {
     async (width) => {
       mocks.servers = [{ id: 'remote' }];
       mocks.activeServer = 'remote';
-      const motd = '**Chatto HQ** · https://chatto.run\n\n' + 'Server news. '.repeat(30);
+      const motd =
+        '**Chatto HQ** · https://chatto.run ' + 'Server news. '.repeat(30) + '\n\nSecond paragraph';
       await page.viewport(width, 800);
       try {
         const empty = render(AppHeader);
@@ -203,6 +457,8 @@ describe('AppHeader', () => {
         await empty.unmount();
         mocks.activeStore = {
           serverInfo: { motd },
+          currentUser: { user: null },
+          voiceCall: { connected: false },
           attention: {
             counts: { unreadNotificationCount: 0, importantUnreadNotificationCount: 0 }
           }
@@ -225,6 +481,7 @@ describe('AppHeader', () => {
           expect(bounds.right).toBeLessThanOrEqual(headerBounds.right);
         }
         const preview = container.querySelector<HTMLElement>('[data-testid="motd-preview"]')!;
+        expect(preview.textContent).not.toContain('Second paragraph');
         expect(preview.scrollWidth).toBeGreaterThan(preview.clientWidth);
         expect(getComputedStyle(preview).textOverflow).toBe('ellipsis');
         await getByRole('button', { name: 'Message of the Day' }).click({

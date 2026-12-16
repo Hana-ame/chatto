@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"testing"
@@ -11,7 +12,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 type recordingDurableWorkerLogger struct {
@@ -20,18 +21,22 @@ type recordingDurableWorkerLogger struct {
 	errors   []string
 }
 
-func (*recordingDurableWorkerLogger) Debug(interface{}, ...interface{}) {}
-func (*recordingDurableWorkerLogger) Info(interface{}, ...interface{})  {}
-func (l *recordingDurableWorkerLogger) Warn(message interface{}, _ ...interface{}) {
+func (*recordingDurableWorkerLogger) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *recordingDurableWorkerLogger) Handle(_ context.Context, record slog.Record) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.warnings = append(l.warnings, fmt.Sprint(message))
+	switch record.Level {
+	case slog.LevelWarn:
+		l.warnings = append(l.warnings, record.Message)
+	case slog.LevelError:
+		l.errors = append(l.errors, record.Message)
+	}
+	return nil
 }
-func (l *recordingDurableWorkerLogger) Error(message interface{}, _ ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.errors = append(l.errors, fmt.Sprint(message))
-}
+
+func (l *recordingDurableWorkerLogger) WithAttrs([]slog.Attr) slog.Handler { return l }
+func (l *recordingDurableWorkerLogger) WithGroup(string) slog.Handler      { return l }
 
 func (l *recordingDurableWorkerLogger) containsWarning(message string) bool {
 	l.mu.Lock()
@@ -142,7 +147,7 @@ func TestDurableWorkerRetriesFailedDelivery(t *testing.T) {
 		}
 		close(completed)
 		return nil
-	}, events.DurableWorkerOptions{MaxConcurrent: 1, FetchMaxWait: 20 * time.Millisecond, Logger: logger})
+	}, events.DurableWorkerOptions{MaxConcurrent: 1, FetchMaxWait: 20 * time.Millisecond, Logger: slog.New(logger)})
 	if err != nil {
 		t.Fatalf("NewDurableWorker: %v", err)
 	}
@@ -191,7 +196,7 @@ func TestDurableWorkerTerminatesPoisonDeliveryAndContinues(t *testing.T) {
 			return events.TerminateDelivery("unsupported test payload", errors.New("poison input"))
 		}
 		return nil
-	}, events.DurableWorkerOptions{MaxConcurrent: 2, Logger: logger})
+	}, events.DurableWorkerOptions{MaxConcurrent: 2, Logger: slog.New(logger)})
 	if err != nil {
 		t.Fatalf("NewDurableWorker: %v", err)
 	}
@@ -480,4 +485,27 @@ func createDurableWorkerTestConsumer(t *testing.T, ctx context.Context, stream j
 		t.Fatalf("create worker consumer: %v", err)
 	}
 	return consumer
+}
+
+func TestTerminationReason(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		reason string
+		ok     bool
+	}{
+		{name: "nil", err: nil},
+		{name: "plain", err: errors.New("temporary")},
+		{name: "retry", err: events.RetryDeliveryAfter(errors.New("later"), time.Second)},
+		{name: "terminated", err: events.TerminateDelivery("invalid input", errors.New("bad")), reason: "invalid input", ok: true},
+		{name: "wrapped", err: fmt.Errorf("context: %w", events.TerminateDelivery("invalid input", nil)), reason: "invalid input", ok: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reason, ok := events.TerminationReason(tt.err)
+			if reason != tt.reason || ok != tt.ok {
+				t.Fatalf("TerminationReason = %q, %v; want %q, %v", reason, ok, tt.reason, tt.ok)
+			}
+		})
+	}
 }

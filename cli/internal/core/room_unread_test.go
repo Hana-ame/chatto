@@ -3,14 +3,15 @@ package core
 import (
 	"testing"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 )
 
 func TestChattoCore_GetRoomLastEvent(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
 
 	// Initially: no last event
 	id, _, exists, err := core.GetRoomLastEvent(ctx, KindChannel, room.Id)
@@ -21,7 +22,7 @@ func TestChattoCore_GetRoomLastEvent(t *testing.T) {
 		t.Errorf("Expected no last event for empty room, got id=%q exists=%v", id, exists)
 	}
 
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	first, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "First message", nil, "", "", nil, false)
@@ -67,7 +68,7 @@ func TestChattoCore_LastReadEventID(t *testing.T) {
 	userID := NewUserID()
 
 	// Initially: empty (never read)
-	id, err := core.GetLastReadEventID(ctx, KindChannel, userID, roomID)
+	id, err := core.readStateModel.GetLastReadEventID(ctx, KindChannel, userID, roomID)
 	if err != nil {
 		t.Fatalf("Failed to get last read event id: %v", err)
 	}
@@ -76,10 +77,10 @@ func TestChattoCore_LastReadEventID(t *testing.T) {
 	}
 
 	// Set and read back
-	if err := core.SetLastReadEventID(ctx, KindChannel, userID, roomID, "Eabcdefghij012"); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, userID, roomID, "Eabcdefghij012"); err != nil {
 		t.Fatalf("Failed to set last read event id: %v", err)
 	}
-	id, err = core.GetLastReadEventID(ctx, KindChannel, userID, roomID)
+	id, err = core.readStateModel.GetLastReadEventID(ctx, KindChannel, userID, roomID)
 	if err != nil {
 		t.Fatalf("Failed to get last read event id after set: %v", err)
 	}
@@ -88,10 +89,10 @@ func TestChattoCore_LastReadEventID(t *testing.T) {
 	}
 
 	// Overwrite
-	if err := core.SetLastReadEventID(ctx, KindChannel, userID, roomID, "Exyzxyzxyzxyz9"); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, userID, roomID, "Exyzxyzxyzxyz9"); err != nil {
 		t.Fatalf("Failed to update last read event id: %v", err)
 	}
-	id, err = core.GetLastReadEventID(ctx, KindChannel, userID, roomID)
+	id, err = core.readStateModel.GetLastReadEventID(ctx, KindChannel, userID, roomID)
 	if err != nil {
 		t.Fatalf("Failed to get last read event id after update: %v", err)
 	}
@@ -104,9 +105,9 @@ func TestChattoCore_AdvanceLastReadEventIDDoesNotRegress(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	poster, _ := core.CreateUser(ctx, "system", "poster", "poster", "password123")
-	reader, _ := core.CreateUser(ctx, "system", "reader", "reader", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	poster := mustCreateUser(t, ctx, core, "system", "poster", "poster", "password123")
+	reader := mustCreateUser(t, ctx, core, "system", "reader", "reader", "password123")
 	core.JoinRoom(ctx, poster.Id, KindChannel, poster.Id, room.Id)
 
 	first, err := core.PostMessage(ctx, KindChannel, room.Id, poster.Id, "First message", nil, "", "", nil, false)
@@ -121,7 +122,7 @@ func TestChattoCore_AdvanceLastReadEventIDDoesNotRegress(t *testing.T) {
 		t.Fatalf("JoinRoom reader: %v", err)
 	}
 
-	advance, err := core.AdvanceLastReadEventID(ctx, KindChannel, reader.Id, room.Id, first.Id)
+	advance, err := core.readStateModel.AdvanceLastReadEventID(ctx, KindChannel, reader.Id, room.Id, first.Id)
 	if err != nil {
 		t.Fatalf("AdvanceLastReadEventID stale first: %v", err)
 	}
@@ -131,7 +132,7 @@ func TestChattoCore_AdvanceLastReadEventIDDoesNotRegress(t *testing.T) {
 	if advance.CurrentEventID != second.Id {
 		t.Fatalf("CurrentEventID = %q, want %q", advance.CurrentEventID, second.Id)
 	}
-	got, err := core.GetLastReadEventID(ctx, KindChannel, reader.Id, room.Id)
+	got, err := core.readStateModel.GetLastReadEventID(ctx, KindChannel, reader.Id, room.Id)
 	if err != nil {
 		t.Fatalf("GetLastReadEventID after stale advance: %v", err)
 	}
@@ -139,10 +140,10 @@ func TestChattoCore_AdvanceLastReadEventIDDoesNotRegress(t *testing.T) {
 		t.Fatalf("last read marker regressed to %q, want %q", got, second.Id)
 	}
 
-	if err := core.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, "Edoesnotexist"); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, reader.Id, room.Id, "Edoesnotexist"); err != nil {
 		t.Fatalf("SetLastReadEventID stale marker: %v", err)
 	}
-	advance, err = core.AdvanceLastReadEventID(ctx, KindChannel, reader.Id, room.Id, first.Id)
+	advance, err = core.readStateModel.AdvanceLastReadEventID(ctx, KindChannel, reader.Id, room.Id, first.Id)
 	if err != nil {
 		t.Fatalf("AdvanceLastReadEventID stale recovery: %v", err)
 	}
@@ -162,8 +163,8 @@ func TestChattoCore_LastReadEventID_LazyInitCaughtUp(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	poster, _ := core.CreateUser(ctx, "system", "poster", "poster", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	poster := mustCreateUser(t, ctx, core, "system", "poster", "poster", "password123")
 	core.JoinRoom(ctx, poster.Id, KindChannel, poster.Id, room.Id)
 
 	posted, err := core.PostMessage(ctx, KindChannel, room.Id, poster.Id, "msg", nil, "", "", nil, false)
@@ -174,8 +175,8 @@ func TestChattoCore_LastReadEventID_LazyInitCaughtUp(t *testing.T) {
 	// A user that has never written a marker (simulating post-deploy upgrade
 	// where no `room_read_event` entry exists for them) should be lazy-
 	// initialized to the room's current last event, not treated as unread.
-	stranger, _ := core.CreateUser(ctx, "system", "stranger", "stranger", "password123")
-	got, err := core.GetLastReadEventID(ctx, KindChannel, stranger.Id, room.Id)
+	stranger := mustCreateUser(t, ctx, core, "system", "stranger", "stranger", "password123")
+	got, err := core.readStateModel.GetLastReadEventID(ctx, KindChannel, stranger.Id, room.Id)
 	if err != nil {
 		t.Fatalf("GetLastReadEventID error: %v", err)
 	}
@@ -185,7 +186,7 @@ func TestChattoCore_LastReadEventID_LazyInitCaughtUp(t *testing.T) {
 
 	// The marker should now be persisted — a second read returns the same
 	// value without re-running the init.
-	got2, err := core.GetLastReadEventID(ctx, KindChannel, stranger.Id, room.Id)
+	got2, err := core.readStateModel.GetLastReadEventID(ctx, KindChannel, stranger.Id, room.Id)
 	if err != nil {
 		t.Fatalf("Second GetLastReadEventID error: %v", err)
 	}
@@ -200,10 +201,10 @@ func TestChattoCore_LastReadEventID_LazyInitEmptyRoom(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "empty-user", "empty-user", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "empty-user", "empty-user", "password123")
 
-	got, err := core.GetLastReadEventID(ctx, KindChannel, user.Id, room.Id)
+	got, err := core.readStateModel.GetLastReadEventID(ctx, KindChannel, user.Id, room.Id)
 	if err != nil {
 		t.Fatalf("GetLastReadEventID error: %v", err)
 	}
@@ -217,8 +218,8 @@ func TestChattoCore_HasUnread_NoMessages(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "testuser", "testuser", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "testuser", "testuser", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	// Room with no messages should have no unread
@@ -236,9 +237,9 @@ func TestChattoCore_HasUnread_NewMessages(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user1, _ := core.CreateUser(ctx, "system", "user1", "user1", "password123")
-	user2, _ := core.CreateUser(ctx, "system", "user2", "user2", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1", "user1", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2", "user2", "password123")
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room.Id)
 	core.JoinRoom(ctx, user2.Id, KindChannel, user2.Id, room.Id)
 
@@ -268,7 +269,7 @@ func TestChattoCore_HasUnread_NewMessages(t *testing.T) {
 	}
 }
 
-func TestChattoCore_PostMessageClearsExistingRoomBadge(t *testing.T) {
+func TestChattoCore_PostMessagePreservesRoomReadState(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
@@ -289,7 +290,18 @@ func TestChattoCore_PostMessageClearsExistingRoomBadge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := core.PostMessage(ctx, KindChannel, room.Id, other.Id, "unread source", nil, "", "", nil, false); err != nil {
+	anchor, err := core.PostMessage(ctx, KindChannel, room.Id, poster.Id, "read anchor", nil, "", "", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readID, _, err := core.readStateModel.PeekLastReadEventID(ctx, poster.Id, room.Id); err != nil || readID != "" {
+		t.Fatalf("posting advanced the initial room marker: readID=%q err=%v", readID, err)
+	}
+	if _, err := core.ReadState().MarkRoomAsRead(ctx, poster.Id, room.Id, anchor.Id); err != nil {
+		t.Fatal(err)
+	}
+	source, err := core.PostMessage(ctx, KindChannel, room.Id, other.Id, "unread source", nil, "", "", nil, false)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := core.notificationMaterializer.WaitCurrent(ctx); err != nil {
@@ -299,19 +311,44 @@ func TestChattoCore_PostMessageClearsExistingRoomBadge(t *testing.T) {
 		t.Fatalf("Badge before poster reply = (%v, %v), want (true, nil)", unread, err)
 	}
 
-	posted, err := core.PostMessage(ctx, KindChannel, room.Id, poster.Id, "I have caught up", nil, "", "", nil, false)
+	sourceEntry, ok := core.roomModel.timelineEntry(source.Id)
+	if !ok {
+		t.Fatal("source message missing from timeline")
+	}
+	occurrence, _, err := core.NotificationOccurrences().Create(ctx, CreateNotificationOccurrenceInput{
+		RecipientID: poster.Id, SourceEventID: source.Id, SourceCreated: source.CreatedAt.AsTime(), ActorID: other.Id,
+		Signal:               testNotificationSignal(notificationTestSignalDirectMention, room.Id, source.Id),
+		Mode:                 evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION,
+		AttentionLevel:       notificationv1.NotificationAttentionLevel_NOTIFICATION_ATTENTION_LEVEL_IMPORTANT,
+		SourceStreamSequence: sourceEntry.StreamSeq,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	posted, err := core.Messages().PostMessage(ctx, MessagePostInput{ActorID: poster.Id, RoomID: room.Id, Body: "sent without reading"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := core.notificationMaterializer.WaitCurrent(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if unread, err := core.HasUnread(ctx, KindChannel, poster.Id, room.Id); err != nil || unread {
-		t.Fatalf("Badge after poster reply = (%v, %v), want (false, nil)", unread, err)
+	if unread, err := core.HasUnread(ctx, KindChannel, poster.Id, room.Id); err != nil || !unread {
+		t.Fatalf("Badge after poster reply = (%v, %v), want (true, nil)", unread, err)
 	}
-	readID, exists, err := core.PeekLastReadEventID(ctx, poster.Id, room.Id)
-	if err != nil || !exists || readID != posted.Id {
-		t.Fatalf("poster Message Read Cursor = (%q, %v, %v), want %q", readID, exists, err, posted.Id)
+	readID, exists, err := core.readStateModel.PeekLastReadEventID(ctx, poster.Id, room.Id)
+	if err != nil || !exists || readID != anchor.Id {
+		t.Fatalf("poster Message Read Cursor = (%q, %v, %v), want %q", readID, exists, err, anchor.Id)
+	}
+	stored, err := core.NotificationOccurrences().Get(ctx, poster.Id, occurrence.Id)
+	if err != nil || stored.GetRead() {
+		t.Fatalf("posting marked notification read: read=%v err=%v", stored.GetRead(), err)
+	}
+	if _, err := core.ReadState().MarkRoomAsRead(ctx, poster.Id, room.Id, posted.Event.Id); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = core.NotificationOccurrences().Get(ctx, poster.Id, occurrence.Id)
+	if err != nil || !stored.GetRead() {
+		t.Fatalf("explicit read did not cover notification: read=%v err=%v", stored.GetRead(), err)
 	}
 }
 
@@ -319,9 +356,9 @@ func TestChattoCore_HasUnread_RoomMessageOffKeepsCursorWithoutBadge(t *testing.T
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "Off room", "")
-	author, _ := core.CreateUser(ctx, "system", "off-room-author", "Off Room Author", "password123")
-	recipient, _ := core.CreateUser(ctx, "system", "off-room-recipient", "Off Room Recipient", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "Off room", "")
+	author := mustCreateUser(t, ctx, core, "system", "off-room-author", "Off Room Author", "password123")
+	recipient := mustCreateUser(t, ctx, core, "system", "off-room-recipient", "Off Room Recipient", "password123")
 	for _, userID := range []string{author.Id, recipient.Id} {
 		if _, err := core.JoinRoom(ctx, userID, KindChannel, userID, room.Id); err != nil {
 			t.Fatalf("JoinRoom: %v", err)
@@ -344,14 +381,14 @@ func TestChattoCore_HasUnread_RoomMessageOffKeepsCursorWithoutBadge(t *testing.T
 	if hasUnread, err := core.HasUnread(ctx, KindChannel, recipient.Id, room.Id); err != nil || hasUnread {
 		t.Fatalf("Badge attention with Room messages Off = (%v, %v), want (false, nil)", hasUnread, err)
 	}
-	readID, exists, err := core.PeekLastReadEventID(ctx, recipient.Id, room.Id)
+	readID, exists, err := core.readStateModel.PeekLastReadEventID(ctx, recipient.Id, room.Id)
 	if err != nil || !exists || readID != "" {
 		t.Fatalf("stored read cursor = (%q, %v, %v), want empty join sentinel", readID, exists, err)
 	}
 	if _, err := core.ReadState().MarkRoomAsRead(ctx, recipient.Id, room.Id, posted.Id); err != nil {
 		t.Fatalf("advance independent read cursor: %v", err)
 	}
-	readID, exists, err = core.PeekLastReadEventID(ctx, recipient.Id, room.Id)
+	readID, exists, err = core.readStateModel.PeekLastReadEventID(ctx, recipient.Id, room.Id)
 	if err != nil || !exists || readID != posted.Id {
 		t.Fatalf("advanced read cursor = (%q, %v, %v), want %q", readID, exists, err, posted.Id)
 	}
@@ -393,20 +430,20 @@ func TestChattoCore_ReadStateUsesLatestReadableInteractionRoot(t *testing.T) {
 	if _, err := chatto.PostMessage(ctx, KindChannel, room.GetId(), author.GetId(), "unrelated newer root", nil, "", "", nil, false); err != nil {
 		t.Fatalf("PostMessage unrelated root: %v", err)
 	}
-	if latest, _, exists, err := chatto.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != first.GetId() {
+	if latest, _, exists, err := chatto.readStateModel.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != first.GetId() {
 		t.Fatalf("latest readable event after unrelated root = %q, %v, %v; want %q", latest, exists, err, first.GetId())
 	}
 	second, err := chatto.PostMessage(ctx, KindChannel, room.GetId(), author.GetId(), "@interaction-unread-reader second", nil, "", "", nil, false)
 	if err != nil {
 		t.Fatalf("PostMessage second related root: %v", err)
 	}
-	if latest, _, exists, err := chatto.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != second.GetId() {
+	if latest, _, exists, err := chatto.readStateModel.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != second.GetId() {
 		t.Fatalf("latest readable event after related root = %q, %v, %v; want %q", latest, exists, err, second.GetId())
 	}
 	if _, err := chatto.ReadState().MarkRoomAsRead(ctx, reader.GetId(), room.GetId(), ""); err != nil {
 		t.Fatalf("MarkRoomAsRead latest readable root: %v", err)
 	}
-	if marker, err := chatto.GetLastReadEventID(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || marker != second.GetId() {
+	if marker, err := chatto.readStateModel.GetLastReadEventID(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || marker != second.GetId() {
 		t.Fatalf("read marker = %q, %v; want %q (first was %q)", marker, err, second.GetId(), first.GetId())
 	}
 	reply, err := chatto.PostMessage(ctx, KindChannel, room.GetId(), author.GetId(), "related reply echoed to the channel", nil, second.GetId(), "", nil, true)
@@ -417,7 +454,7 @@ func TestChattoCore_ReadStateUsesLatestReadableInteractionRoot(t *testing.T) {
 	if !ok {
 		t.Fatal("channel echo was not projected")
 	}
-	if latest, _, exists, err := chatto.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != echoID {
+	if latest, _, exists, err := chatto.readStateModel.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != echoID {
 		t.Fatalf("latest readable event = %q, %v, %v; want channel echo %q", latest, exists, err, echoID)
 	}
 	if _, err := chatto.ReadState().MarkRoomAsRead(ctx, reader.GetId(), room.GetId(), ""); err != nil {
@@ -430,7 +467,7 @@ func TestChattoCore_ReadStateUsesLatestReadableInteractionRoot(t *testing.T) {
 	if _, err := chatto.PostMessage(ctx, KindChannel, room.GetId(), author.GetId(), "unrelated reply echoed to the channel", nil, unrelated.GetId(), "", nil, true); err != nil {
 		t.Fatalf("PostMessage unrelated channel echo: %v", err)
 	}
-	if latest, _, exists, err := chatto.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != echoID {
+	if latest, _, exists, err := chatto.readStateModel.GetRoomLastReadableEvent(ctx, KindChannel, reader.GetId(), room.GetId()); err != nil || !exists || latest != echoID {
 		t.Fatalf("latest readable event after unrelated echo = %q, %v, %v; want %q", latest, exists, err, echoID)
 	}
 }
@@ -440,9 +477,9 @@ func TestChattoCore_HasUnread_AfterMarkingRead(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup with two users
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user1, _ := core.CreateUser(ctx, "system", "user1", "user1", "password123")
-	user2, _ := core.CreateUser(ctx, "system", "user2", "user2", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1", "user1", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2", "user2", "password123")
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room.Id)
 	core.JoinRoom(ctx, user2.Id, KindChannel, user2.Id, room.Id)
 
@@ -508,9 +545,9 @@ func TestChattoCore_HasUnread_NonMember(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	member, _ := core.CreateUser(ctx, "system", "member", "member", "password123")
-	nonMember, _ := core.CreateUser(ctx, "system", "nonmember", "nonmember", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	member := mustCreateUser(t, ctx, core, "system", "member", "member", "password123")
+	nonMember := mustCreateUser(t, ctx, core, "system", "nonmember", "nonmember", "password123")
 
 	// Only member joins
 	core.JoinRoom(ctx, member.Id, KindChannel, member.Id, room.Id)
@@ -536,10 +573,10 @@ func TestChattoCore_HasUnread_MultipleRooms(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup with two users
-	room1, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "room-1", "Room 1")
-	room2, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "room-2", "Room 2")
-	user1, _ := core.CreateUser(ctx, "system", "user1", "user1", "password123")
-	user2, _ := core.CreateUser(ctx, "system", "user2", "user2", "password123")
+	room1 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "room-1", "Room 1")
+	room2 := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "room-2", "Room 2")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1", "user1", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2", "user2", "password123")
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room1.Id)
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room2.Id)
 	core.JoinRoom(ctx, user2.Id, KindChannel, user2.Id, room1.Id)
@@ -591,9 +628,9 @@ func TestChattoCore_HasUnread_JoiningRoomWithExistingMessages(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup: user1 creates space and room
-	room, _ := core.CreateRoom(ctx, "user1", KindChannel, "", "General", "General discussion")
-	user1, _ := core.CreateUser(ctx, "system", "user1", "user1", "password123")
-	user2, _ := core.CreateUser(ctx, "system", "user2", "user2", "password123")
+	room := mustCreateRoom(t, ctx, core, "user1", KindChannel, "", "General", "General discussion")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1", "user1", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2", "user2", "password123")
 
 	// user1 joins and posts messages BEFORE user2 joins
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room.Id)
@@ -644,8 +681,8 @@ func TestChattoCore_HasUnread_StaleMarker(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user, _ := core.CreateUser(ctx, "system", "stale-marker-user", "stale-marker-user", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user := mustCreateUser(t, ctx, core, "system", "stale-marker-user", "stale-marker-user", "password123")
 	core.JoinRoom(ctx, user.Id, KindChannel, user.Id, room.Id)
 
 	if _, err := core.PostMessage(ctx, KindChannel, room.Id, user.Id, "real msg", nil, "", "", nil, false); err != nil {
@@ -654,7 +691,7 @@ func TestChattoCore_HasUnread_StaleMarker(t *testing.T) {
 
 	// Force the read marker to reference a non-existent event ID — the
 	// "marker pointed at a deleted message" scenario.
-	if err := core.SetLastReadEventID(ctx, KindChannel, user.Id, room.Id, "Edoesnotexist"); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, user.Id, room.Id, "Edoesnotexist"); err != nil {
 		t.Fatalf("SetLastReadEventID error: %v", err)
 	}
 
@@ -678,8 +715,8 @@ func TestChattoCore_LastReadEventID_LazyInitRespectsExistingMarker(t *testing.T)
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	poster, _ := core.CreateUser(ctx, "system", "race-poster", "race-poster", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	poster := mustCreateUser(t, ctx, core, "system", "race-poster", "race-poster", "password123")
 	core.JoinRoom(ctx, poster.Id, KindChannel, poster.Id, room.Id)
 	if _, err := core.PostMessage(ctx, KindChannel, room.Id, poster.Id, "msg", nil, "", "", nil, false); err != nil {
 		t.Fatalf("PostMessage error: %v", err)
@@ -688,7 +725,7 @@ func TestChattoCore_LastReadEventID_LazyInitRespectsExistingMarker(t *testing.T)
 	// "Stranger" has no marker yet — the post-deploy / deploy-era case that
 	// drives the lazy-init path. Pre-write the key directly with a marker
 	// the stranger never wrote, simulating a concurrent winner.
-	stranger, _ := core.CreateUser(ctx, "system", "race-stranger", "race-stranger", "password123")
+	stranger := mustCreateUser(t, ctx, core, "system", "race-stranger", "race-stranger", "password123")
 	const concurrentWinner = "Eraceconcurwin"
 	bucket := core.storage.runtimeStateKV
 	key := roomReadEventKey(stranger.Id, room.Id)
@@ -700,7 +737,7 @@ func TestChattoCore_LastReadEventID_LazyInitRespectsExistingMarker(t *testing.T)
 		t.Fatalf("wait for seeded marker: %v", err)
 	}
 
-	got, err := core.GetLastReadEventID(ctx, KindChannel, stranger.Id, room.Id)
+	got, err := core.readStateModel.GetLastReadEventID(ctx, KindChannel, stranger.Id, room.Id)
 	if err != nil {
 		t.Fatalf("GetLastReadEventID error: %v", err)
 	}
@@ -714,9 +751,9 @@ func TestChattoCore_HasUnread_ThreadReplyDoesNotCauseUnread(t *testing.T) {
 	ctx := testContext(t)
 
 	// Setup: two users in a room
-	room, _ := core.CreateRoom(ctx, "test-user", KindChannel, "", "General", "General discussion")
-	user1, _ := core.CreateUser(ctx, "system", "user1-thread", "user1-thread", "password123")
-	user2, _ := core.CreateUser(ctx, "system", "user2-thread", "user2-thread", "password123")
+	room := mustCreateRoom(t, ctx, core, "test-user", KindChannel, "", "General", "General discussion")
+	user1 := mustCreateUser(t, ctx, core, "system", "user1-thread", "user1-thread", "password123")
+	user2 := mustCreateUser(t, ctx, core, "system", "user2-thread", "user2-thread", "password123")
 	core.JoinRoom(ctx, user1.Id, KindChannel, user1.Id, room.Id)
 	core.JoinRoom(ctx, user2.Id, KindChannel, user2.Id, room.Id)
 

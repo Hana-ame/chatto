@@ -8,12 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
-	"hmans.de/chatto/internal/core/subjects"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/core/subjects"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 func TestUnknownPersistedDeliveryModeFailsClosedWithoutStallingMaterializer(t *testing.T) {
@@ -209,7 +212,7 @@ func TestBadgeReactionAddsOnlyUnreadAttentionUntilRoomRead(t *testing.T) {
 
 // badgeTestRoom creates a channel with an author and the given number of other
 // members. Members keep the default policy, where room messages are Badge.
-func badgeTestRoom(t *testing.T, chattoCore *ChattoCore, name string, members int) (*evtv1.User, *evtv1.Room, []*evtv1.User) {
+func badgeTestRoom(t *testing.T, chattoCore *ChattoCore, name string, members int) (*readmodel.User, *readmodel.Room, []*readmodel.User) {
 	t.Helper()
 	ctx := testContext(t)
 	author, err := chattoCore.CreateUser(ctx, SystemActorID, name+"-author", "Badge Author", "password")
@@ -223,7 +226,7 @@ func badgeTestRoom(t *testing.T, chattoCore *ChattoCore, name string, members in
 	if _, err := chattoCore.JoinRoom(ctx, author.Id, KindChannel, author.Id, room.Id); err != nil {
 		t.Fatal(err)
 	}
-	users := make([]*evtv1.User, 0, members)
+	users := make([]*readmodel.User, 0, members)
 	for index := range members {
 		user, err := chattoCore.CreateUser(ctx, SystemActorID, fmt.Sprintf("%s-member-%03d", name, index), "Badge Member", "password")
 		if err != nil {
@@ -462,7 +465,7 @@ func TestMessageMentionFactsRecomputeAfterOCCConflict(t *testing.T) {
 	}
 }
 
-func TestOneSourceFactProducesIndependentSignalsPerCause(t *testing.T) {
+func TestOneSourceFactProducesOneNotificationAcrossCauses(t *testing.T) {
 	chattoCore, _ := setupTestCore(t)
 	ctx := testContext(t)
 	author, err := chattoCore.CreateUser(ctx, SystemActorID, "signal-author", "Signal Author", "password")
@@ -497,23 +500,13 @@ func TestOneSourceFactProducesIndependentSignalsPerCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	occurrences := testNotificationOccurrences(t, chattoCore, recipient.Id)
-	if len(occurrences) != 3 {
-		t.Fatalf("occurrences = %+v, want three exact signals", occurrences)
+	if len(occurrences) != 1 || occurrences[0].GetSourceEventId() != posted.GetId() || occurrences[0].GetRead() {
+		t.Fatalf("occurrences = %+v, want one unread occurrence for source", occurrences)
 	}
-	kinds := []notificationTestSignalKind{
-		notificationTestSignalKind(notificationSignalIdentity(occurrences[0].GetSignal())),
-		notificationTestSignalKind(notificationSignalIdentity(occurrences[1].GetSignal())),
-		notificationTestSignalKind(notificationSignalIdentity(occurrences[2].GetSignal())),
+	if count, err := chattoCore.NotificationOccurrences().UnreadCount(ctx, recipient.Id); err != nil || count != 1 {
+		t.Fatalf("UnreadCount = (%d, %v), want 1", count, err)
 	}
-	slices.Sort(kinds)
-	want := []notificationTestSignalKind{
-		notificationTestSignalAll,
-		notificationTestSignalDirectMention,
-		notificationTestSignalRoomMessage,
-	}
-	if !slices.Equal(kinds, want) || occurrences[0].GetSourceEventId() != posted.GetId() || occurrences[0].GetId() == occurrences[1].GetId() {
-		t.Fatalf("signal kinds/identities = (%v, %+v)", kinds, occurrences)
-	}
+
 }
 
 func TestRoomMessageOutputHonoursMessageReadVisibilityBoundaries(t *testing.T) {
@@ -858,5 +851,41 @@ func TestRetractionHintsSkipFormerMembers(t *testing.T) {
 	waitForNotificationMaterializer(t, chattoCore)
 	if message, err := hints.NextMsg(300 * time.Millisecond); err == nil {
 		t.Fatalf("a former member received a Badge hint for the room: %s", message.Subject)
+	}
+}
+
+// Role protection can remove ordinary access without changing any permission
+// rows. Stored attention must disappear even when the role later becomes active.
+func TestNotificationCleanupAfterRoleProtection(t *testing.T) {
+	c, _ := setupTestCore(t)
+	ctx := testContext(t)
+	author, err := c.CreateUser(ctx, SystemActorID, "shield-author", "Author", "password")
+	require.NoError(t, err)
+	recipient, err := c.CreateUser(ctx, SystemActorID, "shield-reader", "Reader", "password")
+	require.NoError(t, err)
+	room, err := c.CreateRoom(ctx, author.Id, KindChannel, "", "shield-notifications", "")
+	require.NoError(t, err)
+	for _, id := range []string{author.Id, recipient.Id} {
+		_, err = c.JoinRoom(ctx, id, KindChannel, id, room.Id)
+		require.NoError(t, err)
+	}
+	_, err = c.CreateServerRole(ctx, SystemActorID, "readers", "Readers", "")
+	require.NoError(t, err)
+	require.NoError(t, c.AssignServerRole(ctx, SystemActorID, recipient.Id, "readers"))
+	require.NoError(t, c.DenyRoomPermission(ctx, SystemActorID, room.Id, RoleEveryone, PermMessageRead))
+	require.NoError(t, c.GrantUserRoomPermission(ctx, SystemActorID, room.Id, author.Id, PermMessageRead))
+	require.NoError(t, c.GrantRoomPermission(ctx, SystemActorID, room.Id, "readers", PermMessageRead))
+	_, err = c.NotificationPolicy().SetRoomNotificationMode(ctx, recipient.Id, room.Id, notificationTestSignalRoomMessage, evtv1.NotificationDeliveryMode_NOTIFICATION_DELIVERY_MODE_IN_APP_NOTIFICATION)
+	require.NoError(t, err)
+	_, err = c.PostMessage(ctx, KindChannel, room.Id, author.Id, "visible", nil, "", "", nil, false)
+	require.NoError(t, err)
+	require.NoError(t, c.notificationMaterializer.WaitCurrent(ctx))
+	require.Len(t, testNotificationOccurrences(t, c, recipient.Id), 1)
+	require.NoError(t, c.AssignOwnerRole(ctx, author.Id))
+	for _, protected := range []bool{true, false} {
+		_, err = c.AdminUpdateServerRole(ctx, author.Id, AdminRoleUpdateInput{Name: "readers", RequiresShieldMode: &protected})
+		require.NoError(t, err)
+		require.NoError(t, c.notificationMaterializer.WaitCurrent(ctx))
+		require.Empty(t, testNotificationOccurrences(t, c, recipient.Id))
 	}
 }

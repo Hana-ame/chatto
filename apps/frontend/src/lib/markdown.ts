@@ -1,12 +1,17 @@
 import MarkdownIt from 'markdown-it';
+import { parseArtifactFence, type ArtifactFence } from './artifactFence';
+import { MAX_SVG_SOURCE_LENGTH } from './svgPolicy';
+import { isMermaidSourceAllowed, MAX_MERMAID_PREVIEWS } from './mermaid/policy';
+import footnotePlugin from 'markdown-it-footnote';
 import type StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs';
 import type StateCore from 'markdown-it/lib/rules_core/state_core.mjs';
 import type StateBlock from 'markdown-it/lib/rules_block/state_block.mjs';
 import type Token from 'markdown-it/lib/token.mjs';
-import tlds from 'tlds';
-import { classifyMessageBodyChatLink } from '$lib/messageLinks';
+import { configureMarkdownLinks } from './markdownLinks';
+import { renderedLinkTarget } from '$lib/navigation/renderedLink';
 import { collectMentionHandles, MENTIONS_ENV_KEY, mentionPlugin } from '$lib/markdownMentions';
 import { m } from '$lib/i18n/messages';
+import { emojiPlugin } from './markdownEmoji';
 
 type CodeHighlightingModule = typeof import('$lib/codeHighlighting');
 
@@ -30,12 +35,20 @@ const DISABLED_RULES = [
   'escape'
 ] as const;
 
-const ALPHANUMERIC = /[a-zA-Z0-9]/;
+// Combining marks belong to their word even when text is not NFC-normalized.
+const WORD_START = /^(?:\p{L}|\p{N}|\p{M})/u;
+const WORD_END = /(?:\p{L}|\p{N}|\p{M})$/u;
+const PARENTHESIZED_GLYPH = /^\([\p{L}\p{N}\p{S}]\p{M}*\)/u;
 const MAX_TABLE_COLUMNS = 64;
 const MAX_TABLE_ROWS = 256;
 const MAX_TABLE_CELLS = 4_096;
 const MAX_TABLE_CELLS_PER_MESSAGE = 8_192;
 const tableCellCountKey = Symbol('tableCellCount');
+const ansiArtKey = Symbol('ansiArt');
+const MAX_ANSI_BLOCKS = 4;
+const svgPreviewCountKey = Symbol('svgPreviewCount');
+const MAX_SVG_PREVIEWS = 4;
+const mermaidPreviewCountKey = Symbol('mermaidPreviewCount');
 
 type MarkdownBlockRule = (
   state: StateBlock,
@@ -143,10 +156,9 @@ function boundedTableRule(tableRule: MarkdownBlockRule): MarkdownBlockRule {
 
 /**
  * Inline rule that consumes `*` or `_` marker runs as literal text when they
- * are not at a word boundary. A word boundary requires exactly one side of
- * the run to be alphanumeric. This neuters intraword emphasis like
- * `foo*bar*baz` and punctuation-flanked markers like `_(ツ)_`, while
- * preserving normal `*italic*`, `_italic_`, and `**bold**`.
+ * occur inside words or surround only punctuation. Unicode letters, numbers,
+ * and combining marks are word characters. Single-marker, parenthesized
+ * one-glyph faces stay literal by shape, not by the glyph's writing system.
  */
 function wordBoundaryEmphasis(state: StateInline, silent: boolean): boolean {
   const start = state.pos;
@@ -159,44 +171,55 @@ function wordBoundaryEmphasis(state: StateInline, silent: boolean): boolean {
   }
   const runLength = runEnd - start;
 
-  const before = start > 0 ? state.src[start - 1] : '';
-  const after = runEnd < state.src.length ? state.src[runEnd] : '';
-  const beforeAlnum = ALPHANUMERIC.test(before);
-  const afterAlnum = ALPHANUMERIC.test(after);
+  // Preserve faces such as _(ツ)_ and *(x)* without classifying their letters
+  // as punctuation. Longer parenthesized words remain eligible for emphasis.
+  if (runLength === 1 && state.src[runEnd] === '(') {
+    const face = PARENTHESIZED_GLYPH.exec(state.src.slice(runEnd, state.posMax));
+    const close = runEnd + (face?.[0].length ?? 0);
+    if (
+      face &&
+      close < state.posMax &&
+      state.src.charCodeAt(close) === marker &&
+      state.src.charCodeAt(close + 1) !== marker
+    ) {
+      if (!silent) state.pending += state.src.slice(start, close + 1);
+      state.pos = close + 1;
+      return true;
+    }
+  }
+
+  // Two UTF-16 code units include a complete adjacent supplementary character.
+  const beforeWord = WORD_END.test(state.src.slice(Math.max(0, start - 2), start));
+  const afterWord = WORD_START.test(state.src.slice(runEnd, runEnd + 2));
 
   // Single-marker intraword runs are definitely literal (`snake_case`,
   // `foo*bar*baz`). Double-marker runs are still allowed so bold can end next
   // to a following word (`**bold**text`).
-  const intraword = runLength === 1 && beforeAlnum && afterAlnum;
-  // Kaomoji-like: punctuation on both sides AND neither direction crosses an
-  // alphanumeric before hitting a same-marker run or the input boundary. The
-  // bidirectional check distinguishes a true kaomoji marker (e.g. the trailing
-  // `_` in `_(ツ)_/¯` — only punctuation back to the opener and only
-  // punctuation forward to end of input) from a closer of a real emphasis
-  // run that happens to be followed by punctuation/another emphasis (e.g.
-  // the closing `**` in `**foo:** **bar**` — alnum `o` is right behind it).
-  let kaomojiLike = false;
-  if (!beforeAlnum && !afterAlnum) {
+  const intraword = runLength === 1 && beforeWord && afterWord;
+  // Punctuation-only runs stay literal. Search both directions so a closing
+  // marker after punctuation in real text still works, as in **word:** **next**.
+  let punctuationOnly = false;
+  if (!beforeWord && !afterWord) {
     let forwardOK = true;
     for (let i = runEnd; i < state.posMax; i++) {
       if (state.src.charCodeAt(i) === marker) break;
-      if (ALPHANUMERIC.test(state.src[i])) {
+      if (WORD_START.test(state.src.slice(i, i + 2))) {
         forwardOK = false;
         break;
       }
     }
     if (forwardOK) {
-      kaomojiLike = true;
+      punctuationOnly = true;
       for (let i = start - 1; i >= 0; i--) {
         if (state.src.charCodeAt(i) === marker) break;
-        if (ALPHANUMERIC.test(state.src[i])) {
-          kaomojiLike = false;
+        if (WORD_START.test(state.src.slice(i, i + 2))) {
+          punctuationOnly = false;
           break;
         }
       }
     }
   }
-  if (intraword || kaomojiLike) {
+  if (intraword || punctuationOnly) {
     if (!silent) state.pending += state.src.slice(start, runEnd);
     state.pos = runEnd;
     return true;
@@ -213,13 +236,15 @@ let codeHighlighting: CodeHighlightingModule | null = null;
 // 安全：只用 katex 默认渲染（未启用 mhchem / html 插件，输出不含 <script>）；
 // throwOnError=false 防恶意/畸形输入导致崩溃（恶意输入渲染为 TeX 错误框）；
 // 行内 $...$ 要求内容含字母或 LaTeX 运算符才触发，避免聊天中 $10 等金额被误识别。
-const MATH_PLACEHOLDER_RE = /<span class="math" data-latex="([^"]*)" data-math-type="(\w+)"><\/span>/g;
+const MATH_PLACEHOLDER_RE =
+  /<span class="math" data-latex="([^"]*)" data-math-type="(\w+)"><\/span>/g;
 // 【本地改动 2026-10-19】标记单行内联渲染模式（renderInlineMarkdown，用于顶栏 MOTD 等
 // 单行同步预览）：在该模式下跳过异步 KaTeX 占位符与块级 <img> 展开，避免产出空 <span>
 // 吞掉文字或把单行顶栏撑破。
 const INLINE_ONLY_ENV_KEY = 'inlineOnly';
 
-let katexRenderer: ((latex: string, opts: { throwOnError: boolean; displayMode: boolean }) => string) | null = null;
+let katexRenderer:
+  ((latex: string, opts: { throwOnError: boolean; displayMode: boolean }) => string) | null = null;
 let katexLoading = false;
 
 function hasMathyContent(latex: string): boolean {
@@ -297,10 +322,7 @@ function mathInline(state: StateInline, silent: boolean): boolean {
   // hasMathyContent，导致 `$10 to $` 被误识别为公式并吞掉美元符号。
   const nextAfterClose = close + 1 < state.src.length ? state.src[close + 1]! : '';
   const validDollarBoundaries =
-    latex.length > 0 &&
-    !/^\s/.test(latex) &&
-    !/\s$/.test(latex) &&
-    !/^[0-9]/.test(nextAfterClose);
+    latex.length > 0 && !/^\s/.test(latex) && !/\s$/.test(latex) && !/^[0-9]/.test(nextAfterClose);
   if (silent) {
     if (!validDollarBoundaries || !hasMathyContent(latex)) return false;
     state.pos = close + 1;
@@ -385,7 +407,9 @@ function escapeHtml(value: string): string {
 }
 
 function escapeAttribute(value: string): string {
-  return escapeHtml(value).replaceAll("'", '&#39;');
+  // HTML normalizes literal CR/CRLF before parsing attributes. An entity keeps
+  // carriage-return commands intact when code is copied from data-copy-source.
+  return escapeHtml(value).replaceAll("'", '&#39;').replaceAll('\r', '&#13;');
 }
 
 function renderClassName(value: unknown): string | null {
@@ -463,14 +487,48 @@ function renderPlainCodeLines(code: string): string[] {
 
 function renderCodeCopyButton(): string {
   const label = escapeAttribute(m('common.copy_to_clipboard'));
-  return `<button type="button" class="markdown-code-copy mini-icon-action" data-markdown-copy aria-label="${label}" title="${label}"><span class="iconify icon-[uil--copy] text-sm" aria-hidden="true"></span></button>`;
+  return `<button type="button" class="markdown-code-copy copy-feedback attachment-action-button" data-markdown-copy aria-label="${label}" title="${label}"><span data-copy-icon class="iconify icon-[uil--copy] text-sm" aria-hidden="true"></span><span data-copy-check class="iconify icon-[uil--check] text-sm text-action" aria-hidden="true"></span></button>`;
 }
 
-function renderCodeActions(language?: string): string {
-  const label = language
-    ? `<span class="markdown-code-language">${escapeHtml(language)}</span>`
+type ArtifactPreview = {
+  available: boolean;
+  presentation: ArtifactFence['presentation'];
+  content?: string;
+};
+
+/** Visual-only frames retain raw source for rendering and failure recovery, without code UI. */
+function renderCodeFrame(code: string, language: string, artifact?: ArtifactPreview): string {
+  const visual = artifact?.available && artifact.presentation === 'visual';
+  const attributes = artifact
+    ? ` data-artifact="${language}" data-presentation="${visual ? 'visual' : 'code'}"`
     : '';
-  return `<span class="markdown-code-actions">${label}${renderCodeCopyButton()}</span>`;
+  const content = visual
+    ? `<div data-code-panel="render">${artifact.content ?? ''}</div>`
+    : renderCodeFrameContents(code, language, artifact);
+  // Code frames are preview frames. A source/render tab list groups two of the
+  // three preview actions, so the frame states the count that sizes the pill.
+  // Visual frames keep it for their source fallback.
+  const count = artifact ? ' style="--preview-actions-count:3"' : '';
+  return `<div class="markdown-code-frame group/preview relative"${count}${attributes}${visual ? ` data-artifact-source="${escapeAttribute(code)}"` : ''}>${content}</div>\n`;
+}
+
+/** Source fallback markup for the audited MarkdownHtml sink, built only after a visual fails. */
+export function renderArtifactFallback(code: string, language: string): string {
+  return renderCodeFrameContents(code, language, { available: false, presentation: 'code' });
+}
+
+function renderCodeFrameContents(
+  code: string,
+  language: string,
+  artifact?: ArtifactPreview
+): string {
+  const sourceLabel = escapeAttribute(m('common.code_source'));
+  const renderLabel = escapeAttribute(m('common.code_render'));
+  const tabs = artifact
+    ? `<div role="tablist" aria-label="${escapeAttribute(language)}"><button type="button" role="tab" class="attachment-action-button" data-code-tab="source" aria-label="${sourceLabel}" title="${sourceLabel}" aria-selected="true" tabindex="0"><span class="iconify icon-[uil--brackets-curly] text-sm" aria-hidden="true"></span></button><button type="button" role="tab" class="attachment-action-button" data-code-tab="render" aria-label="${renderLabel}" title="${renderLabel}" aria-selected="false" tabindex="-1"${artifact.available ? '' : ' disabled'}><span class="iconify icon-[uil--eye] text-sm" aria-hidden="true"></span></button></div>`
+    : '';
+  // The preview header holds the language label and the preview actions.
+  return `<div class="markdown-code-header preview-header"><span class="markdown-code-language">${escapeHtml(language)}</span></div><div class="preview-actions">${tabs}${renderCodeCopyButton()}</div><div data-code-panel="source">${renderCodeFence(code, language)}</div>${artifact ? `<div data-code-panel="render" hidden>${artifact.content ?? ''}</div><p class="markdown-code-error" role="status"${artifact.available ? ' hidden' : ''}>${escapeHtml(m('common.code_render_failed'))}</p>` : ''}`;
 }
 
 function renderCodeFence(code: string, rawLanguage: string): string {
@@ -495,10 +553,15 @@ function renderCodeFence(code: string, rawLanguage: string): string {
             ).children
           )
         : renderPlainCodeLines(displayCode);
-  const lineHtml = lines.map((line) => `<span class="line">${line}</span>`).join('');
+  const lineHtml = lines
+    .map(
+      (line, index) =>
+        `<span class="line"><span class="markdown-code-line-number" data-line="${index + 1}" aria-hidden="true"></span>${line}</span>`
+    )
+    .join('');
 
   // Copy the parser's code content before display-only newline and tab changes.
-  return `<pre class="hljs markdown-code" data-language="${escapeAttribute(displayLanguage)}" data-copy-source="${escapeAttribute(code)}"><code class="language-${escapeAttribute(displayLanguage)}">${lineHtml}</code>${renderCodeActions(displayLanguage)}</pre>`;
+  return `<pre class="hljs markdown-code" data-language="${escapeAttribute(displayLanguage)}" data-copy-source="${escapeAttribute(code)}" style="--code-line-digits:${String(lines.length).length}"><code class="language-${escapeAttribute(displayLanguage)}" tabindex="0">${lineHtml}</code></pre>`;
 }
 
 function normalizeCodeLanguage(language: string | null | undefined): string {
@@ -646,13 +709,10 @@ function initialize(): void {
   md = new MarkdownIt({
     html: false, // Disable HTML tags in source
     linkify: true, // Auto-convert URLs to links
-    breaks: true, // Convert \n to <br>
-    highlight: renderCodeFence
+    breaks: true // Convert \n to <br>
   });
 
-  // Update linkify-it's TLD list so bare-domain URLs with newer TLDs
-  // (.dev, .app, .io, etc.) are auto-linked
-  md.linkify.tlds(tlds);
+  configureMarkdownLinks(md);
 
   // markdown-it pads short table rows to the header width. Without a guard, a
   // tiny table source can therefore expand into hundreds of thousands of DOM
@@ -669,6 +729,18 @@ function initialize(): void {
   // Disable unwanted syntax - only keep what we explicitly want
   md.disable([...DISABLED_RULES]);
 
+  // Named footnotes share the normal block and inline formatting rules.
+  // Keep Pandoc's inline-note extension disabled so renderInlineMarkdown
+  // cannot emit references without a corresponding footnote section.
+  md.use(footnotePlugin);
+  md.disable('footnote_inline');
+  const renderFootnoteOpen = md.renderer.rules.footnote_open!;
+  md.renderer.rules.footnote_open = (tokens, idx, options, env, self) =>
+    renderFootnoteOpen(tokens, idx, options, env, self).replace(
+      'class="footnote-item"',
+      'class="footnote-item" tabindex="-1"'
+    );
+
   // Restrict `*` and `_` emphasis to word boundaries. Prevents intraword
   // emphasis (e.g. `snake_case`, `foo*bar*baz`) and emphasis between
   // punctuation (e.g. the underscores in `¯\_(ツ)_/¯`) from being parsed
@@ -680,6 +752,17 @@ function initialize(): void {
   // 之前捕获 $...$ / $$...$$ 为安全占位符（渲染见 replaceMathPlaceholders）。
   md.inline.ruler.before('emphasis', 'math_inline', mathInline);
 
+  // 【本地改动 2026-12-13 合并上游】上游新增 `__下划线__` → <u> 的渲染覆盖；它只改
+  // renderer 规则，与上面注册的 math_inline inline 规则互不干扰，两者同时保留。
+  // Reuse emphasis parsing so code, link destinations, and literal marker runs
+  // stay untouched. Only paired double underscores change their rendered tag.
+  for (const type of ['strong_open', 'strong_close']) {
+    md.renderer.rules[type] = (tokens, index, options, _env, self) => {
+      if (tokens[index].markup === '__') tokens[index].tag = 'u';
+      return self.renderToken(tokens, index, options);
+    };
+  }
+
   // CommonMark decodes entities in prose but leaves them literal in code. Turn
   // decoded NBSPs into collapsible spaces only in ordinary inline text so long
   // `&nbsp;` runs cannot create giant blank message rows without corrupting
@@ -688,6 +771,36 @@ function initialize(): void {
   // Recognize @mentions in the token tree after linkify, so URLs, links,
   // code, and blockquotes keep their text. See `$lib/markdownMentions`.
   md.use(mentionPlugin);
+  md.use(emojiPlugin);
+  md.renderer.rules.fence = (tokens, index, _options, env) => {
+    const token = tokens[index];
+    const hint = parseArtifactFence(token.info);
+    const language = normalizeCodeLanguage(token.info);
+    if (!hint) return renderCodeFrame(token.content, language);
+    const { presentation } = hint;
+    if (language === 'mermaid') {
+      const count = (env[mermaidPreviewCountKey] as number | undefined) ?? 0;
+      const available = count < MAX_MERMAID_PREVIEWS && isMermaidSourceAllowed(token.content);
+      if (available) env[mermaidPreviewCountKey] = count + 1;
+      return renderCodeFrame(token.content, language, { available, presentation });
+    }
+    // SVG stays an image resource, never inline HTML, an object, or an iframe.
+    if (language === 'svg') {
+      const count = (env[svgPreviewCountKey] as number | undefined) ?? 0;
+      const available = count < MAX_SVG_PREVIEWS && token.content.length <= MAX_SVG_SOURCE_LENGTH;
+      if (available) env[svgPreviewCountKey] = count + 1;
+      return renderCodeFrame(token.content, language, { available, presentation });
+    }
+    const art: string | undefined = env[ansiArtKey]?.get(token);
+    return renderCodeFrame(token.content, language, {
+      available: art !== undefined,
+      presentation,
+      content:
+        art === undefined
+          ? ''
+          : `<pre class="markdown-code markdown-ansi"><code tabindex="0">${art}</code></pre>`
+    });
+  };
   md.renderer.rules.softbreak = renderChatLineBreak;
   md.renderer.rules.hardbreak = renderChatLineBreak;
   md.renderer.rules.table_open = () => '<div class="table-scroll" tabindex="0"><table>\n';
@@ -699,7 +812,7 @@ function initialize(): void {
   md.renderer.rules.paragraph_close = renderParagraphClose;
   md.renderer.rules.code_block = (tokens, idx) => {
     const code = tokens[idx].content;
-    return `<pre class="markdown-code" data-copy-source="${escapeAttribute(code)}"><code>${escapeHtml(code)}</code>${renderCodeActions()}</pre>\n`;
+    return renderCodeFrame(code, 'text');
   };
 
   // Customize link rendering for security
@@ -712,25 +825,18 @@ function initialize(): void {
   md.renderer.rules.link_open = function (tokens, idx, options, env, self) {
     const token = tokens[idx];
     const hrefIndex = token.attrIndex('href');
-    let allowedSameTabChatLink = false;
-
     if (hrefIndex >= 0) {
       const href = token.attrs![hrefIndex][1];
-
-      // Only allow http and https URLs
-      if (!href.startsWith('http://') && !href.startsWith('https://')) {
-        // Replace dangerous URLs with empty href
-        token.attrs![hrefIndex][1] = '#';
-      } else {
-        allowedSameTabChatLink = classifyMessageBodyChatLink(href) !== null;
+      if (!/^mailto:/i.test(href)) {
+        const target = renderedLinkTarget(href);
+        token.attrSet('data-content-href', href);
+        if (token.markup === 'linkify' || token.markup === 'autolink') {
+          token.attrSet('data-entity-autolink', '');
+        }
+        token.attrSet('href', target.href);
+        if (target.target) token.attrSet('target', target.target);
+        if (target.rel) token.attrSet('rel', target.rel);
       }
-    }
-
-    // External and non-allow-listed links open out-of-band. Known same-origin
-    // chat routes intentionally keep normal same-tab navigation semantics.
-    if (!allowedSameTabChatLink) {
-      token.attrSet('target', '_blank');
-      token.attrSet('rel', 'noopener noreferrer');
     }
 
     return defaultLinkRender(tokens, idx, options, env, self);
@@ -887,13 +993,38 @@ export async function renderMarkdown(
   { mentions = false }: RenderMarkdownOptions = {}
 ): Promise<string> {
   try {
-    await ensureFenceLanguagesLoaded(extractFenceLanguages(body));
+    await ensureFenceLanguagesLoaded(
+      extractFenceLanguages(body).filter((language) => language !== 'ansi')
+    );
     initialize();
 
-    // 【本地改动，2026-10-03 恢复】渲染后把 $...$ / $$...$$ 占位符替换为
-    // KaTeX 生成的 HTML（懒加载，首屏 bundle 零开销），并将连续多张内联图片聚合为
-    // 与附件一致的横向滚动图集（groupMarkdownImageGalleries）。
-    let html = md!.render(body, { [MENTIONS_ENV_KEY]: mentions });
+    const env = { [MENTIONS_ENV_KEY]: mentions, [ansiArtKey]: new Map<Token, string>() };
+    const tokens = md!.parse(body, env);
+    // Work from parsed fences so quoted/list blocks work and inline examples do
+    // not load the terminal parser. Keep the results local to this render call.
+    const fences = tokens.filter(
+      (token) => token.type === 'fence' && parseArtifactFence(token.info)?.language === 'ansi'
+    );
+    if (fences.length) {
+      const { renderAnsiArt, MAX_SOURCE_LENGTH } = await import('$lib/ansiArt');
+      const sourceEndings = body.match(/\r\n|\r|\n/g) ?? [];
+      for (const token of fences) {
+        // Markdown normalizes CR to LF. In a terminal, a bare CR moves to
+        // column one without changing the row. Token maps count source lines,
+        // including those split by CR, so restore their original separators.
+        let line = (token.map?.[0] ?? 0) + 1;
+        token.content = token.content.replace(/\n/g, () => sourceEndings[line++] ?? '\n');
+      }
+      for (const token of fences.slice(0, MAX_ANSI_BLOCKS)) {
+        if (token.content.length > MAX_SOURCE_LENGTH) continue;
+        env[ansiArtKey].set(token, await renderAnsiArt(token.content));
+      }
+    }
+    // 【本地改动 2026-12-13 合并上游】上游把 renderMarkdown 改成 parse + renderer.render
+    // （ANSI 艺术块预渲染）；fork 的两项后处理在其输出上继续执行：先把连续多张内联图片
+    // 聚合为与附件一致的横向滚动图集（groupMarkdownImageGalleries），再把 $...$ /
+    // $$...$$ 占位符替换为 KaTeX 生成的 HTML（懒加载，首屏 bundle 零开销）。
+    let html = md!.renderer.render(tokens, md!.options, env);
     html = groupMarkdownImageGalleries(html);
     html = await replaceMathPlaceholders(html);
     return html;

@@ -14,7 +14,7 @@ files, use S3-compatible storage.
 
 | Asset type | Behavior |
 | ---------- | -------- |
-| Images | Chatto serves resized WebP versions on request. Set `core.assets.cache.enabled = true` to cache them. |
+| Images | Chatto serves resized WebP versions on request and caches them for seven days. |
 | Documents and other files | Chatto serves them through signed URLs. |
 | Videos | Chatto accepts them only when `video.enabled = true`. |
 | Animated GIFs | Chatto stores them as images. When video uploads are enabled, it also converts them to video. |
@@ -23,31 +23,39 @@ files, use S3-compatible storage.
 
 | Limit | Default | Setting |
 | ----- | ------- | ------- |
-| Images and other files | 25 MB | `core.assets.max_upload_size` |
-| Videos | 100 MB | `video.max_upload_size` |
+| All uploaded files, including GIFs and videos | 25 MB | `core.assets.max_upload_size` |
+
+GIF uploads above the image animation limits require `video.enabled = true`.
+File size, image dimensions, and per-frame pixel limits still apply. These
+GIFs play as converted video. Image previews of the original GIF keep the
+image animation limits. GIFs sent to video processing use its thumbnail when
+available. Chatto provides no thumbnail URL while processing is pending or
+when processing ends without a thumbnail.
+
+Set one limit for all files:
+
+```toml
+[core.assets]
+max_upload_size = "100MB"
+```
+
+If you use `video.max_upload_size` or `CHATTO_VIDEO_MAX_UPLOAD_SIZE`, set the
+desired limit in `core.assets.max_upload_size` or
+`CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE`, then remove the old video size setting.
+Until you remove it, the larger of the two limits applies to all files. If the
+general limit is absent, its 25 MB default participates in this comparison.
+The old implicit 100 MB video default no longer applies. Set the general limit
+to `100MB` to keep that allowance. Video upload enablement remains a separate
+setting.
+
+For operator-managed servers, set `spec.assets.maxUploadSize` to the desired
+limit and remove `spec.assets.maxVideoUploadSize` when the operator supports
+this migration. To keep one policy during a server rollout, set both fields to
+the desired limit before you upgrade the server.
 
 Browsers upload message attachments in chunks of up to 10 MiB. If your reverse
 proxy limits the request body size, allow at least 11 MiB for each request.
 Avatar and branding uploads can need larger request bodies.
-
-## Attachment Descriptions
-
-Members add a description in the attachment preview before they send a
-message. After they send it, they can add, replace, or remove it in the
-attachment controls. A description can have line breaks and up to 1,000
-characters.
-
-Chatto uses the description as alt text for images, and the filename when no
-description exists. The image viewer also shows it as a caption. Video, audio,
-and file controls give it to assistive technology.
-
-Hover over an image, video, audio player, or file card in a message to read its
-description in a browser tooltip. You can also open the attachment viewer to
-read the description with a keyboard or on a touch screen.
-
-Chatto encrypts each description with the content key of the message author.
-Description changes use the same three-hour window and `message.manage`
-override as message-text edits.
 
 ## Permission And Access Model
 
@@ -62,24 +70,22 @@ Attachment URLs are signed for one user and expire. Each request also checks
 that this user can still read the room. When a member leaves the room or loses
 access, old URLs stop working for them.
 
-## Room Files
-
-The **Files** panel in the room sidebar lists the attachments of visible
-messages and thread replies. A file disappears from the list when its message
-or attachment is deleted. The panel has no search or filter.
-
 ## Link Previews
 
 When a member writes a message with a URL, the Chatto server fetches the page
 metadata and preview image. The linked site sees the server's IP address, not
-the member's. The fetcher blocks private network addresses and caches results
-for a limited time. You do not need a separate worker.
+the member's. The fetcher blocks private and special-use network addresses,
+including shared-address space (`100.64.0.0/10`) and standard NAT64 ranges
+(`64:ff9b::/96` and `64:ff9b:1::/48`). If your server uses only NAT64 to reach
+a linked site, provide native IPv4 or IPv6 connectivity for previews. Results
+are cached for a limited time. You do not need a separate worker.
 
-Public Bluesky and Mastodon posts show as native cards with the author, text,
-images, and one quoted post. Mastodon content warnings stay closed until the
-reader opens them. Chatto supports all compatible public Mastodon servers.
-Clients show the stored card and do not contact the provider. When Chatto
-cannot read the post, it shows a normal link preview.
+Embedded Vimeo players connect the member's browser directly to Vimeo, which
+receives the member's IP address. This connection is separate from the server
+request for link-preview metadata.
+
+For supported Bluesky and Mastodon previews, the server gets the post details
+and images. Clients show the stored preview without contacting those services.
 
 ## Storage Backend Choice
 
@@ -167,9 +173,17 @@ provider. See [Backup & Restore](/guides/operations/backup-restore/).
 ## Video Processing
 
 Video uploads are off by default. When you enable them, a worker makes a
-thumbnail and adaptive HLS renditions for each video and animated GIF. The
-worker needs `ffmpeg` and `ffprobe`. The official Docker image includes them.
-For other installations, install the `ffmpeg` package.
+thumbnail and adaptive HLS renditions for each video and animated GIF.
+
+<Aside type="tip" title="Media dependencies are included in the Docker image">
+  The official Chatto Docker image ships with the required media-processing
+  dependencies, including `ffmpeg` and `ffprobe`. You do not need to install
+  additional packages in the container or on the Docker host. Enable video
+  uploads and the processing worker with the settings below.
+</Aside>
+
+If you run the Chatto binary outside Docker, install the `ffmpeg` package,
+which provides both `ffmpeg` and `ffprobe`.
 
 <Tabs>
 <TabItem label="TOML">
@@ -207,7 +221,7 @@ CHATTO_ASSET_PROCESSING_MAX_CONCURRENT_JOBS=2
 | Setting | Default | Description |
 | ------- | ------- | ----------- |
 | `video.enabled` | `false` | Accept video uploads and queue processing |
-| `video.max_upload_size` | `100 MB` | Maximum video file size |
+| `core.assets.max_upload_size` | `25 MB` | Maximum size for all uploaded files |
 | `asset_processing.enabled` | `false` | Start the worker inside `chatto run` |
 | `asset_processing.ffmpeg_path` | from `PATH` | Path to `ffmpeg` |
 | `asset_processing.ffprobe_path` | from `PATH` | Path to `ffprobe` |
@@ -261,43 +275,27 @@ Chatto stores the original, the thumbnail, and the HLS segments. Put
 `asset_processing.temp_dir` on fast disk with space for the jobs that run at
 the same time.
 
-## Markdown Attachments
-
-Select a Markdown attachment to read its rendered preview. The preview opens
-automatically and supports the same Markdown formatting as messages. It does
-not run HTML or load embedded images. Document links open only when you select
-them.
-
-Chatto recognises Markdown document types. It also recognises `.md` and
-`.markdown` files with a plain-text, generic, or missing document type.
-**Download** saves the original file. **Download** and **Close** stay available
-while you scroll through the preview.
-
-## HTML Attachments
-
-Select an HTML or XHTML attachment to open its viewer. The viewer shows the
-document type and file size. **Download** saves the original file and does not
-load the preview.
-
-**Show preview** loads the document. Before this, Chatto loads nothing from the
-document. A notice tells the member that external websites can see their IP
-address if the document loads content from them. The member must make this
-choice each time.
-
-The preview blocks scripts, forms, popups, and access to Chatto. Documents that
-need scripts can fail. **Download** and **Close** stay available outside the
-preview.
-
-API clients can add `download=1` to the original attachment URL. Keep the
-`access` parameter. Chatto then returns the original file as a download, also
-for S3 storage.
-
 ## Active Document Safety
 
-Chatto serves uploaded HTML, XHTML, SVG, XML, and related formats with a
-sandbox policy, `nosniff`, and `Referrer-Policy: no-referrer`. With S3 storage,
-Chatto streams these files itself and does not redirect to S3. This keeps the
+Chatto streams original attachments with `nosniff`. It also adds a sandbox
+policy and `Referrer-Policy: no-referrer` for all types except passive types:
+PNG, JPEG, GIF, WebP, AVIF, video, audio, plain text, and PDF. Files with a
+missing or malformed content type are served as `application/octet-stream` in
+the sandbox. With S3 storage, only files of passive types can redirect to S3.
+Chatto streams all other files itself, including large archives. This keeps the
 sandbox headers in place.
 
 See [Environment Variables](/reference/environment-variables/#assets) for all
 asset settings.
+
+## Asset Cache Upgrades
+
+Remove `[core.assets.cache]` and the `CHATTO_CORE_ASSETS_CACHE_ENABLED` and
+`CHATTO_CORE_ASSETS_CACHE_TTL` environment variables from your configuration.
+Caching is always enabled with a seven-day lifetime. During a rolling upgrade,
+older replicas can still apply their configured cache lifetime. The fixed
+lifetime takes full effect when the rollout completes.
+
+After all replicas use the shared cache, you can delete the legacy NATS Object
+Store bucket `NEIGHBORHOOD_IMAGES`. Chatto does not delete it automatically.
+Neighborhood images can be temporarily unavailable while the cache rebuilds.

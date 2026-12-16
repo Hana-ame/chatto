@@ -10,12 +10,70 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
-	"hmans.de/chatto/internal/core"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	pubsubv1 "hmans.de/chatto/internal/pb/chatto/core/pubsub/v1"
-	realtimev1 "hmans.de/chatto/internal/pb/chatto/realtime/v1"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	pubsubv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/pubsub/v1"
+	realtimev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1"
 )
+
+func TestMembershipEventsVisibilityPublicMapping(t *testing.T) {
+	for _, show := range []bool{false, true} {
+		source := &evtv1.Event{Event: &evtv1.Event_RoomMembershipEventsVisibilityChanged{RoomMembershipEventsVisibilityChanged: &evtv1.RoomMembershipEventsVisibilityChangedEvent{RoomId: "room", ShowMembershipEvents: show}}}
+		projected := projectRealtimeEvent("viewer", source)
+		if projected == nil || projected.GetRoomMembershipEventsVisibilityChanged().GetRoomId() != "room" || projected.GetRoomMembershipEventsVisibilityChanged().GetShowMembershipEvents() != show {
+			t.Fatalf("unexpected public setting: %v", projected)
+		}
+	}
+}
+
+func TestAccountDeactivationPublicEventOmitsAdministrator(t *testing.T) {
+	for _, deactivated := range []bool{true, false} {
+		source := &evtv1.Event{ActorId: "administrator", Event: &evtv1.Event_UserAccountDeactivationChanged{
+			UserAccountDeactivationChanged: &evtv1.UserAccountDeactivationChangedEvent{UserId: "member", Deactivated: deactivated},
+		}}
+		projected := projectRealtimeEvent("viewer", source)
+		if projected == nil || projected.GetActorId() != "" || projected.GetUserAccountDeactivationChanged().GetUserId() != "member" || projected.GetUserAccountDeactivationChanged().GetDeactivated() != deactivated {
+			t.Fatalf("unexpected public status: %v", projected)
+		}
+		if source.GetActorId() != "administrator" {
+			t.Fatal("mapping mutated the audit event")
+		}
+	}
+}
+
+// Account deletion records the key-shredding request first. Clients learn the
+// privacy boundary from the same public event as for the deletion fact; the
+// later completion fact is internal.
+func TestKeyShreddingRequestMapsToAccountDeletion(t *testing.T) {
+	requested := projectRealtimeEvent("viewer", &evtv1.Event{Id: "E1", Event: &evtv1.Event_UserKeyShreddingRequested{
+		UserKeyShreddingRequested: &evtv1.UserKeyShreddingRequestedEvent{UserId: "U1"},
+	}})
+	if requested.GetUserAccountDeleted().GetUserId() != "U1" {
+		t.Fatalf("key-shredding request = %v, want user_account_deleted for U1", requested)
+	}
+	completed := projectRealtimeEvent("viewer", &evtv1.Event{Id: "E2", Event: &evtv1.Event_UserKeyShredded{
+		UserKeyShredded: &evtv1.UserKeyShreddedEvent{UserId: "U1"},
+	}})
+	if completed != nil {
+		t.Fatalf("key-shredding completion = %v, want no public event", completed)
+	}
+}
+
+func TestImportedMembershipAndRetractionDoNotDeliverLive(t *testing.T) {
+	for _, source := range []*evtv1.Event{
+		{Event: &evtv1.Event_UserJoinedRoom{UserJoinedRoom: &evtv1.UserJoinedRoomEvent{RoomId: "room"}}},
+		{Event: &evtv1.Event_MessageRetracted{MessageRetracted: &evtv1.MessageRetractedEvent{RoomId: "room", EventId: "message"}}},
+	} {
+		if projectRealtimeEvent("viewer", source) == nil {
+			t.Fatal("ordinary event should deliver")
+		}
+		source.ImportContext = &evtv1.ImportContext{ExportId: "import"}
+		if projectRealtimeEvent("viewer", source) != nil {
+			t.Fatal("historical event delivered live")
+		}
+	}
+}
 
 func TestRealtimeMentionsCompactTargetsAndPreserveViewerResolution(t *testing.T) {
 	values := []*evtv1.MessageMention{
@@ -25,7 +83,7 @@ func TestRealtimeMentionsCompactTargetsAndPreserveViewerResolution(t *testing.T)
 		{UserId: "viewer", Cause: &evtv1.MessageMention_Direct{Direct: &evtv1.DirectUserMention{}}},
 		{UserId: "other", Cause: &evtv1.MessageMention_Here{Here: &evtv1.HereMessageMention{}}},
 	}
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		userID := fmt.Sprintf("recipient-%d", i)
 		if i == 999 {
 			userID = "viewer"
@@ -171,7 +229,7 @@ func TestProjectRealtimeEventDoesNotExposeLegacyAvatarStoragePointer(t *testing.
 			UserId: "user-id",
 			Avatar: &evtv1.DeprecatedAsset{Asset: &evtv1.DeprecatedAsset_S3{S3: &evtv1.S3Asset{
 				Key:    "private/key",
-				Bucket: proto.String("private-bucket"),
+				Bucket: new("private-bucket"),
 			}}},
 		}},
 	})
@@ -344,7 +402,7 @@ func TestProjectRealtimePubSubEventReturnsIsolatedPublicCopy(t *testing.T) {
 }
 
 func TestRealtimeEventUnknownPayloadKeepsMetadataAndCursor(t *testing.T) {
-	publicEvent := &realtimev1.RealtimeEvent{Id: "event-id", ActorId: proto.String("actor-id")}
+	publicEvent := &realtimev1.RealtimeEvent{Id: "event-id", ActorId: new("actor-id")}
 	unknown := protowire.AppendTag(nil, 25000, protowire.BytesType)
 	unknown = protowire.AppendBytes(unknown, nil)
 	publicEvent.ProtoReflect().SetUnknown(unknown)

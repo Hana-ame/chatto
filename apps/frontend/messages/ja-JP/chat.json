@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "下書きを開く場所",
+      "title": "Chatto に共有",
+      "unavailable": "共有された内容を開けません。元のアプリからもう一度共有してください。",
+      "no_rooms": "利用できるルームがありません。投稿できるルームがあるサーバーにサインインしてください。"
+    },
     "privileged_mode": {
       "enable": "特権モードを有効にする",
       "disable": "特権モードを無効にする",
+      "select_roles": "15分間有効にするロールを選んでください。",
       "confirmation": "15分間、このサーバーで割り当てられている追加の権限を有効にします。"
     },
     "notifications": {
+      "all_notifications": "すべての通知",
+      "all_types": "すべての種類",
+      "filter_status": "状態",
+      "filter_type": "種類",
+      "reactions": "リアクション",
+      "replies": "返信",
+      "mentions": "メンション",
+      "next_unread_source": "次の未読の通知元に移動",
+      "no_unread": "未読の通知はありません",
       "title": "通知",
       "subtitle": "新機能はこちら",
-      "list_title": "最近のアクティビティ",
       "clear_read": "既読を削除",
       "empty_title": "通知はありません",
       "empty_body": "みんなも追いつきました！",
@@ -19,24 +34,43 @@
       "unread": "未読",
       "activity": "新しいアクティビティ",
       "summary": {
-        "direct_message": "{actor}さんからダイレクトメッセージが届きました。",
-        "reaction": "{actor}さんが{channel}であなたのメッセージに「{emoji}」でリアクションしました。",
-        "reaction_group": "{actor}さんと他のユーザーが{channel}であなたのメッセージに「{emoji}」でリアクションしました。",
-        "reply": "{actor}さんがあなたのメッセージに返信しました。",
-        "mention": "{actor}さんがあなたをメンションしました。",
-        "followed_thread": "{actor}さんがフォロー中のスレッドに返信しました。",
-        "new_message": "{actor}さんが新しいメッセージを投稿しました。",
-        "activity": "{actor}さんから通知が届きました。"
+        "direct_message": "{actor}さんからダイレクトメッセージが届きました",
+        "reaction": "{actor}さんがあなたのメッセージに{emoji}でリアクションしました",
+        "reaction_group": "{actor}さんと他のユーザーがあなたのメッセージに{emoji}でリアクションしました",
+        "reply": "{actor}さんがあなたのメッセージに返信しました",
+        "mention": "{actor}さんがあなたをメンションしました",
+        "followed_thread": "{actor}さんがフォロー中のスレッドに返信しました",
+        "new_message": "{actor}さんが新しいメッセージを投稿しました",
+        "activity": "{actor}さんから通知が届きました",
+        "incoming_call": "{actor} さんが通話を開始しました",
+        "room_invitation": "{actor} があなたをルームに招待しました"
       }
     },
-    "sign_out": {
-      "title": "サインアウト",
-      "current_server": "現在のサーバー",
-      "all_servers": "すべてのサーバー",
-      "description": "選択したサーバーのみからサインアウトするか、すべてのサーバーをこのクライアントから切断します。"
-    },
     "overview": {
-      "title": "概要"
+      "title": "概要",
+      "welcome_title": "ようこそ",
+      "happening_now": "いま起きていること",
+      "call_participants_count": {
+        "one": "通話中 {count} 人",
+        "other": "通話中 {count} 人"
+      },
+      "catch_up": "未読をチェック",
+      "catch_up_unread": "未読メッセージ",
+      "neighbors": "ネイバー",
+      "open_neighbor": "{server} を開く",
+      "view_neighbor": "サーバーディレクトリで {server} を探す",
+      "setup": {
+        "title": "サーバーの設定を完了してください",
+        "missing": "未設定: {items}。",
+        "edit_profile": "サーバープロフィールを編集",
+        "hide": "設定のリマインダーを非表示",
+        "items": {
+          "logo": "ロゴ",
+          "banner": "バナー",
+          "description": "説明",
+          "welcome_message": "ウェルカムメッセージ"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "サーバーに戻る",
@@ -44,22 +78,50 @@
       "administration": "サーバー管理"
     },
     "user_menu": {
+      "edit_profile": "プロフィールを編集",
       "profile": "ユーザープロフィール",
-      "send_message": "メッセージを送信",
+      "send_message": "会話を開く",
       "view_profile": "プロフィールを見る",
       "profile_requires_direct_message": "このプロフィールを表示するにはダイレクトメッセージが必要です。",
       "manage_bot": "ボットを管理",
       "view_in_admin": "サーバー管理で表示",
       "copy_user_id": "ユーザーIDをコピー"
     },
+    "server_info": {
+      "title": "サーバー情報",
+      "details": "サーバーの詳細"
+    },
+    "compatibility": {
+      "older_frontend": "このアプリはサーバーのすべての機能には対応していません",
+      "frontend_upgrade": "アプリのバージョン {version} を使用しています。アプリを更新するか、アプリを提供するサーバーの管理者に更新を依頼してください。機能へのアクセスは、サーバーの設定と権限にも依存します。",
+      "frontend_requires": "アプリのバージョン {version} 以降が必要です",
+      "title": "互換性",
+      "view": "互換性を表示",
+      "limited": "古いサーバーバージョン",
+      "supported": "既知の互換性の問題はありません",
+      "affected": "影響を受ける機能",
+      "requires": "{version} 以降が必要です",
+      "thread_views_title": "スレッド表示のサポートは限定的です",
+      "thread_views_description": "このサーバーでは、フォロー中のスレッドと自分が開始したスレッドが別々に表示されない場合があります。",
+      "independent_slow_mode_title": "独立した低速モードは利用できません",
+      "independent_slow_mode_description": "このサーバーでは、チャンネルのメッセージとスレッドの返信に共通の待機時間が適用されます。",
+      "upgrade": "完全なサポートを得るには、サーバー管理者に {version} 以降へのアップグレードを依頼してください。",
+      "background_jobs_title": "バックグラウンドジョブは利用できません",
+      "background_jobs_description": "このサーバーでは、サーバー設定でバックグラウンドジョブを表示または再試行できません。",
+      "shield_role_selection_title": "特権モードのロール選択",
+      "shield_role_selection_description": "このサーバーでは利用可能なすべての権限が一度に有効になります。"
+    },
     "server_gutter": {
+      "move_up": "上に移動",
+      "move_down": "下に移動",
       "add_server": "サーバーの追加",
-      "log_in": "このサーバーにログイン",
-      "sign_out": "このサーバーからログアウト",
+      "log_in": "サーバーにログイン",
+      "sign_out": "サーバーからログアウト",
       "version": "バージョン {version}",
       "unreachable": "サーバーに接続できません",
       "connection_unavailable": "接続できません",
-      "compatibility_server_too_old": "このアプリが接続するには、サーバーを Chatto 0.5 以降にアップグレードする必要があります。",
+      "protocol_unsupported": "このサーバーは、このアプリが使用するリアルタイム通信プロトコルに対応していません。",
+      "compatibility_server_too_old": "このアプリが接続するには、サーバーを Chatto {version} 以降にアップグレードする必要があります。",
       "compatibility_unknown": "このアプリはサーバーのバージョンから互換性を判断できません。",
       "go_to_notifications_count": {
         "one": "{count} 件の通知に移動",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} 件の通知",
         "other": "{count} 件の通知"
-      }
+      },
+      "sign_out_this_device": "このデバイス",
+      "sign_out_all_devices": "すべてのデバイスとアプリ",
+      "sign_out_this_prompt": "このセッションのみ終了します。他のデバイスやアプリではログイン状態が維持されます。",
+      "sign_out_failed": "このサーバーからサインアウトできませんでした。もう一度お試しください。",
+      "sign_out_all_auth_required": "他のデバイスやアプリからサインアウトするには、もう一度サインインしてください。",
+      "sign_out_all_prompt": "このデバイスと他のすべてのデバイスおよびアプリで、このサーバーからログアウトします。"
     },
     "server_unavailable": {
       "too_old_title": "サーバーのアップグレードが必要です",
@@ -88,9 +156,16 @@
       "body": "このサーバーでメッセージを読んだり送信したりするには、ログインしてください。"
     },
     "threads": {
-      "title": "私のスレッド",
-      "subtitle": "あなたがフォローしているスレッド",
-      "list_title": "フォロー中のスレッド",
+      "sort_label": "スレッドの並び順",
+      "sort_activity": "アクティビティ",
+      "sort_created": "作成日時",
+      "tab_started": "自分の",
+      "tab_followed": "フォロー中",
+      "tab_label": "スレッド表示",
+      "empty_mine_title": "開始したスレッドはありません",
+      "empty_mine_body": "自分で開始し、フォローしているスレッドがここに表示されます。",
+      "title": "スレッド",
+      "subtitle": "スレッドの新しいアクティビティ",
       "filter_label": "スレッドのフィルタリング",
       "filter_all": "全て",
       "filter_unread": "未読",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "確認済みのID",
       "title": "プロフィール",
       "fallback_title": "プロフィール",
       "not_found": "ユーザーが見つかりません",
       "bot": "ボット",
-      "local_time": "現地時間 {time}（{zone}）",
+      "local_time": "現地時間 {time}",
       "permissions": {
         "title": "できること",
         "empty": "表示できる有効な権限はありません。",
@@ -138,7 +214,40 @@
         "manage_messages": "メッセージを管理"
       },
       "owned_by": "所有者",
-      "open_card": "{name} のプロフィールカードを開く"
+      "time_offset": {
+        "ahead": "あなたより{offset}進んでいます",
+        "behind": "あなたより{offset}遅れています",
+        "same": "あなたと同じ時刻"
+      },
+      "member_since": "{date}から参加",
+      "roles": "役割",
+      "details": "詳細",
+      "actions": "操作"
+    },
+    "management_nav": {
+      "general": "一般",
+      "neighbors": "ネイバー",
+      "members": "メンバー",
+      "rooms": "部屋",
+      "moderation": "モデレーション",
+      "roles": "役割",
+      "permissions": "権限",
+      "security": "セキュリティ",
+      "event_log": "イベントログ",
+      "system": "システム",
+      "back_to_server": "サーバーに戻る",
+      "invites": "招待",
+      "registration": "登録",
+      "jobs": "ジョブ"
+    },
+    "owner_welcome": {
+      "title": "サーバーの準備ができました",
+      "intro": "あなたはこのサーバーのオーナーです。アカウントを保護するため、通常の利用中はオーナー権限が無効になっています。",
+      "shield_active": "特権モードは今後15分間有効です。今すぐサーバーを設定できます。後で再び有効にするには、名前の横にある盾のボタンを使用してください。",
+      "shield_inactive": "サーバーを設定するには、名前の横にある盾のボタンで特権モードを有効にしてください。15分間有効なままになります。",
+      "shield_failed": "特権モードを有効にできませんでした。",
+      "next_steps": "次のステップ",
+      "continue_setup": "設定を続ける"
     }
   }
 }

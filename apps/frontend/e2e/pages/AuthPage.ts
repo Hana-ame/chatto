@@ -3,6 +3,13 @@ import { TIMEOUTS } from '../constants';
 import { browserAuthenticationHeaders, csrfHeaders } from '../fixtures/csrf';
 import * as routes from '../routes';
 
+/** Message returned by the test-only captured-mail endpoint. */
+interface CapturedEmail {
+  to: string;
+  subject: string;
+  body: string;
+}
+
 /**
  * Page object for authentication flows (login, registration, email verification).
  * Handles form interactions and navigation between auth pages.
@@ -31,7 +38,7 @@ export class AuthPage {
 
   /** Password input (works for login and registration complete) */
   get passwordInput(): Locator {
-    return this.page.locator('#password');
+    return this.page.getByLabel('Password', { exact: true });
   }
 
   /** Confirm Password input on registration complete page */
@@ -73,14 +80,14 @@ export class AuthPage {
 
   // --- Locators: Navigation Links ---
 
-  /** Link to login page from registration */
+  /** Link to sign in from password recovery */
   get signInLink(): Locator {
     return this.page.getByRole('link', { name: 'Sign In', exact: true });
   }
 
   /** Link to registration page from login */
   get createAccountLink(): Locator {
-    return this.page.getByRole('link', { name: 'Create Account' });
+    return this.page.getByRole('link', { name: 'Create an account with email' });
   }
 
   /** Link to forgot password page from login */
@@ -134,24 +141,9 @@ export class AuthPage {
 
   // --- Locators: Common Elements ---
 
-  /** Sign out button (visible when authenticated) */
+  /** Sign-out action in an authenticated server's gutter menu. */
   get logoutButton(): Locator {
-    return this.page.getByTitle('Sign out');
-  }
-
-  /** Logout confirmation dialog */
-  get logoutDialog(): Locator {
-    return this.page.getByRole('dialog');
-  }
-
-  /** Confirm sign out button in dialog */
-  get confirmLogoutButton(): Locator {
-    return this.page.getByRole('dialog').getByRole('button', { name: 'All Servers' });
-  }
-
-  /** Cancel logout button in dialog */
-  get cancelLogoutButton(): Locator {
-    return this.page.getByRole('dialog').getByRole('button', { name: 'Cancel' });
+    return this.page.getByRole('menuitem', { name: 'Sign out of server' });
   }
 
   /** Sign In heading on login page */
@@ -265,10 +257,16 @@ export class AuthPage {
    */
   async register(username: string, email: string, password: string): Promise<void> {
     await this.gotoRegister();
+    await this.completeRegistration(username, email, password);
+  }
+
+  /** Complete the registration form at its current URL. */
+  async completeRegistration(username: string, email: string, password: string): Promise<void> {
     await this.emailInput.fill(email);
+    await this.clearCapturedEmails();
     await this.continueButton.click();
 
-    const emailData = await this.getLastVerificationEmail();
+    const emailData = await this.getLastVerificationEmail(email);
     const code = this.extractVerificationCode(emailData.body);
     await this.fillRegistrationCode(code);
     await this.submitCodeButton.click();
@@ -337,59 +335,71 @@ export class AuthPage {
    * a follow-up `goto('/login')` redirects back into the app instead of
    * showing the sign-in form.
    *
-   * Going through the UI button triggers the SPA's full sign-out path
-   * (serverRegistry.removeAll() + `window.location.href = '/'`), which
-   * forces a hard reload and lands cleanly on the sign-in page.
+   * The gutter action clears the origin session and reloads the page.
    */
   async logout(): Promise<void> {
     await this.logoutViaUI();
   }
 
   /**
-   * Open the logout confirmation dialog without choosing a sign-out action.
-   * Cold page initialization and lazy-loaded dialog code can delay opening.
-   * Retry only this idempotent open action; never repeat a sign-out mutation.
-   * If the dialog is already visible, leave it open.
+   * Open the origin server menu without changing the session.
    */
-  async openLogoutDialog(): Promise<void> {
-    await expect(async () => {
-      if (!(await this.logoutDialog.isVisible())) {
-        await this.logoutButton.click();
-      }
-      await expect(this.logoutDialog).toBeVisible({ timeout: 1000 });
-    }).toPass({ timeout: TIMEOUTS.REALTIME_EVENT, intervals: [200, 500, 1000] });
+  async openLogoutMenu(): Promise<void> {
+    await this.page
+      .locator('[data-testid="server-icon"][href$="/chat/-"]')
+      .click({ button: 'right' });
+    await expect(this.logoutButton).toBeVisible();
   }
 
   /**
-   * Logout the current user by clicking the logout button.
-   * Confirms the logout dialog and waits for redirect to the sign-in page.
+   * Sign out of the origin server and wait for the sign-in page.
    */
   async logoutViaUI(): Promise<void> {
-    await this.openLogoutDialog();
-    await this.confirmLogoutButton.click();
+    await this.openLogoutMenu();
+    await this.logoutButton.click();
+    await this.page
+      .getByRole('dialog')
+      .getByRole('button', { name: 'Sign out of server', exact: true })
+      .click();
     await this.page.waitForURL('/login');
   }
 
   /**
-   * Click logout button and then cancel the confirmation.
-   * Verifies the dialog closes without logging out.
+   * Close the server menu without signing out.
    */
   async cancelLogoutViaUI(): Promise<void> {
-    await this.openLogoutDialog();
-    await this.cancelLogoutButton.click();
-    await expect(this.logoutDialog).not.toBeVisible();
+    await this.openLogoutMenu();
+    await this.page.keyboard.press('Escape');
+    await expect(this.logoutButton).not.toBeVisible();
   }
 
   // --- Email Verification Methods ---
 
-  /**
-   * Get the last verification email from the test endpoint.
-   * Returns the email data including body.
-   */
-  async getLastVerificationEmail(): Promise<{ to: string; subject: string; body: string }> {
-    const response = await this.page.request.get('/auth/test/last-email');
+  /** Clear captured mail before triggering a new delivery, including to the same address. */
+  async clearCapturedEmails(): Promise<void> {
+    const response = await this.page.request.delete(
+      new URL('/auth/test/emails', this.page.url()).href
+    );
     expect(response.ok()).toBeTruthy();
-    return response.json();
+  }
+
+  /**
+   * Wait for queued mail to reach the expected recipient on this page's server.
+   * Clear captured mail before the request to exclude older mail for that address.
+   */
+  async getLastVerificationEmail(expectedRecipient: string): Promise<CapturedEmail> {
+    let message: CapturedEmail | undefined;
+    await expect(async () => {
+      const response = await this.page.request.get(
+        new URL('/auth/test/last-email', this.page.url()).href
+      );
+      expect(response.ok()).toBeTruthy();
+      const captured: CapturedEmail = await response.json();
+      expect(captured.to).toBe(expectedRecipient);
+      message = captured;
+    }).toPass({ timeout: TIMEOUTS.COMPLEX_OPERATION });
+    if (!message) throw new Error('Expected email was not captured');
+    return message;
   }
 
   /**
@@ -408,7 +418,7 @@ export class AuthPage {
    * Assumes a verification email was just sent.
    */
   async completeEmailVerification(email: string): Promise<void> {
-    const emailData = await this.getLastVerificationEmail();
+    const emailData = await this.getLastVerificationEmail(email);
     const code = this.extractVerificationCode(emailData.body);
     const response = await this.page.request.post('/auth/verify-email/confirm-code', {
       headers: { 'Content-Type': 'application/json', ...(await csrfHeaders(this.page)) },
@@ -457,6 +467,7 @@ export class AuthPage {
    * Submit the forgot password form.
    */
   async submitForgotPassword(): Promise<void> {
+    await this.clearCapturedEmails();
     await this.sendResetLinkButton.click();
   }
 
@@ -501,8 +512,8 @@ export class AuthPage {
    * Complete password reset by getting the email, visiting the link, and setting a new password.
    * Assumes a password reset email was just sent.
    */
-  async completePasswordReset(newPassword: string): Promise<void> {
-    const emailData = await this.getLastVerificationEmail();
+  async completePasswordReset(email: string, newPassword: string): Promise<void> {
+    const emailData = await this.getLastVerificationEmail(email);
     const resetUrl = this.extractPasswordResetUrl(emailData.body);
     await this.page.goto(resetUrl);
     await expect(this.resetPasswordHeading).toBeVisible();
@@ -585,7 +596,9 @@ export class AuthPage {
     subject: string;
     verifiedEmail?: string;
     loginHint?: string;
+    providerUsername?: string;
     displayNameHint?: string;
+    avatarUrl?: string;
     boundUserId?: string;
     redirectPath?: string;
   }): Promise<{ token: string; confirmUrl: string }> {
@@ -599,10 +612,11 @@ export class AuthPage {
   // --- Assertions ---
 
   /**
-   * Assert that the user is logged in (logout button visible).
+   * Assert that the origin server offers sign-out, then close its menu.
    */
   async expectLoggedIn(): Promise<void> {
-    await expect(this.logoutButton).toBeVisible();
+    await this.openLogoutMenu();
+    await this.page.keyboard.press('Escape');
   }
 
   /**

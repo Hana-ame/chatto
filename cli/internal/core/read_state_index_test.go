@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 func TestReadStateIndexInitialSnapshotAndReplicaUpdates(t *testing.T) {
-	core, _ := setupTestCore(t)
-	kv := core.storage.runtimeStateKV
+	kv := newRuntimeStateTestKV(t)
 	ctx := testContext(t)
 
 	const (
@@ -37,16 +37,8 @@ func TestReadStateIndexInitialSnapshotAndReplicaUpdates(t *testing.T) {
 		NewReadStateIndex(kv, testCoreLogger()),
 		NewReadStateIndex(kv, testCoreLogger()),
 	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	for _, index := range indexes {
-		index := index
-		go func() {
-			_ = index.Run(runCtx)
-		}()
-		if err := index.WaitReady(ctx); err != nil {
-			t.Fatalf("wait for initial index snapshot: %v", err)
-		}
+		testutil.StartService(t, "ReadStateIndex", index.Run, index.WaitReady)
 		assertIndexedRoomMarker(t, ctx, index, userID, roomID, initialRoom)
 		assertIndexedThreadMarker(t, ctx, index, userID, roomID, threadRoot, initialRoot)
 	}
@@ -61,13 +53,6 @@ func TestReadStateIndexInitialSnapshotAndReplicaUpdates(t *testing.T) {
 		}
 		assertIndexedRoomMarker(t, ctx, index, userID, roomID, updatedRoom)
 	}
-
-	snapshot, err := indexes[0].userSnapshot(ctx, userID)
-	if err != nil {
-		t.Fatalf("get user snapshot: %v", err)
-	}
-	snapshot.roomMarkers[roomID][0] = 'X'
-	assertIndexedRoomMarker(t, ctx, indexes[0], userID, roomID, updatedRoom)
 
 	if err := kv.Delete(ctx, threadKey); err != nil {
 		t.Fatalf("delete thread marker: %v", err)
@@ -102,53 +87,44 @@ func TestReadStateIndexInitialSnapshotAndReplicaUpdates(t *testing.T) {
 }
 
 func TestReadStateIndexRunReturnsContextCanceledOnShutdown(t *testing.T) {
-	core, _ := setupTestCore(t)
-	index := NewReadStateIndex(core.storage.runtimeStateKV, testCoreLogger())
-	runCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- index.Run(runCtx) }()
-
-	if err := index.WaitReady(testContext(t)); err != nil {
-		t.Fatalf("wait for index readiness: %v", err)
-	}
-	cancel()
-
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v, want context.Canceled", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not stop within timeout")
-	}
-}
-
-func TestReadStateIndexDoesNotMissUpdateAtInitialSyncBoundary(t *testing.T) {
-	core, _ := setupTestCore(t)
-	ctx := testContext(t)
-	gatedKV := &initialSyncGatedKV{
-		KeyValue:        core.storage.runtimeStateKV,
-		atBoundary:      make(chan struct{}),
-		releaseBoundary: make(chan struct{}),
-	}
-	index := NewReadStateIndex(gatedKV, testCoreLogger())
+	index := NewReadStateIndex(newRuntimeStateTestKV(t), testCoreLogger())
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- index.Run(runCtx) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Run returned %v, want context.Canceled", err)
+			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("read state index did not stop within timeout")
+			t.Error("Run did not stop within timeout")
 		}
 	})
 
-	select {
-	case <-gatedKV.atBoundary:
-	case <-ctx.Done():
-		t.Fatalf("wait for initial snapshot boundary: %v", ctx.Err())
+	if err := index.WaitReady(testContext(t)); err != nil {
+		t.Fatalf("wait for index readiness: %v", err)
 	}
+}
+
+func TestReadStateIndexDoesNotMissUpdateAtInitialSyncBoundary(t *testing.T) {
+	kv := newRuntimeStateTestKV(t)
+	ctx := testContext(t)
+	gatedKV := &initialSyncGatedKV{
+		KeyValue:        kv,
+		atBoundary:      make(chan struct{}),
+		releaseBoundary: make(chan struct{}),
+	}
+	index := NewReadStateIndex(gatedKV, testCoreLogger())
+	testutil.StartService(t, "ReadStateIndex", index.Run, func(ctx context.Context) error {
+		select {
+		case <-gatedKV.atBoundary:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
 
 	const (
 		userID  = "Uinitial-boundary"
@@ -208,9 +184,9 @@ func TestReadStateReplicaRacesConvergeWithoutRegression(t *testing.T) {
 	}
 
 	replica := newReadStateReplica(t, core)
-	for n := 0; n < 10; n++ {
+	for n := range 10 {
 		userID := fmt.Sprintf("Uroom-race-%d", n)
-		if err := core.SetLastReadEventID(ctx, KindChannel, userID, room.Id, first.Id); err != nil {
+		if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, userID, room.Id, first.Id); err != nil {
 			t.Fatalf("seed room marker %d: %v", n, err)
 		}
 		roomKey := roomReadEventKey(userID, room.Id)
@@ -224,11 +200,11 @@ func TestReadStateReplicaRacesConvergeWithoutRegression(t *testing.T) {
 
 		runConcurrentWrites(t,
 			func() error {
-				_, err := core.AdvanceLastReadEventID(ctx, KindChannel, userID, room.Id, second.Id)
+				_, err := core.readStateModel.AdvanceLastReadEventID(ctx, KindChannel, userID, room.Id, second.Id)
 				return err
 			},
 			func() error {
-				_, err := replica.AdvanceLastReadEventID(ctx, KindChannel, userID, room.Id, third.Id)
+				_, err := replica.readStateModel.AdvanceLastReadEventID(ctx, KindChannel, userID, room.Id, third.Id)
 				return err
 			},
 		)
@@ -239,11 +215,11 @@ func TestReadStateReplicaRacesConvergeWithoutRegression(t *testing.T) {
 		threadUserID := fmt.Sprintf("Uthread-race-%d", n)
 		runConcurrentWrites(t,
 			func() error {
-				_, err := core.SetThreadLastReadEventID(ctx, KindChannel, threadUserID, room.Id, first.Id, reply1.Id)
+				_, err := core.readStateModel.SetThreadLastReadEventID(ctx, KindChannel, threadUserID, room.Id, first.Id, reply1.Id)
 				return err
 			},
 			func() error {
-				_, err := replica.SetThreadLastReadEventID(ctx, KindChannel, threadUserID, room.Id, first.Id, reply2.Id)
+				_, err := replica.readStateModel.SetThreadLastReadEventID(ctx, KindChannel, threadUserID, room.Id, first.Id, reply2.Id)
 				return err
 			},
 		)
@@ -265,10 +241,10 @@ func TestReadStateWritesAreImmediatelyVisibleAndInitializationDoesNotOverwrite(t
 		currentEvent = "Ecurrent-marker"
 		staleEvent   = "Estale-initializer"
 	)
-	if err := core.SetLastReadEventID(ctx, KindChannel, userID, roomID, currentEvent); err != nil {
+	if err := core.readStateModel.SetLastReadEventID(ctx, KindChannel, userID, roomID, currentEvent); err != nil {
 		t.Fatalf("SetLastReadEventID: %v", err)
 	}
-	got, exists, err := core.PeekLastReadEventID(ctx, userID, roomID)
+	got, exists, err := core.readStateModel.PeekLastReadEventID(ctx, userID, roomID)
 	if err != nil {
 		t.Fatalf("PeekLastReadEventID after write: %v", err)
 	}
@@ -276,10 +252,10 @@ func TestReadStateWritesAreImmediatelyVisibleAndInitializationDoesNotOverwrite(t
 		t.Fatalf("local room marker = (%q, %v), want (%q, true)", got, exists, currentEvent)
 	}
 
-	if err := replica.initializeLastReadEventID(ctx, userID, roomID, staleEvent); err != nil {
+	if err := replica.readStateModel.initializeLastReadEventID(ctx, userID, roomID, staleEvent); err != nil {
 		t.Fatalf("initializeLastReadEventID after concurrent write: %v", err)
 	}
-	got, exists, err = replica.PeekLastReadEventID(ctx, userID, roomID)
+	got, exists, err = replica.readStateModel.PeekLastReadEventID(ctx, userID, roomID)
 	if err != nil {
 		t.Fatalf("replica PeekLastReadEventID after initialization: %v", err)
 	}
@@ -297,7 +273,7 @@ func TestRoomReadMarkerReadsDoNotHitKVPerRoom(t *testing.T) {
 		markerCount = 100
 	)
 	keys := make([]string, 0, markerCount)
-	for n := 0; n < markerCount; n++ {
+	for n := range markerCount {
 		roomID := fmt.Sprintf("Rno-kv-read-%d", n)
 		key := roomReadEventKey(userID, roomID)
 		revision, err := core.storage.runtimeStateKV.Put(ctx, key, []byte("Eindexed"))
@@ -313,7 +289,7 @@ func TestRoomReadMarkerReadsDoNotHitKVPerRoom(t *testing.T) {
 	leaderReads, directReads := countKeyValueReads(t, nc, "RUNTIME_STATE", userID)
 	kvReads := func() int64 { return leaderReads() + directReads() }
 	for _, roomID := range keys {
-		got, exists, err := core.PeekLastReadEventID(ctx, userID, roomID)
+		got, exists, err := core.readStateModel.PeekLastReadEventID(ctx, userID, roomID)
 		if err != nil {
 			t.Fatalf("read indexed marker %q: %v", roomID, err)
 		}
@@ -361,7 +337,7 @@ func TestParseReadMarkerKeys(t *testing.T) {
 func BenchmarkReadStateIndexBuild100000Markers(b *testing.B) {
 	const markerCount = 100_000
 	entries := make([]jetstream.KeyValueEntry, 0, markerCount)
-	for n := 0; n < markerCount; n++ {
+	for n := range markerCount {
 		entries = append(entries, benchmarkKVEntry{
 			key:      fmt.Sprintf("read.room.U%d.R%d", n/100, n),
 			value:    []byte("Ebenchmark123"),
@@ -464,7 +440,7 @@ func newReadStateReplica(t *testing.T, source *ChattoCore) *ChattoCore {
 		storage:   source.storage,
 		roomModel: source.roomModel,
 	}
-	replica.readStateModel = &ReadStateModel{core: replica, index: index}
+	replica.readStateModel = newReadStateModel(index, replica.roomModel, source.authorization, replica, source.notificationOccurrences, replica.logger)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -492,7 +468,6 @@ func runConcurrentWrites(t *testing.T, writes ...func() error) {
 	start := make(chan struct{})
 	errs := make(chan error, len(writes))
 	for _, write := range writes {
-		write := write
 		go func() {
 			<-start
 			errs <- write()

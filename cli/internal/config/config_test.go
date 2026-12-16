@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"hmans.de/chatto/pkg/natsauth"
+	"github.com/chattocorp/chatto/cli/pkg/natsauth"
 )
 
-func TestLocalDevelopmentConfigUsesSeparateDataDirectories(t *testing.T) {
+func TestLocalDevelopmentConfig(t *testing.T) {
 	cfg, err := ReadConfig(filepath.Join("..", "..", "chatto.toml"))
 	if err != nil {
 		t.Fatalf("ReadConfig() failed for local development config: %v", err)
@@ -23,21 +24,23 @@ func TestLocalDevelopmentConfigUsesSeparateDataDirectories(t *testing.T) {
 	if got := cfg.SearchProvider.DirectoryOrDefault(); got != "./data/search" {
 		t.Errorf("search provider directory = %q, want %q", got, "./data/search")
 	}
-	if len(cfg.Bootstrap.Bots) != 1 {
-		t.Fatalf("bootstrap bots = %#v, want one development bot", cfg.Bootstrap.Bots)
+	// The development users come from the file. TestBot and the Authling
+	// provider depend on workspace ports, so the mise tasks add them.
+	// 【本地改动 2026-12-13 合并上游】fork 的 cli/chatto.toml 不配置任何第三方登录
+	// provider(登录首屏只有账号密码),所以这里断言为空,而不是上游的 atproto。
+	if len(cfg.Bootstrap.Users) != 2 || cfg.Bootstrap.Users[0].Login != "alice" || cfg.Bootstrap.Users[0].ServerRole != "owner" || cfg.Bootstrap.Users[1].Login != "bob" {
+		t.Fatalf("bootstrap users = %#v, want alice (owner) and bob", cfg.Bootstrap.Users)
 	}
-	bot := cfg.Bootstrap.Bots[0]
-	if bot.Bio != "I'm **TestBot**, Chatto's development assistant. Mention `@test_bot` in a channel or send me a direct message." {
-		t.Fatal("development bot bio was not loaded")
+	if len(cfg.Bootstrap.Bots) != 0 {
+		t.Fatalf("bootstrap bots = %#v; want none in the file", cfg.Bootstrap.Bots)
 	}
-	if bot.Login != "test_bot" || bot.DisplayName != "TestBot" || bot.OwnerLogin != "alice" {
-		t.Fatalf("development bot identity = %#v", bot)
+	// 【本地改动 2026-12-13 合并上游】fork 只用账号密码登录,开发配置里没有 provider。
+	if len(cfg.Auth.Providers) != 0 {
+		t.Fatalf("auth providers = %#v; want none; the fork signs in with a password only", cfg.Auth.Providers)
 	}
-	if bot.CredentialFile != "./data/bootstrap/test_bot.key" {
-		t.Fatalf("development bot credential file = %q", bot.CredentialFile)
-	}
-	if !slices.Equal(bot.Permissions, []string{"room.join", "room.list", "message.read", "message.post-in-thread"}) || !slices.Equal(bot.Rooms, []string{"general"}) {
-		t.Fatalf("development bot access = %#v", bot)
+	// `mise dev` runs without Mailpit and LiveKit; `mise dev-full` enables both.
+	if cfg.SMTP.Enabled || cfg.LiveKit.Enabled {
+		t.Fatalf("smtp enabled = %v, livekit enabled = %v; want both disabled", cfg.SMTP.Enabled, cfg.LiveKit.Enabled)
 	}
 }
 
@@ -55,6 +58,7 @@ func TestReadConfig_WithoutConfigFile(t *testing.T) {
 
 	// Set required env vars
 	t.Setenv("CHATTO_WEBSERVER_PORT", "4000")
+	t.Setenv("CHATTO_WEBSERVER_URL", "http://localhost:4000")
 	t.Setenv("CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	t.Setenv("CHATTO_WEBSERVER_COOKIE_ENCRYPTION_SECRET", "000102030405060708090a0b0c0d0e0f")
 	t.Setenv("CHATTO_WEBSERVER_API_COMPRESSION", "false")
@@ -65,6 +69,10 @@ func TestReadConfig_WithoutConfigFile(t *testing.T) {
 	t.Setenv("CHATTO_SEARCH_PROVIDER_ENABLED", "true")
 	t.Setenv("CHATTO_SEARCH_PROVIDER_DIRECTORY", "./custom-search")
 	t.Setenv("CHATTO_SEARCH_PROVIDER_LANGUAGES", "de,en,cjk")
+	t.Setenv("CHATTO_SEARCH_PROVIDER_HEALTH_ENABLED", "true")
+	t.Setenv("CHATTO_SEARCH_PROVIDER_HEALTH_BIND_ADDRESS", "0.0.0.0")
+	t.Setenv("CHATTO_SEARCH_PROVIDER_HEALTH_PORT", "9191")
+	t.Setenv("CHATTO_SEARCH_PROVIDER_HEALTH_DIAGNOSTICS", "true")
 
 	// ReadConfig should succeed even without chatto.toml
 	cfg, err := ReadConfig("")
@@ -103,14 +111,25 @@ func TestReadConfig_WithoutConfigFile(t *testing.T) {
 	if got := cfg.SearchProvider.LanguagesOrDefault(); !slices.Equal(got, []string{"cjk", "de", "en"}) {
 		t.Errorf("search provider languages = %v", got)
 	}
+	health := cfg.SearchProvider.Health
+	if !health.Enabled || !health.Diagnostics || health.BindAddressOrDefault() != "0.0.0.0" || health.PortOrDefault() != 9191 {
+		t.Errorf("search provider health = %+v", health)
+	}
 }
 
 func TestReadConfig_AllowsUnknownTOMLFieldsForCompatibility(t *testing.T) {
+	t.Setenv("CHATTO_CORE_ASSETS_CACHE_ENABLED", "false")
+	t.Setenv("CHATTO_CORE_ASSETS_CACHE_TTL", "invalid-obsolete-value")
 	path := filepath.Join(t.TempDir(), "chatto.toml")
 	if err := os.WriteFile(path, []byte(`
 future_option = true
 
+[core.assets.cache]
+enabled = false
+ttl = "invalid-obsolete-value"
+
 [webserver]
+url = "http://localhost:4000"
 port = 4000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -143,6 +162,7 @@ func TestReadConfig_WithConfigFile(t *testing.T) {
 	// Write a minimal config file
 	configContent := `
 [webserver]
+url = "http://localhost:4000"
 port = 5000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -212,6 +232,7 @@ func TestReadConfig_EnvOverridesFile(t *testing.T) {
 	// Write a config file with port 5000
 	configContent := `
 [webserver]
+url = "http://localhost:4000"
 port = 5000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -250,6 +271,7 @@ func TestReadConfig_ValidatesEnvOverrides(t *testing.T) {
 			name: "required secret overridden by env must be valid hex",
 			config: `
 [webserver]
+url = "http://localhost:4000"
 port = 5000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -306,17 +328,26 @@ signing_secret = "00112233445566778899aabbccddeeff00112233445566778899aabbccddee
 	}
 }
 
-func boolPtr(b bool) *bool {
-	return &b
-}
-
-func intPtr(i int) *int {
-	return &i
+func TestReadConfig_WebserverURLRequiredOnlyForServer(t *testing.T) {
+	for _, raw := range []string{"", " ", "\t\n"} {
+		t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+			validCheckEnvironment(t)
+			t.Chdir(t.TempDir())
+			t.Setenv("CHATTO_WEBSERVER_URL", raw)
+			if _, err := ReadConfig(""); err != nil {
+				t.Fatalf("read standalone config: %v", err)
+			}
+			if _, err := ReadServerConfig(""); err == nil || !strings.Contains(err.Error(), "webserver.url is required") {
+				t.Fatalf("ReadServerConfig() = %v, want missing webserver.url error", err)
+			}
+		})
+	}
 }
 
 func validTestConfig() ChattoConfig {
 	return ChattoConfig{
 		Webserver: WebserverConfig{
+			URL:                 "http://localhost:4000",
 			Port:                4000,
 			CookieSigningSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		},
@@ -393,31 +424,6 @@ func TestChattoConfig_Validate_RequiredSecrets(t *testing.T) {
 	}
 }
 
-func TestChattoConfig_Validate_AccountCreationPolicy(t *testing.T) {
-	for _, policy := range []string{"", AccountCreationPolicyOpen, AccountCreationPolicyInviteOnly} {
-		cfg := validTestConfig()
-		cfg.Auth.AccountCreationPolicy = policy
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("Validate() policy %q: %v", policy, err)
-		}
-	}
-
-	cfg := validTestConfig()
-	cfg.Auth.AccountCreationPolicy = "closed"
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "auth.account_creation_policy") {
-		t.Fatalf("Validate() invalid policy error = %v", err)
-	}
-}
-
-func TestChattoConfig_Validate_MCPRequiresPublicWebserverURL(t *testing.T) {
-	cfg := validTestConfig()
-	cfg.Webserver.URL = ""
-	cfg.MCP.Enabled = true
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "webserver.url is required when MCP is enabled") {
-		t.Fatalf("Validate() = %v, want missing webserver.url error", err)
-	}
-}
-
 func TestChattoConfig_MCPResourceURLUsesPublicOrigin(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Webserver.URL = "https://chat.example/configured-path"
@@ -477,9 +483,6 @@ func TestChattoConfig_ApplyDefaultsAndNormalize(t *testing.T) {
 	if cfg.LiveKit.ServerID != "legacy-server-id" {
 		t.Fatalf("LiveKit server ID = %q", cfg.LiveKit.ServerID)
 	}
-	if cfg.LiveKit.WebhookURL != "https://chat.example/webhooks/livekit" {
-		t.Fatalf("LiveKit webhook URL = %q", cfg.LiveKit.WebhookURL)
-	}
 	if cfg.Core.Assets.S3.PathPrefix != "tenant/chatto" {
 		t.Fatalf("normalized S3 prefix = %q", cfg.Core.Assets.S3.PathPrefix)
 	}
@@ -515,9 +518,6 @@ func TestChattoConfig_ValidateDoesNotMutate(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate() unexpected error = %v", err)
 	}
-	if cfg.LiveKit.WebhookURL != "" {
-		t.Fatalf("Validate() mutated LiveKit webhook URL to %q", cfg.LiveKit.WebhookURL)
-	}
 	if cfg.Core.Assets.S3.PathPrefix != "/tenant/chatto/" {
 		t.Fatalf("Validate() mutated S3 path prefix to %q", cfg.Core.Assets.S3.PathPrefix)
 	}
@@ -536,6 +536,7 @@ func TestReadConfig_DeprecatedServerAliases(t *testing.T) {
 
 	configContent := `
 [webserver]
+url = "http://localhost:4000"
 port = 4000
 cookie_signing_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 

@@ -11,8 +11,12 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
 )
 
+// This test does not call t.Parallel: it replaces the package-wide
+// remoteImageClient.
 func TestChattoCore_PendingExternalIdentityCreateFlow(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
@@ -21,10 +25,10 @@ func TestChattoCore_PendingExternalIdentityCreateFlow(t *testing.T) {
 		_, _ = w.Write(createTestPNG(64, 64))
 	}))
 	defer avatarServer.Close()
-	previousAvatarClient := providerAvatarClient
-	providerAvatarClient = avatarServer.Client()
+	previousAvatarClient := remoteImageClient
+	remoteImageClient = avatarServer.Client()
 	t.Cleanup(func() {
-		providerAvatarClient = previousAvatarClient
+		remoteImageClient = previousAvatarClient
 	})
 
 	token, err := core.CreatePendingExternalIdentityCreateFlow(ctx, PendingExternalIdentityFlow{
@@ -211,6 +215,8 @@ func TestChattoCore_ConfirmPendingExternalIdentityLinkRejectsDeletedUser(t *test
 	}
 }
 
+// This test does not call t.Parallel: it replaces the package-wide
+// remoteImageClient.
 func TestChattoCore_CreateUserForExternalIdentityIgnoresProviderAvatarFailure(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
@@ -219,10 +225,10 @@ func TestChattoCore_CreateUserForExternalIdentityIgnoresProviderAvatarFailure(t 
 		_, _ = w.Write([]byte("not an image"))
 	}))
 	defer avatarServer.Close()
-	previousAvatarClient := providerAvatarClient
-	providerAvatarClient = avatarServer.Client()
+	previousAvatarClient := remoteImageClient
+	remoteImageClient = avatarServer.Client()
 	t.Cleanup(func() {
-		providerAvatarClient = previousAvatarClient
+		remoteImageClient = previousAvatarClient
 	})
 
 	token, err := core.CreatePendingExternalIdentityCreateFlow(ctx, PendingExternalIdentityFlow{
@@ -259,18 +265,20 @@ func TestChattoCore_CreateUserForExternalIdentityIgnoresProviderAvatarFailure(t 
 	}
 }
 
+// This test does not call t.Parallel: it replaces the package-wide
+// remoteImageClient.
 func TestChattoCore_ImportUserAvatarFromURLRejectsOversizedResponse(t *testing.T) {
 	core, _ := setupTestCore(t)
 	ctx := testContext(t)
 	avatarServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(strings.Repeat("x", int(providerAvatarMaxBytes)+1)))
+		_, _ = w.Write([]byte(strings.Repeat("x", remoteimage.MaxSourceBytes+1)))
 	}))
 	defer avatarServer.Close()
-	previousAvatarClient := providerAvatarClient
-	providerAvatarClient = avatarServer.Client()
+	previousAvatarClient := remoteImageClient
+	remoteImageClient = avatarServer.Client()
 	t.Cleanup(func() {
-		providerAvatarClient = previousAvatarClient
+		remoteImageClient = previousAvatarClient
 	})
 
 	user, err := core.CreateUser(ctx, SystemActorID, "oversizedavatar", "Oversized Avatar", "")
@@ -281,8 +289,8 @@ func TestChattoCore_ImportUserAvatarFromURLRejectsOversizedResponse(t *testing.T
 	if err == nil {
 		t.Fatal("expected oversized avatar response to fail")
 	}
-	if !strings.Contains(err.Error(), "avatar exceeds maximum size") {
-		t.Fatalf("expected oversized avatar error, got %v", err)
+	if !errors.Is(err, remoteimage.ErrRejected) {
+		t.Fatalf("expected oversized avatar rejection, got %v", err)
 	}
 }
 
@@ -371,7 +379,7 @@ func TestChattoCore_PendingExternalIdentityFlowExpiresByCreatedAt(t *testing.T) 
 	if _, err := core.GetPendingExternalIdentityFlow(ctx, token); !errors.Is(err, ErrExternalIdentityFlowExpired) {
 		t.Fatalf("GetPendingExternalIdentityFlow expired error = %v, want ErrExternalIdentityFlowExpired", err)
 	}
-	if _, err := core.storage.runtimeStateKV.Get(ctx, core.externalIdentityCreateTokenKey(token)); !errors.Is(err, jetstream.ErrKeyNotFound) && !errors.Is(err, jetstream.ErrKeyDeleted) {
+	if _, err := core.storage.runtimeStateKV.Get(ctx, core.externalIdentityCreateTokenKey(token)); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("expired flow still present in RUNTIME_STATE: %v", err)
 	}
 }
@@ -444,7 +452,7 @@ func TestChattoCore_DisconnectExternalIdentity(t *testing.T) {
 		t.Fatalf("identities = %+v", identities)
 	}
 
-	if err := core.DisconnectExternalIdentity(ctx, user.Id, identities[0].SubjectHash); err != nil {
+	if err := core.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, identities[0].SubjectHash, ExternalIdentitySignInPolicy{PasswordLoginEnabled: true}); err != nil {
 		t.Fatalf("DisconnectExternalIdentity: %v", err)
 	}
 	found, err := core.GetUserByExternalIdentity(ctx, "github-main", "12345")
@@ -481,7 +489,7 @@ func TestChattoCore_DisconnectExternalIdentity(t *testing.T) {
 		t.Fatal("auth generation must remain unchanged after external identity disconnect")
 	}
 
-	err = core.DisconnectExternalIdentity(ctx, user.Id, "missing-subject-hash")
+	err = core.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, "missing-subject-hash", ExternalIdentitySignInPolicy{PasswordLoginEnabled: true})
 	if !errors.Is(err, ErrExternalIdentityNotFound) {
 		t.Fatalf("DisconnectExternalIdentity missing error = %v, want ErrExternalIdentityNotFound", err)
 	}
@@ -503,7 +511,8 @@ func TestChattoCore_DisconnectExternalIdentityRejectsLastPasswordlessMethod(t *t
 		t.Fatalf("ExternalIdentitiesForUser: %v", err)
 	}
 
-	err = core.DisconnectExternalIdentity(ctx, user.Id, identities[0].SubjectHash)
+	policy := ExternalIdentitySignInPolicy{Issuers: []string{"github-main", "discord-main"}}
+	err = core.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, identities[0].SubjectHash, policy)
 	if !errors.Is(err, ErrExternalIdentityLastMethod) {
 		t.Fatalf("DisconnectExternalIdentity last method error = %v, want ErrExternalIdentityLastMethod", err)
 	}
@@ -511,7 +520,7 @@ func TestChattoCore_DisconnectExternalIdentityRejectsLastPasswordlessMethod(t *t
 	if err := core.LinkExternalIdentity(ctx, "discord-main", "discord", "discord-main", "abc123", user.Id); err != nil {
 		t.Fatalf("LinkExternalIdentity second: %v", err)
 	}
-	if err := core.DisconnectExternalIdentity(ctx, user.Id, identities[0].SubjectHash); err != nil {
+	if err := core.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, identities[0].SubjectHash, policy); err != nil {
 		t.Fatalf("DisconnectExternalIdentity with second identity: %v", err)
 	}
 	identities, err = core.ExternalIdentitiesForUser(ctx, user.Id)
@@ -545,13 +554,11 @@ func TestChattoCore_DisconnectExternalIdentityConcurrentDuplicate(t *testing.T) 
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 2 {
+		wg.Go(func() {
 			<-start
-			errs <- core.DisconnectExternalIdentity(ctx, user.Id, identities[0].SubjectHash)
-		}()
+			errs <- core.DisconnectExternalIdentityAs(ctx, user.Id, user.Id, identities[0].SubjectHash, ExternalIdentitySignInPolicy{PasswordLoginEnabled: true})
+		})
 	}
 	close(start)
 	wg.Wait()

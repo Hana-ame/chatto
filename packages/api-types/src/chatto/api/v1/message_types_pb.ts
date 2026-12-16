@@ -379,13 +379,15 @@ export class MessageAttachment extends Message$1<MessageAttachment> {
 
   /**
    * Signed URL for a thumbnail image, when available.
+   * GIFs routed to video processing use the generated video thumbnail. The URL
+   * is absent when that thumbnail is unavailable.
    *
    * @generated from field: chatto.api.v1.MessageAssetUrl thumbnail_asset_url = 7;
    */
   thumbnailAssetUrl?: MessageAssetUrl;
 
   /**
-   * Video-specific processing metadata, when this attachment is a video.
+   * Video processing metadata for videos and animated GIFs.
    *
    * @generated from field: chatto.api.v1.MessageVideoProcessing video_processing = 8;
    */
@@ -524,6 +526,14 @@ export class ThreadViewerState extends Message$1<ThreadViewerState> {
    */
   hasUnreadReplies?: boolean;
 
+  /**
+   * Earliest time the viewer may reply. Absent when disabled, expired, or
+   * bypassed. The root message starts its author's thread cooldown.
+   *
+   * @generated from field: google.protobuf.Timestamp slow_mode_next_post_at = 4;
+   */
+  slowModeNextPostAt?: Timestamp;
+
   constructor(data?: PartialMessage<ThreadViewerState>) {
     super();
     proto3.util.initPartial(data, this);
@@ -534,6 +544,7 @@ export class ThreadViewerState extends Message$1<ThreadViewerState> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "is_following", kind: "scalar", T: 8 /* ScalarType.BOOL */, opt: true },
     { no: 2, name: "has_unread_replies", kind: "scalar", T: 8 /* ScalarType.BOOL */, opt: true },
+    { no: 4, name: "slow_mode_next_post_at", kind: "message", T: Timestamp },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ThreadViewerState {
@@ -581,16 +592,15 @@ export class ThreadSummary extends Message$1<ThreadSummary> {
   lastReplyAt?: Timestamp;
 
   /**
-   * Preview of up to five user IDs that have participated in this message's
-   * thread.
+   * Preview of up to twelve distinct current reply authors, excluding erased users.
+   * The root author appears first only if they have a current reply.
    *
    * @generated from field: repeated string participant_preview_user_ids = 4;
    */
   participantPreviewUserIds: string[] = [];
 
   /**
-   * Total number of distinct users that have participated in this message's
-   * thread.
+   * Total number of distinct current reply authors, excluding erased users.
    *
    * @generated from field: int32 participant_count = 5;
    */
@@ -652,6 +662,14 @@ export class MessageViewerState extends Message$1<MessageViewerState> {
    */
   canReplyInThread?: boolean;
 
+  /**
+   * Earliest reply time in this message's canonical thread, including when
+   * the root has no replies. Absent when disabled, expired, or bypassed.
+   *
+   * @generated from field: google.protobuf.Timestamp thread_slow_mode_next_post_at = 2;
+   */
+  threadSlowModeNextPostAt?: Timestamp;
+
   constructor(data?: PartialMessage<MessageViewerState>) {
     super();
     proto3.util.initPartial(data, this);
@@ -661,6 +679,7 @@ export class MessageViewerState extends Message$1<MessageViewerState> {
   static readonly typeName = "chatto.api.v1.MessageViewerState";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "can_reply_in_thread", kind: "scalar", T: 8 /* ScalarType.BOOL */, opt: true },
+    { no: 2, name: "thread_slow_mode_next_post_at", kind: "message", T: Timestamp },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): MessageViewerState {

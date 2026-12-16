@@ -36,12 +36,12 @@ func (m *blockingRestoreComponentModel) Restore(payload []byte) error {
 	return m.componentTestModel.Restore(payload)
 }
 
-type fixedComponentCohortSource struct {
-	cohort ProjectionSnapshotCohort
+type fixedSnapshotSource struct {
+	snapshot ProjectionSnapshot
 }
 
-func (s fixedComponentCohortSource) LoadProjectionSnapshotCohort(context.Context, ProjectionSnapshotCohortLoadRequest) (ProjectionSnapshotCohort, error) {
-	return s.cohort, nil
+func (s fixedSnapshotSource) LoadProjectionSnapshot(context.Context, ProjectionSnapshotLoadRequest) (ProjectionSnapshot, error) {
+	return s.snapshot, nil
 }
 
 func (m *componentTestModel) Subjects() []string {
@@ -104,11 +104,11 @@ func TestComponentizedProjectionPreparationFailureIsAtomic(t *testing.T) {
 		NewProjectionComponent("first", first, componentIncrementReducer(first, -1)),
 		NewProjectionComponent("second", second, componentIncrementReducer(second, 2)),
 	)
-	projector := NewDecodedPreparedProjector(
-		nil, nil, projection,
+	projector := must(NewDecodedPreparedProjector(
+		stubJetStream{}, stubStream{}, projection,
 		func([]byte) (DecodedEvent[int], error) { return DecodedEvent[int]{}, nil },
-		discardLogger{},
-	)
+		ProjectorOptions{},
+	))
 
 	failureSeq, err := projector.applyEvent(typedDecodedEvent[int]{event: 2, id: "event"}, "evt.test.changed", 7)
 	if err == nil {
@@ -161,11 +161,11 @@ func TestComponentizedProjectionCommitAndReadShareBarrier(t *testing.T) {
 		})),
 		NewProjectionComponent("second", second, componentIncrementReducer(second, -1)),
 	)
-	projector := NewDecodedPreparedProjector(
-		nil, nil, projection,
+	projector := must(NewDecodedPreparedProjector(
+		stubJetStream{}, stubStream{}, projection,
 		func([]byte) (DecodedEvent[int], error) { return DecodedEvent[int]{}, nil },
-		discardLogger{},
-	)
+		ProjectorOptions{},
+	))
 
 	applied := make(chan error, 1)
 	go func() {
@@ -258,23 +258,20 @@ func TestComponentizedProjectionRestoreUsesReadBarrier(t *testing.T) {
 		[]string{"evt.>"}, "cohort-v1",
 		NewProjectionComponent("state", model, componentIncrementReducer(base, -1)),
 	)
-	projector := NewDecodedPreparedProjector(
-		js, stream, projection,
-		func([]byte) (DecodedEvent[int], error) { return DecodedEvent[int]{}, nil },
-		discardLogger{},
-	)
-	source := fixedComponentCohortSource{cohort: ProjectionSnapshotCohort{
+	source := fixedSnapshotSource{snapshot: ProjectionSnapshot{
 		GenerationID: "generation", ContractID: "cohort-v1", StreamName: "COMPONENT_RESTORE_TEST",
 		StreamIdentity: "stream", Components: []ProjectionSnapshotComponent{{
 			Key: "state", ContractID: "component-test-v1",
 			Parts: []ProjectionSnapshotPart{{Key: "state", Payload: []byte("9")}},
 		}},
 	}}
-	if err := projector.ConfigureSnapshotCohorts("component", source, func(*jetstream.StreamInfo) (string, error) {
-		return "stream", nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	projector := must(NewDecodedPreparedProjector(
+		js, stream, projection,
+		func([]byte) (DecodedEvent[int], error) { return DecodedEvent[int]{}, nil },
+		ProjectorOptions{Snapshots: &SnapshotOptions{Key: "component", Source: source, ResolveStreamIdentity: func(*jetstream.StreamInfo) (string, error) {
+			return "stream", nil
+		}}},
+	))
 	runContext, cancelRun := context.WithCancel(t.Context())
 	defer cancelRun()
 	runDone := make(chan error, 1)

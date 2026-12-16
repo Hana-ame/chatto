@@ -7,7 +7,7 @@ contracts. Keep planned architecture in ADRs until it is implemented.
 
 The [`authling` command](../../cmd/authling/main.go) exposes `help`, `version`,
 and `run`. `run` loads the standalone configuration, opens Authling's NATS
-storage, starts every required projection and the browser-session inventory,
+storage, starts every required projection,
 waits for startup replay, starts the HTTP listener, and then runs until its
 process context is cancelled. A required task failure cancels startup readiness
 waits and is returned to the CLI with its original error chain. A missing
@@ -15,7 +15,8 @@ JetStream tier error also includes an account-quota hint.
 
 The HTTP surface contains server-rendered signup, login, password-reset,
 signed-in password-change, verified email-change, account deletion, consent,
-account, and logout pages plus embedded browser assets. It also exposes OpenID Connect discovery,
+account, and logout pages plus embedded browser assets and public profile
+pictures. It also exposes OpenID Connect discovery,
 authorization, token, UserInfo, and JWKS endpoints. Authling exposes no public
 account-management, application-data, document, or synchronization API.
 
@@ -23,6 +24,85 @@ account-management, application-data, document, or synchronization API.
 signup, recovery, consent, account management, profile, password change, email
 change, and deletion. It retains the shared assets and home routes, OIDC
 fallback, and outer security and origin middleware.
+
+## Development bootstrap
+
+The Go `bootstrap` build tag includes the fixed Alice and Bob account fixtures.
+`bootstrap.enabled` or `AUTHLING_BOOTSTRAP_ENABLED` must also be true. Untagged
+configuration validation rejects enabling this setting before storage opens.
+The untagged startup hook also rejects it as a second check.
+
+After replay and issuer initialization, the tagged startup hook creates missing
+fixture emails through the account service before opening the HTTP listener.
+It uses the existing encrypted account events and registry OCC. Existing email
+claims are left unchanged, and concurrent claim conflicts do not overwrite an
+account. A bootstrap failure cancels and joins the running tasks before exit.
+Only a local copy of the account service uses a shorter password minimum for
+the fixed fixture password. The running signup policy is unchanged. Bootstrap
+does not send email, introduce resources, or add a persisted event variant.
+
+`mise build-dev` writes `bin/authling-dev`; the normal build remains
+`bin/authling`. Standalone `mise dev` and the repository's full development stack
+enable bootstrap and default Alice's email into the administrator override.
+The test and vet tasks check tagged and untagged builds, both standalone and in
+the repository workspace.
+
+## Administration
+
+The shared `internal/web/ui` templ package supplies headings, labeled fields,
+verification-code inputs, notices, native data tables, empty rows, status badges,
+sortable column headers, and page navigation. Feature templates own data and validation. Semantic color
+tokens and shared styles live in the Tailwind component layer; these
+primitives add no browser scripts or external assets. The home route checks a
+present session cookie and renders the signed-in profile card for active
+sessions. Missing or expired sessions go to `/login`. Storage failures preserve
+the cookie and return an unavailable response. The static `/dev/ui` component preview
+is registered only in `bootstrap` builds and reads no account or workflow data.
+See the [design system](../design-system.md) for component and layout rules.
+
+`GET /admin` requires an active browser session and a current administrator
+check before it reads the directory. The check crosses the durable account
+tail and accepts the stored account flag or the current verified email claim
+matching `administration.admin_emails`. `AUTHLING_ADMIN_EMAILS` overrides that
+list. The check does not use privileges cached in a session. Missing storage
+state denies access. Staged email changes cannot grant the email override.
+
+The `sort`, `order`, and `page` query parameters select the directory order
+and a page of at most 50 rows. Access, registration, and account ID orders use
+projected state; only the rows of the selected page are decrypted. Directory
+rows carry the email address, the profile name, and the picture ID. The
+directory HTML shows no email address; the account page does. The last row of a page that has more rows
+links to the next page. The browser script loads that page when the row
+scrolls into view and appends its rows in place of the link. Each protected read checks the account's durable
+boundary. Erased accounts are omitted; other read errors fail the page. The
+handler checks administrator access again before rendering.
+`GET /admin/accounts/{id}` shows one account's row and its Activity panel.
+The Activity panel reads the account's subject in `AUTHLING_EVT` on each
+request through an ephemeral consumer, `evtstream.Publisher.AccountEvents`.
+It decrypts the email addresses in account creation and email change events
+and, through `authorizations.Service.AppName`, the app names in app
+authorizations.
+
+Password sign-in and password-reset completion append a `SignedInEvent` at
+the account tail, with account OCC, before they create the browser session. A
+failed append fails the sign-in. Logout appends a `SignedOutEvent` after it
+deletes the session; a failed append is logged and does not block the
+sign-out. These are new event variants: older binaries reject them during
+replay. Upgrade all replicas together, and do not roll back after the upgrade. Its only action is
+picture removal. These pages do not add external connections. Existing NATS connections supply account state; the
+browser loads assets from Authling's own origin.
+
+`AdministratorChangedEvent` records a replacement administrator flag on the
+existing account subject in `AUTHLING_EVT`. The account projection rejects a
+change for an absent or deleted account. The internal command uses account OCC
+and waits for both account and registry boundaries before retrying. This PoC
+exposes no HTTP or CLI flag mutation. Operator overrides do not append events.
+
+Historical accounts replay with the flag false. The new event variant requires
+all replicas to run a supporting binary before a stored flag is changed. Older
+binaries reject the unknown variant during replay; do not roll back after such
+an event has been written. Merely configuring or using the email override does
+not introduce this event. No stream, bucket, or subject family is added.
 
 ## Configuration
 
@@ -49,6 +129,11 @@ checks consume proxy-overwritten `X-Forwarded-Host` and `X-Forwarded-Proto`;
 the direct listener must remain trusted-only in that mode. HTTPS deployments
 use a host-bound `__Host-` session cookie; the unprefixed cookie name exists
 only for loopback development.
+
+`profile_pictures.max_upload_bytes` limits one uploaded picture file and
+defaults to 5 MB. `profile_pictures.store_max_bytes` sets the maximum size of
+the `AUTHLING_PROFILE_PICTURES` object store; zero means no limit. Equivalent
+`AUTHLING_PROFILE_PICTURES_*` environment variables override both.
 
 `authentication.password_minimum_length` sets the local signup password
 minimum and defaults to ten Unicode characters. Values from eight through 128
@@ -77,8 +162,7 @@ Configured clients are independent of this setting. HTTPS redirects are mandator
 separate, exact-host development exceptions. They permit named CIMD hosts to
 resolve only to private or loopback addresses respectively; neither permits
 other special-use destinations. An issuer with a loopback hostname also permits
-loopback CIMD destinations without an explicit trusted-host entry. CIMD URLs
-still require HTTPS.
+loopback CIMD destinations without an explicit trusted-host entry. A CIMD URL must use HTTPS, or plain HTTP on a loopback host for local development. A plain-HTTP fetch must resolve only to loopback addresses.
 
 Operators must select exactly one NATS mode:
 
@@ -92,20 +176,37 @@ JetStream resources use one replica by default. Explicit replica counts may be
 one, three, or five.
 
 The application-neutral embedded server lifecycle comes from
-`hmans.de/chatto/pkg/natsruntime`; Authling retains its private-listener,
-storage-path, logging, and deployment policy.
+`github.com/chattocorp/chatto/pkg/natsruntime`; Authling retains its
+private-listener, storage-path, logging, and deployment policy.
 
 ## NATS and JetStream
 
 | Resource | Kind | Storage | Subjects | Purpose |
 |----------|------|---------|----------|---------|
 | `AUTHLING_EVT` | Stream | File, S2-compressed | `authling.evt.>` | Authoritative Authling event history |
-| `AUTHLING_RUNTIME_STATE` | KV bucket | File, history 1 | Opaque HMAC-derived keys | Encrypted signup, password-reset, email-change, session, OIDC request, code, and access-token state, plus bounded delivery and login-attempt counters |
+| `AUTHLING_RUNTIME_STATE` | KV bucket | File, history 1 | Opaque HMAC-derived keys | Encrypted signup, password-reset, email-change, session, OIDC request, code, access-token, and refresh-family state, plus bounded delivery and login-attempt counters |
 | `AUTHLING_KEYS` | KV bucket | File, history 1 | Opaque key references | Workflow, OIDC signing, user, and wrapped credential data keys |
+| `AUTHLING_JOBS` | Stream | File, no maximum age, per-message TTLs | `authling.jobs.>` | Background job facts for the shared `pkg/jobs` queue. Succeeded facts and failed mail facts expire after three days; failed erasure facts and unfinished jobs stay |
+| `AUTHLING_PROFILE_PICTURES` | Object store | File, no compression, optional `profile_pictures.store_max_bytes` limit | Object names are random `pic_...` IDs | Encrypted profile pictures; see [Profile pictures](#profile-pictures) |
 
 `AUTHLING_EVT` enables JetStream atomic publication for multi-event
 commands. The key bucket is a separate, exceptionally sensitive backup and
 restore boundary.
+
+The KV buckets allow direct gets, so any replica can answer a plain `Get`. A
+follower can lag behind a committed write and return an older revision or no
+entry. `storage.OpenStores` binds all buckets through
+`github.com/chattocorp/chatto/pkg/jetstreamutil`, so `Get` reads through the
+stream leader and observes every committed write. Watchers and key listings
+still read from any replica. The bucket's `Create` also checks for a delete
+marker on any replica. Revision-checked counter updates treat both JetStream
+conflict codes as a conflict and read the counter again: a replicated stream
+reports a conflict with a write in progress as a different code. Startup tries
+stream and bucket provisioning with bounded exponential backoff and jitter
+when JetStream reports a transient error, for example while a cluster elects
+a leader. Each request has its own timeout. Cancellation stops retries, and
+permanent configuration or authentication errors fail startup. The HTTP
+listener starts only after initialization and replay complete.
 
 Credential provisioning writes an opaque operation record before creating its
 user and data keys, then removes the marker after the referencing event
@@ -128,6 +229,7 @@ token-safe vocabulary.
 |-------|---------|-----------|----------|
 | `AccountCreatedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account ID, envelope creation time, and encrypted local credential fields including the preferred username |
 | `PasswordResetRequestedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account and credential-event IDs; the envelope ID identifies the audit request |
+| `SiteSettingsChangedEvent` | `authling.evt.site-settings` | Site settings | Actor account ID, prior revision, public replacement name, description, and introduction; envelope records time and event ID |
 | `PasswordChangedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account, credential-key, prior-credential, ceremony, and optional reset-request references plus the replacement encrypted password verifier |
 | `EmailChangeRequestedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account and reauthenticated credential-event IDs |
 | `EmailChangedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account, credential-key, request, and prior-credential references plus the replacement encrypted email |
@@ -135,9 +237,13 @@ token-safe vocabulary.
 | `EmailClaimedEvent` | `authling.evt.account-registry` | Account registry | Opaque account and optional staged credential-event IDs |
 | `OIDCGrantAuthorizedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account, grant, and prior-authorization IDs; keyed exact-client digest; encrypted client display snapshot and account key references; granted scopes; consent disclosure version |
 | `OIDCGrantRevokedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account, grant, and active authorization-event IDs |
-| `AccountErasureRequestedEvent` | `authling.evt.account.{accountId}` | Account | Current credential and key references; permanent access denial |
+| `ProfilePictureSetEvent` | `authling.evt.account.{accountId}` | Account | Opaque account, picture, and key references; NATS object location; media type; nonce; replaced picture and its location |
+| `ProfilePictureRemovedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account and picture IDs, NATS object location, and the acting administrator's account ID when not self-service |
+| `AccountErasureRequestedEvent` | `authling.evt.account.{accountId}` | Account | Current credential and key references, and the current picture and its location; permanent access denial |
 | `EmailReleasedEvent` | `authling.evt.account-registry` | Account registry | Opaque account and erasure-request correlation; atomic email release |
 | `AccountErasedEvent` | `authling.evt.account.{accountId}` | Account | Opaque account and request correlation; live key purge completion |
+| `SignedInEvent` | `authling.evt.account.{accountId}` | Account | Opaque account ID and sign-in method; audit-only, written before the browser session |
+| `SignedOutEvent` | `authling.evt.account.{accountId}` | Account | Opaque account ID; audit-only, written after the owner signs out one browser |
 | `IssuerEstablishedEvent` | `authling.evt.issuer` | Issuer singleton | Immutable issuer URL and opaque signing-key reference and ID |
 | `OIDCSigningKeyRotationRequestedEvent` | `authling.evt.issuer` | Issuer singleton | Opaque future signing-key reference |
 | `OIDCSigningKeyPreparedEvent` | `authling.evt.issuer` | Issuer singleton | Opaque signing-key reference, public fingerprint ID, and activation time |
@@ -203,16 +309,6 @@ must match the account creation event. Only encrypted grant records are
 supported. See [FDR-010](../fdr/FDR-010-oidc-authorization-grants.md) for the
 encryption and disclosure-version rules.
 
-The browser-session inventory is a process-wide in-memory model over one
-filtered `session.*` watcher on `AUTHLING_RUNTIME_STATE`. It decrypts the latest
-session value for each key and maintains account-to-session and reverse-key
-maps. The KV bucket remains authoritative, and the inventory has no snapshot,
-checkpoint, or second persisted index. Startup replays all live session keys;
-delete markers remove them. Malformed records are omitted because they cannot
-authenticate. A watcher startup failure prevents readiness, and a later
-watcher failure stops the runtime. Session writes wait for their observed KV
-revision when this model is running.
-
 The issuer projection consumes the singleton `authling.evt.issuer` subject.
 On first initialization, its service creates or resolves the RS256 signing key
 and establishes the issuer with subject-level OCC. It then materializes one
@@ -242,18 +338,39 @@ Unversioned asset URLs require cache revalidation with an ETag. Missing files an
 unknown versions are not cached. HTML and authentication responses retain
 `Cache-Control: no-store`.
 
-The `site` configuration supplies a public name and optional description through
-TOML or environment variables. The name defaults to the configured public
-hostname, never a request header. Each HTTP handler attaches its resolved display
-settings to request context for the shared page layout. Transactional email
-workflows receive the same resolved name. Display text does not change issuer or
+The `site` configuration supplies default public name, description, and sign-in
+introduction through TOML or environment variables. The name defaults to the
+configured public hostname, never a request header. `internal/sitesettings`
+captures the settings subject tail and waits for its required in-memory
+projection before returning current values. Browser handlers attach these
+values to request context; email workflows resolve them before composition.
+Configuration defaults apply only before the first settings event.
+`GET /opengraph.jpg` serves the link preview image with the current site name.
+
+`GET /admin/appearance` and `POST /admin/appearance` require current administrator
+access. POST also requires a matching origin and a bounded form body. Save checks
+administrator access again, then appends a `SiteSettingsChangedEvent` with
+subject-level OCC. The event records actor ID, time, previous revision, and
+public replacement values in plaintext. Conflicts synchronize the projection again and
+preserve input without retrying the edit. Successful saves wait for local
+application. The projection validates the predecessor
+chain, envelope, and text constraints during live processing and cold replay.
+Settings history has no encryption-key dependency and remains after account
+erasure. No new storage resource or external connection is added.
+See [ADR-009](../adr/ADR-009-live-presentation-settings.md) for rollout rules.
+
+Display text does not change issuer or
 client identity. Forms use a compact layout; account settings use a wider layout
 with separate profile, security, connected-app, session, and deletion sections.
 See [FDR-014](../fdr/FDR-014-site-identity.md).
 
-The initial Content Security Policy prohibits scripts and third-party content.
-All essential future authentication interactions must continue to work through
-ordinary server-rendered links and forms.
+The Content Security Policy permits local scripts and prohibits third-party
+content, inline scripts, and eval. A locally bundled htmx module enhances ordinary
+links and ordinary sign-in by replacing the page body. Other forms and OAuth
+navigation remain native.
+History restores fetch fresh HTML without caching account pages in browser
+storage. All essential authentication interactions also work through ordinary
+server-rendered links and forms with JavaScript disabled. See ADR-003.
 
 `GET /signup` renders the email form. Three POST endpoints start a flow, verify
 its code, and complete account creation with a password. Unsafe requests reject
@@ -265,12 +382,12 @@ its encrypted `silent` flag survives restart.
 The browser carries a random opaque flow token in hidden fields; raw email addresses, OTPs, and passwords never enter
 URLs.
 
-`GET /login` renders local credential login. `POST /login` applies a shared,
+`GET /login` renders local credential login or the signed-in profile card. `POST /login` applies a shared,
 keyed attempt limit before checking the encrypted credential and creates a
 fresh browser session on success. `GET /account` requires that session, and
 same-origin `POST /logout` revokes it. Successful signup also starts a session.
 The host-only browser cookie carries only a random opaque bearer and is
-`HttpOnly`, `SameSite=Lax`, scoped to `/`, non-persistent, and secure outside
+`HttpOnly`, `SameSite=Lax`, scoped to `/`, persistent for 90 days, and secure outside
 the explicit loopback development mode.
 
 The `internal/runtimejson` codec encodes version-1 encrypted JSON envelopes
@@ -282,8 +399,8 @@ The codec clears temporary plaintext buffers before returning. Existing records
 remain readable, and old readers can read new records without migration.
 
 Session records are authenticated-encrypted in runtime state beneath
-HMAC-derived keys. They have a 24-hour absolute lifetime and a one-hour
-inactivity limit. Activity updates use OCC and never extend the absolute
+HMAC-derived keys. New sessions have a 90-day absolute lifetime and no separate
+inactivity limit. Existing records keep their stored expiry. Activity updates use OCC and never extend the absolute
 deadline. Each session records the account authentication version current at
 issuance. Password reset, signed-in password change, and verified email change
 advance that durable version, invalidating every older session across replicas
@@ -294,15 +411,10 @@ storage formats are unchanged; all replicas must run the fix to close the old
 session-creation path. Logout deletes the server record before clearing the
 cookie.
 
-`GET /account` also reads the current account's active sessions from the
-process-wide inventory. It renders lifecycle timestamps and identifies the
-current browser without collecting user agents, IP addresses, device names, or
-locations. Same-origin `POST /account/sessions/revoke` signs out one other
-browser, while `POST /account/sessions/revoke-others` signs out every other
-browser. Forms carry a deployment-local opaque session ID derived separately
-from the bearer and internal KV coordinate. Every deletion authoritatively
-re-reads, decrypts, and re-authorizes the KV record, uses OCC, and waits for the
-local watcher before redirecting.
+`GET /account` renders the profile summary, connected apps, and the password,
+sign-out, and deletion actions. `GET /account/security`, `GET /account/sessions`,
+and `GET /account/apps` redirect to `/account`. The page requires an active
+session.
 
 `GET /password-reset` starts verified-email recovery. Three POST endpoints
 create an expiring flow, verify its six-digit code, and commit a new password.
@@ -328,7 +440,7 @@ credential mutation makes the others stale. Completion atomically appends an
 encrypted `EmailChangedEvent` and PII-free correlated `EmailClaimedEvent` under
 account and registry OCC. The old address remains authoritative until that
 batch commits; afterward Authling advances the durable authentication version,
-creates a fresh completing session, and attempts a best-effort security notice
+creates a fresh completing session, and queues a security notice
 to the old address. A retry after an ambiguous process failure recognizes the
 committed request from the projected credential; notification recovery is
 at-least-once and can duplicate the notice. A 45-second OCC-backed completion
@@ -373,18 +485,20 @@ check these constraints, return stale sessions to login, and copy the actual
 authentication time into the ID token's `auth_time` claim.
 `GET /oidc/consent` reuses a durable exact-client authorization grant
 when it covers the requested scopes and current disclosure version, except
-when `prompt=consent` requires an explicit decision. The page lists the account
+when `prompt=consent` requires an explicit decision. For a configured
+`first_party` client, it records an uncovered grant without the page.
+A signed-out browser goes to signup for `prompt=create`, otherwise to login. The page lists the account
 ID plus names and verified email only for the requested scopes, and discloses
 later changes. Same-origin `POST /oidc/consent`
 requires the current form disclosure version to record explicit approval
 before authorizing the expiring request or returns a denial to the validated
 client redirect.
 
-Disclosure version 2 is required for approval and reuse. The event decoder and
-metadata decryption retain version-1 support, but older binaries cannot replay
+Disclosure version 3 is required for approval and reuse. The event decoder and
+metadata decryption retain version-1 and version-2 support, but older binaries cannot replay
 new grants. Upgrade all replicas together; do not roll back after writing a
-version-2 grant. Explicit approval replaces scopes; subset reuse does not
-expand them.
+version-3 grant. Explicit approval adds scopes for the selected resource. Subset reuse does not
+expand permissions. The encrypted metadata keeps each resource scope set separate.
 
 The provider's account dependencies check active status for every claim
 response and hydrate profile or current verified email only for authorized
@@ -392,8 +506,8 @@ scopes. ID tokens retain authorized UserInfo claims. UserInfo uses the scopes
 stored in encrypted access-token state, never scopes from the HTTP request.
 Plaintext email is not added to events, projections, or token records.
 
-`GET /account` lists active OIDC grants separately from Authling browser
-sessions. Same-origin `POST /account/authorizations/revoke` authorizes the
+`GET /account` lists active OIDC grants in its Connected apps panel, separately
+from Authling browser sessions. Same-origin `POST /account/authorizations/revoke` authorizes the
 opaque grant ID under the current account and commits revocation. Revocation
 forces future authorization to ask again but does not terminate already issued
 five-minute tokens or relying-party sessions.
@@ -406,7 +520,10 @@ cache-miss lookups without a waiting queue, before DNS work starts. One
 five-second lookup deadline includes DNS and body reads. Its cache holds at
 most 256 clients, removes expired entries on access, and evicts the entry with
 the earliest expiry when full. Pending requests, code mappings,
-and opaque access-token records are encrypted and expire in runtime state.
+access-token records, and refresh families are encrypted and expire in runtime state.
+
+- [`oidc.localhost-request.*`](../../internal/oidcprovider/storage.go) stores pending localhost authorizations separately from requests that older replicas can read.
+
 New authorization requests first consume a shared OCC admission counter in
 `AUTHLING_RUNTIME_STATE`. It permits 1,000 admissions and expires ten minutes
 after the last admission. Failed work does not refund it. Recovery uses separate
@@ -416,24 +533,74 @@ These counters contain no identifiers or secrets and share no event subjects.
 Authorization-code claim uses KV OCC so concurrent exchange has at most one
 winner. ID tokens use the active RS256 key; JWKS publishes its public key plus
 any prepared successor and unexpired predecessor. JWKS responses have a
-five-minute public cache lifetime. Opaque access-token encryption uses a
-separate stable symmetric key, so signing-key rotation does not invalidate
-UserInfo access. ID tokens and UserInfo return the account ID as `sub` and non-empty,
+five-minute public cache lifetime. New access tokens are RS256 JWTs with `typ: at+jwt`. Their five-minute lifetime
+fits the existing signing-key retirement overlap. A stable symmetric key
+remains available to read legacy opaque tokens until expiry. ID tokens and UserInfo return the account ID as `sub` and non-empty,
 encrypted-at-rest profile hints as `preferred_username` and `name`.
 
 The HTTP server bounds header, body-read, response-write, and idle time. Signup,
 password reset, signed-in password change, and email change also cap request
-bodies. OTP flows globally limit delivery and bound concurrent SMTP and
-completion work per process.
+bodies. OTP flows globally limit accepted mail and bound completion work per
+process. The mail job pool bounds concurrent SMTP attempts.
 
 Signup, password reset, and email change use `storage.DeliveryBudget` for
 refundable delivery counters. Each workflow keeps its existing global key,
 HMAC-derived recipient keys, limits, and 15-minute quiet window. The budget
-reserves global capacity before recipient capacity. Failed work refunds
+reserves global capacity before recipient capacity. Failed queue acceptance refunds
 confirmed reservations on a best-effort basis. Counter mutations retry only
 confirmed revision conflicts. An uncertain write acknowledgement stops the
 operation and can leave capacity consumed until expiry. Rollback attempts both
 counters even if one fails. Non-refundable request admission remains separate.
+
+## Queued email
+
+`email.QueueSender` stores messages in encrypted, expiring runtime records at
+`email-delivery.{opaqueId}`. It uses the workflow key and associated data bound
+to the record key. The existing runtime JSON envelope contains the recipient,
+subject, body, and absolute expiry. After SMTP acceptance, content removal has
+its own five-second timeout and continues through worker cancellation.
+Job facts contain only an opaque ID and policy, never content or SMTP error text.
+
+The `authling-jobs-email-v1` consumer filters email jobs on `AUTHLING_JOBS`.
+It has explicit acknowledgement, a one-minute acknowledgement wait, unlimited
+deliveries, no pending-acknowledgement limit, and eight workers. It runs beside
+the erasure consumer under the runtime lifecycle. Attempts have a thirty-second
+timeout, capped by mail expiry. Retry starts at five seconds and uses queue
+backoff. Codes expire with their 15-minute flow; security notices expire after
+24 hours. Failed mail facts expire after three days; erasure retention is unchanged.
+
+Accepted mail survives restart. SMTP acceptance is not atomic with content
+removal, so duplicates remain possible. A replay after content removal completes
+without another send. Older replicas send inline and do not consume email jobs.
+A full rollback leaves accepted jobs waiting for a capable replica, within their
+original deadline. No existing consumer or event contract changes.
+
+## Resource and refresh-token state
+
+The OIDC boundary keeps library code, PKCE, and client authentication checks,
+and owns JWT access-token and refresh-token issuance. ID tokens keep client
+audiences. An access token names the approved API as its only audience, or
+UserInfo when the request has no resource. Every JWT
+UserInfo request verifies type, algorithm, signature, issuer, audience, expiry,
+and its live encrypted token record before reading current account claims.
+
+`oidc.refresh-family.*` keys use the existing deployment-keyed digest helper.
+One encrypted JSON record stores the bound authorization, current generation,
+last rotation time, repeat flag, absolute and idle deadlines, and revocation flag. The JSON representation is a
+persisted runtime contract, consistent with other OIDC workflow records.
+Credentials contain an opaque random family ID, generation, and domain-separated
+HMAC. Raw credentials are not stored. The record lives until absolute expiry;
+rotation and reuse revocation use revision-checked TTL writes through the bound
+leader-reading store. The one repeat of the previous credential within the
+reuse grace period sets the repeat flag and returns the current credential.
+After a definite OCC conflict, rotation reads the family again; a third
+conflict triggers family revocation. Unknown write outcomes fail closed. No new bucket, stream, event variant, or worker is
+introduced.
+
+The grant service synchronizes to the account tail before returning a current
+grant. Refreshes require its generation, offline permission, scopes, resource,
+and current client policy. Local API validation cannot observe revocation until
+the JWT expires. See [ADR-010](../adr/ADR-010-resource-access-and-refresh-tokens.md).
 
 ## Account deletion and erasure
 
@@ -452,6 +619,11 @@ OCC prevents an identity mutation from committing after the request.
 
 A separate key-free erasure projection starts before the account projector. It
 records account key ownership, request and release positions, and completion.
+Its account index uses `events/intern.Table[accountIDKind]` and dense state
+records. Only accepted account creation allocates a handle. Reads and rejected
+events do not allocate IDs. Handles remain process-local; public state and
+persisted events keep string account IDs. The projection lock guards both the
+table and its records, and erasure tombstones retain their slots.
 It retains ownership history to reject key reuse and substitution. Account replay
 skips protected email decryption only with durable erasure evidence; it still
 validates structural account history. A failed key read repeats the erasure
@@ -460,13 +632,22 @@ a fatal replay error. No active email index entry is built from erased history.
 
 The named durable consumer `authling-account-erasure` filters
 `authling.evt.account.*`, uses explicit acknowledgements, a one-minute ack wait,
-and one pending message. The worker retries failures after one second. It waits
-for account and grant projections to validate the decision, purges the user key
-then its wrapped data key from `AUTHLING_KEYS`, and appends `AccountErasedEvent`
-with account OCC. Repeated purges and repeated completion attempts are safe.
-The request remains the retry authority if a reply is lost or the process stops.
-Workers on multiple replicas may share the consumer; the consumer cursor is not
-the correctness boundary. Worker errors do not include protected data.
+and one pending message. It acknowledges other account events without work.
+For each `AccountErasureRequestedEvent` it stores an `account_erasure` job in the
+shared [`pkg/jobs`](../../../pkg/jobs/README.md) queue before acknowledgement.
+The job holds only the source subject, sequence, and message digest. The
+`authling-jobs` consumer of `AUTHLING_JOBS` runs one job at a time. The first
+retry waits one second; delays double up to thirty minutes. The attempt budget
+is effectively unlimited, because Authling has no manual retry. Each attempt
+reads the request again, waits for account and grant projections to validate
+the decision, purges the user key then its wrapped data key from
+`AUTHLING_KEYS`, and appends `AccountErasedEvent` with account OCC. Repeated
+purges and repeated completion attempts are safe. The request remains the retry
+authority if a reply is lost or the process stops. Processes on multiple
+replicas share both consumers. The two-minute acknowledgement wait of the
+`authling-jobs` consumer is the claim on a job, and a progress heartbeat
+renews it. Authling does not run the job view. Errors do not include protected
+data.
 
 The account key vault does not cache unwrapped keys. Historical ciphertext and
 PII-free structure remain in the event stream. Workflow-key-encrypted email
@@ -484,10 +665,42 @@ do not serve that restore as current state without reconciling later deletions.
 New event variants require all replicas to use this release before deletion.
 There is no migration or mixed-version fallback for this undeployed product.
 
+## Profile pictures
+
+[FDR-011](../fdr/FDR-011-account-profile.md) and
+[ADR-011](../adr/ADR-011-profile-pictures-in-nats-object-store.md) define the
+behavior.
+
+| Part | Location | Role |
+|------|----------|------|
+| Upload processing | [`internal/pictures/process.go`](../../internal/pictures/process.go) | Format sniffing, decoder limits, square crop, scale, JPEG re-encoding |
+| Upload rate limit | [`internal/pictures/service.go`](../../internal/pictures/service.go) | `picture-upload-limit.` counter in `AUTHLING_RUNTIME_STATE`, 10 attempts per hour per account |
+| Object access | [`internal/pictures/objects.go`](../../internal/pictures/objects.go) | Reads, writes, and idempotent deletes in `AUTHLING_PROFILE_PICTURES` |
+| Commands and projection | [`internal/accounts/profile_change.go`](../../internal/accounts/profile_change.go), [`internal/accounts/pictures.go`](../../internal/accounts/pictures.go) | One atomic name-and-picture batch per save, encryption, account-subject OCC, current picture per account, decryption for serving |
+| Cleanup job | [`internal/pictures/cleanup.go`](../../internal/pictures/cleanup.go) | Durable consumer `authling-profile-picture-cleanup` hands `profile_picture_cleanup` jobs to the `authling-jobs` consumer |
+| `GET /pictures/{id}` | [`internal/web/profile.go`](../../internal/web/profile.go) | Public, immutable picture response; 404 for unknown, replaced, removed, and erased pictures |
+| `POST /account/profile` | [`internal/web/profile.go`](../../internal/web/profile.go) | Same-origin multipart Save profile: names, a new picture, or a removal |
+| `POST /admin/accounts/{id}/picture/remove` | [`internal/web/administration.go`](../../internal/web/administration.go) | Same-origin administrator removal |
+
+The cleanup job deletes the object that a `ProfilePictureSetEvent` replaces,
+that a `ProfilePictureRemovedEvent` removes, or that an
+`AccountErasureRequestedEvent` names. It reads the location from the source
+event and needs no projection. Picture IDs are never reused, so a deleted
+object never becomes current again.
+
+The picture events are new variants. Older binaries reject them during replay,
+and they also reject consent disclosure version 4. Upgrade all replicas
+together, and do not roll back after the upgrade.
+
+An object that Authling wrote but whose event did not commit stays in the
+store when the process stops before it deletes the object, when the
+deletion fails, or when the append outcome is unknown. No event records it, so no cleanup job deletes it. Upload
+rate limits bound this growth. Reconciliation of such orphans is open work.
+
 ## Deliberately absent
 
 The runtime does not yet contain MFA recovery, browser-device
-or location tracking, durable login history, OIDC refresh tokens, emergency
+or location tracking, emergency
 manual signing-key rotation, diagnostic endpoints, or backup tooling.
 Application data, documents, and generic synchronization are deliberately
 outside Authling's identity-provider boundary.

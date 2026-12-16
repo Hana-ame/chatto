@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Eksperimenter",
+      "title": "Eksperimentelle funksjoner",
+      "new_message_header": "Ny meldingsoverskrift"
+    },
+    "desktop": {
+      "title": "Oppdateringer",
+      "subtitle": "Oppdateringer for denne installasjonen",
+      "updates": "Appoppdateringer",
+      "unavailable": "Automatiske oppdateringer er ikke tilgjengelige i denne installasjonen.",
+      "version": "Installert versjon: {version}",
+      "ready_link": "Oppdatering klar",
+      "restart_warning": "Omstart avslutter aktive samtaler og skjermdeling.",
+      "restart": "Start på nytt for å oppdatere",
+      "check": "Se etter oppdateringer",
+      "preferences": "Oppdateringsinnstillinger",
+      "automatic": "Søk og last ned automatisk",
+      "channel": "Utgivelseskanal",
+      "stable": "Stabil",
+      "beta": "Beta",
+      "channel_help": "Automatiske stabile oppdateringer fordeles over 36 timer. Manuelle kontroller og Beta hopper over ventetiden. Bytte til Stabil installerer aldri en eldre versjon.",
+      "privacy": "Oppdateringer kontakter GitHub, som mottar IP-adressen din og oppdateringsforespørsler. Chatto sender ingen kontoopplysninger eller informasjon om tilkoblede servere.",
+      "status": {
+        "idle": "Klar til å se etter oppdateringer.",
+        "checking": "Ser etter oppdateringer…",
+        "downloading": "Laster ned oppdatering…",
+        "ready": "Klar til å starte på nytt.",
+        "current": "Ingen nyere oppdatering er tilgjengelig i denne kanalen.",
+        "error": "Oppdateringshandlingen mislyktes. Prøv igjen.",
+        "changed": "Den tilgjengelige versjonen er endret. Sjekk igjen.",
+        "installing": "Forbereder omstart…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Administrer passordet ditt, e-postadressene dine og påloggingsmetodene.",
+        "profile": "Oppdater navnet ditt, avataren din og profilopplysningene dine.",
+        "time": "Velg hvordan denne serveren viser datoer og klokkeslett for deg",
+        "notifications": "Konfigurer hvordan du mottar varsler",
+        "language": "Velg språk og regionale ordlyd for denne nettleseren.",
+        "bots": "Opprett API-kontoer og kontroller nøyaktig hva de kan gjøre",
+        "general": "Serveridentitet, merkevarebygging og meldinger",
+        "neighbors": "Promoter vennlige Chatto-servere i den offentlige katalogen din",
+        "members": "Se og administrer tjenermedlemmer og deres roller",
+        "registration": "Bestem hvordan nye kontoer blir med på denne serveren.",
+        "invitations": "Opprett og administrer invitasjonskoder.",
+        "rooms": "Opprett, rediger, organiser og arkiver rom",
+        "moderation": "Se aktive utestengelser fra rom",
+        "roles": "Administrer roller og medlemmene deres.",
+        "permissions": "Administrer standarder for roller for hele serveren",
+        "security": "Registreringsbegrensninger og kontobeskyttelse",
+        "appearance": "Tilpass appen med farger, temaer og visningsvalg.",
+        "composer": "Velg meldingsredigerer og hvordan du sender meldinger.",
+        "voice": "Sett opp mikrofon, høyttalere og samtaleinnstillinger.",
+        "system": "Kontroller serverstatus, lagring og bakgrunnsoppgaver.",
+        "event_log": "Utforsk serverhendelser og undersøk endringer.",
+        "jobs": "Se bakgrunnsjobber og prøv mislykkede jobber på nytt."
+      },
+      "title": "Oversikt",
+      "shield_active": "Privilegert modus er aktiv",
+      "shield_notice": "Aktiver privilegert modus med skjoldknappen ved siden av navnet ditt for å bruke de ekstra tillatelsene dine på denne serveren."
+    },
     "nav": {
       "title": "Innstillinger",
       "back_to_server": "Tilbake til server",
@@ -31,7 +93,7 @@
         "drop_title": "Slipp bildet",
         "drop_subtitle": "Last opp som din avatar",
         "alt": "Avataren din",
-        "description": "Last opp en avatar. Bildene vil bli endret til 256 x 256 piksler.",
+        "description": "Last opp en avatar. Bildene vil bli endret til 512 x 512 piksler.",
         "uploading": "Laster opp ...",
         "upload": "Last opp avatar",
         "change": "Endre avatar",
@@ -118,10 +180,10 @@
       "conflict": "Denne profilen ble endret mens du redigerte den. Last inn siden på nytt, og lagre endringene igjen.",
       "save_button": "Lagre endringer",
       "bio": {
-        "label": "Bio",
+        "label": "Om",
         "description": "Opptil {max} tegn, vises i profilen din.",
         "placeholder": "Fortell litt om deg selv",
-        "too_long": "Bioen kan ha maksimalt {max} tegn."
+        "too_long": "Teksten kan ha maksimalt {max} tegn."
       }
     },
     "preferences": {
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Mørkt",
           "description": "Bruk det mørke grensesnittet på denne nettleseren"
+        }
+      },
+      "animations": {
+        "title": "Animasjoner",
+        "automatic": {
+          "label": "Automatisk",
+          "description": "Følg systemets innstilling for redusert bevegelse"
+        },
+        "enabled": {
+          "label": "Aktivert",
+          "description": "Vis alltid animasjoner"
+        },
+        "disabled": {
+          "label": "Deaktivert",
+          "description": "Vis endringer uten animasjoner"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Push-varsler",
         "not_supported": "Push-varsler støttes ikke i denne nettleseren.",
+        "server_unconfigured": "Push-varsler er ikke tilgjengelige på denne serveren. Serveradministratoren har ikke konfigurert dem.",
         "ios_home_screen_title": "Legg til Chatto på startskjermen",
         "ios_home_screen_description": "På støttede versjoner av iOS/iPadOS legger du til Chatto på startskjermen og åpner den fra appikonet for å aktivere push-varslinger.",
         "blocked_title": "Push-varsler blokkert",
@@ -283,13 +361,6 @@
         "label": "Push-varsler på denne enheten",
         "description": "{device} · Gjelder alle servere på denne enheten.",
         "setup_failed": "Push-varsler kunne ikke konfigureres: {reason}"
-      },
-      "push_prompt": {
-        "title": "Aktiver push-varsler",
-        "message": "Få varsler om direktemeldinger, omtaler og svar også når Chatto er lukket.",
-        "enable": "Aktiver",
-        "enabled": "Push-varsler aktivert",
-        "not_now": "Ikke nå"
       },
       "sound": {
         "title": "Varslingslyd",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Arv",
           "off": "Av",
-          "badge": "Merke",
+          "badge": "Prikk for ulest innhold",
           "badge_hint": "Legger bare til en nøytral prikk for ulest innhold. Det opprettes ikke et varsel, spilles ikke av lyd og sendes ikke et push-varsel.",
-          "notification": "Varsel",
+          "notification": "Varsel i appen",
           "push_notification": "Push-varsel"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Fulgte tråder",
           "reaction": "Reaksjoner på meldingene dine",
           "activity": "Aktivitet",
+          "direct_call": "Direkteanrop",
+          "room_call": "Romanrop",
           "room_invitation": "Invitasjoner til rom"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Meldinger som bruker @here når tilstedeværelsen din ikke er frakoblet.",
           "all": "Meldinger som bruker @all i et rom du er medlem av.",
           "followed_thread": "Nye svar i tråder du følger.",
-          "reaction": "Reaksjoner som andre medlemmer legger til på meldingene dine."
+          "reaction": "Reaksjoner som andre medlemmer legger til på meldingene dine.",
+          "direct_call": "Anrop som startes i en direktemeldingssamtale.",
+          "room_call": "Anrop som startes i et kanalrom.",
+          "room_invitation": "Invitasjoner til å bli med i rom."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Passord",
         "add_description": "Legg til et passord slik at du kan logge på direkte og koble fra din siste SSO-leverandør.",
         "change_description": "Endre passordet som brukes for direkte pålogging.",
+        "sso_managed": "Du kan ikke legge til eller endre et passord fordi denne serveren bruker engangspålogging (SSO). Administrer påloggingsopplysningene dine hos identitetsleverandøren din.",
         "current_label": "Nåværende passord",
         "current_required": "Skriv inn ditt nåværende passord.",
         "add_button": "Legg til passord",
@@ -442,6 +519,9 @@
         "already_set": "Denne kontoen har allerede et passord."
       },
       "sso": {
+        "username_unavailable": "Brukernavnet fra innloggingsleverandøren kan ikke tildeles. Kontakt serveroperatøren.",
+        "username_managed": "Brukernavnet ditt administreres av innloggingsleverandøren og kan ikke endres her.",
+        "unlink_disabled": "Serveroperatøren tillater ikke at denne leverandøren kobles fra.",
         "popup_blocked": "Tillat sprettoppvinduer for dette nettstedet, og prøv å koble til igjen.",
         "account_mismatch": "Logg inn på riktig konto på denne serveren, og start koblingen på nytt fra det opprinnelige vinduet.",
         "provider_unavailable": "Denne innloggingsleverandøren er ikke lenger tilgjengelig.",
@@ -453,7 +533,19 @@
         "not_linked": "Ikke koblet",
         "link_button": "Link",
         "link_failed": "Kunne ikke koble påloggingsleverandøren",
+        "linked_close": "{provider} er nå koblet til. Du kan lukke dette vinduet.",
+        "link_confirm_body": "Når den er koblet til, kan du bruke {provider} til å logge på Chatto.",
+        "close_window": "Lukk vinduet",
         "fresh_auth_required": "Logg på igjen før du kobler til en annen leverandør.",
+        "sso_fresh_auth_required": "Av sikkerhetshensyn må du logge inn på nytt før du endrer påloggingsmetodene dine. Logg ut, logg inn via påloggingsleverandøren din, og prøv igjen.",
+        "reverification_failed": "Chatto kunne ikke bekrefte påloggingen din. Prøv igjen.",
+        "reverification_mismatch": "Du logget inn med en identitet som tilhører en annen konto. Bruk en identitet som er koblet til denne kontoen.",
+        "reverify_modal": {
+          "title": "Bekreft at det er deg",
+          "link_body": "For å koble til {provider} må Chatto først bekrefte at det er deg. Logg inn på nytt med en leverandør som allerede er koblet til denne kontoen. Deretter fortsetter Chatto med {provider}.",
+          "disconnect_body": "For å koble fra {provider} må Chatto først bekrefte at det er deg. Logg inn på nytt med en leverandør som allerede er koblet til denne kontoen. Deretter kan du bekrefte frakoblingen.",
+          "action": "Logg inn på nytt med {provider}"
+        },
         "provider_unconfigured": "Leverandøren er ikke lenger konfigurert",
         "disconnect_button": "Koble fra",
         "disconnecting": "Kobler fra...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Leverandøren kan ikke kobles fra",
-          "body": "{provider} er din eneste påloggingsmetode. Legg til et passord eller koble til en annen leverandør først."
+          "body": "Sett opp en annen påloggingsmetode som denne serveren støtter, før du kobler fra {provider}."
         },
         "fresh_auth_modal": {
-          "title": "Bekreft passord",
-          "body": "Skriv inn ditt nåværende passord før du kobler til {provider}.",
-          "action": "Fortsett"
+          "title": "Koble til {provider}?",
+          "body": "Når du har koblet til {provider}, kan du bruke tjenesten til å logge inn på Chatto. Skriv inn det nåværende Chatto-passordet ditt for å fortsette.",
+          "password": "Chatto-passord"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Bekreft passord",
@@ -499,6 +591,8 @@
       "subtitle": "Opprett API-kontoer og kontroller nøyaktig hva de kan gjøre",
       "singular": "bot",
       "list_title": "Botkontoer",
+      "deactivated": "Deaktivert",
+      "deactivated_notice": "Denne boten er deaktivert. Serveren avviser API-nøklene og de innkommende webhookene til en administrator aktiverer den igjen.",
       "loading": "Laster inn roboter...",
       "empty_title": "Ingen roboter ennå",
       "empty_body": "Opprett en bot når en integrasjon trenger sin egen identitet og tillatelser.",

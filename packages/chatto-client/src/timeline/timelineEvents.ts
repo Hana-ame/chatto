@@ -42,9 +42,13 @@ export type MessagePostedPayload = {
   threadExists?: boolean;
   /** Server-resolved reply authority for this message's canonical thread. */
   canReplyInThread?: boolean;
+  /** Authoritative viewer deadline in the canonical thread; null means ready. */
+  threadSlowModeNextPostAt?: string | null;
   replyCount: number;
   lastReplyAt?: string | null;
+  /** Number of distinct current reply authors, excluding erased users. */
   threadParticipantCount?: number;
+  /** Reply-author preview; the root author is first only if they replied. */
   threadParticipants: UserAvatarUserView[];
   viewerIsFollowingThread?: boolean | null;
   viewerHasUnreadThread?: boolean | null;

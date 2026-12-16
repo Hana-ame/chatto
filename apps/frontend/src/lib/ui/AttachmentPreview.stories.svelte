@@ -1,6 +1,7 @@
 <script module lang="ts">
   import { defineMeta } from '@storybook/addon-svelte-csf';
   import AttachmentPreview from './AttachmentPreview.svelte';
+  import pdfUrl from '$lib/test-utils/fixtures/attachment.pdf?url';
 
   const { Story } = defineMeta({
     title: 'UI/Attachment preview',
@@ -30,6 +31,18 @@
     height: 0,
     url: null
   };
+  const textSource =
+    '# Server log\n\n  Indented line\twith a tab\n<em>This is literal text.</em>\n' +
+    'A long log entry '.repeat(40) +
+    '\n' +
+    Array.from({ length: 50 }, (_, i) => `Line ${i + 1}: ready`).join('\n');
+  const pdf = {
+    id: 'pdf',
+    filename: 'Report.pdf',
+    contentType: 'application/pdf',
+    width: 0,
+    height: 0
+  };
 </script>
 
 <Story name="Image" asChild>
@@ -46,6 +59,33 @@
   </div>
 </Story>
 
+<Story name="Native PDF" asChild>
+  <div class="h-[70vh]">
+    <AttachmentPreview
+      item={pdf}
+      serverId="story"
+      url={pdfUrl}
+      busy={false}
+      onpreview={() => {}}
+      onerror={async () => null}
+    />
+  </div>
+</Story>
+
+<Story name="PDF without native support" asChild>
+  <div class="h-80">
+    <AttachmentPreview
+      item={pdf}
+      serverId="story"
+      url={pdfUrl}
+      busy={false}
+      pdfViewerEnabled={false}
+      onpreview={() => {}}
+      onerror={async () => null}
+    />
+  </div>
+</Story>
+
 <Story name="HTML consent" asChild>
   <div class="h-80">
     <AttachmentPreview
@@ -53,6 +93,20 @@
       serverId="story"
       url={null}
       busy={false}
+      onpreview={() => {}}
+      onerror={async () => null}
+    />
+  </div>
+</Story>
+
+<Story name="Plain text" asChild>
+  <div class="h-80">
+    <AttachmentPreview
+      item={{ id: 'text', filename: 'console.txt', contentType: 'text/plain', width: 0, height: 0 }}
+      serverId="story"
+      url={null}
+      busy={false}
+      textContent={textSource}
       onpreview={() => {}}
       onerror={async () => null}
     />

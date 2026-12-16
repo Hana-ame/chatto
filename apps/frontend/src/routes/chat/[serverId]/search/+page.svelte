@@ -5,10 +5,12 @@ Server-local message search. Query text and hydrated results remain transient
 in the active server store so browser Back can restore the current search.
 -->
 <script lang="ts">
+  import { RoomFormat } from '@chatto/api-types/api/v1/rooms_pb';
+  import RoomName from '$lib/components/chat/RoomName.svelte';
+  import { conversationPath } from '$lib/navigation/conversationPath';
   import { useServerScope } from '$lib/state/server/scope.svelte';
   import { serverUi } from '$lib/state/server/serverUi';
   import { goto } from '$app/navigation';
-  import { resolve } from '$app/paths';
   import {
     Panel,
     Hint,
@@ -22,12 +24,11 @@ in the active server store so browser Back can restore the current search.
   import SearchAvailability from '$lib/components/search/SearchAvailability.svelte';
   import type { MessageSearchResult } from '@chatto/client/api/messageSearch';
   import { RoomKind } from '@chatto/client/api/roomDirectory';
-  import { serverIdToSegment } from '$lib/navigation';
   import { MessageSearchOrder, MessageSearchState } from '$lib/state/server/messageSearch';
   import { getLocale } from '$lib/i18n/runtime';
   import { useDebouncedMessageSearch } from '$lib/hooks/useDebouncedMessageSearch.svelte';
   import SearchResults from '$lib/components/search/SearchResults.svelte';
-  import { buildMessageLinkPath } from '$lib/messageLinks';
+  import { buildMessageLinkPath } from '$lib/chatLinks';
   import { formatDateTime, timeFormatSettingsFor } from '$lib/utils/formatTime';
   import { TextInput } from '$lib/ui/form';
   import { m } from '$lib/i18n/messages';
@@ -49,10 +50,6 @@ in the active server store so browser Back can restore the current search.
     getStore: () => store,
     getInput: (query) => ({ query, order: store.order })
   });
-  $effect(() => {
-    void store.ensureStatus();
-  });
-
   function submit(event: SubmitEvent): void {
     event.preventDefault();
     search.submitNow();
@@ -73,7 +70,6 @@ in the active server store so browser Back can restore the current search.
   }
 
   function navigateToResult(result: MessageSearchResult): void {
-    // eslint-disable-next-line svelte/no-navigation-without-resolve -- buildMessageLinkPath() returns a resolved app route
     void goto(buildMessageLinkPath(serverId, result.roomId, result.id, result.threadRootEventId));
   }
 </script>
@@ -86,10 +82,10 @@ in the active server store so browser Back can restore the current search.
   <PaneContent fillHeight>
     <div class="flex min-h-0 flex-1 flex-col md:gap-6">
       <SearchAvailability
-        state={store.status.state}
-        checking={store.statusLoading && !store.statusLoaded}
-        error={store.statusError}
-        onRetry={() => void store.refreshStatus()}
+        state={store.availability.status.state}
+        checking={store.availability.statusLoading && !store.availability.statusLoaded}
+        error={store.availability.statusError}
+        onRetry={() => void store.availability.refreshStatus()}
         checkingClass="flex min-h-64 items-center justify-center text-muted"
       >
         {#snippet frame(content)}
@@ -117,7 +113,7 @@ in the active server store so browser Back can restore the current search.
             />
           </form>
 
-          {#if store.status.state === MessageSearchState.DEGRADED}
+          {#if store.availability.status.state === MessageSearchState.DEGRADED}
             <div class="mt-4">
               <Hint tone="warning">{m('search.degraded')}</Hint>
             </div>
@@ -137,24 +133,30 @@ in the active server store so browser Back can restore the current search.
                   onOpen={navigateToResult}
                 >
                   {#snippet headerMeta()}
+                    {@const roomFormat = serverScope.store.projection.rooms.get(result.roomId)?.room
+                      ?.format}
                     <a
                       class="min-w-0 truncate text-xs text-muted hover:text-text hover:underline"
-                      href={resolve('/chat/[serverId]/[roomId]', {
-                        serverId: serverIdToSegment(serverId),
-                        roomId: result.roomId
-                      })}
+                      href={conversationPath(serverId, result.roomId, { store: serverScope.store })}
                     >
                       {#if result.roomKind === RoomKind.DM}
                         {m('room.title.direct_message')}
+                      {:else if roomFormat === RoomFormat.CALL}
+                        <RoomName
+                          name={result.roomName ?? m('search.scope.room')}
+                          format={roomFormat}
+                          truncate
+                        />
                       {:else}
                         <bdi>#{result.roomName ?? m('search.scope.room')}</bdi>
                       {/if}
                     </a>
                     {#if result.createdAt}
+                      {@const timestamp = formatTimestamp(result.createdAt)}
                       <span class="text-xs text-muted" aria-hidden="true">·</span>
-                      <!-- eslint-disable svelte/no-navigation-without-resolve -- buildMessageLinkPath() returns a resolved app route -->
                       <a
                         class="min-w-0 truncate text-xs text-muted hover:text-text hover:underline"
+                        title={timestamp}
                         href={buildMessageLinkPath(
                           serverId,
                           result.roomId,
@@ -162,9 +164,8 @@ in the active server store so browser Back can restore the current search.
                           result.threadRootEventId
                         )}
                       >
-                        <time datetime={result.createdAt}>{formatTimestamp(result.createdAt)}</time>
+                        <time datetime={result.createdAt}>{timestamp}</time>
                       </a>
-                      <!-- eslint-enable svelte/no-navigation-without-resolve -->
                     {/if}
                   {/snippet}
                 </SearchResult>

@@ -7,8 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"hmans.de/chatto/internal/encryption"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/encryption"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 func TestMentionablesProjection_RetainsOnlyLoginDigestsAndShredReleasesHandle(t *testing.T) {
@@ -34,6 +34,8 @@ func TestMentionablesProjection_RetainsOnlyLoginDigestsAndShredReleasesHandle(t 
 	require.False(t, plaintextOwner)
 	require.False(t, p.Availability("alice", nil).Available)
 	p.dekResolver.keyWrapper = staticProjectionKeyWrapper{unwrapErr: errors.New("KMS unavailable")}
+	// The process cache still has the key. Drop it, as its lifetime does.
+	p.dekResolver.ForgetUser("U1")
 	err = p.Apply(userEvent("E1b", time.Now(), loginChanged(t, contentKey, "E1b", "U1", "Alice2")), 3)
 	require.ErrorContains(t, err, "KMS unavailable")
 	require.False(t, p.Availability("alice", nil).Available)

@@ -21,7 +21,6 @@ function items(...labels: string[]): Item[] {
 
 function renderPopup(props: {
   items: Item[];
-  selectKeys?: string[];
   onSelect?: (item: Item, key: string) => void;
   onClose?: () => void;
 }) {
@@ -32,7 +31,6 @@ function renderPopup(props: {
     props: {
       items: props.items,
       getKey: (i) => i.id,
-      selectKeys: props.selectKeys,
       onSelect: props.onSelect ?? (() => {}),
       onClose: props.onClose ?? (() => {}),
       testid: 'popup',
@@ -47,6 +45,28 @@ function activeLabel(container: HTMLElement): string | null {
 }
 
 describe('AutocompletePopup', () => {
+  it('Space remains available for typing after navigating suggestions', () => {
+    const onSelect = vi.fn();
+    const { component } = renderPopup({ items: items('a', 'b'), onSelect });
+    press(component, 'ArrowDown');
+    const { ev, handled } = press(component, ' ');
+    expect(handled).toBe(false);
+    expect(ev.defaultPrevented).toBe(false);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('does not accept a choice while an IME composition is active', () => {
+    const onSelect = vi.fn();
+    const { component } = renderPopup({ items: items('a'), onSelect });
+    const event = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      cancelable: true
+    });
+    expect(component.handleKeyDown(event)).toBe(false);
+    expect(event.defaultPrevented).toBe(false);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
   describe('rendering', () => {
     it('renders nothing when items list is empty', () => {
       const { container } = renderPopup({ items: [] });
@@ -66,6 +86,16 @@ describe('AutocompletePopup', () => {
   });
 
   describe('keyboard navigation', () => {
+    it('keeps the keyboard highlight until the pointer actually moves', () => {
+      const { container } = renderPopup({ items: items('a', 'b') });
+      const second = container.querySelectorAll('button')[1];
+      second.dispatchEvent(new MouseEvent('mouseenter'));
+      flushSync();
+      expect(activeLabel(container)).toBe('a');
+      second.dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+      flushSync();
+      expect(activeLabel(container)).toBe('b');
+    });
     it('ArrowDown advances to the next item and consumes the event', () => {
       const { container, component } = renderPopup({ items: items('a', 'b', 'c') });
       const { ev, handled } = press(component, 'ArrowDown');
@@ -79,6 +109,21 @@ describe('AutocompletePopup', () => {
       press(component, 'ArrowDown'); // -> b
       press(component, 'ArrowDown'); // wrap -> a
       expect(activeLabel(container)).toBe('a');
+    });
+
+    it.each([false, true])('Tab confirms the highlighted match (shift=%s)', (shiftKey) => {
+      const onSelect = vi.fn();
+      const { container, component } = renderPopup({ items: items('a', 'b', 'c'), onSelect });
+      press(component, 'ArrowDown');
+      const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, cancelable: true });
+      expect(component.handleKeyDown(event)).toBe(true);
+      flushSync();
+      expect(event.defaultPrevented).toBe(true);
+      expect(activeLabel(container)).toBe('b');
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ label: 'b' }),
+        'Tab'
+      );
     });
 
     it('ArrowUp moves to the previous item', () => {
@@ -120,7 +165,7 @@ describe('AutocompletePopup', () => {
   });
 
   describe('selection', () => {
-    it('Enter selects the current item by default', () => {
+    it('Enter selects the current item', () => {
       const onSelect = vi.fn();
       const { component } = renderPopup({ items: items('a', 'b'), onSelect });
       press(component, 'ArrowDown'); // -> b
@@ -129,24 +174,11 @@ describe('AutocompletePopup', () => {
       expect(ev.defaultPrevented).toBe(true);
     });
 
-    it('Tab selects by default and forwards the key used', () => {
+    it('Tab selects a sole match and forwards the key used', () => {
       const onSelect = vi.fn();
       const { component } = renderPopup({ items: items('a'), onSelect });
       press(component, 'Tab');
       expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ label: 'a' }), 'Tab');
-    });
-
-    it('respects custom selectKeys: Tab is ignored when only Enter is configured', () => {
-      const onSelect = vi.fn();
-      const { component } = renderPopup({
-        items: items('a'),
-        selectKeys: ['Enter'],
-        onSelect
-      });
-      const { ev, handled } = press(component, 'Tab');
-      expect(handled).toBe(false);
-      expect(ev.defaultPrevented).toBe(false);
-      expect(onSelect).not.toHaveBeenCalled();
     });
 
     it('clicking an item fires onSelect with the literal "click" key', async () => {
@@ -159,7 +191,7 @@ describe('AutocompletePopup', () => {
   });
 
   describe('scroll into view', () => {
-    // The popup's max-h-80 overflow lives in app.css (not loaded in component
+    // The popup's max-h-80 overflow lives in src/styles/ (not loaded in component
     // tests), so assert the behaviour directly: the selected item's element
     // gets scrollIntoView called on it whenever the selection moves.
     it('scrolls the newly selected item into view on keyboard navigation', () => {
@@ -173,7 +205,8 @@ describe('AutocompletePopup', () => {
         const active = container.querySelector<HTMLElement>('.menu-item-active');
         expect(activeLabel(container)).toBe('b');
         expect(spy).toHaveBeenCalledTimes(1);
-        expect(spy.mock.instances[0]).toBe(active);
+        // Scroll the complete row so attached variant controls remain visible.
+        expect(spy.mock.instances[0]).toBe(active?.closest('li'));
         expect(spy).toHaveBeenCalledWith({ block: 'nearest' });
       } finally {
         spy.mockRestore();

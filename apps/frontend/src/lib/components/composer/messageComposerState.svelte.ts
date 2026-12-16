@@ -1,4 +1,4 @@
-import { tick, untrack } from 'svelte';
+import { onDestroy, tick, untrack, type Snippet } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 import type { TimelineEventView } from '@chatto/client/timeline/timelineEvents';
 import type {
@@ -19,6 +19,7 @@ import type { ComposerSendMode } from '$lib/state/userPreferences.svelte';
 import { useDebounce } from '$lib/hooks/useDebounce.svelte';
 import { toast } from '$lib/ui/toast';
 import { m } from '$lib/i18n/messages';
+import { MAX_MESSAGE_ATTACHMENTS } from '@chatto/client/util/attachmentUpload';
 import { AttachmentsState } from './attachments.svelte';
 import { AutocompleteState, type MentionRole } from './autocomplete.svelte';
 import { DraftState, draftKey } from './draft.svelte';
@@ -30,10 +31,13 @@ import {
 } from './editorTypes';
 import { LinkPreviewState } from './linkPreviews.svelte';
 import { ComposerSubmissionState, type PreparedPost } from './submission.svelte';
+import type { DraftReplies } from '$lib/state/server/draftReplies';
 
 const emptyFormattingState: ComposerFormattingState = {
   bold: false,
   italic: false,
+  underline: false,
+  strikethrough: false,
   inlineCode: false,
   heading: false,
   bulletList: false,
@@ -48,8 +52,11 @@ export type MessageComposerApi = {
   insertQuote: (text: QuoteInsertionContent) => void;
 };
 
-export type RecentThreadRootCandidate = {
+/** The newest room root, when it has a thread the composer can suggest. */
+export type LatestThreadRootCandidate = {
   threadRootEventId: string;
+  /** Epoch milliseconds after which the composer stops suggesting the thread. */
+  expiresAt: number;
 };
 
 export type MessageComposerProps = {
@@ -75,20 +82,35 @@ export type MessageComposerProps = {
   threadsEncouraged?: boolean;
   /** Users that rank first in @mention autocomplete, such as thread participants. */
   mentionPriorityUserIds?: ReadonlySet<string>;
-  getRecentThreadRootCandidate?: () => RecentThreadRootCandidate | null;
+  /**
+   * The latest room thread to suggest above a room draft. The composer reads it
+   * reactively and hides the suggestion after `expiresAt`.
+   */
+  getLatestThreadRootCandidate?: () => LatestThreadRootCandidate | null;
+  /** Opens the suggested thread after the composer moved the room draft into it. */
+  onOpenLatestThread?: (threadRootEventId: string) => void;
   onThreadMessageSent?: (threadRootEventId: string, event: TimelineEventView | null) => void;
+  /**
+   * Inline status badges, such as the typing indicator. The composer places
+   * them before slow mode in a shared row on the input edge. Content must
+   * shrink to fit; it must not position itself absolutely. The disabled-input
+   * dimming does not apply to this row.
+   */
+  inputStatus?: Snippet;
 };
 
 type MessageComposerDependencies = {
+  draftReplies: DraftReplies;
   getRoomId: () => string;
   getThreadRootEventId: () => string | undefined;
   getCanPost: () => boolean;
   getCanAttach: () => boolean;
   getSlowModeBlocked: () => boolean;
+  /** Draw attention to the cooldown after an explicit blocked send attempt. */
+  onSlowModeBlocked?: () => void;
   getCanCreateThread: () => boolean;
   getCreateThreadRequired: () => boolean;
   getCreateThreadDefault: () => boolean;
-  getRecentThreadRootCandidate: () => RecentThreadRootCandidate | null;
   getAutoFocus: () => boolean;
   getComposerSendMode: () => ComposerSendMode;
   getPlaceholder: () => string | undefined;
@@ -100,6 +122,8 @@ type MessageComposerDependencies = {
   onPostError?: (error: unknown) => boolean;
   context: ComposerContext;
   getMembers: () => RoomMember[];
+  /** Read current account access state when rendering or selecting a mention. */
+  isUserDeactivated?: (userId: string) => boolean;
   getMentionPriorityUserIds: () => ReadonlySet<string> | undefined;
   membersStore: RoomMembersStore;
   mentionRolesStore: MentionRolesStore;
@@ -144,44 +168,36 @@ export class MessageComposerState {
   readonly #mentionSearchDebounce = useDebounce();
   #mentionSearchRequestId = 0;
   #editSeededForEvent = '';
-  /** Draft key of the room or thread the composer currently shows. */
-  #shownDraftKey = '';
   #autocompleteRoomId = '';
   #insertedQuoteRequestId = 0;
   #focusRequested = false;
   #threadCreationPolicyKey = '';
-  #threadDestinationChoicePending = false;
-  pendingThreadDestinationConfirmation = $state<{
-    post: PreparedPost;
-    candidate: RecentThreadRootCandidate;
-  } | null>(null);
+  #cancelPreviewDetection: (() => void) | undefined;
 
   constructor(dependencies: MessageComposerDependencies) {
     this.#dependencies = dependencies;
+    dependencies.context.focus = () => this.focus();
+    onDestroy(() => {
+      dependencies.context.focus = undefined;
+      this.#cancelPreviewDetection?.();
+      this.attachments.cancelVideoPreparation();
+      this.draft.stashFiles(this.attachments.filesWithUrls);
+    });
     this.attachments = new AttachmentsState(() => dependencies.serverInfo);
     this.linkPreviews = new LinkPreviewState(dependencies.getLinkPreviewAPI);
-    this.autocomplete = new AutocompleteState(
-      () => this.editorApi,
-      () => this.mentionCandidates,
-      () => this.mentionRoles,
-      () => this.mentionPriorityUserIds
-    );
+    this.autocomplete = new AutocompleteState(() => this.editorApi, { rooms: true });
     this.submission = new ComposerSubmissionState({
       getAPI: dependencies.getMessageAPI,
       getMentionRoleStatus: () => dependencies.mentionRolesStore.status,
       loadMentionRoles: () => dependencies.mentionRolesStore.load(),
       getMentionRoleNames: () => this.mentionRoles.map((role) => role.name),
       onPostSuccess: (post, event) => this.#handlePostSuccess(post, event),
-      onPostError: dependencies.onPostError,
-      onEditSuccess: (input) => this.#handleEditSuccess(input)
+      onPostError: dependencies.onPostError
     });
 
     void dependencies.mentionRolesStore.load();
     this.#synchronizeMentionSearch();
-    this.#synchronizeEditState();
     this.#synchronizeDraft();
-    this.#synchronizeDraftText();
-    this.#synchronizeLinkPreviews();
     this.#synchronizeAttachmentPermission();
     this.#synchronizeThreadCreationPolicy();
     this.#synchronizeAutoFocus();
@@ -206,10 +222,15 @@ export class MessageComposerState {
   }
 
   get mentionCandidates(): RoomMember[] {
-    const members = this.#dependencies.getMembers();
+    const active = (member: RoomMember) =>
+      !(this.#dependencies.isUserDeactivated?.(member.id) ?? member.deactivated);
+    const members = this.#dependencies.getMembers().filter(active);
     if (this.mentionSearchMembers.length === 0) return members;
     const loadedIds = new SvelteSet(members.map((member) => member.id));
-    return [...members, ...this.mentionSearchMembers.filter((member) => !loadedIds.has(member.id))];
+    return [
+      ...members,
+      ...this.mentionSearchMembers.filter((member) => !loadedIds.has(member.id) && active(member))
+    ];
   }
 
   get draftKey(): string {
@@ -236,20 +257,38 @@ export class MessageComposerState {
     );
   }
 
+  /** A send only makes the editor read-only, so it keeps the on-screen keyboard. */
+  get editorEditable(): boolean {
+    return this.#dependencies.getCanPost() || this.isEditing;
+  }
+
   get inputDisabled(): boolean {
-    return this.submission.loading || (!this.#dependencies.getCanPost() && !this.isEditing);
+    return this.submission.loading || !this.editorEditable;
   }
 
   get hasSendableAttachments(): boolean {
     return this.#dependencies.getCanAttach() && this.attachments.selectedFiles.length > 0;
   }
 
+  /**
+   * Moves the room draft, with its attachments, into the draft of the given
+   * thread. The thread composer loads it when the thread opens. Call only when
+   * `canSubmit` is true, so no attachment is still being prepared.
+   */
+  moveDraftToThread(threadRootEventId: string): void {
+    const targetKey = draftKey(this.#dependencies.getRoomId(), threadRootEventId);
+    this.draft.appendTo(targetKey, this.message, this.attachments.takeAll());
+    this.draft.clearText();
+    this.#resetEditor();
+    this.linkPreviews.clear();
+  }
+
+  /** Allow send attempts during cooldown so submit can explain the block. */
   get canSubmit(): boolean {
     return (
       !this.submission.loading &&
       !this.submission.roleMentionCheckLoading &&
       !this.inputDisabled &&
-      (this.isEditing || !this.#dependencies.getSlowModeBlocked()) &&
       this.attachments.pendingCount === 0 &&
       (hasVisibleContent(this.message) || this.hasSendableAttachments || this.isEditing)
     );
@@ -270,7 +309,42 @@ export class MessageComposerState {
     await this.attachments.stageFiles(files);
   }
 
+  /** Commit the complete text and prepared images together, using the current room limits. */
+  acceptShare(text: string, files: File[]): boolean {
+    if (
+      this.inputDisabled ||
+      this.isEditing ||
+      (files.length && !this.#dependencies.getCanAttach())
+    ) {
+      toast.error(m('common.action_unavailable'));
+      return false;
+    }
+    if (files.length > this.attachments.availableSlots) {
+      toast.error(m('composer.upload.too_many', { max: MAX_MESSAGE_ATTACHMENTS }));
+      return false;
+    }
+    if (this.attachments.validateFiles(files).length !== files.length) return false;
+
+    const items = this.attachments.filesToPreviewItems(files);
+    if (text) {
+      const previous = this.message;
+      const message = previous ? previous + '\n\n' + text : text;
+      try {
+        this.editorApi?.setContent(message);
+        this.#setMessage(message);
+      } catch (error) {
+        for (const item of items) URL.revokeObjectURL(item.url);
+        this.editorApi?.setContent(previous);
+        throw error;
+      }
+    }
+    this.attachments.filesWithUrls = [...this.attachments.filesWithUrls, ...items];
+    this.focus();
+    return true;
+  }
+
   focus(): void {
+    if (this.inputDisabled) return;
     const api = this.editorApi;
     if (!api) {
       this.#focusRequested = true;
@@ -278,8 +352,9 @@ export class MessageComposerState {
     }
 
     this.#focusRequested = false;
+    // Let the action sheet unmount and restore its old focus before focusing the editor.
     tick().then(() => {
-      if (this.editorApi === api) api.focus();
+      if (this.editorApi === api && !this.inputDisabled) api.focus();
     });
   }
 
@@ -307,47 +382,17 @@ export class MessageComposerState {
       this.submission.roleMentionCheckLoading ||
       this.submission.roleMentionConfirmationLoading ||
       this.submission.pendingRoleMentionConfirmation ||
-      this.pendingThreadDestinationConfirmation ||
       this.inputDisabled ||
-      (!this.isEditing && this.#dependencies.getSlowModeBlocked()) ||
       this.attachments.pendingCount > 0
     ) {
       return;
     }
+    if (!this.isEditing && this.#dependencies.getSlowModeBlocked()) {
+      this.#dependencies.onSlowModeBlocked?.();
+      this.focus();
+      return;
+    }
     await (this.isEditing ? this.#editMessage() : this.#createMessage());
-  }
-
-  cancelThreadDestinationConfirmation(): void {
-    if (this.#threadDestinationChoicePending) return;
-    this.pendingThreadDestinationConfirmation = null;
-  }
-
-  async postInRecentThread(): Promise<void> {
-    const pending = this.pendingThreadDestinationConfirmation;
-    if (!pending || this.#threadDestinationChoicePending) return;
-    this.#threadDestinationChoicePending = true;
-    this.pendingThreadDestinationConfirmation = null;
-    try {
-      await this.submission.requestPost({
-        ...pending.post,
-        threadRootEventId: pending.candidate.threadRootEventId,
-        createThread: false
-      });
-    } finally {
-      this.#threadDestinationChoicePending = false;
-    }
-  }
-
-  async postAsNewRoot(): Promise<void> {
-    const pending = this.pendingThreadDestinationConfirmation;
-    if (!pending || this.#threadDestinationChoicePending) return;
-    this.#threadDestinationChoicePending = true;
-    this.pendingThreadDestinationConfirmation = null;
-    try {
-      await this.submission.requestPost(pending.post);
-    } finally {
-      this.#threadDestinationChoicePending = false;
-    }
   }
 
   cancelEdit(): void {
@@ -356,15 +401,27 @@ export class MessageComposerState {
   }
 
   handleEditorKeyDown(event: KeyboardEvent): boolean {
+    if (this.submission.loading) {
+      // The editor keeps focus during a send. Swallow plain keys, so they can
+      // neither edit the draft nor start an edit. Let shortcuts, Tab, Escape,
+      // and IME input through.
+      const passThrough =
+        event.isComposing ||
+        event.ctrlKey ||
+        event.metaKey ||
+        ['Tab', 'Escape'].includes(event.key);
+      return !passThrough;
+    }
     if (this.autocomplete.emoji?.query && this.autocomplete.emojiRef?.handleKeyDown(event)) {
       return true;
     }
     if (this.autocomplete.mention?.query && this.autocomplete.mentionRef?.handleKeyDown(event)) {
       return true;
     }
+    if (this.autocomplete.room && this.autocomplete.roomRef?.handleKeyDown(event)) {
+      return true;
+    }
     if (event.key === 'Enter' && this.#handleEnter(event)) return true;
-    if (event.key === 'Tab' && this.autocomplete.handleTabCompletion(event)) return true;
-    if (event.key !== 'Tab') this.autocomplete.resetTabCompletion();
     if (event.key === 'Escape' && this.#handleEscape()) return true;
     if (event.key === 'ArrowUp' && this.#editLastMessage()) return true;
     return false;
@@ -372,7 +429,7 @@ export class MessageComposerState {
 
   handleEditorUpdate(text: string): void {
     const changed = text !== this.message;
-    this.message = text;
+    this.#setMessage(text);
     if (changed) this.#dependencies.getCallbacks().onTyping?.();
     this.autocomplete.update();
   }
@@ -404,28 +461,7 @@ export class MessageComposerState {
     });
   }
 
-  #synchronizeEditState(): void {
-    $effect(() => {
-      const eventId = this.editState.eventId;
-      const originalBody = this.editState.originalBody;
-      const api = this.editorApi;
-      if (eventId && this.#editSeededForEvent !== eventId) {
-        this.#editSeededForEvent = eventId;
-        this.autocomplete.reset();
-        this.draft.clearText();
-        this.message = originalBody;
-        this.alsoSendToChannel = this.editState.channelEchoEventId !== null;
-        api?.setContent(originalBody);
-        tick().then(() => api?.focus('end'));
-        this.attachments.clear();
-        this.linkPreviews.clear();
-      } else if (this.#editSeededForEvent && !eventId) {
-        this.#resetEditor();
-        this.#editSeededForEvent = '';
-      }
-    });
-  }
-
+  /** Apply a route or edit transition once, before the editor receives its text. */
   #synchronizeDraft(): void {
     $effect(() => {
       const roomId = this.#dependencies.getRoomId();
@@ -433,38 +469,56 @@ export class MessageComposerState {
         this.#autocompleteRoomId = roomId;
         this.autocomplete.resetForRoom();
       }
-      // A reused composer drops its edit when it moves to another room or thread.
-      if (this.#shownDraftKey !== this.draftKey) {
-        if (this.#shownDraftKey && this.isEditing) this.#dropEdit();
-        this.#shownDraftKey = this.draftKey;
+      const key = this.draftKey;
+      const changedDraft = this.draft.key !== key;
+      if (changedDraft && this.draft.key) {
+        // Transfer the old draft's files once. Later attachment edits belong
+        // to the new draft and must not retrigger this route transition.
+        this.draft.stashFiles(untrack(() => this.attachments.filesWithUrls));
+        if (this.isEditing) this.#dropEdit();
       }
-      if (this.isEditing) {
-        this.draft.switchKey(this.draftKey);
-        this.attachments.restore([]);
+
+      const eventId = this.editState.eventId;
+      if (eventId) {
+        if (this.#editSeededForEvent === eventId) return;
+        if (changedDraft) this.draft.switchKey(key);
+        this.#editSeededForEvent = eventId;
+        this.autocomplete.reset();
+        this.draft.clearText();
+        const originalBody = this.editState.originalBody;
+        this.#setMessage(originalBody);
+        this.alsoSendToChannel = this.editState.channelEchoEventId !== null;
+        const api = this.editorApi;
+        api?.setContent(originalBody);
+        tick().then(() => api?.focus('end'));
+        this.attachments.clear();
+        this.linkPreviews.clear();
         return;
       }
-      const draftMessage = this.draft.switchKey(this.draftKey);
-      this.message = draftMessage;
+
+      if (!changedDraft && !this.#editSeededForEvent) return;
+      if (this.#editSeededForEvent) this.#resetEditor();
+      this.#editSeededForEvent = '';
+      const draftMessage = this.draft.switchKey(key);
+      this.#setMessage(draftMessage);
       this.editorApi?.setContent(draftMessage);
       this.attachments.restore(untrack(() => this.draft.takeFiles()));
-      return () => this.draft.stashFiles(untrack(() => this.attachments.filesWithUrls));
     });
   }
 
-  #synchronizeDraftText(): void {
-    $effect(() => {
-      void this.draftKey;
-      if (!this.isEditing) this.draft.persistText(this.message);
-    });
-  }
-
-  #synchronizeLinkPreviews(): void {
-    $effect(() => this.linkPreviews.scheduleDetection(this.message, this.isEditing));
+  /** Apply text changes together, including restored drafts and editor commands. */
+  #setMessage(text: string): void {
+    if (!this.isEditing) this.draft.persistText(text);
+    this.message = text;
+    this.#cancelPreviewDetection = this.linkPreviews.scheduleDetection(text, this.isEditing);
   }
 
   #synchronizeAttachmentPermission(): void {
     $effect(() => {
-      if (!this.#dependencies.getCanAttach() && this.attachments.filesWithUrls.length > 0) {
+      if (
+        !this.#dependencies.getCanAttach() &&
+        (this.attachments.filesWithUrls.length > 0 || this.attachments.pendingCount > 0)
+      ) {
         this.attachments.clear();
       }
     });
@@ -535,7 +589,7 @@ export class MessageComposerState {
 
   #resetEditor(): void {
     this.autocomplete.reset();
-    this.message = '';
+    this.#setMessage('');
     this.alsoSendToChannel = false;
     this.createThread =
       this.#dependencies.getCanCreateThread() &&
@@ -548,6 +602,7 @@ export class MessageComposerState {
     const activeDraftWasSent = this.draftKey === post.draftKey;
     const stashedFiles = this.draft.discardFiles(post.draftKey);
     this.draft.clearText(post.draftKey);
+    this.#dependencies.draftReplies.clearDraft(post.draftKey);
     if (activeDraftWasSent) {
       const api = this.editorApi;
       this.#resetEditor();
@@ -561,8 +616,8 @@ export class MessageComposerState {
       }
       this.#dependencies.context.scrollState.requestScrollToBottom();
       this.#dependencies.context.replyState.cancelReply();
-      // Submission clears loading after this callback. Wait for the editor to
-      // become editable again before restoring the caret for the next message.
+      // Submission clears loading after this callback. Wait for that before
+      // restoring the caret, for example after a send from the focused Send button.
       void tick().then(() => {
         if (
           api &&
@@ -583,14 +638,6 @@ export class MessageComposerState {
   #dropEdit(): void {
     this.#editSeededForEvent = '';
     this.alsoSendToChannel = false;
-    this.editState.cancelEdit();
-  }
-
-  #handleEditSuccess(input: UpdateMessageInput): void {
-    // A room or thread switch can cancel the edit while its save is in flight.
-    // The composer then shows another draft or edit, so keep it.
-    if (this.editState.eventId !== input.eventId) return;
-    this.#resetEditor();
     this.editState.cancelEdit();
   }
 
@@ -615,14 +662,6 @@ export class MessageComposerState {
           !this.#dependencies.getThreadRootEventId() &&
           this.createThread)
     };
-    const candidate =
-      post.threadRootEventId === null && post.inReplyTo === null
-        ? this.#dependencies.getRecentThreadRootCandidate()
-        : null;
-    if (candidate) {
-      this.pendingThreadDestinationConfirmation = { post, candidate };
-      return;
-    }
     await this.submission.requestPost(post);
   }
 
@@ -644,7 +683,17 @@ export class MessageComposerState {
     if (body) input.body = body;
     // Omit unchanged placement so text edits do not request echo authority.
     if (echoStateChanged) input.alsoSendToChannel = this.alsoSendToChannel;
-    await this.submission.editMessage(input);
+    const api = this.editorApi;
+    const draftKey = this.draftKey;
+    const saved = await this.submission.editMessage(input);
+    // A room or thread switch can cancel the edit while its save is in flight.
+    // Keep any draft or edit that has since taken its place.
+    if (!saved || this.draftKey !== draftKey || this.editState.eventId !== eventId) return;
+    this.cancelEdit();
+    // Submission has cleared loading, so the editor accepts input again.
+    if (api && this.editorApi === api && !this.inputDisabled) {
+      api.focus();
+    }
   }
 
   #handleEnter(event: KeyboardEvent): boolean {
@@ -654,7 +703,7 @@ export class MessageComposerState {
     const usesModifier = event.metaKey || event.ctrlKey;
     if (this.#dependencies.getComposerSendMode() === 'modifier-enter') {
       if (!usesModifier) return false;
-      if (this.canSubmit) void this.submit();
+      if (!event.repeat && this.canSubmit) void this.submit();
       return true;
     }
 
@@ -663,7 +712,7 @@ export class MessageComposerState {
       return true;
     }
     if (prefersTouchActions()) return false;
-    if (this.canSubmit) void this.submit();
+    if (!event.repeat && this.canSubmit) void this.submit();
     return true;
   }
 

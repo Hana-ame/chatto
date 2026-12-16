@@ -1,24 +1,65 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
-	"hmans.de/chatto/internal/pb/chatto/core/runtime_state/v1"
 	"io"
 	"sync"
 	"testing"
 	"time"
 
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
+	runtimestatev1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"github.com/charmbracelet/log"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/push"
-	"hmans.de/chatto/internal/testutil"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/push"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 )
+
+func TestLogPushTestDelivery(t *testing.T) {
+	const endpoint = "https://example.test/private-subscription"
+	for _, tc := range []struct {
+		outcome string
+		result  push.SendResult
+	}{
+		{"accepted", push.SendResult{Success: true, HTTPStatus: 201}},
+		{"provider_rejected", push.SendResult{HTTPStatus: 403}},
+		{"subscription_gone", push.SendResult{Gone: true, HTTPStatus: 410}},
+		{"timeout", push.SendResult{Error: context.DeadlineExceeded}},
+		{"canceled", push.SendResult{Error: context.Canceled}},
+		{"request_failed", push.SendResult{Error: errors.New("private-subscription")}},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := log.New(&buf)
+			logger.SetFormatter(log.JSONFormatter)
+			tc.result.Endpoint = endpoint
+			logPushTestDelivery(logger, 2, &tc.result)
+			var fields map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &fields); err != nil {
+				t.Fatal(err)
+			}
+			if fields["outcome"] != tc.outcome || fields["subscription_count"] != float64(2) || fields["endpoint_hash"] != push.EndpointLogID(endpoint) {
+				t.Fatalf("unexpected delivery log: %v", fields)
+			}
+			status, hasStatus := fields["http_status"]
+			if hasStatus != (tc.result.HTTPStatus != 0) || hasStatus && status != float64(tc.result.HTTPStatus) {
+				t.Fatalf("unexpected HTTP status: %v", fields)
+			}
+			if bytes.Contains(buf.Bytes(), []byte("private-subscription")) {
+				t.Fatal("log disclosed subscription data")
+			}
+		})
+	}
+}
 
 type recordingNotificationPushSender struct {
 	mu        sync.Mutex
@@ -53,6 +94,73 @@ func TestNotificationPushCustomDomain(t *testing.T) {
 	want := "https://custom.example.test/chat/-/" + occurrence.GetSignal().GetDirectMessageReceived().GetMessage().GetRoomId()
 	if sender.payload[0].URL != want {
 		t.Fatalf("URL = %q, want %q", sender.payload[0].URL, want)
+	}
+}
+
+func TestNotificationAlertHandlerUsesRecipientTimePreferences(t *testing.T) {
+	chattoCore, ctx, recipient, actor, occurrence := notificationPushFixture(t, 1)
+	message := occurrence.GetSignal().GetDirectMessageReceived().GetMessage()
+	if err := chattoCore.EditMessage(ctx, actor.Id, core.KindDM, message.GetRoomId(), message.GetEventId(),
+		"Winter: <t:1767268800:F>. Summer: <t:1782907200:F>."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chattoCore.UpdateUserSettings(ctx, actor.Id, core.UserSettingsInput{
+		Timezone:   new("America/New_York"),
+		TimeFormat: evtv1.TimeFormat_TIME_FORMAT_12H.Enum(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chattoCore.SavePushSubscription(ctx, recipient.Id, "https://push.example.test/timezone", "key", "auth", "browser"); err != nil {
+		t.Fatal(err)
+	}
+
+	const utcPreview = "Winter: 2026-01-01 12:00 UTC. Summer: 2026-07-01 12:00 UTC."
+	for _, tt := range []struct {
+		name     string
+		settings core.UserSettingsInput
+		want     string
+	}{
+		{name: "unset", want: utcPreview},
+		{
+			name:     "private zone with 12-hour time",
+			settings: core.UserSettingsInput{Timezone: new("Europe/Berlin"), TimeFormat: evtv1.TimeFormat_TIME_FORMAT_12H.Enum()},
+			want:     "Winter: 2026-01-01 1:00 PM UTC+01:00. Summer: 2026-07-01 2:00 PM UTC+02:00.",
+		},
+		{
+			name:     "same zone with 24-hour time",
+			settings: core.UserSettingsInput{TimeFormat: evtv1.TimeFormat_TIME_FORMAT_24H.Enum()},
+			want:     "Winter: 2026-01-01 13:00 UTC+01:00. Summer: 2026-07-01 14:00 UTC+02:00.",
+		},
+		{
+			name:     "browser default zone with 12-hour time",
+			settings: core.UserSettingsInput{Timezone: new(""), TimeFormat: evtv1.TimeFormat_TIME_FORMAT_12H.Enum()},
+			want:     "Winter: 2026-01-01 12:00 PM UTC. Summer: 2026-07-01 12:00 PM UTC.",
+		},
+		{
+			name:     "server-local zone falls back to UTC",
+			settings: core.UserSettingsInput{Timezone: new("Local"), TimeFormat: evtv1.TimeFormat_TIME_FORMAT_24H.Enum()},
+			want:     utcPreview,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.settings.Timezone != nil || tt.settings.TimeFormat != nil {
+				if _, err := chattoCore.UpdateUserSettings(ctx, recipient.Id, tt.settings); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sender := &recordingNotificationPushSender{results: func(subscriptions []*runtimestatev1.PushSubscription) []*push.SendResult {
+				return []*push.SendResult{{Endpoint: subscriptions[0].GetEndpoint(), Success: true}}
+			}}
+			if err := notificationAlertHandler(chattoCore, config.ChattoConfig{}, sender, log.New(io.Discard))(ctx, occurrence); err != nil {
+				t.Fatal(err)
+			}
+			if len(sender.payload) != 1 {
+				t.Fatalf("payload count = %d, want 1", len(sender.payload))
+			}
+			if got := sender.payload[0].Body; got != tt.want {
+				t.Errorf("body = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -115,7 +223,7 @@ func setupNotificationPushTestCore(t *testing.T) (*core.ChattoCore, context.Cont
 	return chattoCore, ctx
 }
 
-func notificationPushFixture(t *testing.T, messageCount int) (*core.ChattoCore, context.Context, *evtv1.User, *evtv1.User, *notificationv1.NotificationOccurrence) {
+func notificationPushFixture(t *testing.T, messageCount int) (*core.ChattoCore, context.Context, *readmodel.User, *readmodel.User, *notificationv1.NotificationOccurrence) {
 	t.Helper()
 	chattoCore, ctx := setupNotificationPushTestCore(t)
 	alice, err := chattoCore.CreateUser(ctx, core.SystemActorID, "push-handler-alice", "Alice", "password")

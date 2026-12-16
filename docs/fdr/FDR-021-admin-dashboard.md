@@ -1,7 +1,7 @@
 # FDR-021: Admin Dashboard & System Monitoring
 
 **Status:** Active
-**Last reviewed:** 2026-09-27
+**Last reviewed:** 2026-11-01
 
 ## Overview
 
@@ -9,16 +9,28 @@ The server-management section gives owners and admins visibility into the server
 
 ## Behavior
 
+- Room General settings have four independent forms: name and description,
+  visibility, Slow Mode, and Threading Mode. Each form has Save changes and
+  Discard changes. Editing a control does not save it. Save sends only that
+  form's changed fields; Discard restores its latest saved values. A failed
+  save keeps the draft. Remote updates preserve edited fields and update
+  untouched fields. Navigating away with unsaved changes opens an in-app
+  confirmation dialog. Closing or reloading the tab uses the browser's native
+  warning; drafts do not survive a reload. Loss of permission removes the editor.
 - Management UI lives under `/chat/[serverId]/manage/`. Server-wide pages live below `/manage/server/`; individual room and room-group settings use sibling resource routes.
 - Legacy `/chat/[serverId]/server-admin/...` deep links permanently redirect to their equivalent management routes so bookmarks and shared links continue to work.
-- Every member can open Settings from the primary server navigation. The server sidebar then shows a unified Settings sidebar with three collapsible groups: App preferences, Your account, and Server configuration. It also shows a Back to Server action. App preferences apply to all servers. Your account and Server configuration apply to the server named in the Settings header. Server configuration contains only the destinations that the viewer can use. Settings opens the first permitted server-wide destination. If there is no permitted destination, Settings opens the member's Profile.
+- Every member can open Settings from the primary server navigation. The server sidebar then shows a unified Settings sidebar with three collapsible groups: App preferences, Your account, and Server configuration. It also shows a Back to Server action. App preferences apply to all servers. Your account and Server configuration apply to the server named in the Settings header. Server configuration links to the pages the viewer can use. While Shield Mode is off, it also shows buttons for pages the server says the viewer can unlock. These buttons open the role picker. The gear and Settings entry open Overview. This page lists the available destinations as a grid, in the same groups and order as the sidebar. On narrow screens, cards form one column, with artwork on the left and text on the right. If Shield Mode is available but inactive and the grid has no shield-marked pages, a notice directs the user to the shield button beside their name. The grid updates when effective permissions change.
+- With no authenticated server, the Application Header gear opens Settings Overview with the same sidebar and cards. Only the collapsible App preferences group is available. It contains Appearance, Language, Composer, and Updates when the desktop app provides it. Pages that need a server session are not shown. The sidebar remembers whether the group is collapsed.
 - Delegated managers enter a specific room or room group through its contextual settings action. Resource pages use effective scoped permissions and do not imply access to unrelated server-management pages.
 - **Users page** — paginated list of all server members with login, primary
   verified email, roles, and verification status. The API identifies the
   primary email explicitly instead of relying on address order. Admins can edit
   profiles, assign roles, suspend, or delete users when they hold the relevant
   permission.
+- **Jobs page** — users with `server.manage` can inspect background jobs and retry eligible failures. See [FDR-056](FDR-056-background-jobs.md).
 - **System Info page** — owner-only page showing backing message-broker connection status, storage account limits and current usage, stream/consumer health, known durable-worker queue health, projection health (lag, entry counts, and rough memory estimates), and `AdminDiagnosticsService.GetSystemInfo` stats (user count, channel room count, DM room count).
+- The System Info page has five tabs, each with its own route: Overview, Streams, Projections, Workers, and LiveKit. The LiveKit tab is hidden when the server does not report LiveKit status. All tabs use one diagnostics snapshot. A refresh action in the page header reads a new snapshot.
+- The Overview tab starts with a health summary: one overall status and one row for each check (broker connection, projections, background workers, backlog, account limits, and calls when LiveKit is configured). Below it are the user, room, event, and stored-data counts, account usage against each limit, and the broker connection. A check whose details are on a different tab links to that tab. A tab shows a status dot when one of its checks reports a warning or a problem, so a problem stays visible from every tab.
 - **Audit log page** — chronological diagnostic event-log view for forensic review, grouped by event creation date. The list view uses `AdminEventLogService.ListEvents`; the detail view uses `AdminEventLogService.GetEvent` to show sanitized payload JSON for human inspection. Password verifiers are omitted.
 - The audit log UI can be filtered by exact event type and exact actor ID. Event type suggestions come from the admin event-log API; the actor field reuses the server member lookup but still accepts synthetic actor IDs such as `system:bootstrap`. The API also supports inclusive created-at bounds for callers, but the server-management page does not expose time-range controls.
 - The audit/event-log API returns `totalCount` as a 64-bit value because it reflects retained stream message counts, which can exceed 32-bit integer range on long-running servers.
@@ -84,6 +96,33 @@ even if its durable consumer remains retained.
 **Why:** Room and room-group permissions can be delegated without granting server-wide administration. A resource-oriented management area gives those managers a direct destination without creating a separate top-level settings section for every manageable resource.
 **Tradeoff:** The unified Settings shell cannot assume that each viewer has the same Server configuration navigation. It must get navigation and access from the selected resource and the viewer's effective capabilities. It must also keep App preferences and account settings available.
 
+### 9. The health summary flags lasting conditions only
+
+**Decision:** The System Info health summary raises a check above OK only for a lasting condition:
+
+- The broker connection is lost.
+- A projection failed.
+- A required durable worker is stalled or missing.
+- JetStream account usage is at or above 75% of a limit (warning) or 90% (critical).
+
+Projection lag, consumer backlog, and unconfirmed workers appear as details of an OK check. When the server does not report the data for a check, the check shows as unknown. Unknown checks do not change the overall status. If JetStream consumer state is not available, the workers check is unknown.
+
+Account storage usage counts a copy on each stream replica. When a file stream has more than one replica, the page also shows the data size of the file streams.
+
+**Why:** A snapshot often catches normal, short backlog or lag. If those raised warnings, operators would learn to ignore the summary. Lasting conditions need action, so they are the only ones that change the status.
+**Tradeoff:** Lag that continues for a long time does not raise a warning by itself. Operators must compare snapshots or use metrics to see it. The broker and projection checks describe only the replica that handled the request (see the open question below).
+
+### 10. Explicit submission for room settings
+
+**Decision:** Each form on the room General page requires explicit submission,
+including forms with a single setting. Saving one form does not save or reset
+another. Other administrative forms will migrate separately; membership,
+permission, and archive/delete actions are outside this change.
+**Why:** Managers can inspect and revise a selection before it changes room
+behaviour. A clear action scope prevents a save from committing unrelated edits.
+**Tradeoff:** A change needs an extra action. Unsaved drafts require a warning
+when the manager leaves the page.
+
 ## Permissions
 
 - `admin.view-users` — gates user-management views, admin-only affordances, and user-sensitive fields such as other users' verified email addresses and login cooldowns. The underlying `server.members` directory query remains authenticated-user visible; see FDR-025.
@@ -94,8 +133,7 @@ even if its durable consumer remains retained.
 - `room.manage` — gates general room and room-group settings at the effective resource scope; server-scope grants also gate global room-group creation and ordering.
 - `user.manage-accounts` — gates user creation, cross-user identity edits of humans, password resets, verified-email attachment, and login-cooldown resets.
 
-These administrative permissions and owner-only diagnostics require active
-privileged mode for a human session. The server configuration entry remains
+A protected role grants these permissions when selected in Shield Mode. Owner-only diagnostics require the selected owner role. The server configuration entry remains
 discoverable from entitlement while protected pages and actions use effective
 permissions.
 
@@ -107,3 +145,4 @@ permissions.
 ## Open Questions
 
 - A more sensitive operator-only surface for raw storage inspection or content moderation would need its own permission and audit model. Not currently planned.
+- The broker connection and projection diagnostics come from the replica that handled the request. With more than one replica, the page cannot show the state of the others. Issue #2857 proposes per-replica health records in a KV bucket.

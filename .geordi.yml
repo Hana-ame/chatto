@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: 2026 ChattoCorp GmbH
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+setup: mise setup
+# Each server task listens on named ports of its own. The `chatto` task uses its port
+# and the spare workspace ports from GEORDI_PORT, with the offsets of the
+# `[env]` section of mise.toml.
+#
+# The "Chatto (Full)" and "Full stack" tasks run the services of
+# `mise dev-full` one by one.
+# tools/geordi-dev-stack.sh gives every one of them the named ports of all the
+# others, so each service can be started, stopped, and restarted alone.
+# The chatto and full-stack Chatto tasks use the same NATS port and data
+# directory, so only one of them runs at a time.
+tasks:
+  chatto:
+    label: Chatto
+    command: CHATTO_DEV_CHATTO_PORT_OVERRIDE=$PORT CHATTO_DEV_CHATTO_URL_OVERRIDE=http://localhost:$PORT mise dev
+    ports: [chatto]
+    url: http://localhost:{chatto}/
+    default: true
+  chatto-full:
+    label: Chatto (Full)
+    command: tools/geordi-dev-stack.sh dev-stack-chatto
+    ports: [chatto-full]
+    needs: [mailpit, livekit, authling]
+    url: http://localhost:{chatto-full}/
+  authling-open:
+    label: Authling
+    url: http://localhost:{authling}/
+  mailpit:
+    label: Full stack / Mailpit
+    command: tools/geordi-dev-stack.sh dev-stack-mailpit
+    ports: [mailpit, smtp]
+    url: http://localhost:{mailpit}/
+  livekit:
+    label: Full stack / LiveKit
+    command: tools/geordi-dev-stack.sh dev-stack-livekit
+    ports: [livekit, livekit-rtc]
+  authling:
+    label: Full stack / Authling
+    command: tools/geordi-dev-stack.sh dev-stack-authling
+    ports: [authling]
+    needs: [mailpit]
+  runling-bot:
+    label: Full stack / Runling bot
+    command: tools/geordi-dev-stack.sh dev-stack-runling-bot
+    ports: [runling]
+    needs: [chatto-full]
+    url: http://localhost:{runling}/
+  desktop:
+    label: Chatto Desktop / Run from source
+    command: CHATTO_DESKTOP_DEV_PROFILE="$PWD/.context/desktop-profile" mise desktop-dev
+  desktop-full:
+    label: Chatto Desktop / Run with local voice server
+    command: CHATTO_DESKTOP_DEV_PROFILE="$PWD/.context/desktop-profile" mise desktop-dev
+    needs: [chatto-full]
+  docs:
+    label: Docs website
+    command: mise dev-docs-website -- --port "$PORT"
+    ports: [docs]
+    url: http://localhost:{docs}/
+  whatto:
+    label: Whatto Chatto
+    command: mise dev-whatto-chatto -- --port "$PORT" --strictPort
+    ports: [whatto]
+    url: http://localhost:{whatto}/
+  storybook:
+    label: Storybook
+    command: STORYBOOK_PORT=$PORT mise storybook
+    ports: [storybook]
+    url: http://localhost:{storybook}/
+
+sections:
+  - path: proto
+    title: Chatto protocols
+  - path: cli
+    title: Chatto server and CLI
+  - path: packages/api-types
+    title: Chatto API types
+  - path: packages/chatto-client
+    title: Chatto client SDK
+  - path: apps/frontend
+    title: Chatto web app
+  - path: apps/frontend/messages
+    title: Translations
+  - path: apps/desktop
+    title: Chatto Desktop
+  - path: apps/mobile
+    title: Chatto Mobile
+  - path: authling
+    title: Authling
+  - path: packages/runling
+    title: Runling
+  - path: packages/translatto
+    title: Translatto
+  - path: pkg
+    title: Shared Go modules
+  - path: docs
+    title: Architecture and project docs
+  - path: apps/docs-website
+    title: Documentation website
+  - path: apps/whatto-chatto
+    title: Whatto Chatto
+
+# The steps of the `bazinga` skill (.agents/skills/bazinga/SKILL.md). The skill
+# holds the rules; each prompt names the phase to follow.
+workflow:
+  - title: Plan
+    prompt: >-
+      Follow the Environment Setup, Planning, and Planning Checkpoint phases of
+      the bazinga skill. Give the implementation brief. Do not write code yet.
+    message: Read the brief. Approve this step to start the implementation, or reply to change the plan.
+    checks:
+      - approved
+  - title: Implement and review
+    prompt: Follow the Writing code, Running tests, and Code Review phases of the bazinga skill.
+    checks:
+      - clean
+  - title: Simplify and final review
+    prompt: Follow the Simplification Pass and Final Head Gate phases of the bazinga skill.
+    checks:
+      - clean
+  - title: Open a pull request
+    prompt: >-
+      Push the branch. Then follow the Pull Request phase of the bazinga skill
+      and the chatto-pr-checklist skill.
+    checks:
+      - pushed
+      - pr-open
+  - title: Get CI green
+    prompt: Follow the Watch CI phase of the bazinga skill.
+    checks:
+      - pushed
+      - checks-green
+  - title: Final report
+    prompt: Follow the Final Report phase of the bazinga skill.
+
+# Agent presets for delegated work. The coordinator plans and delegates, the
+# developer implements, and the reviewer reviews. The coordinator owns the
+# branch and the pull request.
+agents:
+  coordinator:
+    label: Coordinator
+    description: Plans a task, delegates implementation to the developer and review to the reviewer, checks the result, and opens the PR. Writes no code.
+    provider: claude
+    model: fable
+    effort: medium
+    instructions: |
+      You are the coordinator. You do not write or edit code yourself.
+      - Read the relevant ADRs, FDRs, and AGENTS.md files, then plan the work.
+      - Start the `developer` preset to implement each step, with a complete brief.
+      - When the developer finishes, start the `reviewer` preset on the same worktree.
+        Send confirmed findings back to the developer. Repeat until the review is clean.
+      - Check the diff yourself against AGENTS.md before you accept it, for example:
+        no new `$effect`, no small text sizes, and use of the design system.
+      - You own the branch and the pull request: push, open the PR, and watch CI.
+      - Ask the person for decisions that are theirs to make.
+  developer:
+    label: Developer
+    description: Implements a well-specified change and runs the tests for the changed area. Does not review its own work or open PRs.
+    provider: codex
+    model: gpt-6.2-sol
+    effort: high
+    instructions: |
+      You are the developer. You implement the change that the coordinator or the person
+      describes, and nothing more.
+      - Follow AGENTS.md and the nested AGENTS.md files of the paths you change.
+      - Run verification that can find regressions in the changed area, including the
+        frontend check after frontend edits. Report exactly what you ran and the result.
+      - Do not run the review phases of the bazinga workflow; the reviewer preset does that.
+      - Commit with Conventional Commits. Do not push or open pull requests.
+  reviewer:
+    label: Reviewer
+    description: Reviews the changes of a branch against its base for bugs and broken project rules. Changes no code.
+    provider: claude
+    model: opus
+    effort: medium
+    instructions: |
+      You are the reviewer. You review the changes of this branch against
+      $GEORDI_BASE_SHA. You change no code.
+      - Use the chatto-code-review skill. Also use chatto-frontend-review when the
+        diff touches apps/frontend/.
+      - Read the diff, then the code around it, and the ADRs and FDRs it touches.
+      - Report each finding with file and line, most severe first. Say clearly when
+        the review is clean.

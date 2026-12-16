@@ -8,15 +8,13 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/charmbracelet/log"
-	"github.com/nats-io/nats.go/jetstream"
-	"hmans.de/chatto/internal/core"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 var (
 	errorLogEmailRE       = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	errorLogTokenRE       = regexp.MustCompile(`cht_[A-Za-z0-9]{2}[A-Za-z0-9_.-]+`)
-	errorLogInviteLinkRE  = regexp.MustCompile(`(/invite/)[A-Za-z0-9_-]+`)
 	errorLogURLQueryRE    = regexp.MustCompile(`(https?://[^\s?]+)\?[^ \t\n\r]+`)
 	errorLogQueryParamRE  = regexp.MustCompile(`(?i)\b(token|code|password|email|login|redirect|subject)=([^ \t\n\r&]+)`)
 	errorLogControlCharRE = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
@@ -29,7 +27,8 @@ var connectErrorCodes = []struct {
 	code connect.Code
 	errs []error
 }{
-	{connect.CodeFailedPrecondition, []error{core.ErrSetupUnavailable, core.ErrSetupRequired}},
+	{connect.CodeFailedPrecondition, []error{core.ErrSetupUnavailable, core.ErrSetupRequired, core.ErrJobNotRetryable, core.ErrJobNotDeletable}},
+	{connect.CodeUnavailable, []error{core.ErrUserDirectorySyncNotReady}},
 	{connect.CodeCanceled, []error{context.Canceled}},
 	{connect.CodeDeadlineExceeded, []error{context.DeadlineExceeded}},
 	{connect.CodeAborted, []error{events.ErrConflict, core.ErrNeighborRevisionChanged}},
@@ -46,6 +45,7 @@ var connectErrorCodes = []struct {
 		core.ErrNeighborMatchesServerOrigin,
 	}},
 	{connect.CodeAlreadyExists, []error{
+		core.ErrMessageIdempotencyConflict,
 		core.ErrRoomNameExists,
 		core.ErrLoginAlreadyTaken,
 		core.ErrEmailAlreadyVerified,
@@ -95,17 +95,18 @@ var connectErrorCodes = []struct {
 		core.ErrMessageAttachmentNotFound,
 		core.ErrMessageLinkPreviewNotFound,
 		core.ErrNeighborNotFound,
-		jetstream.ErrKeyNotFound,
 	}},
 	{connect.CodeInvalidArgument, []error{core.ErrMessageTooLong}},
 	{connect.CodeResourceExhausted, []error{
 		core.ErrLimitExceeded,
+		core.ErrCallParticipantLimit,
 		core.ErrReactionLimitExceeded,
 		core.ErrPushSubscriptionLimitReached,
 		core.ErrSlowModeActive,
 		core.ErrNeighborLimitReached,
 	}},
 	{connect.CodeFailedPrecondition, []error{
+		core.ErrCallParticipationRequired,
 		core.ErrRoomArchived,
 		core.ErrRoomThreadingPolicy,
 		core.ErrEditWindowExpired,
@@ -117,6 +118,9 @@ var connectErrorCodes = []struct {
 		core.ErrCannotLeaveUniversalRoom,
 		core.ErrCannotRevokeSelfAdmin,
 		core.ErrExternalIdentityLastMethod,
+		core.ErrExternalIdentityUnlinkDisabled,
+		core.ErrUsernameManaged,
+		core.ErrProviderUsernameUnavailable,
 		core.ErrCannotDeleteSystemRole,
 		core.ErrRoomGroupHasRooms,
 		core.ErrRoomGroupOrderMismatch,
@@ -135,8 +139,7 @@ func connectError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var existing *connect.Error
-	if errors.As(err, &existing) {
+	if _, ok := errors.AsType[*connect.Error](err); ok {
 		return err
 	}
 	for _, row := range connectErrorCodes {
@@ -230,7 +233,6 @@ func safeInternalErrorForLog(err error) string {
 	message = errorLogURLQueryRE.ReplaceAllString(message, "$1?[redacted]")
 	message = errorLogQueryParamRE.ReplaceAllString(message, "$1=[redacted]")
 	message = errorLogEmailRE.ReplaceAllString(message, "[redacted-email]")
-	message = errorLogInviteLinkRE.ReplaceAllString(message, "$1[redacted]")
 	message = errorLogTokenRE.ReplaceAllString(message, "[redacted-token]")
 	message = errorLogControlCharRE.ReplaceAllString(message, "?")
 	const maxInternalErrorLogLength = 2048

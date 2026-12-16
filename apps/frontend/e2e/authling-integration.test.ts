@@ -2,7 +2,7 @@ import { test as base, expect } from '@playwright/test';
 import { startStack, stopStack, type TestStack } from '../../../authling/e2e/fixtures/stack';
 import { waitForVerificationCode } from '../../../authling/e2e/fixtures/mailpit';
 import { serverBaseURLForTest, startServer, stopServer, type ServerInfo } from './fixtures/server';
-import { expectSignedOutViewGone, joinServerAndStartSignIn } from './fixtures/multiServer';
+import { expectSignedOutViewGone, startServerSignIn } from './fixtures/multiServer';
 import * as routes from './routes';
 
 const test = base.extend<{ authling: TestStack; server: ServerInfo }>({
@@ -43,6 +43,64 @@ const test = base.extend<{ authling: TestStack; server: ServerInfo }>({
 
 test.setTimeout(60_000);
 
+test('Desktop registration through SSO stays in one window and returns to the client', async ({
+  page,
+  request,
+  authling,
+  server
+}, testInfo) => {
+  const clientServer = await startServer(testInfo, { instanceId: 'signup-client', portOffset: 5 });
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    await page.goto(new URL('/signup', authling.baseURL).href);
+    await page.getByLabel('Email address').fill(`desktop-sso-${Date.now()}@example.invalid`);
+    await page.getByRole('button', { name: 'Email me a code' }).click();
+    await page
+      .getByLabel('Verification code')
+      .fill(await waitForVerificationCode(request, authling.mailpitURL));
+    await page.getByRole('button', { name: 'Verify email' }).click();
+    await page.getByLabel('Password', { exact: true }).fill('correct horse battery staple');
+    await page.getByLabel('Confirm password').fill('correct horse battery staple');
+    await page.getByRole('button', { name: 'Create account' }).click();
+    await expect(page.getByRole('link', { name: 'View account' })).toBeVisible();
+
+    await page.addInitScript(() => {
+      window.chattoDesktop = {
+        passwordLogin: async () => {
+          throw new Error('Unexpected password login');
+        }
+      };
+    });
+    await page.goto(`${clientServer.baseURL}/chat/servers`);
+    await page.getByRole('button', { name: 'Connect by address', exact: true }).click();
+    await page.getByLabel('Server URL').fill(server.baseURL);
+    await page.getByRole('button', { name: 'Find server' }).click();
+    const popupPromise = page.waitForEvent('popup');
+    await page.getByRole('button', { name: 'Create Account', exact: true }).click();
+    const popup = await popupPromise;
+    popup.on('pageerror', (error) => errors.push(error.message));
+    const nestedPopups: unknown[] = [];
+    popup.on('popup', (nested) => nestedPopups.push(nested));
+    await expect(popup).toHaveURL(/\/register\?redirect=/);
+    await popup.getByRole('link', { name: 'Authling', exact: true }).click();
+    await popup.getByRole('button', { name: 'Authorize' }).click();
+    await expect(popup.getByRole('heading', { name: /^Join / })).toBeVisible();
+    await popup.getByLabel('Username').fill('desktop-sso-user');
+    await popup.getByRole('button', { name: 'Create Account' }).click();
+    await expect(popup.getByRole('button', { name: 'Allow Access' })).toBeVisible();
+    const closed = popup.waitForEvent('close');
+    await popup.getByRole('button', { name: 'Allow Access' }).click();
+    await closed;
+    await expect(page.getByTestId('desktop-server-login')).toHaveCount(0);
+    await expect(page).toHaveURL(/\/chat\/127\.0\.0\.1(\/|$)/);
+    expect(nestedPopups).toHaveLength(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await stopServer(clientServer, testInfo);
+  }
+});
+
 test('transfers an editable Authling profile into a new Chatto account', async ({
   page,
   request,
@@ -63,6 +121,7 @@ test('transfers an editable Authling profile into a new Chatto account', async (
   await page.getByLabel('Password', { exact: true }).fill(password);
   await page.getByLabel('Confirm password').fill(password);
   await page.getByRole('button', { name: 'Create account' }).click();
+  await page.getByRole('link', { name: 'View account' }).click();
   await page.getByRole('link', { name: 'Edit profile' }).click();
   await page.getByLabel('Preferred username').fill(preferredUsername);
   await page.getByLabel('Full name').fill(authlingName);
@@ -70,21 +129,17 @@ test('transfers an editable Authling profile into a new Chatto account', async (
   await page.getByRole('button', { name: 'Sign out' }).click();
 
   await page.goto(routes.login);
-  const popupPromise = page.waitForEvent('popup');
   await page.getByRole('link', { name: /Authling/ }).click();
-  const popup = await popupPromise;
-  await popup.getByLabel('Email address').fill(email);
-  await popup.getByLabel('Password').fill(password);
-  await popup.getByRole('button', { name: 'Sign in' }).click();
-  await popup.getByRole('button', { name: 'Authorize' }).click();
+  await page.getByLabel('Email address').fill(email);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Authorize' }).click();
 
-  await expect(popup.getByRole('heading', { name: 'Confirm Sign-In' })).toBeVisible();
-  await expect(popup.getByLabel('Username')).toHaveValue(preferredUsername);
-  await expect(popup.getByLabel('Display Name')).toHaveValue(authlingName);
-  await popup.getByLabel('Display Name').fill(chattoName);
-  const closed = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Create Account' }).click();
-  await closed;
+  await expect(page.getByRole('heading', { name: /^Join / })).toBeVisible();
+  await expect(page.getByLabel('Username')).toHaveValue(preferredUsername);
+  await expect(page.getByLabel('Display Name')).toHaveValue(authlingName);
+  await page.getByLabel('Display Name').fill(chattoName);
+  await page.getByRole('button', { name: 'Create Account' }).click();
   await page.waitForURL(routes.patterns.chatRedirect);
 
   await page.goto(routes.settings);
@@ -130,9 +185,11 @@ test('links a remote identity in one popup and refreshes the original client', a
 
     // Establish a real delegated OAuth session for the remote account.
     await clientPage.getByTitle('Add Server').click();
+    await clientPage.getByRole('button', { name: 'Connect by address', exact: true }).click();
     await clientPage.getByLabel('Server URL').fill(server.baseURL);
     await clientPage.getByRole('button', { name: 'Find server' }).click();
-    const authPopup = await joinServerAndStartSignIn(clientPage);
+    const authPopup = await startServerSignIn(clientPage);
+    await authPopup.getByRole('link', { name: 'Password', exact: true }).click();
     await authPopup.getByLabel('Username or Email').fill('remote-link-user');
     await authPopup.getByLabel('Password', { exact: true }).fill(password);
     await authPopup.getByRole('button', { name: 'Sign In', exact: true }).click();
@@ -146,16 +203,20 @@ test('links a remote identity in one popup and refreshes the original client', a
     // session intact. This exercises continuation through first-party sign-in.
     await clientContext.clearCookies({ domain: '127.0.0.1' });
     await clientPage.goto('/chat/127.0.0.1/settings/account');
-    const remoteRow = clientPage.locator('div.rounded.border').filter({ hasText: 'Authling' });
+    const remoteRow = clientPage.getByTestId('sso-provider-row').filter({ hasText: 'Authling' });
     const linkPopupPromise = clientPage.waitForEvent('popup');
     await remoteRow.getByRole('button', { name: 'Link', exact: true }).click();
     const linkPopup = await linkPopupPromise;
     linkPopup.on('pageerror', (error) => errors.push(error.message));
     await expect(linkPopup).toHaveURL(new RegExp(`${new URL(server.baseURL).host}/login`));
     expect(await linkPopup.evaluate(() => window.opener === null)).toBe(true);
+    await linkPopup.getByRole('link', { name: 'Password', exact: true }).click();
     await linkPopup.getByLabel('Username or Email').fill('remote-link-user');
     await linkPopup.getByLabel('Password', { exact: true }).fill(password);
     await linkPopup.getByRole('button', { name: 'Sign In', exact: true }).click();
+    // The link window waits for a confirmation before it contacts the provider.
+    await expect(linkPopup).toHaveURL(/\/sso\/link\?/);
+    await linkPopup.getByRole('button', { name: 'Continue with Authling' }).click();
 
     // The same popup completes real provider authorization and closes itself.
     await linkPopup.getByLabel('Email address').fill(email);

@@ -2,6 +2,7 @@ package linkpreview
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,16 +25,16 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"hmans.de/chatto/internal/assets"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/assets"
+	"github.com/chattocorp/chatto/cli/internal/core/remoteimage"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 const (
 	// MaxImageSize is the maximum size of a preview image to download (5MB).
 	MaxImageSize = 5 * 1024 * 1024
 
-	// MaxPageSize is the maximum size of an HTML page to read for OG metadata (2MB).
-	// OG meta tags are in the <head>, so even very large pages need minimal data.
+	// MaxPageSize bounds the HTML read for preview metadata (2 MB).
 	MaxPageSize = 2 * 1024 * 1024
 
 	// ImageFetchTimeout is the timeout for downloading preview images.
@@ -42,7 +43,7 @@ const (
 	// PageFetchTimeout is the timeout for fetching page metadata.
 	PageFetchTimeout = 10 * time.Second
 
-	// MaxOEmbedSize bounds metadata returned by recognized embed providers.
+	// MaxOEmbedSize bounds metadata returned by embed providers.
 	MaxOEmbedSize = 256 * 1024
 
 	// SocialPostFetchTimeout bounds provider metadata and media work as one unit.
@@ -61,27 +62,26 @@ var ErrUnavailable = errors.New("link preview unavailable")
 
 var errProviderModeration = errors.New("provider moderation prevents structured preview")
 
-// StoreImageFunc persists a processed preview image under the supplied asset ID.
-type StoreImageFunc func(ctx context.Context, assetID string, data []byte, contentType string) (*evtv1.AssetRecord, error)
+// StoreImageFunc persists a preview image as a public server asset. The store
+// chooses the asset ID from the content, so equal bytes are stored once.
+type StoreImageFunc func(ctx context.Context, data []byte, contentType, filename string) (*evtv1.AssetRecord, error)
 
-// Fetcher fetches link preview metadata using OpenGraph.
+// Fetcher fetches link preview metadata from web pages and provider APIs.
 type Fetcher struct {
 	httpClient   *http.Client
 	imageClient  *http.Client
 	assetsConfig *assets.Config
-	newAssetID   func() string // Generates new asset IDs
 	storeImage   StoreImageFunc
 	logger       *log.Logger
 }
 
-// NewFetcher creates a new link preview fetcher.
-// The newAssetID function is used to generate asset IDs for stored images.
-func NewFetcher(assetsConfig *assets.Config, newAssetID func() string, storeImage StoreImageFunc) *Fetcher {
+// NewFetcher creates a new link preview fetcher. storeImage persists preview
+// images and media originals.
+func NewFetcher(assetsConfig *assets.Config, storeImage StoreImageFunc) *Fetcher {
 	return &Fetcher{
 		httpClient:   NewSSRFSafeClient(PageFetchTimeout),
 		imageClient:  NewSSRFSafeClient(ImageFetchTimeout),
 		assetsConfig: assetsConfig,
-		newAssetID:   newAssetID,
 		storeImage:   storeImage,
 		logger:       log.WithPrefix("linkpreview"),
 	}
@@ -96,15 +96,16 @@ type FetchResult struct {
 	EmbedType   string             // "generic", "youtube", "bluesky"
 	EmbedID     string             // Provider-specific canonical ID
 	SocialPost  *evtv1.SocialPostPreview
+	Media       *evtv1.MediaPreview // Inline image or GIF for EmbedTypeMedia
 }
 
 // Fetch fetches link preview metadata for a URL.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
-	f.logger.Debug("Fetching link preview", "url", rawURL)
+	f.logger.Debug("Fetching link preview")
 
 	// Check for YouTube first - we can extract the video ID without fetching
 	if videoID := ParseYouTubeVideoID(rawURL); videoID != "" {
-		f.logger.Debug("Detected YouTube URL", "video_id", videoID)
+		f.logger.Debug("Detected YouTube URL")
 		return &FetchResult{
 			Title:     "YouTube Video",
 			EmbedType: "youtube",
@@ -112,9 +113,35 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		}, nil
 	}
 
+	// Giphy's media hosts send their HTML page to a request that accepts HTML,
+	// so ask them for the image only.
+	if isGiphyMediaURL(rawURL) {
+		result, err := f.fetchMediaURL(ctx, rawURL)
+		if err != nil {
+			return nil, err
+		}
+		result.SiteName = "GIPHY"
+		return result, nil
+	}
+
+	// Specialized providers fall back to Open Graph so generic discovery
+	// cannot bypass their provider-specific preview rules.
+	discoverOEmbed := true
+
+	// Giphy pages have no Open Graph metadata for Chatto; oEmbed gives the GIF.
+	if IsGiphyPageURL(rawURL) {
+		discoverOEmbed = false
+		result, err := f.fetchGiphy(ctx, rawURL)
+		if err == nil {
+			return result, nil
+		}
+		f.logger.Warn("Failed to fetch Giphy media", "error_kind", LogErrorKind(err))
+	}
+
 	// Bluesky's oEmbed response supplies the canonical AT URI used to fetch a
 	// bounded post snapshot. Fall back to OpenGraph if discovery is unavailable.
 	if IsBlueskyPostURL(rawURL) {
+		discoverOEmbed = false
 		result, err := f.fetchBluesky(ctx, rawURL)
 		if err == nil {
 			return result, nil
@@ -122,12 +149,13 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		if errors.Is(err, errProviderModeration) {
 			return nil, fmt.Errorf("%w: provider moderation prevents preview", ErrUnavailable)
 		}
-		f.logger.Warn("Failed to fetch Bluesky oEmbed metadata", "url", rawURL, "error", err)
+		f.logger.Warn("Failed to fetch Bluesky oEmbed metadata", "error_kind", LogErrorKind(err))
 	}
 
 	// Mastodon status URLs are instance-local, so discovery and status data are
 	// fetched from the permalink's origin through the same SSRF-safe client.
 	if _, _, ok := ParseMastodonStatusURL(rawURL); ok {
+		discoverOEmbed = false
 		result, err := f.fetchMastodon(ctx, rawURL)
 		if err == nil {
 			return result, nil
@@ -135,7 +163,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		if errors.Is(err, errProviderModeration) {
 			return nil, fmt.Errorf("%w: provider visibility prevents preview", ErrUnavailable)
 		}
-		f.logger.Warn("Failed to fetch Mastodon status metadata", "url", rawURL, "error", err)
+		f.logger.Warn("Failed to fetch Mastodon status metadata", "error_kind", LogErrorKind(err))
 	}
 
 	// Fetch the page with a size limit to prevent memory exhaustion
@@ -148,7 +176,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
-		f.logger.Warn("Failed to fetch page", "url", rawURL, "error", err)
+		f.logger.Warn("Failed to fetch page", "error_kind", LogErrorKind(err))
 		return nil, fmt.Errorf("%w: fetch page: %v", ErrUnavailable, err)
 	}
 	defer resp.Body.Close()
@@ -158,37 +186,53 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 	}
 
 	contentType := resp.Header.Get("Content-Type")
+	if isMediaResponse(contentType) {
+		data, err := f.readMedia(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		return f.mediaPreview(ctx, rawURL, data)
+	}
 	if contentType != "" && !strings.HasPrefix(contentType, "text/html") && !strings.HasPrefix(contentType, "application/xhtml") {
 		return nil, fmt.Errorf("%w: not an HTML page: %s", ErrUnavailable, contentType)
 	}
 
-	// Parse OG metadata with a size-limited reader
-	og := opengraph.New(rawURL)
-	if err := og.Parse(io.LimitReader(resp.Body, MaxPageSize)); err != nil {
-		f.logger.Warn("Failed to parse OG metadata", "url", rawURL, "error", err)
-		return nil, fmt.Errorf("%w: parse metadata: %v", ErrUnavailable, err)
+	// Parse the bounded page once for Open Graph and oEmbed discovery.
+	page, err := html.Parse(io.LimitReader(resp.Body, MaxPageSize))
+	if err != nil {
+		f.logger.Warn("Failed to parse preview page", "error_kind", LogErrorKind(err))
+		return nil, fmt.Errorf("%w: parse page: %v", ErrUnavailable, err)
 	}
+	pageURL := req.URL
+	if resp.Request != nil {
+		pageURL = resp.Request.URL
+	}
+	var metadata oEmbedMetadata
+	if discoverOEmbed {
+		if endpoint := discoverOEmbedEndpoint(pageURL, resp.Header.Values("Link"), page); endpoint != nil {
+			var private bool
+			metadata, private = f.fetchDiscoveredOEmbed(ctx, *endpoint)
+			if private {
+				return nil, ErrUnavailable
+			}
+		}
+	}
+
+	og := opengraph.New(rawURL)
+	// Walking a document skips errors in individual tags.
+	_ = og.Walk(page)
 
 	// Convert relative URLs to absolute
 	og.ToAbs()
 
-	var imageURL string
-	if len(og.Image) > 0 {
-		imageURL = og.Image[0].URL
-	}
 	f.logger.Debug("Fetched OG metadata",
-		"url", rawURL,
-		"title", og.Title,
-		"description", truncate(og.Description, 50),
-		"site_name", og.SiteName,
 		"image_count", len(og.Image),
-		"image_url", imageURL,
 	)
 
 	result := &FetchResult{
-		Title:       og.Title,
+		Title:       cmp.Or(og.Title, metadata.Title),
 		Description: og.Description,
-		SiteName:    og.SiteName,
+		SiteName:    cmp.Or(og.SiteName, metadata.ProviderName),
 		EmbedType:   "generic",
 	}
 
@@ -201,20 +245,40 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		}
 	}
 
+	if metadata.Type == "photo" {
+		if mediaURL := resolveOEmbedURL(nil, metadata.URL); mediaURL != nil {
+			// A failed photo download and the fallback image share one deadline.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, ImageFetchTimeout)
+			defer cancel()
+			media, err := f.fetchMediaURL(ctx, mediaURL.String())
+			if err == nil {
+				media.Title = cmp.Or(metadata.Title, og.Title)
+				media.SiteName = cmp.Or(metadata.ProviderName, og.SiteName, pageURL.Hostname())
+				return media, nil
+			}
+		}
+	}
+
 	// Download and store the preview image if available
+	var imageURL string
 	if len(og.Image) > 0 && og.Image[0].URL != "" {
-		imageURL := og.Image[0].URL
-		f.logger.Debug("Attempting to download preview image", "image_url", imageURL)
+		imageURL = og.Image[0].URL
+	} else if thumbnail := resolveOEmbedURL(nil, metadata.ThumbnailURL); thumbnail != nil {
+		imageURL = thumbnail.String()
+	}
+	if imageURL != "" {
+		f.logger.Debug("Attempting to download preview image")
 		asset, err := f.downloadAndStoreImage(ctx, imageURL)
 		if err != nil {
-			f.logger.Warn("Failed to download preview image", "url", imageURL, "error", err)
+			f.logger.Warn("Failed to download preview image", "error_kind", LogErrorKind(err))
 			// Continue without image - don't fail the whole preview
 		} else {
 			f.logger.Debug("Successfully stored preview image", "asset_id", asset.GetId())
 			result.ImageAsset = asset
 		}
 	} else {
-		f.logger.Debug("No preview image found", "url", rawURL)
+		f.logger.Debug("No preview image found")
 	}
 
 	return result, nil
@@ -567,7 +631,7 @@ func (f *Fetcher) downloadSocialPostImage(ctx context.Context, imageURL string, 
 	asset, consumed, err := f.downloadAndStoreImageWithLimit(ctx, imageURL, maxBytes)
 	budget.bytesRemaining -= min(consumed, budget.bytesRemaining)
 	if err != nil {
-		f.logger.Warn("Failed to persist social-post image", "url", imageURL, "error", err)
+		f.logger.Warn("Failed to persist social-post image", "error_kind", LogErrorKind(err))
 		return nil
 	}
 	return asset
@@ -628,14 +692,6 @@ var (
 	validBlueskyRecordKey = regexp.MustCompile(`^[A-Za-z0-9._:~-]+$`)
 )
 
-// truncate truncates a string to maxLen characters, adding "..." if truncated.
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
-}
-
 // downloadAndStoreImage downloads an image and stores it as an server asset.
 func (f *Fetcher) downloadAndStoreImage(ctx context.Context, imageURL string) (*evtv1.AssetRecord, error) {
 	asset, _, err := f.downloadAndStoreImageWithLimit(ctx, imageURL, int64(MaxImageSize))
@@ -643,49 +699,9 @@ func (f *Fetcher) downloadAndStoreImage(ctx context.Context, imageURL string) (*
 }
 
 func (f *Fetcher) downloadAndStoreImageWithLimit(ctx context.Context, imageURL string, maxBytes int64) (*evtv1.AssetRecord, int64, error) {
-	// Create request with context
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+	imageData, consumed, err := remoteimage.FetchCounted(ctx, f.imageClient, imageURL, maxBytes)
 	if err != nil {
-		return nil, 0, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("User-Agent", "ChattoBot/1.0 (Link Preview)")
-
-	// Fetch the image
-	resp, err := f.imageClient.Do(req)
-	if err != nil {
-		return nil, 0, fmt.Errorf("fetch image: %w", err)
-	}
-	defer resp.Body.Close()
-
-	f.logger.Debug("Image fetch response",
-		"url", imageURL,
-		"status", resp.StatusCode,
-		"content_type", resp.Header.Get("Content-Type"),
-		"content_length", resp.Header.Get("Content-Length"),
-	)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("image returned status %d", resp.StatusCode)
-	}
-
-	// Check content type - be lenient since some servers don't set it properly
-	contentType := resp.Header.Get("Content-Type")
-	if contentType != "" && !strings.HasPrefix(contentType, "image/") && contentType != "application/octet-stream" {
-		return nil, 0, fmt.Errorf("not an image: %s", contentType)
-	}
-	if resp.ContentLength > maxBytes {
-		return nil, 0, fmt.Errorf("image too large (>%d bytes)", maxBytes)
-	}
-
-	// Read with size limit
-	limitedReader := io.LimitReader(resp.Body, maxBytes+1)
-	imageData, err := io.ReadAll(limitedReader)
-	if err != nil {
-		return nil, int64(len(imageData)), fmt.Errorf("read image: %w", err)
-	}
-	consumed := int64(len(imageData))
-	if consumed > maxBytes {
-		return nil, consumed, fmt.Errorf("image too large (>%d bytes)", maxBytes)
+		return nil, consumed, fmt.Errorf("fetch image: %w", err)
 	}
 
 	f.logger.Debug("Downloaded image data", "size", len(imageData))
@@ -703,18 +719,15 @@ func (f *Fetcher) downloadAndStoreImageWithLimit(ctx context.Context, imageURL s
 
 	f.logger.Debug("Processed image", "original_size", len(imageData), "processed_size", len(processedData))
 
-	// Generate asset ID and store
-	assetID := f.newAssetID()
-
 	if f.storeImage == nil {
 		return nil, consumed, fmt.Errorf("store image: no image store configured")
 	}
-	asset, err := f.storeImage(ctx, assetID, processedData, "image/webp")
+	asset, err := f.storeImage(ctx, processedData, "image/webp", "link-preview.webp")
 	if err != nil {
 		return nil, consumed, fmt.Errorf("store image: %w", err)
 	}
 
-	f.logger.Debug("Stored image asset", "asset_id", assetID)
+	f.logger.Debug("Stored image asset", "asset_id", asset.GetId())
 
 	return asset, consumed, nil
 }
@@ -738,6 +751,9 @@ func (r *FetchResult) ToProto(url string) *evtv1.LinkPreview {
 	}
 	if r.SocialPost != nil {
 		lp.SocialPost = proto.Clone(r.SocialPost).(*evtv1.SocialPostPreview)
+	}
+	if r.Media != nil {
+		lp.Media = proto.Clone(r.Media).(*evtv1.MediaPreview)
 	}
 	return lp
 }

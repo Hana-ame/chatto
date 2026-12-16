@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getLocale } from '$lib/i18n/runtime';
   import { errorMessage } from '$lib/utils/errorMessage';
   import { beforeNavigate, goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -92,18 +93,15 @@
         .confirmEmailVerification(scope.userId, address, submittedCode);
       clearPendingEmailVerification(scope.serverId, scope.userId, address);
       if (!isCurrentEmailScope(scope)) return;
-      queryClient.setQueryData(
-        settingsQueryKeys.verifiedEmails(scope.serverId, scope.connection, scope.userId),
-        emails
-      );
+      queryClient.setQueryData(settingsQueryKeys.verifiedEmails(scope, scope.userId), emails);
       const memberLists = {
-        queryKey: adminQueryKeys.membersRoot(scope.serverId, scope.connection)
+        queryKey: adminQueryKeys.membersRoot(scope)
       };
       void queryClient
         .cancelQueries(memberLists)
         .then(() => queryClient.invalidateQueries(memberLists));
       void queryClient.invalidateQueries({
-        queryKey: adminQueryKeys.member(scope.serverId, scope.connection, scope.userId),
+        queryKey: adminQueryKeys.member(scope, scope.userId),
         exact: true
       });
       if (isCurrentEmailContext(scope)) pendingEmail = '';
@@ -127,7 +125,7 @@
     try {
       await scope.connection
         .getAPI(createAccountAPI)
-        .requestEmailVerification(scope.userId, address);
+        .requestEmailVerification(scope.userId, address, { locale: getLocale() });
       if (!isCurrentEmailAction(scope)) return;
       code = '';
       toast.success(m('settings.account.email.code_sent'));

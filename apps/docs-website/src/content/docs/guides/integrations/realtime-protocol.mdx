@@ -93,6 +93,9 @@ variants are additive.
   `MessageService.GetMessage` for attachments, link previews, reactions, pin
   state, and thread details.
 - Edit and retraction events use `message_event_id` for their target message.
+- After a post, refresh the viewer's Slow Mode deadline from the message or
+  thread timeline response. `RoomSlowModeChangedEvent` carries the channel and
+  thread intervals; refresh room state and open thread deadlines when it changes.
 - `mentions` lists each direct user, role, here, or all target once. A direct
   target has `direct.user_id`. `includes_viewer` tells you whether the target
   included you when the message was posted. It keeps this meaning during
@@ -103,6 +106,11 @@ A bot that responds only to direct mentions checks for a `direct` target with
 
 ### Resource-change events
 
+`RoomMembershipEventsVisibilityChangedEvent` changes a room's join/leave display
+setting. Refresh the room resource or apply `show_membership_events` to its current
+state. Apply it to history and new timeline rows. Continue to process membership
+events when it is false; the setting does not change membership or delivery.
+
 Some events tell you only that a resource changed. Read the resource with the
 event cursor:
 
@@ -112,14 +120,26 @@ event cursor:
 | `ViewerPreferencesChangedEvent` | Your preferences                            |
 | `ServerProfileChangedEvent`     | The server profile                          |
 | `RoomLayoutChangedEvent`        | `RoomDirectoryService.ListRoomGroups`       |
+| `RoomNoticeChangedEvent`        | `RoomService.GetNotice` for `room_id`       |
 | Asset processing or deletion    | The message in `message_event_id`           |
+
+Room notice events contain only the room ID. Current room members can read
+the notice. Refresh notices after reconnecting, and discard stored notice
+content when room membership ends. A correction keeps `publication_id`;
+explicit republishing changes it so a dismissed notice becomes visible again.
 
 ## Refresh presence and typing
 
-Call `MyAccountService.SetPresence` every 30 seconds while your client is
-visible. Presence expires after 60 seconds without a refresh. To appear
-offline, stop these calls. Another client of the same account can keep
-presence active.
+Call `MyAccountService.RefreshPresence` every 30 seconds while your client is
+connected. Presence expires after 60 seconds without a refresh. When you stop
+these calls, the account becomes offline, unless another client of the same
+account keeps presence active.
+
+A refresh does not change the availability choice that the account saved. To
+change this choice for all devices of the account, call
+`MyAccountService.SetPresencePreference`. The `OFFLINE` choice hides presence
+and typing, also while a client refreshes. `SetPresence` is the legacy call.
+Do not use it in a new client.
 
 Call `RoomService.RefreshTypingIndicator` at most every 2 seconds while the
 user types. Include `threadRootEventId` for a thread. Stop when typing stops.
@@ -140,6 +160,14 @@ this event as a durable bot trigger.
 
 ## Apply the exact snapshot at `E`
 
+DM room resources can include `last_message_at` and `last_root_message_at`.
+The first includes thread replies; the second includes only root posts.
+Both require broad `message.read` permission. After a snapshot, use
+`MessagePostedEvent` and its envelope `created_at` to update these values.
+Do not derive broad activity from events delivered with interaction-only
+access. Edits and retractions do not change posting activity. An absent
+timestamp does not prove inactivity; older servers can omit these fields.
+
 When the server sends `snapshot`, clear the state that it replaces. The frame
 contains these complete resource families:
 
@@ -152,7 +180,7 @@ contains these complete resource families:
 | Repeated `ActiveCall`          | Complete visible active-call state                    |
 
 The snapshot does not contain the complete user directory, message or thread
-history, search results, files, pins, notifications, presence, read markers,
+history, search results, files, pins, room notices, notifications, presence, read markers,
 or account-security state. Read these through ConnectRPC when you need them.
 
 Do not show the new state as current before `caught_up`. If the socket closes
@@ -174,7 +202,8 @@ The server waits until its content includes that event before it runs the
 request. This prevents stale reads from another replica. All authenticated
 unary procedures accept the header. The server waits for at most 10 seconds
 or your earlier deadline. A timeout returns `DEADLINE_EXCEEDED` and does not
-run the operation. The response can contain newer content. The header does not
+run the operation. An expired cursor needs no wait, and the request runs at
+once. The response can contain newer content. The header does not
 wait for notifications, search indexing, or other asynchronous work.
 
 Save the event cursor only after the read succeeds. If a new snapshot starts,

@@ -2,20 +2,26 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"hmans.de/chatto/internal/pb/chatto/core/notification/v1"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	notificationv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 
 	"github.com/charmbracelet/log"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/core/linkpreview"
-	"hmans.de/chatto/internal/evtstream"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/core/linkpreview"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	"github.com/chattocorp/chatto/pkg/events"
+	jobqueue "github.com/chattocorp/chatto/pkg/jobs"
+	"github.com/chattocorp/chatto/pkg/ratelimit"
 )
 
 // ============================================================================
@@ -23,9 +29,26 @@ import (
 // ============================================================================
 
 // ChattoCore is the central hub for all Chatto operations.
-// It provides a unified API for spaces, users, rooms, and messages,
+// It provides a unified API for users, rooms, and messages,
 // managing current JetStream resources internally.
 type ChattoCore struct {
+	jobs                *jobqueue.Queue
+	jobConsumers        map[string]jetstream.Consumer // JOBS consumer of each job type.
+	mediaHandoff        *jobqueue.Handoff             // Media job handoff of the effect handoff consumer.
+	mediaJobHandler     func(context.Context, string, string) error
+	mediaJobConcurrency int
+	// linkPreviewMediaJobHandler converts link-preview GIFs to MP4. It is set
+	// where ffmpeg is available, like mediaJobHandler.
+	linkPreviewMediaJobHandler func(context.Context, string) error
+	// linkPreviewVideos remembers which link-preview GIFs have a stored MP4.
+	linkPreviewVideos linkPreviewVideoCache
+	effectJobs        map[string]*jobqueue.Effect // Registered during construction; read-only after Run starts.
+	// evtEffects are the effect jobs whose source facts are on EVT, in
+	// registration order. The effect handoff source serves all of them.
+	evtEffects            []*jobqueue.Effect
+	effectHandoffConsumer jetstream.Consumer
+	effectHandoff         *jobqueue.EffectSource
+
 	botWebhooks               *botWebhookModel
 	nc                        *nats.Conn
 	js                        jetstream.JetStream
@@ -38,6 +61,10 @@ type ChattoCore struct {
 	eventReader               *evtstream.Reader
 	configModel               *ConfigModel
 	roomModel                 *RoomModel
+	authorization             *AuthorizationModel
+	roomMemberships           *RoomMembershipModel
+	roomInvitations           *RoomInvitationModel
+	roomLayout                *RoomLayoutModel
 	roomCommands              *RoomCommandModel
 	roomDirectoryReads        *RoomDirectoryReadModel
 	messageModel              *MessageModel
@@ -60,8 +87,11 @@ type ChattoCore struct {
 	oauthClientModel          *OAuthClientModel
 	myEventsModel             *MyEventsModel
 	presenceModel             *PresenceModel
+	rateLimiter               *ratelimit.Limiter     // Rate-limit buckets (ADR-131)
+	rateLimitDecisions        *prometheus.CounterVec // Decisions of rateLimiter, by bucket and result
 	mediaModel                *MediaModel
 	callModel                 *CallModel
+	liveKitDiagnostics        liveKitDiagnostics
 	assetModel                *AssetModel
 	assetUploadModel          *AssetUploadModel
 	keyShredding              *UserKeyShreddingModel
@@ -76,11 +106,12 @@ type ChattoCore struct {
 	natsRecoveryState         atomic.Int32
 	natsRecoveryStartedAt     atomic.Int64
 	natsRecoveredReconnects   atomic.Uint64
-
-	// VideoMaxUploadSize is the maximum size for video uploads in bytes.
-	// When set (> 0), video attachments use this limit instead of the asset limit.
-	// Set this after ChattoCore is created, from VideoConfig.
-	VideoMaxUploadSize int64
+	// authWindow is the process-local auth generation check window state
+	// (ADR-127). It is never persisted or shared.
+	authWindow *authGenerationWindow
+	// authProofFlight lets requests that need a replica proof at the same
+	// time share one proof (proveUserAuthCurrent).
+	authProofFlight singleflight.Group
 
 	// VideoUploadsEnabled makes message commits enqueue durable processing work
 	// for accepted video-shaped attachments. Worker placement is configured
@@ -133,46 +164,46 @@ type ChattoCore struct {
 	// operator-facing diagnostics, so lifecycle and admin surfaces cannot
 	// drift into separate hand-maintained lists.
 	projections []projectionRegistration
+	// projectionEstimates holds the keys of projections whose admin memory
+	// estimate runs now. See boundedProjectionEstimate.
+	projectionEstimates sync.Map
 
-	// bootDone is closed by Run once all projectors are started AND
+	// bootDone is closed by Run once all projection startup hooks and
 	// boot-time mutations (ensureChannelRoomsAreInAGroup) have
 	// completed. Callers that need to issue projection-backed reads
 	// during startup — most notably SeedDefaultRooms in cmd/run.go —
 	// block on this via WaitForBoot.
 	bootDone chan struct{}
+
+	// generationUseGraceOverride replaces generationUseGrace when it is not
+	// nil. Only tests set it.
+	generationUseGraceOverride *time.Duration
+
+	// userDirectoryChanges is the cold-replayed projection behind
+	// SyncUserDirectory. Its projector is not the one of the content view.
+	userDirectoryChanges events.ProjectionHandle[*UserDirectoryChangeProjection]
 }
 
 // Run starts every background component owned by the core, including
 // process-wide KV indexes, live models, and every registered projector. It
 // blocks until ctx is cancelled or any component returns an error and returns
-// the first error observed (or ctx.Err on shutdown).
+// the first error observed (or ctx.Err on shutdown). The error names the
+// component that failed.
 //
 // Call this once per process from an errgroup goroutine; tests typically
 // launch it in a bare goroutine with a per-test context that cleanup
 // cancels. Background services are not designed to be restarted.
 //
-// New projectors should be registered during NewChattoCore; they are then
-// started automatically here without any additional wiring.
+// backgroundComponents lists the components. New projectors should be
+// registered during NewChattoCore; they are then started automatically here
+// without any additional wiring.
 func (c *ChattoCore) Run(ctx context.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	natsStatus := c.nc.StatusChanged(nats.DISCONNECTED, nats.RECONNECTING, nats.CONNECTED, nats.CLOSED)
 	defer c.nc.RemoveStatusListener(natsStatus)
-	g.Go(func() error { return c.runNATSRecovery(gctx, natsStatus) })
-	if c.eventReader != nil {
-		g.Go(func() error { return c.eventReader.Run(gctx) })
-	}
-
-	for _, projection := range c.projections {
-		projection := projection
-		g.Go(func() error {
-			if err := projection.projector.Run(gctx); err != nil {
-				if errors.Is(err, context.Canceled) {
-					return err
-				}
-				return fmt.Errorf("%s projection: %w", projection.name, err)
-			}
-			return nil
-		})
+	components := c.backgroundComponents(natsStatus)
+	for _, component := range components {
+		g.Go(func() error { return component.start(gctx) })
 	}
 
 	// Block until every projector has entered Run before issuing
@@ -184,6 +215,13 @@ func (c *ChattoCore) Run(ctx context.Context) error {
 		if err := c.waitForProjectorsStarted(gctx, 5*time.Second); err != nil {
 			return fmt.Errorf("wait for projectors: %w", err)
 		}
+		// Sequence waiters can be released before startup completion hooks
+		// finish. Boot consumers, including snapshot capture, need both.
+		for _, projection := range c.projections {
+			if err := projection.projector.WaitForStartup(gctx); err != nil {
+				return fmt.Errorf("wait for %s projection startup: %w", projection.name, err)
+			}
+		}
 		// Before issuing boot-time "ensure" mutations, let every
 		// projection replay the durable stream as it exists now. A
 		// started-but-cold projection would otherwise look empty and
@@ -191,14 +229,13 @@ func (c *ChattoCore) Run(ctx context.Context) error {
 		if err := c.WaitForProjectionsCurrent(gctx); err != nil {
 			return fmt.Errorf("wait for projections current: %w", err)
 		}
-		if err := c.readStateModel.WaitReady(gctx); err != nil {
-			return fmt.Errorf("wait for read state index: %w", err)
-		}
-		if err := c.notificationOccurrences.WaitReady(gctx); err != nil {
-			return fmt.Errorf("wait for notification occurrence index: %w", err)
-		}
-		if err := c.notificationMaterializer.WaitReady(gctx); err != nil {
-			return fmt.Errorf("wait for notification materializer: %w", err)
+		for _, component := range components {
+			if component.ready == nil {
+				continue
+			}
+			if err := component.ready(gctx); err != nil {
+				return fmt.Errorf("wait for %s: %w", component.name, err)
+			}
 		}
 		c.secureDeleteObsoleteProjectedMessageBodyEvents(gctx)
 		// Apply config-designated owners to already-verified users on every
@@ -223,43 +260,6 @@ func (c *ChattoCore) Run(ctx context.Context) error {
 		close(c.bootDone)
 		return nil
 	})
-
-	g.Go(func() error { return c.readStateModel.Run(gctx) })
-	g.Go(func() error { return c.notificationBoundaries.run(gctx) })
-	g.Go(func() error { return c.notificationOccurrences.Run(gctx) })
-	g.Go(func() error { return c.notificationMaterializer.Run(gctx) })
-	g.Go(func() error { return c.notificationAlertDelivery.run(gctx) })
-	g.Go(func() error { return c.botWebhooks.run(gctx) })
-	g.Go(func() error { return c.pushSubscriptionCleanup.Run(gctx) })
-	g.Go(func() error { return c.presenceModel.Run(gctx) })
-	g.Go(func() error { return c.myEventsModel.Run(gctx) })
-	g.Go(func() error { return c.callModel.Run(gctx) })
-	g.Go(func() error { return c.assetModel.Run(gctx) })
-	g.Go(func() error { return c.assetUploadModel.RunCleanup(gctx) })
-	g.Go(func() error { return c.keyShredding.Run(gctx) })
-	g.Go(func() error { return c.credentialUsage.Run(gctx) })
-	if c.neighborhoodDiscovery != nil {
-		g.Go(func() error {
-			err := c.neighborhoodDiscovery.Run(gctx, c.bootDone)
-			if errors.Is(err, context.Canceled) {
-				return err
-			}
-			// Neighborhood discovery is optional public metadata. A failure
-			// must never make core unavailable.
-			return nil
-		})
-	}
-	if c.projectionSnapshotWorker != nil {
-		g.Go(func() error {
-			err := c.projectionSnapshotWorker.Run(gctx, c.bootDone)
-			if errors.Is(err, context.Canceled) {
-				return err
-			}
-			// Snapshots are disposable acceleration data. The worker logs the
-			// stage-specific failure and must never make core unavailable.
-			return nil
-		})
-	}
 	return g.Wait()
 }
 
@@ -279,7 +279,7 @@ func (c *ChattoCore) AllProjectorsStarted() bool {
 }
 
 // WaitForBoot blocks until Run has finished boot-time setup
-// (projectors running + ensureChannelRoomsAreInAGroup done) or ctx
+// (projection startup hooks and ensureChannelRoomsAreInAGroup done) or ctx
 // is cancelled. Callers that issue projection-backed mutations during
 // startup — e.g. SeedDefaultRooms in cmd/run.go — must wait here
 // first; mutating before boot completes leaves orphan rooms because
@@ -360,7 +360,7 @@ func (c *ChattoCore) ConfigModel() *ConfigModel {
 }
 
 // PermResolver returns the hierarchical permission resolver for permission checks.
-// This implements the server < space < room specificity model.
+// This implements the server < room specificity model.
 func (c *ChattoCore) PermResolver() *PermissionResolver {
 	return c.permissionResolver
 }
@@ -378,10 +378,10 @@ func (c *ChattoCore) Ready(ctx context.Context) error {
 	if c.natsRecoveredReconnects.Load() != c.nc.Stats().Reconnects {
 		return fmt.Errorf("NATS reconnect has not been recovered")
 	}
-	if _, err := c.storage.runtimeStateKV.Status(ctx); err != nil {
+	if err := c.runtimeStateReady(ctx); err != nil {
 		return fmt.Errorf("RUNTIME_STATE not ready: %w", err)
 	}
-	if _, err := c.storage.serverEvtStream.Info(ctx); err != nil {
+	if _, err := c.currentEventStreamInfo(ctx); err != nil {
 		return fmt.Errorf("EVT not ready: %w", err)
 	}
 	if err := c.ProjectionHealthError(); err != nil {

@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/chattocorp/chatto/cli/internal/core/linkpreview"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
-	"hmans.de/chatto/internal/core/linkpreview"
-	"hmans.de/chatto/internal/evtstream"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 func TestGetLinkPreviewPromotesCachedLegacyNATSImage(t *testing.T) {
@@ -76,9 +77,7 @@ func TestGetLinkPreviewDoesNotPromotePrivateCachedNATSImage(t *testing.T) {
 					Asset: &evtv1.AssetRecord{Id: assetID},
 				}},
 			})
-			_, err := core.EventPublisher.AppendEventuallyAndWait(
-				testContext(t), core.assetModel.assets.Projector(), evtstream.AssetAggregate(assetID), event,
-			)
+			_, err := appendEventuallyAndWait(testContext(t), core.EventPublisher, core.assetModel.assets.Projector(), evtstream.AssetAggregate(assetID), event)
 			require.NoError(t, err)
 		}},
 		{name: "durable tombstone", declare: func(t *testing.T, core *ChattoCore, assetID string) {
@@ -87,9 +86,7 @@ func TestGetLinkPreviewDoesNotPromotePrivateCachedNATSImage(t *testing.T) {
 					AssetId: assetID,
 				}},
 			})
-			_, err := core.EventPublisher.AppendEventuallyAndWait(
-				testContext(t), core.assetModel.assets.Projector(), evtstream.AssetAggregate(assetID), event,
-			)
+			_, err := appendEventuallyAndWait(testContext(t), core.EventPublisher, core.assetModel.assets.Projector(), evtstream.AssetAggregate(assetID), event)
 			require.NoError(t, err)
 		}},
 	}
@@ -101,9 +98,7 @@ func TestGetLinkPreviewDoesNotPromotePrivateCachedNATSImage(t *testing.T) {
 			assetID := NewAssetID()
 			url := "https://private-preview.example/" + assetID
 			headers := map[string][]string{"Content-Type": {"image/webp"}}
-			for name, values := range test.headers {
-				headers[name] = values
-			}
+			maps.Copy(headers, test.headers)
 
 			_, err := core.storage.serverAssets.Put(ctx, jetstream.ObjectMeta{
 				Name:    assetID,
@@ -133,6 +128,8 @@ func TestGetLinkPreviewDoesNotPromotePrivateCachedNATSImage(t *testing.T) {
 	}
 }
 
+// This test does not call t.Parallel: linkpreview.AllowLocalhostForTesting
+// changes package state in linkpreview.
 func TestLinkPreviewImageStorageAndRetrieval(t *testing.T) {
 	ctx := context.Background()
 	core, _ := setupTestCore(t)
@@ -237,6 +234,8 @@ func TestLinkPreviewImageStorageAndRetrieval(t *testing.T) {
 	require.Equal(t, "WEBP", string(data[8:12]), "Should have WEBP magic number")
 }
 
+// This test does not call t.Parallel: linkpreview.AllowLocalhostForTesting
+// changes package state in linkpreview.
 func TestLinkPreviewImageUsesS3WhenConfigured(t *testing.T) {
 	ctx := context.Background()
 	core, _, s3Client, rawS3Client, _ := setupTestCoreWithS3PathPrefix(t, "tenant-a/chatto")

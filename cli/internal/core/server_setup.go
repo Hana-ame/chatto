@@ -8,10 +8,10 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"hmans.de/chatto/internal/evtstream"
-	configv1 "hmans.de/chatto/internal/pb/chatto/config/v1"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/pkg/events"
+	"github.com/chattocorp/chatto/cli/internal/evtstream"
+	configv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/config/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // ErrSetupUnavailable means the first-run setup command is disabled or closed.
@@ -35,7 +35,7 @@ type ServerSetupInput struct {
 // are permanently closed. Empty histories use whole-EVT OCC; existing histories
 // use setup-only OCC so normal chat traffic cannot prevent an upgrade.
 func (c *ChattoCore) initializeServerSetup(ctx context.Context) error {
-	for attempt := 0; attempt < 10; attempt++ {
+	for range 10 {
 		seq, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.SetupAggregate().AllEventsFilter())
 		if err != nil {
 			return err
@@ -43,7 +43,7 @@ func (c *ChattoCore) initializeServerSetup(ctx context.Context) error {
 		if seq != 0 {
 			return nil
 		}
-		info, err := c.storage.serverEvtStream.Info(ctx)
+		info, err := c.currentEventStreamInfo(ctx)
 		if err != nil {
 			return err
 		}
@@ -66,7 +66,7 @@ func (c *ChattoCore) initializeServerSetup(ctx context.Context) error {
 		if fresh {
 			filter = evtstream.EventSubjectFilter()
 		}
-		_, err = c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: evtstream.SetupAggregate().SubjectFor(event), Event: event, HasOCC: true, ExpectedSeq: 0, FilterSubject: filter}})
+		_, err = c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: evtstream.SetupAggregate().SubjectFor(event), Event: event, Expect: events.ExpectFilterSeq(filter, 0)}})
 		if errors.Is(err, events.ErrConflict) {
 			continue
 		}
@@ -80,7 +80,7 @@ func (c *ChattoCore) initializeServerSetup(ctx context.Context) error {
 // Any user history also closes eligibility for operator/bootstrap-created users,
 // even if all those users were later deleted.
 func (c *ChattoCore) SetupRequired(ctx context.Context) (bool, error) {
-	if c.config.SkipSetupWizard {
+	if c.config.SkipSetupWizard || c.configuredOwnerSetup() {
 		return false, nil
 	}
 	seq, err := c.EventPublisher.LastSubjectSeq(ctx, evtstream.SetupAggregate().AllEventsFilter())
@@ -171,9 +171,14 @@ func (c *ChattoCore) CompleteBootstrappedSetup(ctx context.Context) error {
 		return nil
 	}
 	event := newEvent(SystemActorID, &evtv1.Event{Event: &evtv1.Event_ServerInitialized{ServerInitialized: &evtv1.ServerInitializedEvent{}}})
-	_, err = c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: evtstream.SetupAggregate().SubjectFor(event), Event: event, HasOCC: true, ExpectedSeq: seq, FilterSubject: evtstream.SetupAggregate().AllEventsFilter()}})
+	_, err = c.EventPublisher.AppendBatch(ctx, []evtstream.BatchEntry{{Subject: evtstream.SetupAggregate().SubjectFor(event), Event: event, Expect: events.ExpectFilterSeq(evtstream.SetupAggregate().AllEventsFilter(), seq)}})
 	if errors.Is(err, events.ErrConflict) {
 		return nil
 	}
 	return err
+}
+
+// configuredOwnerSetup suppresses the wizard without changing durable state.
+func (c *ChattoCore) configuredOwnerSetup() bool {
+	return c.config.AuthDirectLoginDisabled && c.config.Owners.Configured()
 }

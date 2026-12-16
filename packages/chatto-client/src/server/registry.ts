@@ -1,3 +1,11 @@
+import {
+  SessionPersistence,
+  legacyBearerSessionId,
+  registrationFromServer,
+  sessionFromServer,
+  type ServerRegistryPersistence,
+  type ServerAuthentication
+} from './sessionPersistence.js';
 import { ReactiveMap, batch, untrack } from '../reactivity/index.js';
 import { clearUserStores } from './users.js';
 import { Server } from './server.js';
@@ -9,7 +17,6 @@ import {
   isServerIdClaimed,
   releaseServerId
 } from './serverIds.js';
-import { Codecs, globalSlot, serverSlot } from '../storage/slot.js';
 import { getViewerStateViaConnect, type CurrentUser } from '../api/viewer.js';
 import { connectEndpoint } from '../api/connect.js';
 import { isAuthenticationRequiredError } from '../auth/errors.js';
@@ -18,325 +25,35 @@ import {
   type ServerRegistration,
   type ServerRegistrationMetadataPatch
 } from './catalog.js';
-import { emptyServerSession, ServerSessions, type ServerSession } from './sessions.js';
+import {
+  emptyServerSession,
+  ServerSessions,
+  type RegisteredServer,
+  type ServerSession
+} from './sessions.js';
 import {
   oauthBearerSession,
   persistedBearerSession,
   type NewBearerSession
 } from '../auth/bearerSession.js';
+import type { KeepRecent } from './roomStores.js';
+import type { UserDirectoryStorage } from '../storage/userDirectoryStorage.js';
+import { getPublicServerInfo, type PublicServerInfo } from '../api/server.js';
 
 export type { ServerRegistration } from './catalog.js';
-export type { ServerSession } from './sessions.js';
-
-/**
- * A registered Chatto server in the multi-server client.
- */
-export interface RegisteredServer extends ServerRegistration, ServerSession {
-  /** Bearer token for API auth, or null when unauthenticated/legacy cookie auth */
-  token: string | null;
-  /** Authenticated user ID on this server, or null if not yet authenticated */
-  userId: string | null;
-  /** Authenticated user's login on this server */
-  userLogin: string | null;
-  /** Authenticated user's display name on this server */
-  userDisplayName: string | null;
-  /** Authenticated user's avatar URL on this server */
-  userAvatarUrl: string | null;
-  /** Epoch ms when this server last rejected auth, or null when auth is usable */
-  reauthRequiredAt: number | null;
-}
+export type { RegisteredServer, ServerSession } from './sessions.js';
+export {
+  restorePersistedServerState,
+  splitPersistedServers,
+  type ServerAuthentication,
+  type ServerRegistryPersistence
+} from './sessionPersistence.js';
 
 export interface AuthenticatedUserSummary {
   id: string;
   login: string;
   displayName?: string | null;
   avatarUrl?: string | null;
-}
-
-// Storage key intentionally stays as 'instances' — renaming would lose users'
-// multi-server registrations (including remote bearer tokens that can't be
-// regenerated). The in-code rename is purely cosmetic.
-type PersistedRegisteredServer = RegisteredServer & { source?: 'local' | 'synced' };
-
-type PersistedServerAuthentication = {
-  version: 1;
-  token: string | null;
-  refreshToken: string | null;
-  accessTokenExpiresAt: number | null;
-  refreshTokenExpiresAt: number | null;
-  oauthClientId: string | null;
-  refreshRequestId: string | null;
-  reauthRequiredAt: number | null;
-};
-
-type ServerAuthentication = Omit<PersistedServerAuthentication, 'version'>;
-
-function normalizeRegisteredServer(server: PersistedRegisteredServer): RegisteredServer {
-  const { source: _retiredSource, ...local } = server;
-  return {
-    ...emptyServerSession(),
-    ...local,
-    iconUrl: server.iconUrl ?? null,
-    reauthRequiredAt: server.reauthRequiredAt ?? null
-  };
-}
-
-function isOptionalNullableString(value: unknown): boolean {
-  return value === undefined || value === null || typeof value === 'string';
-}
-
-function isOptionalNullableNumber(value: unknown): boolean {
-  return (
-    value === undefined || value === null || (typeof value === 'number' && Number.isFinite(value))
-  );
-}
-
-function isNullableString(value: unknown): value is string | null {
-  return value === null || typeof value === 'string';
-}
-
-function isNullableNumber(value: unknown): value is number | null {
-  return value === null || (typeof value === 'number' && Number.isFinite(value));
-}
-
-function isPersistedServerAuthentication(value: unknown): value is PersistedServerAuthentication {
-  if (typeof value !== 'object' || value === null) return false;
-  const authentication = value as Record<string, unknown>;
-  return (
-    authentication.version === 1 &&
-    isNullableString(authentication.token) &&
-    isNullableString(authentication.refreshToken) &&
-    isNullableNumber(authentication.accessTokenExpiresAt) &&
-    isNullableNumber(authentication.refreshTokenExpiresAt) &&
-    isNullableString(authentication.oauthClientId) &&
-    isNullableString(authentication.refreshRequestId) &&
-    isNullableNumber(authentication.reauthRequiredAt)
-  );
-}
-
-function isPersistedServer(value: unknown): value is PersistedRegisteredServer {
-  if (typeof value !== 'object' || value === null) return false;
-  const server = value as Record<string, unknown>;
-  if (
-    typeof server.id !== 'string' ||
-    server.id.length === 0 ||
-    typeof server.url !== 'string' ||
-    typeof server.name !== 'string' ||
-    typeof server.addedAt !== 'number' ||
-    !Number.isFinite(server.addedAt) ||
-    !isOptionalNullableString(server.iconUrl) ||
-    !isOptionalNullableString(server.token) ||
-    !isOptionalNullableString(server.refreshToken) ||
-    !isOptionalNullableNumber(server.accessTokenExpiresAt) ||
-    !isOptionalNullableNumber(server.refreshTokenExpiresAt) ||
-    !isOptionalNullableString(server.oauthClientId) ||
-    !isOptionalNullableString(server.refreshRequestId) ||
-    !isOptionalNullableString(server.userId) ||
-    !isOptionalNullableString(server.userLogin) ||
-    !isOptionalNullableString(server.userDisplayName) ||
-    !isOptionalNullableString(server.userAvatarUrl) ||
-    (server.reauthRequiredAt !== undefined &&
-      server.reauthRequiredAt !== null &&
-      (typeof server.reauthRequiredAt !== 'number' || !Number.isFinite(server.reauthRequiredAt))) ||
-    (server.source !== undefined && server.source !== 'local' && server.source !== 'synced')
-  ) {
-    return false;
-  }
-
-  try {
-    const url = new URL(server.url);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function isPersistedServerArray(value: unknown): value is PersistedRegisteredServer[] {
-  if (!Array.isArray(value) || !value.every(isPersistedServer)) return false;
-  return new Set(value.map((server) => server.id)).size === value.length;
-}
-
-function registrationFromServer(server: RegisteredServer): ServerRegistration {
-  return {
-    id: server.id,
-    url: server.url,
-    name: server.name,
-    iconUrl: server.iconUrl,
-    addedAt: server.addedAt
-  };
-}
-
-function sessionFromServer(server: RegisteredServer): ServerSession {
-  return {
-    token: server.token,
-    refreshToken: server.refreshToken ?? null,
-    accessTokenExpiresAt: server.accessTokenExpiresAt ?? null,
-    refreshTokenExpiresAt: server.refreshTokenExpiresAt ?? null,
-    oauthClientId: server.oauthClientId ?? null,
-    refreshRequestId: server.refreshRequestId ?? null,
-    userId: server.userId,
-    userLogin: server.userLogin,
-    userDisplayName: server.userDisplayName,
-    userAvatarUrl: server.userAvatarUrl,
-    reauthRequiredAt: server.reauthRequiredAt
-  };
-}
-
-function authenticationFromSession(session: ServerSession): ServerAuthentication {
-  return {
-    token: session.token,
-    refreshToken: session.refreshToken ?? null,
-    accessTokenExpiresAt: session.accessTokenExpiresAt ?? null,
-    refreshTokenExpiresAt: session.refreshTokenExpiresAt ?? null,
-    oauthClientId: session.oauthClientId ?? null,
-    refreshRequestId: session.refreshRequestId ?? null,
-    reauthRequiredAt: session.reauthRequiredAt
-  };
-}
-
-function emptyServerAuthentication(): ServerAuthentication {
-  return authenticationFromSession(emptyServerSession());
-}
-
-/** Split the legacy combined persistence shape into its runtime owners. */
-export function splitPersistedServers(servers: PersistedRegisteredServer[]): {
-  registrations: ServerRegistration[];
-  sessions: Array<readonly [string, ServerSession]>;
-} {
-  const normalized = servers.map(normalizeRegisteredServer);
-  return {
-    registrations: normalized.map(registrationFromServer),
-    sessions: normalized.map((server) => [server.id, sessionFromServer(server)] as const)
-  };
-}
-
-const serversSlot = globalSlot(
-  'instances',
-  [] as PersistedRegisteredServer[],
-  Codecs.json<PersistedRegisteredServer[]>(isPersistedServerArray)
-);
-
-const serverAuthenticationCodec = Codecs.json<PersistedServerAuthentication | null>(
-  (value): value is PersistedServerAuthentication | null =>
-    value === null || isPersistedServerAuthentication(value)
-);
-
-function authenticationSlot(serverId: string) {
-  return serverSlot<PersistedServerAuthentication | null>(
-    serverId,
-    'authentication',
-    null,
-    serverAuthenticationCodec
-  );
-}
-
-/**
- * Read a server's independently keyed authentication state. `undefined` means
- * the legacy combined record has not been migrated; `null` means a present
- * record was corrupt and must not fall back to possibly stale credentials.
- */
-function readPersistedAuthentication(serverId: string): ServerAuthentication | null | undefined {
-  const slot = authenticationSlot(serverId);
-  if (typeof localStorage === 'undefined') return undefined;
-  try {
-    if (localStorage.getItem(slot.key) === null) return undefined;
-  } catch {
-    return null;
-  }
-  const stored = slot.get();
-  if (!stored) return null;
-  const { version: _version, ...authentication } = stored;
-  return authentication;
-}
-
-function persistAuthentication(serverId: string, authentication: ServerAuthentication): boolean {
-  const slot = authenticationSlot(serverId);
-  slot.set({ version: 1, ...authentication });
-  const stored = readPersistedAuthentication(serverId);
-  return (
-    stored !== undefined &&
-    stored !== null &&
-    stored.token === authentication.token &&
-    stored.refreshToken === authentication.refreshToken &&
-    stored.accessTokenExpiresAt === authentication.accessTokenExpiresAt &&
-    stored.refreshTokenExpiresAt === authentication.refreshTokenExpiresAt &&
-    stored.oauthClientId === authentication.oauthClientId &&
-    stored.refreshRequestId === authentication.refreshRequestId &&
-    stored.reauthRequiredAt === authentication.reauthRequiredAt
-  );
-}
-
-const RETIRED_ACCOUNT_DATA_KEYS = [
-  'chatto:account-data:authorization',
-  'chatto:account-data:device-id',
-  'chatto:account-data:tinybase'
-];
-
-function clearRetiredAccountDataStorage(): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    for (const key of RETIRED_ACCOUNT_DATA_KEYS) localStorage.removeItem(key);
-  } catch {
-    // Browser storage can be unavailable in privacy-restricted contexts.
-  }
-}
-
-/** Read and split the legacy combined storage shape used at registry construction. */
-export function restorePersistedServerState(): ReturnType<typeof splitPersistedServers> {
-  const stored = serversSlot.get();
-  const normalized = stored.map(normalizeRegisteredServer);
-  if (stored.some((server) => server.source !== undefined)) {
-    serversSlot.set(normalized);
-  }
-  const persisted = splitPersistedServers(normalized);
-  for (const [serverId, session] of persisted.sessions) {
-    const authentication = readPersistedAuthentication(serverId);
-    if (authentication === undefined) {
-      persistAuthentication(serverId, authenticationFromSession(session));
-    } else {
-      Object.assign(session, authentication ?? emptyServerAuthentication());
-    }
-  }
-  clearRetiredAccountDataStorage();
-  return persisted;
-}
-
-/** Where a registry keeps the server catalogue and authentication records. */
-interface RegistryStorage {
-  readAuthentication(serverId: string): ServerAuthentication | null | undefined;
-  writeAuthentication(serverId: string, authentication: ServerAuthentication): boolean;
-  writeServers(servers: PersistedRegisteredServer[]): void;
-  /** Whether another tab can have changed the stored records. */
-  readonly shared: boolean;
-}
-
-const deviceStorage: RegistryStorage = {
-  readAuthentication: readPersistedAuthentication,
-  writeAuthentication: persistAuthentication,
-  writeServers: (servers) => serversSlot.set(servers),
-  get shared() {
-    return typeof localStorage !== 'undefined';
-  }
-};
-
-/**
- * Keeps authentication records in memory only, for one registry. Renewal
- * reads its own writes back, as it does with device storage; no other tab
- * shares the records.
- */
-function memoryStorage(): RegistryStorage {
-  const records = new Map<string, ServerAuthentication>();
-  return {
-    readAuthentication: (serverId) => records.get(serverId),
-    writeAuthentication: (serverId, authentication) => {
-      // An empty record means that the server has no session; keep nothing.
-      if (Object.values(authentication).every((value) => value === null)) records.delete(serverId);
-      else records.set(serverId, { ...authentication });
-      return true;
-    },
-    writeServers: () => {},
-    shared: false
-  };
 }
 
 /** Settings of a {@link ServerRegistry}; a client passes its own. */
@@ -346,6 +63,8 @@ export interface ServerRegistryOptions {
    * restore them at construction. Only one client in a page should use it.
    */
   deviceStorage: boolean;
+  /** Durable host storage; mutually exclusive with browser device storage. */
+  persistence?: ServerRegistryPersistence;
   /**
    * Treat a server on the page's own origin as the origin server, which uses
    * the browser's cookie session instead of a bearer token.
@@ -357,6 +76,14 @@ export interface ServerRegistryOptions {
 export interface ServerRegistryContext {
   readonly connections: ServerConnectionManager;
   readonly realtime: EventBusManager;
+  /** The number of recently used rooms and threads that each server keeps. */
+  readonly keepRecent?: KeepRecent;
+  /** Whether the host needs the public feature catalog. Default: false. */
+  readonly discoverFeatures?: boolean;
+  /** Whether each live server loads its complete user directory. Default: false. */
+  readonly loadUserDirectory?: boolean;
+  /** Device storage for the user directory copy, or none for memory only. */
+  readonly userDirectoryStorage?: UserDirectoryStorage | null;
 }
 
 /**
@@ -379,7 +106,7 @@ export class ServerRegistry {
   readonly catalog: ServerCatalog;
   readonly #context: ServerRegistryContext;
   readonly #options: ServerRegistryOptions;
-  #storage: RegistryStorage;
+  #storage: SessionPersistence;
   /** Set by {@link dispose}; late async work then changes nothing. */
   #disposed = false;
   readonly sessions: ServerSessions;
@@ -401,10 +128,8 @@ export class ServerRegistry {
   constructor(context: ServerRegistryContext, options: ServerRegistryOptions) {
     this.#context = context;
     this.#options = options;
-    this.#storage = options.deviceStorage ? deviceStorage : memoryStorage();
-    const persisted = options.deviceStorage
-      ? restorePersistedServerState()
-      : { registrations: [], sessions: new Map<string, ServerSession>() };
+    this.#storage = new SessionPersistence(options);
+    const persisted = this.#storage.restore();
     // Check every ID before claiming one, so a failed construction claims nothing.
     const taken = persisted.registrations.find((registration) =>
       isServerIdClaimed(registration.id)
@@ -573,23 +298,24 @@ export class ServerRegistry {
     store.currentUser.reset();
   }
 
+  /**
+   * Delete the device copy of a server's user directory. The registry calls
+   * it when the account no longer has a session on the server: sign-out, a
+   * required new sign-in, and removal of the server. Closing the client is
+   * not such a time. The deletion is best effort: a failure is logged.
+   */
+  #deleteUserDirectoryCopy(id: string): void {
+    void this.#context.userDirectoryStorage?.deleteServer(id).catch((error: unknown) => {
+      console.error(`[server:${id}] user directory copy was not deleted`, error);
+    });
+  }
+
   clearServerAuthentication(id: string): void {
     batch(() => {
       const server = this.getServer(id);
       if (!server) return;
-      this.#replaceServerAuth(id, {
-        token: null,
-        refreshToken: null,
-        accessTokenExpiresAt: null,
-        refreshTokenExpiresAt: null,
-        oauthClientId: null,
-        refreshRequestId: null,
-        userId: null,
-        userLogin: null,
-        userDisplayName: null,
-        userAvatarUrl: null,
-        reauthRequiredAt: null
-      });
+      this.#deleteUserDirectoryCopy(id);
+      this.#replaceServerAuth(id, emptyServerSession());
       const store = this.tryGetStore(id);
       if (store) {
         store.currentUser.reset();
@@ -611,6 +337,7 @@ export class ServerRegistry {
       this.#context.realtime.stopBus(id);
       if (this.tryGetStore(id)) this.getStore(id).endSession();
       else clearUserStores(id);
+      this.#deleteUserDirectoryCopy(id);
       this.sessions.update(id, { reauthRequiredAt: Date.now() });
       this.#persistAuthenticationPatch(id, {
         reauthRequiredAt: this.sessions.get(id)?.reauthRequiredAt ?? null
@@ -733,8 +460,12 @@ export class ServerRegistry {
       }
 
       const requestId = session.refreshRequestId || crypto.randomUUID();
-      if (session.refreshRequestId !== requestId) {
-        this.sessions.update(id, { refreshRequestId: requestId });
+      if (session.refreshRequestId !== requestId || !session.bearerSessionId) {
+        this.sessions.update(id, {
+          refreshRequestId: requestId,
+          bearerSessionId:
+            session.bearerSessionId ?? legacyBearerSessionId(session.token, session.refreshToken)
+        });
         session = this.sessions.get(id);
       }
       if (!session?.refreshToken) {
@@ -754,6 +485,8 @@ export class ServerRegistry {
 
       const response = await fetch(new URL('/oauth/token', registration.url), {
         method: 'POST',
+        credentials: 'omit',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           grant_type: 'refresh_token',
@@ -793,6 +526,11 @@ export class ServerRegistry {
         ...persistedBearerSession(credentials),
         reauthRequiredAt: null
       });
+      // A native host must not send the replacement access token until its
+      // renewal pair is durable. A lost write retries the old request identity.
+      const saved = this.#storage.readAuthentication(id);
+      if (saved?.token !== credentials.token || saved.refreshToken !== credentials.refreshToken)
+        throw new Error('Unable to persist renewed bearer session.');
       return credentials.token;
     });
   }
@@ -805,42 +543,13 @@ export class ServerRegistry {
   }
 
   #adoptPersistedBearerSession(id: string): void {
-    const persisted = this.#storage.readAuthentication(id);
-    // Without device storage (for example in Node), and for fixed tokens that
-    // are never stored, the in-memory session is the only copy, and another
-    // tab cannot have rotated it.
     if (this.#fixedTokenServers.has(id)) return;
-    if (persisted === undefined && !this.#storage.shared) return;
     const current = this.sessions.get(id);
     if (!current) return;
-    if (!persisted?.token) {
-      if (current.token) this.clearServerAuthentication(id);
-      return;
-    }
-    if (
-      persisted.token === current.token &&
-      persisted.refreshToken === current.refreshToken &&
-      persisted.accessTokenExpiresAt === current.accessTokenExpiresAt &&
-      persisted.refreshTokenExpiresAt === current.refreshTokenExpiresAt &&
-      persisted.oauthClientId === current.oauthClientId &&
-      persisted.refreshRequestId === current.refreshRequestId &&
-      persisted.reauthRequiredAt === current.reauthRequiredAt
-    ) {
-      return;
-    }
-    this.#updateBearerSessionInPlace(
-      id,
-      {
-        token: persisted.token,
-        refreshToken: persisted.refreshToken,
-        accessTokenExpiresAt: persisted.accessTokenExpiresAt,
-        refreshTokenExpiresAt: persisted.refreshTokenExpiresAt,
-        oauthClientId: persisted.oauthClientId,
-        refreshRequestId: persisted.refreshRequestId,
-        reauthRequiredAt: persisted.reauthRequiredAt
-      },
-      false
-    );
+    const change = this.#storage.bearerSessionChange(id, current);
+    if (change.action === 'discard')
+      this.#replaceServerAuth(id, emptyServerSession(), { persist: false });
+    if (change.action === 'adopt') this.#updateBearerSessionInPlace(id, change.credentials, false);
   }
 
   #updateBearerSessionInPlace(id: string, data: Partial<ServerSession>, persist = true): void {
@@ -867,9 +576,7 @@ export class ServerRegistry {
     const store = this.#stores.get(serverId);
     if (!store || this.#startedServerNetwork.has(serverId)) return;
     this.#startedServerNetwork.add(serverId);
-    void store.serverInfo.init().catch(() => {
-      // Recovery observes the discovery error on the store.
-    });
+    if (store.serverInfo.lastDiscoveredAt === null) void store.serverInfo.init();
 
     const session = this.sessions.ensure(serverId);
     if (this.isOriginServer(serverId)) return;
@@ -887,6 +594,8 @@ export class ServerRegistry {
     options: {
       /** The session's bearer token is fixed and must never be renewed. */
       fixedToken?: boolean;
+      /** Discovery already fetched for registration; avoids a second startup request. */
+      serverInfo?: PublicServerInfo;
     } = {}
   ): void {
     if (this.#disposed) return;
@@ -904,11 +613,14 @@ export class ServerRegistry {
       claimServerId(registration.id, this);
       if (!this.catalog.add(publicRegistration)) return;
       if (options.fixedToken) this.#fixedTokenServers.add(registration.id);
-      this.sessions.replace(registration.id, localSession);
+      this.sessions.replace(registration.id, {
+        ...localSession,
+        bearerSessionId: localSession.refreshToken ? crypto.randomUUID() : null
+      });
       this.#persistAuthentication(registration.id);
       this.#persist();
       try {
-        this.#createStore(registration.id);
+        this.#createStore(registration.id, true, options.serverInfo);
       } catch (error) {
         // A server without a store must not stay registered.
         this.removeServer(registration.id);
@@ -926,6 +638,7 @@ export class ServerRegistry {
       }
       // Stop event bus subscription
       this.#context.realtime.stopBus(id);
+      this.#deleteUserDirectoryCopy(id);
 
       // Dispose state store
       this.#stores.get(id)?.dispose();
@@ -940,7 +653,7 @@ export class ServerRegistry {
       this.sessions.remove(id);
       this.catalog.remove(id);
       releaseServerId(id, this);
-      if (!fixedToken) this.#storage.writeAuthentication(id, emptyServerAuthentication());
+      if (!fixedToken) this.#storage.clearAuthentication(id);
       this.#persist();
       return true;
     });
@@ -951,9 +664,9 @@ export class ServerRegistry {
     batch(() => {
       const ids = this.servers.map((server) => server.id);
       const persistedIds = ids.filter((id) => !this.#fixedTokenServers.has(id));
+      for (const id of ids) this.#deleteUserDirectoryCopy(id);
       this.#disposeServers(ids);
-      for (const id of persistedIds)
-        this.#storage.writeAuthentication(id, emptyServerAuthentication());
+      for (const id of persistedIds) this.#storage.clearAuthentication(id);
       this.sessions.clear();
       this.catalog.reset();
       this.#persist();
@@ -966,9 +679,9 @@ export class ServerRegistry {
       const origin = this.originServer;
       const ids = this.servers.map((server) => server.id);
       const persistedIds = ids.filter((id) => !this.#fixedTokenServers.has(id));
+      for (const id of ids) this.#deleteUserDirectoryCopy(id);
       this.#disposeServers(ids);
-      for (const id of persistedIds)
-        this.#storage.writeAuthentication(id, emptyServerAuthentication());
+      for (const id of persistedIds) this.#storage.clearAuthentication(id);
       this.sessions.clear();
       this.catalog.reset(origin ? [registrationFromServer(origin)] : []);
       if (origin) {
@@ -995,7 +708,7 @@ export class ServerRegistry {
     // Work that is still running, such as an origin probe or a renewal, must
     // not register servers or write the device storage of a later client.
     this.#disposed = true;
-    this.#storage = memoryStorage();
+    this.#storage = new SessionPersistence({ deviceStorage: false });
   }
 
   #disposeServers(ids: string[]): void {
@@ -1017,46 +730,29 @@ export class ServerRegistry {
     return true;
   }
 
-  replaceServerAuthentication(
-    id: string,
-    data: Pick<
-      RegisteredServer,
-      | 'token'
-      | 'refreshToken'
-      | 'accessTokenExpiresAt'
-      | 'refreshTokenExpiresAt'
-      | 'oauthClientId'
-      | 'refreshRequestId'
-      | 'userId'
-      | 'userLogin'
-      | 'userDisplayName'
-      | 'userAvatarUrl'
-      | 'reauthRequiredAt'
-    >
-  ): boolean {
-    return this.#replaceServerAuth(id, data);
+  replaceServerAuthentication(id: string, data: Omit<ServerSession, 'bearerSessionId'>): boolean {
+    return this.#replaceServerAuth(id, {
+      ...data,
+      bearerSessionId: data.refreshToken ? crypto.randomUUID() : null
+    });
   }
 
   #replaceServerAuth(
     id: string,
-    data: Pick<
-      RegisteredServer,
-      | 'token'
-      | 'refreshToken'
-      | 'accessTokenExpiresAt'
-      | 'refreshTokenExpiresAt'
-      | 'oauthClientId'
-      | 'refreshRequestId'
-      | 'userId'
-      | 'userLogin'
-      | 'userDisplayName'
-      | 'userAvatarUrl'
-      | 'reauthRequiredAt'
-    >,
-    startNetwork = true
+    data: ServerSession,
+    { startNetwork = true, persist = true }: { startNetwork?: boolean; persist?: boolean } = {}
   ): boolean {
     return batch(() => {
       if (!this.catalog.get(id) || !this.sessions.get(id)) return false;
+      // Discovery is public and independent of the account being replaced.
+      const previousInfo = this.#stores.get(id)?.serverInfo;
+      const serverInfo = previousInfo?.discovery ?? undefined;
+      const pendingDiscovery = previousInfo?.loading
+        ? previousInfo.init().then(() => {
+            if (previousInfo.discovery) return previousInfo.discovery;
+            throw previousInfo.error;
+          })
+        : undefined;
       this.#context.realtime.stopBus(id);
       this.#stores.get(id)?.dispose();
       this.#stores.delete(id);
@@ -1064,30 +760,24 @@ export class ServerRegistry {
       this.#context.connections.destroyClient(id);
 
       this.sessions.replace(id, data);
-      this.#persistAuthentication(id);
-      this.#persist();
-      this.#createStore(id, startNetwork);
+      if (persist) {
+        this.#persistAuthentication(id);
+        this.#persist();
+      }
+      this.#createStore(
+        id,
+        startNetwork,
+        pendingDiscovery ? undefined : serverInfo,
+        pendingDiscovery
+      );
       return true;
     });
   }
 
   #persist(): void {
-    // The combined record remains a migration/compatibility adapter. Merge
-    // independently persisted authentication at write time so a stale tab's
-    // metadata snapshot can never put old rotated credentials back into it.
+    // Fixed tokens, such as bot API keys, stay in memory only.
     this.#storage.writeServers(
-      // Fixed tokens, such as bot API keys, stay in memory only.
-      this.servers
-        .filter((server) => !this.#fixedTokenServers.has(server.id))
-        .map((server) => {
-          const persisted = this.#storage.readAuthentication(server.id);
-          return {
-            ...server,
-            ...(persisted === undefined
-              ? authenticationFromSession(server)
-              : (persisted ?? emptyServerAuthentication()))
-          };
-        })
+      this.servers.filter((server) => !this.#fixedTokenServers.has(server.id))
     );
   }
 
@@ -1095,16 +785,14 @@ export class ServerRegistry {
     const session = this.sessions.get(id);
     if (!session) return false;
     if (this.#fixedTokenServers.has(id)) return true;
-    return this.#storage.writeAuthentication(id, authenticationFromSession(session));
+    return this.#storage.writeSession(id, session);
   }
 
   #persistAuthenticationPatch(id: string, patch: Partial<ServerAuthentication>): boolean {
     const session = this.sessions.get(id);
     if (!session) return false;
     if (this.#fixedTokenServers.has(id)) return true;
-    const stored = this.#storage.readAuthentication(id);
-    const current = stored ?? authenticationFromSession(session);
-    return this.#storage.writeAuthentication(id, { ...current, ...patch });
+    return this.#storage.patchAuthentication(id, session, patch);
   }
 
   /** Whether the server's bearer token is fixed; see {@link addServer}. */
@@ -1187,36 +875,39 @@ export class ServerRegistry {
       } else {
         const session = this.sessions.get(id);
         if (!session || session.reauthRequiredAt !== null) return;
-        if (session.userId && session.userId !== user.id) {
-          this.#replaceServerAuth(
-            id,
-            {
-              ...session,
-              userId: user.id,
-              userLogin: user.login,
-              userDisplayName: user.displayName,
-              userAvatarUrl: user.avatarUrl ?? null
-            },
-            false
-          );
+        if (!this.hasFixedToken(id) && this.#storage.viewerSessionChanged(id, session)) {
+          this.#replaceServerAuth(id, emptyServerSession(), { persist: false });
+          return;
         }
-        const store = this.#stores.get(id);
-        if (!store) return;
-        store.currentUser.accept(user);
-        this.#startServerNetwork(id);
-        this.sessions.update(id, {
+        const profile = {
           userId: user.id,
           userLogin: user.login,
           userDisplayName: user.displayName,
-          userAvatarUrl: user.avatarUrl
-        });
+          userAvatarUrl: user.avatarUrl ?? null
+        };
+        if (session.userId && session.userId !== user.id) {
+          this.#replaceServerAuth(
+            id,
+            { ...session, ...profile },
+            { startNetwork: false, persist: false }
+          );
+        } else {
+          this.sessions.update(id, profile);
+        }
+        this.getStore(id).currentUser.accept(user);
+        this.#startServerNetwork(id);
         this.#persist();
       }
     });
   }
 
   /** Create a state store for a server and wire up remote user sync. */
-  #createStore(serverId: string, startNetwork = true): Server {
+  #createStore(
+    serverId: string,
+    startNetwork = true,
+    serverInfo?: PublicServerInfo,
+    pendingDiscovery?: Promise<PublicServerInfo>
+  ): Server {
     const registration = this.catalog.get(serverId);
     if (!registration) throw new Error(`Server "${serverId}" not found in catalogue`);
     this.sessions.ensure(serverId);
@@ -1228,10 +919,21 @@ export class ServerRegistry {
       serverConnection,
       {
         realtime: this.#context.realtime,
+        keepRecent: this.#context.keepRecent,
+        discoverFeatures: this.#context.discoverFeatures,
+        loadUserDirectory: this.#context.loadUserDirectory,
+        userDirectoryStorage: this.#context.userDirectoryStorage,
         remove: () => this.removeServer(serverId),
         fixedToken: this.#fixedTokenServers.has(serverId)
       },
-      undefined,
+      pendingDiscovery
+        ? (url) => {
+            // Transfer only the pending read. Later refreshes must reach the server.
+            const pending = pendingDiscovery;
+            pendingDiscovery = undefined;
+            return pending ?? getPublicServerInfo(url);
+          }
+        : undefined,
       () => {
         if (this.isOriginServer(serverId) && !store.currentUser.user) {
           this.clearOriginAuthentication();
@@ -1239,6 +941,10 @@ export class ServerRegistry {
       },
       (user) => this.#acceptViewer(serverId, store, user)
     );
+    if (serverInfo) {
+      store.serverInfo.applyDiscovery(serverInfo);
+      store.serverInfo.loading = false;
+    }
     this.#stores.set(serverId, store);
     for (const watcher of [...this.#storeWatchers]) watcher(store);
     if (startNetwork) this.#startServerNetwork(serverId);

@@ -29,6 +29,12 @@ const (
 // on that original event. The server returns `RESOURCE_EXHAUSTED` when the
 // current user already has 20 distinct emoji reactions on the canonical
 // message; adding an emoji that already exists remains an idempotent success.
+// Names contain 1–128 ASCII letters, digits, underscores, plus signs, or hyphens,
+// without surrounding colons. Known emoji also accept valid Slack-style skin-tone
+// suffixes, such as thumbsup::skin-tone-4. The full name must fit in 128 characters.
+// Names are case-sensitive, must be in the bundled emoji catalogue, and are
+// stored unchanged. Unknown names return INVALID_ARGUMENT. Unicode glyphs are
+// not accepted; clients must send a supported shortcode name.
 type AddReactionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Required. Room containing the message event.
@@ -36,7 +42,7 @@ type AddReactionRequest struct {
 	// Required. Event ID of the message being reacted to, or a channel echo of
 	// the message.
 	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
-	// Required. Emoji shortcode name, such as "thumbsup" or "heart".
+	// Required. Supported reaction name, such as "heart" or "joy".
 	Emoji         string `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -160,7 +166,7 @@ type RemoveReactionRequest struct {
 	// Required. Event ID of the message whose reaction should be removed, or a
 	// channel echo of the message.
 	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
-	// Required. Emoji shortcode name, such as "thumbsup" or "heart".
+	// Required. Exact reaction name returned by the server, without surrounding colons.
 	Emoji         string `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -281,7 +287,7 @@ type ListReactionUsersRequest struct {
 	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	// Message or channel echo ID.
 	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
-	// Emoji shortcode, such as "thumbsup".
+	// Exact reaction name returned by the server, without surrounding colons.
 	Emoji string `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
 	// Defaults to 50 results. Maximum: 100. Zero uses the default.
 	Page          *PageRequest `protobuf:"bytes,4,opt,name=page,proto3" json:"page,omitempty"`
@@ -428,8 +434,8 @@ const file_chatto_api_v1_reactions_proto_rawDesc = "" +
 	"\x04page\x18\x04 \x01(\v2\x1a.chatto.api.v1.PageRequestR\x04page\"c\n" +
 	"\x19ListReactionUsersResponse\x12\x19\n" +
 	"\buser_ids\x18\x01 \x03(\tR\auserIds\x12+\n" +
-	"\x04page\x18\x02 \x01(\v2\x17.chatto.api.v1.PageInfoR\x04pageB\xaa\x01\n" +
-	"\x11com.chatto.api.v1B\x0eReactionsProtoP\x01Z/hmans.de/chatto/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
+	"\x04page\x18\x02 \x01(\v2\x17.chatto.api.v1.PageInfoR\x04pageB\xbb\x01\n" +
+	"\x11com.chatto.api.v1B\x0eReactionsProtoP\x01Z@github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1;apiv1\xa2\x02\x03CAX\xaa\x02\rChatto.Api.V1\xca\x02\rChatto\\Api\\V1\xe2\x02\x19Chatto\\Api\\V1\\GPBMetadata\xea\x02\x0fChatto::Api::V1b\x06proto3"
 
 var (
 	file_chatto_api_v1_reactions_proto_rawDescOnce sync.Once

@@ -8,14 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/natsruntime"
+	corev1 "github.com/chattocorp/chatto/authling/internal/pb/authling/core/v1"
+	"github.com/chattocorp/chatto/authling/internal/storage"
+	"github.com/chattocorp/chatto/pkg/events"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/logging"
-	"hmans.de/authling/internal/natsruntime"
-	"hmans.de/authling/internal/pb/authling/core/v1"
-	"hmans.de/authling/internal/storage"
-	"hmans.de/chatto/pkg/events"
 )
 
 func TestAppendAccountCreatedUsesAggregateOCC(t *testing.T) {
@@ -34,7 +33,7 @@ func TestAppendAccountCreatedUsesAggregateOCC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	publisher := NewPublisher(events.NewEncodedEventLog(js, stream, logger))
 
 	if _, err := publisher.AppendAccountCreated(t.Context(), accountCreatedEvent("evt_first")); err != nil {
@@ -42,6 +41,53 @@ func TestAppendAccountCreatedUsesAggregateOCC(t *testing.T) {
 	}
 	if _, err := publisher.AppendAccountCreated(t.Context(), accountCreatedEvent("evt_second")); !errors.Is(err, events.ErrConflict) {
 		t.Fatalf("append duplicate account creation error = %v, want events.ErrConflict", err)
+	}
+}
+
+func TestSiteSettingsAggregateOCCAndEnvelopeValidation(t *testing.T) {
+	connection, err := natsruntime.Open(t.Context(), config.NATSConfig{Embedded: config.EmbeddedNATSConfig{Enabled: true, DataDir: t.TempDir()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = connection.Close() })
+	js, stream, err := storage.Open(t.Context(), connection.NATS, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := NewPublisher(events.NewEncodedEventLog(js, stream, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	makeEvent := func(id string, previous uint64) *corev1.Event {
+		return &corev1.Event{Id: id, CreatedAt: timestamppb.Now(), Event: &corev1.Event_SiteSettingsChanged{SiteSettingsChanged: &corev1.SiteSettingsChangedEvent{
+			ActorAccountId: "acc_admin", PreviousRevision: previous, Settings: &corev1.SiteSettings{Name: "Public name"},
+		}}}
+	}
+	if _, err := publisher.AppendSiteSettingsChanged(t.Context(), makeEvent("evt_first", 0), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publisher.AppendSiteSettingsChanged(t.Context(), makeEvent("evt_stale", 0), 0); !errors.Is(err, events.ErrConflict) {
+		t.Fatalf("stale append: %v", err)
+	}
+	tail, err := publisher.LastSubjectSeq(t.Context(), SiteSettingsSubject())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publisher.AppendSiteSettingsChanged(t.Context(), makeEvent("evt_next", tail), tail); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*corev1.SiteSettingsChangedEvent){
+		func(e *corev1.SiteSettingsChangedEvent) { e.ActorAccountId = "admin@example.invalid" },
+		func(e *corev1.SiteSettingsChangedEvent) { e.Settings = nil },
+		func(e *corev1.SiteSettingsChangedEvent) { e.Settings.Name = "" },
+		func(e *corev1.SiteSettingsChangedEvent) { e.Settings.Introduction = "line\nbreak" },
+	} {
+		e := makeEvent("evt_invalid", tail)
+		mutate(e.GetSiteSettingsChanged())
+		data, err := proto.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Decode(data); err == nil {
+			t.Fatal("malformed settings envelope accepted")
+		}
 	}
 }
 
@@ -61,7 +107,7 @@ func TestAppendPasswordChangedUsesObservedAccountTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	publisher := NewPublisher(events.NewEncodedEventLog(js, stream, logger))
 	if _, err := publisher.AppendAccountCreated(t.Context(), accountCreatedEvent("evt_created")); err != nil {
 		t.Fatalf("append account creation: %v", err)
@@ -104,7 +150,7 @@ func TestAppendEmailChangedUsesAccountAndRegistryOCC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
-	logger := logging.Events{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	publisher := NewPublisher(events.NewEncodedEventLog(js, stream, logger))
 	if _, err := publisher.AppendAccountCreated(t.Context(), accountCreatedEvent("evt_created")); err != nil {
 		t.Fatalf("append account creation: %v", err)
@@ -426,7 +472,7 @@ func TestGrantMetadataEnvelopeValidation(t *testing.T) {
 	for name, mutate := range map[string]func(*corev1.OIDCGrantAuthorizedEvent){
 		"valid protected":      func(g *corev1.OIDCGrantAuthorizedEvent) {},
 		"unknown envelope":     func(g *corev1.OIDCGrantAuthorizedEvent) { g.MetadataEnvelopeVersion = 2 },
-		"unknown disclosure":   func(g *corev1.OIDCGrantAuthorizedEvent) { g.ConsentVersion = 3 },
+		"unknown disclosure":   func(g *corev1.OIDCGrantAuthorizedEvent) { g.ConsentVersion = 5 },
 		"missing disclosure":   func(g *corev1.OIDCGrantAuthorizedEvent) { g.ConsentVersion = 0 },
 		"plaintext name":       func(g *corev1.OIDCGrantAuthorizedEvent) { g.ClientName = "Private Name" },
 		"plaintext host":       func(g *corev1.OIDCGrantAuthorizedEvent) { g.ClientHost = "private.example" },

@@ -88,14 +88,92 @@ test.describe('Quick Switcher (Cmd-K)', () => {
     });
   });
 
+  test('finds a user who shares no conversation with the viewer', async ({
+    page,
+    chatPage,
+    browser,
+    serverURL
+  }) => {
+    // The other account exists before the viewer connects, so only the
+    // directory load after connect can supply it. The palette sends no search
+    // text to the server.
+    await withServerUser(browser, serverURL, async ({ user: userB }) => {
+      const directoryLoaded = page.waitForResponse((response) =>
+        response.url().endsWith('/chatto.api.v1.UserService/SyncUsers')
+      );
+      await createAndLoginTestUser(page);
+      await chatPage.goto();
+      await directoryLoaded;
+
+      const memberSearches: string[] = [];
+      page.on('request', (request) => {
+        if (request.url().endsWith('/chatto.api.v1.UserService/ListUsers'))
+          memberSearches.push(request.url());
+      });
+      const dialog = await openSwitcher(page);
+      await switcherInput(dialog).fill(userB.login);
+      const found = switcherResults(dialog).filter({ hasText: `@${userB.login}` });
+      await expect(found).toBeVisible({ timeout: TIMEOUTS.UI_STANDARD });
+      await found.click();
+      await expect(page).toHaveURL(new RegExp(`/chat/-/user/${userB.id}$`));
+
+      expect(memberSearches).toEqual([]);
+    });
+  });
+
+  test('restores the user directory from the device after a reload', async ({
+    page,
+    chatPage,
+    browser,
+    serverURL
+  }) => {
+    await withServerUser(browser, serverURL, async ({ user: userB }) => {
+      const syncRequests: number[] = [];
+      page.on('request', (request) => {
+        if (request.url().endsWith('/chatto.api.v1.UserService/SyncUsers'))
+          syncRequests.push(request.postDataBuffer()?.length ?? 0);
+      });
+      const synced = () =>
+        page.waitForResponse((response) =>
+          response.url().endsWith('/chatto.api.v1.UserService/SyncUsers')
+        );
+
+      const firstSync = synced();
+      await createAndLoginTestUser(page);
+      await chatPage.goto();
+      await firstSync;
+      const firstRequestSize = syncRequests.at(-1) ?? 0;
+
+      // The reload starts with no users in memory. The sync request now has
+      // the stored cursor, so it is larger than the request for every user.
+      const secondSync = synced();
+      await page.reload();
+      await secondSync;
+      await expect.poll(() => syncRequests.at(-1) ?? 0).toBeGreaterThan(firstRequestSize + 16);
+
+      // The other account did not change, so only the device copy supplies it.
+      const dialog = await openSwitcher(page);
+      await switcherInput(dialog).fill(userB.login);
+      await expect(switcherResults(dialog).filter({ hasText: `@${userB.login}` })).toBeVisible({
+        timeout: TIMEOUTS.UI_STANDARD
+      });
+    });
+  });
+
   test('uses a known user until their DM has message history', async ({
     page,
     chatPage,
     browser,
     serverURL
   }) => {
+    // Wait for the directory load, so the request count below has only the
+    // requests that the palette causes.
+    const directoryLoaded = page.waitForResponse((response) =>
+      response.url().endsWith('/chatto.api.v1.UserService/SyncUsers')
+    );
     await createAndLoginTestUser(page);
     await chatPage.goto();
+    await directoryLoaded;
 
     await withServerUser(browser, serverURL, async ({ user: userB }) => {
       const dialog = await openSwitcher(page);
@@ -123,7 +201,7 @@ test.describe('Quick Switcher (Cmd-K)', () => {
       await expect(knownUser).toBeVisible({ timeout: TIMEOUTS.REALTIME_EVENT });
       await expect(switcherResults(dialog)).toHaveCount(1);
       await knownUser.click();
-      await expect(page).toHaveURL(new RegExp(`/chat/-/${roomId}$`));
+      await expect(page).toHaveURL(new RegExp(`/chat/-/user/${userB.id}$`));
       const reopened = await openSwitcher(page);
       await switcherInput(reopened).fill(userB.login);
 
@@ -140,7 +218,7 @@ test.describe('Quick Switcher (Cmd-K)', () => {
           startedDMs.push(request.url());
       });
       await result.click();
-      await expect(page).toHaveURL(new RegExp(`/chat/-/${roomId}$`));
+      await expect(page).toHaveURL(new RegExp(`/chat/-/user/${userB.id}$`));
       await expect(page.getByText(body, { exact: true })).toBeVisible();
 
       expect(memberSearches).toEqual([]);

@@ -7,8 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"hmans.de/chatto/internal/projectionsnapshot"
-	"hmans.de/chatto/pkg/events"
+	"github.com/charmbracelet/log"
+	"github.com/chattocorp/chatto/cli/internal/projectionsnapshot"
+	"github.com/chattocorp/chatto/pkg/events"
 )
 
 // Keep the original lease name so mixed-version replicas coordinate snapshot
@@ -38,12 +39,13 @@ type projectionSnapshotJob struct {
 }
 
 type projectionSnapshotWorker struct {
+	metrics       snapshotOperationMetrics
 	jobs          []projectionSnapshotJob
 	lease         projectionSnapshotLease
 	expiryLease   projectionSnapshotExpiryLease
 	expirer       projectionSnapshotExpirer
 	retention     time.Duration
-	logger        events.Logger
+	logger        *log.Logger
 	done          chan struct{}
 	doneOnce      sync.Once
 	wait          func(context.Context, time.Duration) error
@@ -158,6 +160,7 @@ func (w *projectionSnapshotWorker) expire(ctx context.Context) error {
 	result, err := w.expirer.Expire(expireCtx, projectionsnapshot.ExpireOptions{
 		Retention: w.retention, MaxDeletes: projectionSnapshotExpiryMaxDeletes, MaxDeleteBytes: projectionSnapshotExpiryMaxBytes,
 	})
+	w.metrics.expiry(w.expirer.Backend(), result, time.Now(), err)
 	if err != nil {
 		w.logger.Warn("Projection snapshot S3 expiry pass failed",
 			"backend", w.expirer.Backend(), "stage", "expire", "error", err,
@@ -166,7 +169,7 @@ func (w *projectionSnapshotWorker) expire(ctx context.Context) error {
 		return err
 	}
 	w.logger.Info("Projection snapshot S3 expiry pass complete",
-		"backend", w.expirer.Backend(), "stage", "expire", "error", nil,
+		"backend", w.expirer.Backend(), "stage", "expire",
 		"retention", w.retention, "scanned_objects", result.ScannedObjects,
 		"scanned_bytes", result.ScannedBytes, "recent_objects", result.RecentObjects,
 		"eligible_objects", result.EligibleObjects, "eligible_bytes", result.EligibleBytes,
@@ -186,7 +189,7 @@ func waitForProjectionSnapshotPass(ctx context.Context, delay time.Duration) err
 	}
 }
 
-func (w *projectionSnapshotWorker) generateJob(ctx context.Context, job projectionSnapshotJob, publishReplayDelta bool) error {
+func (w *projectionSnapshotWorker) generateJob(ctx context.Context, job projectionSnapshotJob, publishReplayDelta bool) (resultErr error) {
 	now := w.now
 	if now == nil {
 		now = time.Now
@@ -197,10 +200,6 @@ func (w *projectionSnapshotWorker) generateJob(ctx context.Context, job projecti
 		return fmt.Errorf("projection startup is not complete")
 	}
 	if status.LastSeq == 0 {
-		w.logger.Debug("Projection snapshot generation skipped for empty EVT stream",
-			"projection", job.projectionKey,
-			"backend", job.repository.Backend(),
-			"stage", "generate_skip")
 		return nil
 	}
 	if !projectionSnapshotRefreshDue(status, started, publishReplayDelta) {
@@ -213,14 +212,18 @@ func (w *projectionSnapshotWorker) generateJob(ctx context.Context, job projecti
 			"refresh_age", projectionSnapshotRefreshAge)
 		return nil
 	}
-	if job.componentized {
-		return w.generateComponentJob(ctx, job, started)
-	}
+	attempted := true
+	defer func() {
+		if attempted {
+			w.metrics.publication(job.projectionKey, job.repository.Backend(), now().Sub(started), now(), resultErr)
+		}
+	}()
 	captured, err := job.projector.CaptureSnapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("capture projection snapshot: %w", err)
 	}
 	if job.allowPublication != nil && !job.allowPublication(captured.CutoffSequence) {
+		attempted = false
 		w.logger.Debug("Projection snapshot generation deferred behind a durable worker boundary",
 			"projection", job.projectionKey,
 			"stage", "generate_skip",
@@ -230,26 +233,19 @@ func (w *projectionSnapshotWorker) generateJob(ctx context.Context, job projecti
 	if err := w.lease.CheckOwnership(ctx); err != nil {
 		return fmt.Errorf("recheck snapshot lease before publish: %w", err)
 	}
-	loaded, err := job.repository.Save(ctx, projectionsnapshot.SaveInput{
-		ProjectionKey:  job.projectionKey,
-		ContractID:     job.projector.SnapshotContractID(),
-		StreamName:     job.streamName,
-		StreamIdentity: captured.StreamIdentity,
-		CutoffSequence: captured.CutoffSequence,
-		Payload:        captured.Payload,
-		RefreshAge:     projectionSnapshotRefreshAge,
-		ClockSkew:      projectionSnapshotClockSkewTolerance,
-	})
+	published, err := saveProjectionSnapshot(ctx, job, captured)
 	if errors.Is(err, projectionsnapshot.ErrSnapshotFresh) {
-		job.projector.RecordSnapshotPublication(loaded.CutoffSequence, loaded.CreatedAt)
+		attempted = false
+		job.projector.RecordSnapshotPublication(published.cutoffSequence, published.createdAt)
 		w.logger.Debug("Projection snapshot generation skipped after a fresh publication",
 			"projection", job.projectionKey,
 			"backend", job.repository.Backend(),
 			"stage", "generate_skip",
-			"cutoff_seq", loaded.CutoffSequence)
+			"cutoff_seq", published.cutoffSequence)
 		return nil
 	}
 	if errors.Is(err, projectionsnapshot.ErrSnapshotRegressed) {
+		attempted = false
 		w.logger.Debug("Projection snapshot generation skipped after a newer publication",
 			"projection", job.projectionKey,
 			"backend", job.repository.Backend(),
@@ -260,67 +256,74 @@ func (w *projectionSnapshotWorker) generateJob(ctx context.Context, job projecti
 	if err != nil {
 		return err
 	}
-	job.projector.RecordSnapshotPublication(loaded.CutoffSequence, loaded.CreatedAt)
-	w.logger.Info("Projection snapshot generation complete",
+	job.projector.RecordSnapshotPublication(published.cutoffSequence, published.createdAt)
+	w.logger.Debug("Projection snapshot published",
 		"projection", job.projectionKey,
 		"backend", job.repository.Backend(),
-		"stage", "generate",
-		"generation_id", loaded.GenerationID,
-		"cutoff_seq", loaded.CutoffSequence,
-		"payload_bytes", len(loaded.Payload),
-		"duration", now().Sub(started))
+		"generation_id", published.generationID,
+		"cutoff_seq", published.cutoffSequence,
+		"components", len(captured.Components),
+		"payload_bytes", projectionSnapshotPayloadBytes(captured),
+		"duration", now().Sub(started).Round(time.Millisecond))
 	return nil
 }
 
-func (w *projectionSnapshotWorker) generateComponentJob(ctx context.Context, job projectionSnapshotJob, started time.Time) error {
-	now := w.now
-	if now == nil {
-		now = time.Now
-	}
-	captured, err := job.projector.CaptureSnapshotCohort(ctx)
-	if err != nil {
-		return fmt.Errorf("capture projection snapshot cohort: %w", err)
-	}
-	if job.allowPublication != nil && !job.allowPublication(captured.CutoffSequence) {
-		w.logger.Debug("Projection snapshot generation deferred behind a durable worker boundary",
-			"projection", job.projectionKey, "stage", "generate_skip", "cutoff_seq", captured.CutoffSequence)
-		return nil
-	}
-	if err := w.lease.CheckOwnership(ctx); err != nil {
-		return fmt.Errorf("recheck snapshot lease before publish: %w", err)
-	}
-	components := make([]projectionsnapshot.CohortComponent, 0, len(captured.Components))
-	for _, component := range captured.Components {
-		parts := make([]projectionsnapshot.CohortPart, 0, len(component.Parts))
-		for _, part := range component.Parts {
-			parts = append(parts, projectionsnapshot.CohortPart{Key: part.Key, Payload: part.Payload})
+// projectionSnapshotPublication is the stored generation that a save
+// published, or the fresh generation that made the save unnecessary.
+type projectionSnapshotPublication struct {
+	generationID   string
+	cutoffSequence uint64
+	createdAt      time.Time
+}
+
+// saveProjectionSnapshot stores a captured snapshot in the projection's
+// storage format: cohort storage for a componentized projection, and
+// single-generation storage for a single-payload projection. On
+// ErrSnapshotFresh it returns the fresh generation.
+func saveProjectionSnapshot(ctx context.Context, job projectionSnapshotJob, captured events.ProjectionSnapshot) (projectionSnapshotPublication, error) {
+	if job.componentized {
+		components := make([]projectionsnapshot.CohortComponent, 0, len(captured.Components))
+		for _, component := range captured.Components {
+			parts := make([]projectionsnapshot.CohortPart, 0, len(component.Parts))
+			for _, part := range component.Parts {
+				parts = append(parts, projectionsnapshot.CohortPart{Key: part.Key, Payload: part.Payload})
+			}
+			components = append(components, projectionsnapshot.CohortComponent{
+				Key: component.Key, ContractID: component.ContractID, Parts: parts,
+			})
 		}
-		components = append(components, projectionsnapshot.CohortComponent{
-			Key: component.Key, ContractID: component.ContractID, Parts: parts,
+		loaded, err := job.repository.SaveCohort(ctx, projectionsnapshot.SaveCohortInput{
+			ProjectionKey: job.projectionKey, ContractID: captured.ContractID,
+			StreamName: job.streamName, StreamIdentity: captured.StreamIdentity,
+			CutoffSequence: captured.CutoffSequence, Components: components,
+			RefreshAge: projectionSnapshotRefreshAge, ClockSkew: projectionSnapshotClockSkewTolerance,
 		})
+		return projectionSnapshotPublication{loaded.GenerationID, loaded.CutoffSequence, loaded.CreatedAt}, err
 	}
-	loaded, err := job.repository.SaveCohort(ctx, projectionsnapshot.SaveCohortInput{
-		ProjectionKey: job.projectionKey, ContractID: job.projector.SnapshotContractID(),
-		StreamName: job.streamName, StreamIdentity: captured.StreamIdentity,
-		CutoffSequence: captured.CutoffSequence, Components: components,
-		RefreshAge: projectionSnapshotRefreshAge, ClockSkew: projectionSnapshotClockSkewTolerance,
+	if len(captured.Components) != 1 || len(captured.Components[0].Parts) != 1 {
+		return projectionSnapshotPublication{}, fmt.Errorf("single-payload projection snapshot has an unexpected component shape")
+	}
+	loaded, err := job.repository.Save(ctx, projectionsnapshot.SaveInput{
+		ProjectionKey:  job.projectionKey,
+		ContractID:     captured.ContractID,
+		StreamName:     job.streamName,
+		StreamIdentity: captured.StreamIdentity,
+		CutoffSequence: captured.CutoffSequence,
+		Payload:        captured.Components[0].Parts[0].Payload,
+		RefreshAge:     projectionSnapshotRefreshAge,
+		ClockSkew:      projectionSnapshotClockSkewTolerance,
 	})
-	if errors.Is(err, projectionsnapshot.ErrSnapshotFresh) {
-		job.projector.RecordSnapshotPublication(loaded.CutoffSequence, loaded.CreatedAt)
-		return nil
+	return projectionSnapshotPublication{loaded.GenerationID, loaded.CutoffSequence, loaded.CreatedAt}, err
+}
+
+func projectionSnapshotPayloadBytes(snapshot events.ProjectionSnapshot) int {
+	total := 0
+	for _, component := range snapshot.Components {
+		for _, part := range component.Parts {
+			total += len(part.Payload)
+		}
 	}
-	if errors.Is(err, projectionsnapshot.ErrSnapshotRegressed) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	job.projector.RecordSnapshotPublication(loaded.CutoffSequence, loaded.CreatedAt)
-	w.logger.Info("Projection snapshot cohort generation complete",
-		"projection", job.projectionKey, "backend", job.repository.Backend(), "stage", "generate",
-		"generation_id", loaded.GenerationID, "cutoff_seq", loaded.CutoffSequence,
-		"components", len(loaded.Components), "duration", now().Sub(started))
-	return nil
+	return total
 }
 
 func projectionSnapshotRefreshDue(status events.ProjectorStatus, now time.Time, publishReplayDelta bool) bool {

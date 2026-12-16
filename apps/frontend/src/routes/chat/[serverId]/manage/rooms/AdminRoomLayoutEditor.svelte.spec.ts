@@ -1,3 +1,9 @@
+import { beforeAll } from 'vitest';
+import { loadLocaleMessages } from '$lib/i18n/messages';
+
+// Standalone management components do not run the route catalog loader.
+beforeAll(() => loadLocaleMessages('en-GB'));
+
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import { render } from 'vitest-browser-svelte';
@@ -22,6 +28,7 @@ const { roomCreationMocks } = vi.hoisted(() => ({
 
 vi.mock('$lib/state/server/scope.svelte', () => ({
   useServerScope: () => ({
+    store: { serverInfo: { supportsPrivateRooms: false } },
     connection: {
       getAPI: (factory: (config: never) => unknown) => factory({} as never)
     },
@@ -158,7 +165,7 @@ describe('AdminRoomLayoutEditor', () => {
     const loading = makeLayout();
     loading.isRefreshing = true;
     const loadingRender = renderEditor(loading);
-    expect(q(loadingRender.container, '[data-loading-fog][aria-busy="true"]')).not.toBeNull();
+    expect(q(loadingRender.container, '[data-loading-dots][aria-busy="true"]')).not.toBeNull();
 
     const error = makeLayout();
     error.error = new Error('Server not found');
@@ -237,7 +244,7 @@ describe('AdminRoomLayoutEditor', () => {
     layout.groups = [group('g1', [], 'Lobby')];
     const { container } = renderEditor(layout);
 
-    buttonByText(container, 'New Room').click();
+    buttonByText(container, 'Create room').click();
     flushSync();
     fill(q(container, '#room-name') as HTMLInputElement, 'Design systems');
     buttonByText(container, 'Create and configure').click();
@@ -248,6 +255,7 @@ describe('AdminRoomLayoutEditor', () => {
         description: null,
         groupId: 'g1',
         universal: false,
+        private: false,
         threadingMode: RoomThreadingMode.ENABLED
       });
       expect(goto).toHaveBeenCalledWith('/chat/-/manage/rooms/new-room');

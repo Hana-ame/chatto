@@ -51,6 +51,19 @@ function pasteText(target: Element, text: string) {
 }
 
 describe('MarkdownEditor', () => {
+  it('focuses the end of a long draft without moving its caret', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    await renderEditor({ onReady: (api: ComposerEditorApi) => readyApis.push(api) });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0]!;
+    const draft = Array.from({ length: 400 }, (_, index) => `Line ${index}`).join('\n');
+    api.setContent(draft);
+    api.focus('end');
+    await expect.element(page.getByRole('textbox', { name: 'Write Markdown' })).toHaveFocus();
+    await userEvent.keyboard('X');
+    await expect.poll(() => api.getText()).toBe(`${draft}X`);
+  });
+
   it('uses native caret and selection after refocusing', async () => {
     const { container } = await renderEditor();
     const textbox = page.getByRole('textbox', { name: 'Write Markdown' });
@@ -120,7 +133,7 @@ describe('MarkdownEditor', () => {
     expect(formatting.at(-1)?.bulletList).toBe(true);
   });
 
-  it('toggles bold and italic with the platform modifier shortcuts', async () => {
+  it('toggles bold, italic, and underline with the platform modifier shortcuts', async () => {
     const readyApis: ComposerEditorApi[] = [];
     await renderEditor({ onReady: (api: ComposerEditorApi) => readyApis.push(api) });
     await vi.waitFor(() => expect(readyApis).toHaveLength(1));
@@ -138,6 +151,14 @@ describe('MarkdownEditor', () => {
     selectCurrentLine(textbox);
     pressPrimaryModifierKey(textbox, 'i');
     await vi.waitFor(() => expect(api.getText()).toBe('*italic*'));
+
+    api.setContent('underline');
+    api.focus();
+    selectCurrentLine(textbox);
+    pressPrimaryModifierKey(textbox, 'u');
+    await vi.waitFor(() => expect(api.getText()).toBe('__underline__'));
+    pressPrimaryModifierKey(textbox, 'u');
+    await vi.waitFor(() => expect(api.getText()).toBe('underline'));
   });
 
   it('wraps selected text in inline-code markers when backtick is pressed', async () => {
@@ -178,6 +199,24 @@ describe('MarkdownEditor', () => {
 
     await vi.waitFor(() => expect(api.getText()).toBe('[Chatto docs](https://chatto.dev/docs)'));
     expect(onPaste).toHaveBeenCalledOnce();
+  });
+
+  it('does not turn selected text into a link while read-only', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    await renderEditor({
+      readOnly: true,
+      onReady: (api: ComposerEditorApi) => readyApis.push(api)
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0]!;
+    const textbox = page.getByRole('textbox', { name: 'Write Markdown' }).element();
+
+    api.setContent('Chatto docs');
+    api.focus();
+    selectCurrentLine(textbox);
+    pasteText(textbox, 'https://chatto.dev/docs');
+
+    expect(api.getText()).toBe('Chatto docs');
   });
 
   it('performs Markdown list continuation through its normal Enter API', async () => {
@@ -300,6 +339,27 @@ describe('MarkdownEditor', () => {
     expect(container.querySelector('.cm-code-fence-close')).toBeNull();
   });
 
+  it('highlights Mermaid fences while preserving editable source', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    const { container } = await renderEditor({
+      onReady: (api: ComposerEditorApi) => readyApis.push(api)
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const source = '```mermaid rendered\nflowchart TD\n  A[Scan cargo] --> B{Ready?}\n```';
+    readyApis[0].setContent(source);
+    await expect
+      .poll(() => container.querySelector('.hljs-keyword')?.textContent)
+      .toBe('flowchart');
+    expect(container.querySelector('.hljs-built_in')?.textContent).toBe('TD');
+    expect(container.querySelector('.hljs-string')?.textContent).toBe('[Scan cargo]');
+    expect(container.querySelector('.hljs-operator')?.textContent).toBe('-->');
+    expect(readyApis[0].getText()).toBe(source);
+    readyApis[0].setContent('```mermaid\nsequenceDiagram\nAlice->>Bob: Hello\n```');
+    await expect
+      .poll(() => container.querySelector('.hljs-keyword')?.textContent)
+      .toBe('sequenceDiagram');
+  });
+
   it('fences stale APIs after destruction', async () => {
     const onDestroy = vi.fn();
     const readyApis: ComposerEditorApi[] = [];
@@ -315,4 +375,75 @@ describe('MarkdownEditor', () => {
     api.insertText('ignored');
     expect(api.getText()).toBe('');
   });
+});
+
+it.each([
+  { text: 'foo@bar.com', linked: false },
+  { text: 'ftp://example.com/file', linked: false },
+  { text: 'ssh://example.com', linked: false },
+  { text: 'blob:https://example.com/id', linked: false },
+  { text: 'tel:+123456789', linked: false },
+  { text: 'agents.md readme.md foo.py', linked: false },
+  { text: 'mailto:foo@bar.com', linked: true },
+  { text: 'https://example.com', linked: true },
+  { text: 'www.example.com', linked: true }
+])('uses prefix rules for source highlighting: $text', async ({ text, linked }) => {
+  await renderEditor();
+  const textbox = page.getByRole('textbox', { name: 'Write Markdown' });
+  await textbox.fill(text);
+  await expect
+    .poll(() => {
+      const spans = textbox.element().querySelectorAll('span');
+      return [...spans].some((span) =>
+        getComputedStyle(span).textDecorationLine.includes('underline')
+      );
+    })
+    .toBe(linked);
+});
+
+it.each([
+  { text: '[title](destination)', label: 'title' },
+  { text: '[title](https://example.com)', label: 'title' },
+  { text: '[title]()', label: 'title' },
+  { text: '[**bold** title](destination "tooltip")', label: '**bold** title' },
+  { text: '[writing in brackets]', label: '' },
+  { text: '[title](destination', label: '' },
+  { text: '[title](', label: '' },
+  { text: '`[title](destination)`', label: '' },
+  { text: '![title](destination)', label: '![title](destination)' }
+])('styles only a complete inline link label: $text', async ({ text, label }) => {
+  await renderEditor();
+  const textbox = page.getByRole('textbox', { name: 'Write Markdown' });
+  await textbox.fill(text);
+  await expect
+    .poll(() => {
+      const walker = document.createTreeWalker(textbox.element(), NodeFilter.SHOW_TEXT);
+      let styled = '';
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        let element = node.parentElement;
+        while (element && element !== textbox.element()) {
+          if (getComputedStyle(element).textDecorationLine.includes('underline')) {
+            styled += node.textContent;
+            break;
+          }
+          element = element.parentElement;
+        }
+      }
+      return styled;
+    })
+    .toBe(label);
+});
+
+it('updates link styling as a link is completed and broken', async () => {
+  await renderEditor();
+  const textbox = page.getByRole('textbox', { name: 'Write Markdown' });
+  await textbox.fill('[title](destination');
+  expect(textbox.element().querySelector('.cm-link-label')).toBeNull();
+  await userEvent.keyboard(')');
+  await expect
+    .poll(() => textbox.element().querySelector('.cm-link-label')?.textContent)
+    .toBe('title');
+  await userEvent.keyboard('{Backspace}');
+  await expect.poll(() => textbox.element().querySelector('.cm-link-label')).toBeNull();
 });

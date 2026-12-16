@@ -8,9 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	mrand "math/rand"
+	"log/slog"
+	mrand "math/rand/v2"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -25,9 +25,10 @@ var ErrConflict = errors.New("optimistic concurrency sequence mismatch")
 // for JetStream message deduplication.
 var ErrInvalidEncodedRecord = errors.New("invalid encoded event record")
 
-// ErrMissingOCC is returned when an atomic batch contains no optimistic
-// concurrency guard. Every batch needs at least one guard so there is no
-// accidental publish-without-OCC path through the event log.
+// ErrMissingOCC is returned when a write has no optimistic concurrency guard:
+// AppendAt with a zero Expectation, or an atomic batch without a guarded
+// entry. Unguarded writes are explicit: use AppendEventually or
+// ExecuteMutation with the Unguarded boundary.
 var ErrMissingOCC = errors.New("missing optimistic concurrency guard")
 
 // ErrDuplicateBatchMessageID reports that JetStream rejected an atomic batch
@@ -35,11 +36,11 @@ var ErrMissingOCC = errors.New("missing optimistic concurrency guard")
 // window. Callers can safely fall back to idempotent single-record publishes.
 var ErrDuplicateBatchMessageID = errors.New("atomic batch contains duplicate message id")
 
-// ErrInvalidBatchOCC is returned when an atomic batch places a stream-tail
-// guard where JetStream cannot evaluate it. Stream-tail OCC belongs on the
-// first batch entry because it fences the committed stream state that precedes
-// the complete batch.
-var ErrInvalidBatchOCC = errors.New("invalid optimistic concurrency guard placement")
+// ErrInvalidOCC is returned for a guard that JetStream cannot evaluate:
+// a filter guard without a filter, or a stream guard on a batch entry other
+// than the first. A stream guard belongs on the first batch entry because it
+// fences the committed stream state that precedes the complete batch.
+var ErrInvalidOCC = errors.New("invalid optimistic concurrency guard")
 
 // NATS does not currently expose the atomic-batch duplicate-ID server code.
 const jetStreamDuplicateBatchMessageIDErrorCode = 10201
@@ -87,172 +88,99 @@ type EncodedSubjectRecord struct {
 	Data     []byte
 }
 
-// EncodedBatchEntry is one record in an atomic publish batch. Each entry may
-// carry per-subject or wildcard-filter OCC. The first entry may instead (or
-// additionally) carry whole-stream OCC. At least one entry in a batch must
-// carry an OCC guard.
+// EncodedBatchEntry is one record in an atomic publish batch. Expect is the
+// entry's optional OCC guard. Only the first entry can carry a stream guard.
+// At least one entry in a batch must carry a guard.
 //
 // JetStream evaluates every entry against committed state at batch acceptance.
 // It does not advance an entry's expected sequence for earlier members of the
 // same batch, so callers must avoid dependent same-subject OCC entries.
 type EncodedBatchEntry struct {
-	Subject           string
-	Record            EncodedRecord
-	ExpectedSeq       uint64
-	FilterSubject     string
-	HasOCC            bool
-	ExpectedStreamSeq uint64
-	HasStreamOCC      bool
+	Subject string
+	Record  EncodedRecord
+	Expect  Expectation
 }
 
-// EncodedEventLog owns opaque-byte JetStream reads and OCC-only writes.
+// EncodedEventLog owns opaque-byte JetStream reads and OCC-guarded writes,
+// with an explicit unguarded path for state-independent facts.
 // Application adapters remain responsible for event validation, encoding, and
 // subject policy.
 type EncodedEventLog struct {
 	js     jetstream.JetStream
 	stream jetstream.Stream
-	// streamMu prevents Stream.Info, which refreshes cached metadata in the
-	// nats.go stream handle, from racing with operations that read that cache.
-	streamMu sync.RWMutex
-	logger   Logger
+	logger *slog.Logger
 }
 
 // NewEncodedEventLog binds opaque event-log mechanics to one JetStream stream.
-func NewEncodedEventLog(js jetstream.JetStream, stream jetstream.Stream, logger Logger) *EncodedEventLog {
-	return &EncodedEventLog{js: js, stream: stream, logger: normalizeLogger(logger)}
-}
-
-// StreamUsage returns the current message and byte totals for the bound stream.
-func (l *EncodedEventLog) StreamUsage(ctx context.Context) (messages, bytes uint64, err error) {
-	l.streamMu.Lock()
-	defer l.streamMu.Unlock()
-	info, err := l.stream.Info(ctx)
-	if err != nil {
-		return 0, 0, err
+func NewEncodedEventLog(js jetstream.JetStream, stream jetstream.Stream, logger *slog.Logger) *EncodedEventLog {
+	if js == nil || stream == nil {
+		panic("events: encoded event log requires a JetStream context and a stream")
 	}
-	return info.State.Msgs, info.State.Bytes, nil
+	return &EncodedEventLog{js: js, stream: stream, logger: normalizeLogger(logger)}
 }
 
 // LastStreamSeq returns the current last sequence of the bound stream. Unlike
 // the message count, this remains a valid OCC token when messages have been
 // deleted or expired.
 func (l *EncodedEventLog) LastStreamSeq(ctx context.Context) (uint64, error) {
-	l.streamMu.Lock()
-	defer l.streamMu.Unlock()
-	info, err := l.stream.Info(ctx)
+	// Info replaces the SDK handle's cached metadata. Readers and other logs
+	// can share l.stream, so fetch fresh metadata through a separate handle.
+	stream, err := l.js.Stream(ctx, l.stream.CachedInfo().Config.Name)
 	if err != nil {
 		return 0, err
 	}
-	return info.State.LastSeq, nil
+	return stream.CachedInfo().State.LastSeq, nil
 }
-
-const maxAppendRetries = 5
 
 // maxByteBoundedPageFetch caps the records that one fetch of a byte-bounded
 // SubjectRecordsAfterPage call transfers.
 const maxByteBoundedPageFetch = 64
 
-// Append publishes a record using the current tail of subject as its OCC
-// token. Conflicts are returned so state-replacement callers can re-read and
-// re-compose before retrying.
-func (l *EncodedEventLog) Append(ctx context.Context, subject string, record EncodedRecord) (uint64, error) {
-	if err := validateEncodedRecord(record); err != nil {
-		return 0, err
-	}
-	expectedSeq, err := l.lastSubjectSeq(ctx, subject)
-	if err != nil {
-		return 0, err
-	}
-	sequence, _, err := l.publishAt(ctx, subject, record, expectedSeq, "")
-	return sequence, err
-}
-
-// AppendEventually retries OCC conflicts with the exact same opaque record.
-// Application adapters decide which event semantics make that retry safe.
+// AppendEventually publishes a record without an OCC guard. Use it only when
+// neither the record nor the permission to write it depend on state that a
+// concurrent write can change; decisions that read state need AppendAt,
+// AppendBatch, or ExecuteMutation with a guard. A retry with the same record ID
+// within the stream's de-duplication window returns the stored sequence.
 func (l *EncodedEventLog) AppendEventually(ctx context.Context, subject string, record EncodedRecord) (uint64, error) {
 	if err := validateEncodedRecord(record); err != nil {
 		return 0, err
 	}
-
-	var lastErr error
-	for attempt := 1; attempt <= maxAppendRetries; attempt++ {
-		expectedSeq, err := l.lastSubjectSeq(ctx, subject)
-		if err != nil {
-			return 0, err
-		}
-		seq, _, err := l.publishAt(ctx, subject, record, expectedSeq, "")
-		if err == nil {
-			return seq, nil
-		}
-		if !errors.Is(err, ErrConflict) {
-			return 0, err
-		}
-
-		if l.logger != nil {
-			l.logger.Debug("OCC conflict, retrying",
-				"subject", subject,
-				"expected_seq", expectedSeq,
-				"attempt", attempt,
-				"max_attempts", maxAppendRetries)
-		}
-		lastErr = err
-
-		baseDelay := time.Duration(1<<(attempt-1)) * time.Millisecond
-		jitter := time.Duration(mrand.Int63n(int64(5 * time.Millisecond)))
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(baseDelay + jitter):
-		}
-	}
-	return 0, fmt.Errorf("append after %d attempts: %w", maxAppendRetries, lastErr)
-}
-
-// AppendAt publishes a record with a caller-supplied expected last sequence
-// for subject.
-func (l *EncodedEventLog) AppendAt(
-	ctx context.Context,
-	subject string,
-	record EncodedRecord,
-	expectedSeq uint64,
-) (uint64, error) {
-	if err := validateEncodedRecord(record); err != nil {
-		return 0, err
-	}
-	sequence, _, err := l.publishAt(ctx, subject, record, expectedSeq, "")
+	sequence, _, err := l.publish(ctx, subject, record, Expectation{})
 	return sequence, err
 }
 
-// AppendAtFilter publishes a record to subject with OCC against the current
-// tail of a possibly wildcarded filter.
-func (l *EncodedEventLog) AppendAtFilter(
-	ctx context.Context,
-	subject string,
-	record EncodedRecord,
-	filter string,
-	expectedFilterSeq uint64,
-) (uint64, error) {
+// waitBeforeConflictRetry waits before OCC conflict retry attempt+1. The delay
+// doubles from 1ms per attempt, plus up to 5ms of jitter so that contending
+// writers do not retry in lockstep.
+func waitBeforeConflictRetry(ctx context.Context, attempt int) error {
+	timer := time.NewTimer(time.Duration(1<<(attempt-1))*time.Millisecond + mrand.N(5*time.Millisecond))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// AppendAt publishes a record to subject with the caller's OCC guard. A zero
+// Expectation returns ErrMissingOCC.
+func (l *EncodedEventLog) AppendAt(ctx context.Context, subject string, record EncodedRecord, expect Expectation) (uint64, error) {
 	if err := validateEncodedRecord(record); err != nil {
 		return 0, err
 	}
-	sequence, _, err := l.publishAt(ctx, subject, record, expectedFilterSeq, filter)
+	if err := expect.validate(); err != nil {
+		return 0, err
+	}
+	sequence, _, err := l.publish(ctx, subject, record, expect)
 	return sequence, err
 }
 
-func (l *EncodedEventLog) publishAt(
-	ctx context.Context,
-	subject string,
-	record EncodedRecord,
-	expectedSeq uint64,
-	filter string,
-) (uint64, bool, error) {
-	var opt jetstream.PublishOpt
-	if filter == "" {
-		opt = jetstream.WithExpectLastSequencePerSubject(expectedSeq)
-	} else {
-		opt = jetstream.WithExpectLastSequenceForSubject(expectedSeq, filter)
-	}
-	publishOpts := []jetstream.PublishOpt{opt, jetstream.WithMsgID(record.ID)}
+// publish writes one record with its guard. It also reports whether JetStream
+// acknowledged the record ID as a duplicate.
+func (l *EncodedEventLog) publish(ctx context.Context, subject string, record EncodedRecord, expect Expectation) (uint64, bool, error) {
+	expect = expect.forSubject(subject)
+	publishOpts := append(expect.publishOpts(), jetstream.WithMsgID(record.ID))
 	if record.TTL > 0 {
 		publishOpts = append(publishOpts, jetstream.WithMsgTTL(record.TTL))
 	}
@@ -260,60 +188,40 @@ func (l *EncodedEventLog) publishAt(
 	if err == nil {
 		return ack.Sequence, ack.Duplicate, nil
 	}
-
-	target := subject
-	if filter != "" {
-		target = "filter " + filter
-	}
-	if conflictErr := sequenceConflictError(err, target, expectedSeq); conflictErr != nil {
-		return 0, false, conflictErr
-	}
-	return 0, false, fmt.Errorf("publish: %w", err)
-}
-
-func (l *EncodedEventLog) publishAtStreamTail(
-	ctx context.Context,
-	subject string,
-	record EncodedRecord,
-	expectedStreamSeq uint64,
-) (uint64, bool, error) {
-	if err := validateEncodedRecord(record); err != nil {
-		return 0, false, err
-	}
-	publishOpts := []jetstream.PublishOpt{
-		jetstream.WithExpectLastSequence(expectedStreamSeq),
-		jetstream.WithMsgID(record.ID),
-	}
-	if record.TTL > 0 {
-		publishOpts = append(publishOpts, jetstream.WithMsgTTL(record.TTL))
-	}
-	ack, err := l.js.Publish(ctx, subject, record.Data, publishOpts...)
-	if err == nil {
-		return ack.Sequence, ack.Duplicate, nil
-	}
-	if conflictErr := sequenceConflictError(err, "stream", expectedStreamSeq); conflictErr != nil {
-		return 0, false, conflictErr
+	if isSequenceConflict(err) {
+		return 0, false, expect.conflict(subject)
 	}
 	return 0, false, fmt.Errorf("publish: %w", err)
 }
 
 // AppendBatch atomically publishes encoded records. Either all records land
-// adjacently in stream order or none do.
+// adjacently in stream order or none do. At least one entry must carry a
+// guard; ExecuteMutation with Unguarded commits a batch without a guard.
 func (l *EncodedEventLog) AppendBatch(ctx context.Context, entries []EncodedBatchEntry) ([]uint64, error) {
+	return l.appendBatch(ctx, entries, true)
+}
+
+func (l *EncodedEventLog) appendBatch(ctx context.Context, entries []EncodedBatchEntry, requireGuard bool) ([]uint64, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	hasOCC := false
+	guards := 0
 	for i, entry := range entries {
 		if err := validateEncodedRecord(entry.Record); err != nil {
 			return nil, fmt.Errorf("batch entry %d: %w", i, err)
 		}
-		if entry.HasStreamOCC && i != 0 {
-			return nil, fmt.Errorf("batch entry %d: %w: stream-tail guard must be on first entry", i, ErrInvalidBatchOCC)
+		if entry.Expect.isZero() {
+			continue
 		}
-		hasOCC = hasOCC || entry.HasOCC || entry.HasStreamOCC
+		if err := entry.Expect.validate(); err != nil {
+			return nil, fmt.Errorf("batch entry %d: %w", i, err)
+		}
+		if entry.Expect.stream && i != 0 {
+			return nil, fmt.Errorf("batch entry %d: %w: stream-tail guard must be on first entry", i, ErrInvalidOCC)
+		}
+		guards += entry.Expect.guards()
 	}
-	if !hasOCC {
+	if guards == 0 && requireGuard {
 		return nil, ErrMissingOCC
 	}
 
@@ -322,13 +230,13 @@ func (l *EncodedEventLog) AppendBatch(ctx context.Context, entries []EncodedBatc
 		return nil, fmt.Errorf("generate batch id: %w", err)
 	}
 	for i, entry := range entries[:len(entries)-1] {
-		if _, err := l.publishBatchEntry(ctx, entry, conflictExpectationForEntry(entry), batchID, uint64(i+1), false); err != nil {
+		if _, err := l.publishBatchEntry(ctx, entry, entryConflict(entry), batchID, uint64(i+1), false); err != nil {
 			return nil, fmt.Errorf("batch entry %d: %w", i, err)
 		}
 	}
 
 	commitEntry := entries[len(entries)-1]
-	commitSeq, err := l.publishBatchEntry(ctx, commitEntry, batchConflictExpectation(entries), batchID, uint64(len(entries)), true)
+	commitSeq, err := l.publishBatchEntry(ctx, commitEntry, batchConflict(entries, guards), batchID, uint64(len(entries)), true)
 	if err != nil {
 		return nil, fmt.Errorf("batch commit: %w", err)
 	}
@@ -342,7 +250,7 @@ func (l *EncodedEventLog) AppendBatch(ctx context.Context, entries []EncodedBatc
 func (l *EncodedEventLog) publishBatchEntry(
 	ctx context.Context,
 	entry EncodedBatchEntry,
-	conflict conflictExpectation,
+	conflict error,
 	batchID string,
 	batchSeq uint64,
 	commit bool,
@@ -352,47 +260,36 @@ func (l *EncodedEventLog) publishBatchEntry(
 	if err != nil {
 		return 0, fmt.Errorf("publish: %w", err)
 	}
-	return decodeBatchAckWithExpectation(resp, conflict)
+	return decodeBatchAck(resp, conflict)
 }
 
-type conflictExpectation struct {
-	target      string
-	expectedSeq uint64
-	exact       bool
+// entryConflict is the error for a conflict that JetStream reports for one
+// staged entry. An entry without a guard can still fail on the batch.
+func entryConflict(entry EncodedBatchEntry) error {
+	if entry.Expect.isZero() {
+		return errBatchGuardsConflict()
+	}
+	return entry.Expect.forSubject(entry.Subject).conflict(entry.Subject)
 }
 
-func conflictExpectationForEntry(entry EncodedBatchEntry) conflictExpectation {
-	if entry.HasOCC && entry.HasStreamOCC {
-		return conflictExpectation{target: "batch entry OCC guards"}
-	}
-	if entry.HasStreamOCC {
-		return conflictExpectation{target: "stream", expectedSeq: entry.ExpectedStreamSeq, exact: true}
-	}
-	if entry.FilterSubject != "" {
-		return conflictExpectation{target: "filter " + entry.FilterSubject, expectedSeq: entry.ExpectedSeq, exact: true}
-	}
-	return conflictExpectation{target: entry.Subject, expectedSeq: entry.ExpectedSeq, exact: true}
+// errBatchGuardsConflict is the conflict error when JetStream does not tell
+// which guard of the batch failed.
+func errBatchGuardsConflict() error {
+	return fmt.Errorf("atomic batch OCC guards: %w", ErrConflict)
 }
 
-func batchConflictExpectation(entries []EncodedBatchEntry) conflictExpectation {
-	var (
-		expectation conflictExpectation
-		guards      int
-	)
-	for _, entry := range entries {
-		if entry.HasOCC {
-			guards++
-			expectation = conflictExpectationForEntry(entry)
-		}
-		if entry.HasStreamOCC {
-			guards++
-			expectation = conflictExpectationForEntry(entry)
-		}
-	}
+// batchConflict is the error for a conflict that JetStream reports at commit.
+// guards counts every guard in the batch. The error names the guard when the
+// batch has exactly one.
+func batchConflict(entries []EncodedBatchEntry, guards int) error {
 	if guards == 1 {
-		return expectation
+		for _, entry := range entries {
+			if !entry.Expect.isZero() {
+				return entry.Expect.forSubject(entry.Subject).conflict(entry.Subject)
+			}
+		}
 	}
-	return conflictExpectation{target: "atomic batch OCC guards"}
+	return errBatchGuardsConflict()
 }
 
 type pubAckEnvelope struct {
@@ -406,11 +303,9 @@ type pubAckEnvelope struct {
 	Duplicate bool   `json:"duplicate,omitempty"`
 }
 
-func decodeBatchAck(resp *nats.Msg, entry EncodedBatchEntry) (uint64, error) {
-	return decodeBatchAckWithExpectation(resp, conflictExpectationForEntry(entry))
-}
-
-func decodeBatchAckWithExpectation(resp *nats.Msg, conflict conflictExpectation) (uint64, error) {
+// decodeBatchAck returns the stored sequence from a batch acknowledgement, or
+// conflict when JetStream reports an OCC mismatch.
+func decodeBatchAck(resp *nats.Msg, conflict error) (uint64, error) {
 	if len(resp.Data) == 0 {
 		return 0, nil
 	}
@@ -428,12 +323,9 @@ func decodeBatchAckWithExpectation(resp *nats.Msg, conflict conflictExpectation)
 			return 0, fmt.Errorf("%w: %s", ErrDuplicateBatchMessageID, env.Error.Description)
 		}
 		if isSequenceConflict(apiErr) {
-			if conflict.exact {
-				return 0, fmt.Errorf("%s at expected seq %d: %w", conflict.target, conflict.expectedSeq, ErrConflict)
-			}
-			return 0, fmt.Errorf("%s: %w", conflict.target, ErrConflict)
+			return 0, conflict
 		}
-		return 0, fmt.Errorf("server: %s (err_code=%d)", env.Error.Description, env.Error.ErrCode)
+		return 0, apiErr
 	}
 	return env.Sequence, nil
 }
@@ -450,27 +342,12 @@ func buildEncodedBatchMsg(
 	if commit {
 		hdr.Set("Nats-Batch-Commit", "1")
 	}
-	if entry.HasOCC {
-		hdr.Set("Nats-Expected-Last-Subject-Sequence", strconv.FormatUint(entry.ExpectedSeq, 10))
-		if entry.FilterSubject != "" {
-			hdr.Set("Nats-Expected-Last-Subject-Sequence-Subject", entry.FilterSubject)
-		}
-	}
-	if entry.HasStreamOCC {
-		hdr.Set(jetstream.ExpectedLastSeqHeader, strconv.FormatUint(entry.ExpectedStreamSeq, 10))
-	}
+	entry.Expect.forSubject(entry.Subject).setHeaders(hdr)
 	hdr.Set(jetstream.MsgIDHeader, entry.Record.ID)
 	if entry.Record.TTL > 0 {
 		hdr.Set("Nats-TTL", entry.Record.TTL.String())
 	}
 	return &nats.Msg{Subject: entry.Subject, Header: hdr, Data: entry.Record.Data}
-}
-
-func sequenceConflictError(err error, target string, expectedSeq uint64) error {
-	if !isSequenceConflict(err) {
-		return nil
-	}
-	return fmt.Errorf("%s at expected seq %d: %w", target, expectedSeq, ErrConflict)
 }
 
 func newBatchID() (string, error) {
@@ -533,7 +410,6 @@ func (l *EncodedEventLog) SubjectRecordsAfterPage(
 		deliverPolicy = jetstream.DeliverByStartSequencePolicy
 		startSeq = afterSeq + 1
 	}
-	l.streamMu.RLock()
 	consumer, err := l.stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
 		FilterSubjects:    []string{subject},
 		DeliverPolicy:     deliverPolicy,
@@ -542,13 +418,10 @@ func (l *EncodedEventLog) SubjectRecordsAfterPage(
 		MemoryStorage:     true,
 		InactiveThreshold: 30 * time.Second,
 	})
-	l.streamMu.RUnlock()
 	if err != nil {
 		return SubjectRecordPage{}, err
 	}
 	defer func() {
-		l.streamMu.RLock()
-		defer l.streamMu.RUnlock()
 		_ = l.stream.DeleteConsumer(context.Background(), consumer.CachedInfo().Name)
 	}()
 
@@ -639,36 +512,7 @@ func appendPageRecords(page *SubjectRecordPage, msgs jetstream.MessageBatch, max
 	return fetched, full, nil
 }
 
-// SubjectRecordsAfter returns all opaque records matching subject with stream
-// sequence greater than afterSeq, plus the last matching sequence. New callers
-// that need a bounded allocation should use SubjectRecordsAfterPage instead.
-func (l *EncodedEventLog) SubjectRecordsAfter(
-	ctx context.Context,
-	subject string,
-	afterSeq uint64,
-) ([]EncodedSubjectRecord, uint64, error) {
-	var records []EncodedSubjectRecord
-	var lastSeq uint64
-	for {
-		page, err := l.SubjectRecordsAfterPage(ctx, subject, afterSeq, 500, 0)
-		if err != nil {
-			return nil, 0, err
-		}
-		records = append(records, page.Records...)
-		if page.LastSequence > 0 {
-			lastSeq = page.LastSequence
-		}
-		if !page.More || len(page.Records) == 0 {
-			break
-		}
-		afterSeq = page.LastSequence
-	}
-	return records, lastSeq, nil
-}
-
 func (l *EncodedEventLog) lastSubjectSeq(ctx context.Context, subject string) (uint64, error) {
-	l.streamMu.RLock()
-	defer l.streamMu.RUnlock()
 	msg, err := l.stream.GetLastMsgForSubject(ctx, subject)
 	if err == nil {
 		return msg.Sequence, nil

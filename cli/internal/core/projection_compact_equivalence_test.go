@@ -11,7 +11,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
 // The tests in this file check the compact, handle-based projections against
@@ -57,7 +57,7 @@ func newPrivateCompactProjections() *compactProjections {
 func newSharedCompactProjections(foreignIDs int) *compactProjections {
 	table := newEventIDTable()
 	for i := range foreignIDs {
-		table.intern(fmt.Sprintf("FOREIGN-%04d", i))
+		table.Intern(fmt.Sprintf("FOREIGN-%04d", i))
 	}
 	c := &compactProjections{
 		timeline:    newRoomTimelineProjection(table),
@@ -67,12 +67,12 @@ func newSharedCompactProjections(foreignIDs int) *compactProjections {
 		contentKeys: NewContentKeyProjection(),
 	}
 	for _, id := range []string{"tada", "heart", "wave", "D1", "R2", "R1", "U5", "U4", "U3", "U2", "U1"} {
-		c.timeline.users.intern(id)
-		c.timeline.rooms.intern(id)
-		c.threads.principalIDs.intern(id)
-		c.reactions.ids.intern(id)
-		c.decisions.badges.ids.intern(id)
-		c.contentKeys.users.intern(id)
+		c.timeline.users.Intern(id)
+		c.timeline.rooms.Intern(id)
+		c.threads.principalIDs.Intern(id)
+		c.reactions.ids.Intern(id)
+		c.decisions.badges.ids.Intern(id)
+		c.contentKeys.users.Intern(id)
 	}
 	return c
 }
@@ -499,7 +499,7 @@ func (c *compactProjections) digest(t *testing.T, h *compactHistory) string {
 			tl.MessageTombstoned(id), deletedAt, deleted)
 	}
 	for _, roomID := range h.rooms {
-		line("timeline room %s newest: %s", roomID, entries(tl.VisibleRoomTimeline(roomID, 1_000, 0, nil)))
+		line("timeline room %s newest: %s", roomID, entries(tl.VisibleRoomTimeline(roomID, 1_000, 0, 0, nil)))
 		line("timeline room %s oldest: %s", roomID, entries(tl.VisibleRoomTimelineAfter(roomID, 1_000, 0, nil)))
 		line("timeline room %s events: %s count=%d", roomID, entries(tl.RoomEvents(roomID, 1_000, 0)), tl.VisibleRoomEventCount(roomID))
 		last, ok := tl.LastRoomMessageEntry(roomID)
@@ -511,11 +511,11 @@ func (c *compactProjections) digest(t *testing.T, h *compactHistory) string {
 		pins, latest := tl.PinnedMessagesWithLatest(roomID)
 		line("timeline room %s pins: %+v %s", roomID, pins, latest)
 		for _, userID := range h.users {
-			at, ok := tl.LatestOriginalPostAt(roomID, userID)
+			at, ok := tl.LatestRootPostAt(roomID, userID)
 			line("timeline room %s latest post %s: %v %v", roomID, userID, at, ok)
 		}
 		if messages := h.roots[roomID]; len(messages) > 0 {
-			around, target, older, newer, ok := tl.VisibleRoomTimelineAround(roomID, messages[len(messages)/2], 7)
+			around, target, older, newer, ok := tl.VisibleRoomTimelineAround(roomID, messages[len(messages)/2], 7, 0, nil)
 			line("timeline room %s around: %s %d %v %v %v", roomID, entries(around), target, older, newer, ok)
 		}
 	}
@@ -527,14 +527,14 @@ func (c *compactProjections) digest(t *testing.T, h *compactHistory) string {
 
 	th := c.threads
 	for _, id := range h.messages {
-		metadata := th.ThreadMetadata(id)
+		metadata := th.ThreadMetadata(id, "")
 		lastReply := "<nil>"
 		if metadata.LastReplyAt != nil {
 			lastReply = metadata.LastReplyAt.String()
 		}
 		line("thread %s: events=%+v exists=%v replies=%d metadata=%v,%d,%s,%d,%v,%s participants=%v",
 			id, th.ThreadEvents(id), th.ThreadExists(id), th.ReplyCount(id), metadata.Exists, metadata.ReplyCount,
-			metadata.LatestReplyEventID, metadata.ParticipantCount, metadata.ParticipantIDs, lastReply, th.ParticipantIDs(id))
+			metadata.LatestReplyEventID, metadata.ParticipantCount, metadata.ParticipantIDs, lastReply, th.ParticipantIDs(id, ""))
 		for _, roomID := range h.rooms {
 			root, ok := th.ThreadRootForMessage(roomID, id)
 			line("thread root %s in %s: %s %v followers=%v", id, roomID, root, ok, th.ThreadFollowers(roomID, id))
@@ -591,11 +591,11 @@ func (c *compactProjections) digest(t *testing.T, h *compactHistory) string {
 		for _, roomID := range h.rooms {
 			scopes := append([]string{""}, h.roots[roomID]...)
 			for _, scope := range scopes {
-				line("decision thread %s %s: followers=%v replies=%d", roomID, scope, s.threadFollowerIDs(roomID, scope), s.threadReplyCount(scope))
+				line("decision thread %s %s: followers=%v replies=%d", roomID, scope, s.threadFollowerIDs(roomID, scope), s.badges.replyCount(scope))
 				for _, userID := range h.users {
 					line("decision badge %s %s %s: %v follow=%q", userID, roomID, scope, s.hasBadgeAttention(badgeQuery{
 						userID: userID, roomID: roomID, threadRootEventID: scope, now: now,
-					}), s.threadFollowState(userID, roomID, scope))
+					}), s.badges.followState(userID, roomID, scope))
 				}
 			}
 		}

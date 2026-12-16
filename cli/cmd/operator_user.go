@@ -9,12 +9,12 @@ import (
 	"strings"
 	"syscall"
 
+	adminv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/admin/v1"
+	apiv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
+	operatorv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/operator/v1/operatorv1connect"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
-	adminv1 "hmans.de/chatto/internal/pb/chatto/admin/v1"
-	apiv1 "hmans.de/chatto/internal/pb/chatto/api/v1"
-	operatorv1 "hmans.de/chatto/internal/pb/chatto/operator/v1"
-	"hmans.de/chatto/internal/pb/chatto/operator/v1/operatorv1connect"
 )
 
 var operatorUserCmd = &cobra.Command{
@@ -34,6 +34,7 @@ func init() {
 		operatorUserDeleteCmd(),
 		operatorUserAddEmailCmd(),
 		operatorUserRoleCmd(),
+		operatorUserIdentityCmd(),
 	)
 }
 
@@ -58,13 +59,7 @@ func operatorUserListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			requestLimit := limit
-			if requestLimit < 0 {
-				requestLimit = 0
-			}
-			if requestLimit > 100 {
-				requestLimit = 100
-			}
+			requestLimit := min(max(limit, 0), 100)
 			if offset < 0 {
 				return errors.New("--offset must be greater than or equal to 0")
 			}

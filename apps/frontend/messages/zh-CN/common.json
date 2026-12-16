@@ -1,5 +1,27 @@
 {
   "common": {
+    "code_source": "源代码",
+    "code_render": "渲染",
+    "code_render_failed": "无法预览。源代码仍可使用。",
+    "keyboard_shortcuts": {
+      "description": "选择常用操作的按键",
+      "system": "系统全局快捷键",
+      "push_to_talk": "按住说话",
+      "toggle_mute": "将麦克风静音或取消静音",
+      "record": "按住 {modifier} 或 {alternative}，再按一个键",
+      "unavailable": "此快捷键不可用。请选择其他组合。",
+      "reset": "重置",
+      "title": "键盘快捷键",
+      "app": "应用",
+      "undo": "撤销",
+      "redo": "重做",
+      "new_line": "换行",
+      "edit_last": "编辑最后一条消息（草稿为空时）",
+      "complete": "补全提及或表情符号"
+    },
+    "action_unavailable": "此操作目前不可用。",
+    "edit": "编辑",
+    "copy_failed": "无法复制到剪贴板。请选择文本并手动复制。",
     "cancel": "取消",
     "close_sidebar": "关闭侧边栏",
     "or": "或",
@@ -21,13 +43,14 @@
     "password_placeholder": "你的密码",
     "email_placeholder": "you@example.com",
     "username_placeholder": "your_username",
-    "password_min_placeholder": "至少 8 个字符",
+    "password_bytes_placeholder": "设置密码",
     "password_confirm_placeholder": "再次输入密码",
     "validation": {
       "email": "请输入有效的邮箱地址",
-      "password_min": "至少需要 8 个字符",
+      "password_min_bytes": "密码太短",
+      "password_max": "密码太长",
       "username_min": "至少需要 2 个字符",
-      "username_max": "最多可输入 32 个字符",
+      "username_max": "最多可输入 {max} 个字符",
       "username_charset": "只能使用字母、数字、点、短横线和下划线",
       "username_end_alphanumeric": "必须以字母或数字结尾",
       "username_no_consecutive_periods": "不能使用连续的点",
@@ -53,6 +76,11 @@
     "saved": "已保存！",
     "rooms": "聊天室",
     "copy_to_clipboard": "复制到剪贴板",
-    "copied_to_clipboard": "已复制到剪贴板"
+    "copied_to_clipboard": "已复制到剪贴板",
+    "user_search_placeholder": "按登录名或显示名称搜索...",
+    "no_users": "未找到用户",
+    "user_id": "用户 ID",
+    "reason": "原因",
+    "message_of_the_day": "每日消息"
   }
 }

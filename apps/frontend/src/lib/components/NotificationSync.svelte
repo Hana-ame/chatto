@@ -14,9 +14,11 @@ Include this component once in the application root so signed-out pages also cle
 <script lang="ts">
   import { serverRegistry, eventBusManager } from '$lib/client';
   import { serverUi } from '$lib/state/server/serverUi';
-  import { getServerNotificationPreferences } from '$lib/state/serverNotificationPreferences.svelte';
-  import { playNotificationSound } from '$lib/audio/notificationSounds';
-  import { NotificationAttentionLevel } from '@chatto/client/api/notifications';
+  import {
+    eligibleNotificationAlerts,
+    notificationAlertsMuted,
+    playNotificationAlertSound
+  } from '$lib/notifications/notificationAlerts';
   import {
     listenForAppBadgeRefresh,
     updateAppBadge,
@@ -25,11 +27,31 @@ Include this component once in the application root so signed-out pages also cle
   import Deadline from '$lib/lifecycle/Deadline.svelte';
   import Interval from '$lib/lifecycle/Interval.svelte';
   import PushNotificationSync from './PushNotificationSync.svelte';
+  import { NOTIFICATION_RECONCILIATION_INTERVAL_MS } from '@chatto/client/server/notifications';
   import type { ProjectionHandler } from '@chatto/client/realtime/eventBus';
-  import { presencePreferences } from '$lib/state/server/presencePreference';
-  import { PresenceStatus } from '@chatto/api-types/api/v1/presence_pb';
+  import {
+    desktopNotifications,
+    hasDesktopNotifications,
+    listenForDesktopNotificationClicks
+  } from '$lib/desktop/notifications.svelte';
+  import IncomingCallAlert from './voice/IncomingCallAlert.svelte';
+  import DesktopNotificationSync from './DesktopNotificationSync.svelte';
 
-  const reconciliationIntervalMs = 60_000;
+  $effect(() => listenForDesktopNotificationClicks());
+
+  type CallAlert = {
+    serverId: string;
+    roomId: string;
+    callId: string;
+    accountId: string;
+    occurrenceId: string;
+  };
+  let liveCalls = $state.raw<CallAlert[]>([]);
+
+  function closeCall(alert: CallAlert) {
+    liveCalls = liveCalls.filter((item) => item !== alert);
+  }
+
   const rememberedNotificationIds = 256;
 
   // Subscribe to notification events on all authenticated instance buses.
@@ -44,16 +66,7 @@ Include this component once in the application root so signed-out pages also cle
       const bus = eventBusManager.getBus(instance.id);
       if (!bus) continue;
       const handledNotificationIds: string[] = [];
-      const notificationPreferences = getServerNotificationPreferences(instance.id);
-      const viewerId = stores.viewerId;
       const accountId = stores.accountId;
-      function isDoNotDisturb() {
-        return (
-          viewerId &&
-          presencePreferences.get({ serverId: instance.id, userId: viewerId }).status ===
-            PresenceStatus.DO_NOT_DISTURB
-        );
-      }
       let active = true;
       let checkingSound = false;
       const pendingCreations: string[] = [];
@@ -69,11 +82,10 @@ Include this component once in the application root so signed-out pages also cle
           // A snapshot reset can cancel this read.
         }
         // Ambient notifications keep their badges but never trigger local audio.
-        const hasAudibleCreation = stores.notifications.occurrences.some(
-          (row) =>
-            pendingCreations.includes(row.id) &&
-            serverUi(stores).attention.needsAttention(row) &&
-            row.attentionLevel === NotificationAttentionLevel.IMPORTANT
+        const eligible = eligibleNotificationAlerts(
+          instance.id,
+          stores,
+          stores.notifications.occurrences.filter((row) => pendingCreations.includes(row.id))
         );
         pendingCreations.length = 0;
         checkingSound = false;
@@ -82,17 +94,60 @@ Include this component once in the application root so signed-out pages also cle
           !active ||
           !stores.isAuthenticated ||
           stores.accountId !== accountId ||
-          isDoNotDisturb() ||
-          !hasAudibleCreation
+          eligible.length === 0
         )
           return;
-        playNotificationSound(
-          notificationPreferences.notificationSound,
-          notificationPreferences.notificationSoundFilters
+        const calls = eligible.flatMap((row) =>
+          row.call && row.room && accountId
+            ? [
+                {
+                  serverId: instance.id,
+                  accountId,
+                  roomId: row.room.id,
+                  callId: row.call.id,
+                  occurrenceId: row.id
+                }
+              ]
+            : []
         );
+        if (calls.length) {
+          // A call hint can arrive before its call-start event. A current read
+          // also suppresses late hints for a call that has ended.
+          const refreshed = await stores.refreshNotificationCalls().catch(() => false);
+          if (
+            !active ||
+            !stores.isAuthenticated ||
+            stores.accountId !== accountId ||
+            notificationAlertsMuted(instance.id, stores)
+          )
+            return;
+          const ui = serverUi(stores);
+          const current =
+            refreshed && stores.realtimeSync.phase === 'ready'
+              ? calls.filter(
+                  (call) =>
+                    !liveCalls.some(
+                      (live) => live.serverId === call.serverId && live.callId === call.callId
+                    ) &&
+                    ui.voiceCall.permissionsFor(call.roomId).join &&
+                    ui.activeCallRooms.getCallId(call.roomId) === call.callId &&
+                    !ui.activeCallRooms.getParticipantCallPresence(call.roomId, call.accountId)
+                )
+              : [];
+          if (current.length)
+            liveCalls = [...liveCalls, ...current].slice(-rememberedNotificationIds);
+          else if (eligible.length === calls.length) return;
+        }
+        // Desktop alerts own their sound for both live and polled updates.
+        if (hasDesktopNotifications() && desktopNotifications.enabled) return;
+        playNotificationAlertSound(instance.id);
       }
 
       const handler: ProjectionHandler = (event) => {
+        if (event.reset) {
+          pendingCreations.length = 0;
+          liveCalls = liveCalls.filter((call) => call.serverId !== instance.id);
+        }
         const semantic = event.event?.event;
         if (semantic?.case !== 'notificationOccurrencesChanged') return;
         const notificationId = semantic.value.createdNotificationId;
@@ -101,7 +156,7 @@ Include this component once in the application root so signed-out pages also cle
         handledNotificationIds.push(notificationId);
         if (handledNotificationIds.length > rememberedNotificationIds)
           handledNotificationIds.shift();
-        if (isDoNotDisturb()) return;
+        if (notificationAlertsMuted(instance.id, stores)) return;
         pendingCreations.push(notificationId);
         if (pendingCreations.length > rememberedNotificationIds) pendingCreations.shift();
         // Several causes can describe one activity. Play once per completed batch.
@@ -111,6 +166,7 @@ Include this component once in the application root so signed-out pages also cle
       const unsubscribe = bus.subscribe(handler);
       cleanups.push(() => {
         active = false;
+        liveCalls = liveCalls.filter((call) => call.serverId !== instance.id);
         unsubscribe();
       });
     }
@@ -155,6 +211,16 @@ Include this component once in the application root so signed-out pages also cle
   {#if stores.isAuthenticated}
     {#if stores.accountId}
       {#key stores.accountId}
+        {#if hasDesktopNotifications()}
+          <DesktopNotificationSync
+            store={stores}
+            liveCallOccurrenceIds={liveCalls
+              .filter(
+                (call) => call.serverId === instance.id && call.accountId === stores.accountId
+              )
+              .map((call) => call.occurrenceId)}
+          />
+        {/if}
         <PushNotificationSync
           serverUrl={instance.url}
           recipientId={stores.accountId}
@@ -162,10 +228,11 @@ Include this component once in the application root so signed-out pages also cle
         />
       {/key}
     {/if}
-    <!-- Core NATS invalidations are latency hints; the notification stream is authoritative. -->
+    <!-- Core NATS invalidations are latency hints; the notification stream is authoritative.
+    The store skips the read while realtime keeps the list current. -->
     <Interval
-      milliseconds={reconciliationIntervalMs}
-      ontick={() => void stores.notifications.reconcile()}
+      milliseconds={NOTIFICATION_RECONCILIATION_INTERVAL_MS}
+      ontick={() => void stores.reconcileNotifications()}
     />
 
     <!-- Stream expiry has no per-message projection callback. -->
@@ -178,3 +245,23 @@ Include this component once in the application root so signed-out pages also cle
     {/if}
   {/if}
 {/each}
+
+{#if liveCalls.length}
+  <div
+    class="pointer-events-none fixed inset-x-3 top-[calc(env(safe-area-inset-top,0px)+1rem)] z-50 flex flex-col items-end gap-2"
+    role="status"
+  >
+    {#each liveCalls as alert ([alert.serverId, alert.accountId, alert.callId].join('/'))}
+      {@const store = serverRegistry.getStore(alert.serverId)}
+      {#if store.isAuthenticated && store.accountId === alert.accountId}
+        <IncomingCallAlert
+          {store}
+          roomId={alert.roomId}
+          callId={alert.callId}
+          occurrenceId={alert.occurrenceId}
+          onclose={() => closeCall(alert)}
+        />
+      {/if}
+    {/each}
+  </div>
+{/if}

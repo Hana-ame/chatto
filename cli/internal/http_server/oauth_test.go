@@ -15,20 +15,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chattocorp/chatto/cli/internal/readmodel"
+
 	"connectrpc.com/connect"
+	"github.com/chattocorp/chatto/cli/internal/authctx"
+	"github.com/chattocorp/chatto/cli/internal/config"
+	"github.com/chattocorp/chatto/cli/internal/connectapi"
+	"github.com/chattocorp/chatto/cli/internal/core"
+	authv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1"
+	"github.com/chattocorp/chatto/cli/internal/pb/chatto/auth/v1/authv1connect"
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
+	"github.com/chattocorp/chatto/cli/internal/testutil"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"hmans.de/chatto/internal/authctx"
-	"hmans.de/chatto/internal/config"
-	"hmans.de/chatto/internal/connectapi"
-	"hmans.de/chatto/internal/core"
-	authv1 "hmans.de/chatto/internal/pb/chatto/auth/v1"
-	"hmans.de/chatto/internal/pb/chatto/auth/v1/authv1connect"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
-	"hmans.de/chatto/internal/testutil"
 )
 
 const testOAuthClientID = "https://client.example/oauth/client-metadata.json"
@@ -64,6 +66,7 @@ func setupOAuthServerWithAuth(t *testing.T, auth config.AuthConfig) *HTTPServer 
 
 	chattoCore, err := core.NewChattoCore(ctx, nc, config.CoreConfig{
 		AuthTokenTTL:              auth.TokenTTL.Duration(),
+		AuthProviders:             auth.Providers,
 		AuthLoopbackClientEnabled: auth.LoopbackClientEnabled,
 		SkipSetupWizard:           true,
 	})
@@ -162,7 +165,7 @@ func TestInjectUserIntoContextDoesNotRenewCookieCredential(t *testing.T) {
 	}
 }
 
-func loginOAuthTestUser(t *testing.T, s *HTTPServer, login string) ([]*http.Cookie, *evtv1.User) {
+func loginOAuthTestUser(t *testing.T, s *HTTPServer, login string) ([]*http.Cookie, *readmodel.User) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
@@ -214,7 +217,7 @@ func TestOAuthAuthorize_ValidParams(t *testing.T) {
 	s := setupOAuthServer(t)
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := core.GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 
 	req := httptest.NewRequest("GET", "/oauth/authorize?"+url.Values{
 		"response_type":         {"code"},
@@ -248,7 +251,7 @@ func TestOAuthAuthorize_UsesConfiguredProviderHint(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
 		"redirect_uri":          {"https://chatto.example/servers/callback"},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 		"state":                 {"random123"},
 		"provider_id":           {"authling"},
@@ -265,6 +268,34 @@ func TestOAuthAuthorize_UsesConfiguredProviderHint(t *testing.T) {
 	}
 }
 
+func TestOAuthAuthorize_SignupHint(t *testing.T) {
+	for _, hint := range []string{"signup", "unknown"} {
+		t.Run(hint, func(t *testing.T) {
+			s := setupOAuthServer(t)
+			requestURL := "/oauth/authorize?" + url.Values{
+				"response_type": {"code"}, "client_id": {testOAuthClientID},
+				"redirect_uri":          {"https://chatto.example/servers/callback"},
+				"code_challenge":        {testutil.GenerateCodeChallenge("signup-verifier")},
+				"code_challenge_method": {"S256"}, "state": {"signup-state"},
+				"screen_hint": {hint},
+			}.Encode()
+			w := httptest.NewRecorder()
+			s.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, requestURL, nil))
+			location, err := url.Parse(w.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPath := "/login"
+			if hint == "signup" {
+				wantPath = "/register"
+			}
+			if w.Code != http.StatusTemporaryRedirect || location.Path != wantPath || location.Query().Get("redirect") != requestURL {
+				t.Fatalf("unexpected authorization entry: status=%d path=%s", w.Code, location.Path)
+			}
+		})
+	}
+}
+
 func TestOAuthAuthorize_IgnoresUnknownProviderHint(t *testing.T) {
 	s := setupOAuthServer(t)
 
@@ -272,7 +303,7 @@ func TestOAuthAuthorize_IgnoresUnknownProviderHint(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
 		"redirect_uri":          {"https://chatto.example/servers/callback"},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 		"state":                 {"random123"},
 		"provider_id":           {"not-configured"},
@@ -297,7 +328,7 @@ func TestOAuthAuthorize_ReturnsUnavailableWhenCookieValidationStorageFails(t *te
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
 		"redirect_uri":          {"https://chatto.example/servers/callback"},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 	}.Encode(), nil)
 	addCookies(req, cookies)
@@ -564,7 +595,7 @@ func TestOAuthToken_RejectsClientBlockedAfterCodeIssuance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, err := s.core.CreateAuthCodeForClientGeneration(ctx, admin.Id, testOAuthClientID, redirectURI, core.GenerateCodeChallenge(verifier), "S256", generation)
+	code, err := s.core.CreateAuthCodeForClientGeneration(ctx, admin.Id, testOAuthClientID, redirectURI, testutil.GenerateCodeChallenge(verifier), "S256", generation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +792,7 @@ func TestOAuthAuthorize_RejectsUnconfiguredRedirectForAuthenticatedUser(t *testi
 	cookies, _ := loginOAuthTestUser(t, s, "oauth-victim")
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := core.GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	req := httptest.NewRequest("GET", "/oauth/authorize?"+url.Values{
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
@@ -787,7 +818,7 @@ func TestOAuthAuthorize_AuthenticatedTrustedRedirectRequiresConsent(t *testing.T
 	s := setupOAuthServer(t)
 	cookies, _ := loginOAuthTestUser(t, s, "oauth-consent-required")
 
-	challenge := core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+	challenge := testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 	req := httptest.NewRequest("GET", "/oauth/authorize?"+url.Values{
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
@@ -821,7 +852,7 @@ func TestOAuthAuthorize_RejectsScopeWithoutResource(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
 		"redirect_uri":          {"https://client.example/servers/callback"},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 		"scope":                 {strings.Join(config.MCPOAuthScopes(), " ")},
 	}
@@ -862,13 +893,18 @@ func TestValidOAuthGrantAcceptsOnlyConfiguredMCPResources(t *testing.T) {
 			t.Fatalf("unconfigured resource %q was accepted", resource)
 		}
 	}
+	for _, scopes := range [][]string{nil, {"chatto:unknown"}, {config.MCPRoomsReadScope, "chatto:unknown"}} {
+		if s.validOAuthGrant("https://chatto.example/mcp", scopes) {
+			t.Fatalf("invalid scope set %v was accepted", scopes)
+		}
+	}
 }
 
 func TestOAuthAuthorize_FreshRequestOverwritesPendingConsent(t *testing.T) {
 	s := setupOAuthServer(t)
 	cookies, _ := loginOAuthTestUser(t, s, "oauth-consent-overwrite")
 
-	challenge := core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+	challenge := testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 	firstParams := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
@@ -959,7 +995,7 @@ func TestOAuthAuthorizeExternalIdentityCreateEstablishesCookieSession(t *testing
 	}
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := core.GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	redirectURI := "https://client.example/callback"
 	state := "sso-create-oauth-state"
 	authorizeURL := ts.URL + "/oauth/authorize?" + url.Values{
@@ -1045,7 +1081,7 @@ func TestOAuthConsentApproveMintsCodeAndSkipsFuturePrompts(t *testing.T) {
 	s := setupOAuthServer(t)
 	cookies, user := loginOAuthTestUser(t, s, "oauth-consent-approve")
 
-	challenge := core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+	challenge := testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 	params := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
@@ -1095,6 +1131,7 @@ func TestOAuthConsentApproveMintsCodeAndSkipsFuturePrompts(t *testing.T) {
 	if redirectURL := approveResp["redirectUrl"]; !strings.HasPrefix(redirectURL, "https://client.example/servers/callback?") || !strings.Contains(redirectURL, "code=") || !strings.Contains(redirectURL, "state=state123") {
 		t.Fatalf("unexpected approve redirectUrl %q", redirectURL)
 	}
+	requireOAuthIssuer(t, approveResp["redirectUrl"], "https://chatto.example")
 	cookies = mergeCookies(cookies, approveW.Result().Cookies())
 
 	consented, err := s.core.HasOAuthClientConsent(context.Background(), user.Id, testOAuthClientID, "https://client.example")
@@ -1114,6 +1151,20 @@ func TestOAuthConsentApproveMintsCodeAndSkipsFuturePrompts(t *testing.T) {
 	}
 	if location := secondW.Header().Get("Location"); !strings.HasPrefix(location, "https://client.example/servers/callback?") || !strings.Contains(location, "code=") {
 		t.Fatalf("second authorize did not mint code directly, Location=%q", location)
+	}
+	requireOAuthIssuer(t, secondW.Header().Get("Location"), "https://chatto.example")
+}
+
+// requireOAuthIssuer fails the test unless the authorization response URL
+// carries exactly the expected `iss` parameter.
+func requireOAuthIssuer(t *testing.T, responseURL, want string) {
+	t.Helper()
+	parsed, err := url.Parse(responseURL)
+	if err != nil {
+		t.Fatalf("parse authorization response: %v", err)
+	}
+	if got := parsed.Query()["iss"]; len(got) != 1 || got[0] != want {
+		t.Fatalf("authorization response iss = %q, want %q", got, want)
 	}
 }
 
@@ -1139,7 +1190,7 @@ func TestOAuthLocalRedirectRequiresConsentForEveryAuthorization(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {clientID},
 		"redirect_uri":          {redirectURI},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 	}.Encode(), nil)
 	addCookies(req, cookies)
@@ -1186,7 +1237,7 @@ func TestOAuthBuiltInLoopbackClientRequiresConsentAndRecordsBuiltInSource(t *tes
 		"response_type":         {"code"},
 		"client_id":             {config.ChattoLoopbackClientID},
 		"redirect_uri":          {redirectURI},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 	}.Encode(), nil)
 	addCookies(req, cookies)
@@ -1276,7 +1327,7 @@ func TestOAuthAuthorizeRejectsLoopbackClientUnlessEnabled(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {config.ChattoLoopbackClientID},
 		"redirect_uri":          {"http://localhost:4001/servers/callback?mode=popup"},
-		"code_challenge":        {core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
+		"code_challenge":        {testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")},
 		"code_challenge_method": {"S256"},
 	}.Encode(), nil)
 	addCookies(req, cookies)
@@ -1295,6 +1346,20 @@ func TestOAuthAuthorizeRejectsLoopbackClientUnlessEnabled(t *testing.T) {
 }
 
 func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
+	all := config.MCPOAuthScopes()
+	for mask := 1; mask < 1<<len(all); mask++ {
+		var scopes []string
+		for index, scope := range all {
+			if mask&(1<<index) != 0 {
+				scopes = append(scopes, scope)
+			}
+		}
+		t.Run(fmt.Sprint(mask), func(t *testing.T) { testOAuthMCPGrant(t, scopes) })
+	}
+}
+
+func testOAuthMCPGrant(t *testing.T, scopes []string) {
+	t.Helper()
 	s := setupOAuthServer(t)
 	s.config.MCP = config.MCPConfig{Enabled: true}
 	s.config.Webserver.AllowedOrigins = []string{"https://alias.example"}
@@ -1306,11 +1371,11 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
 		"redirect_uri":          {"https://client.example/servers/callback"},
-		"code_challenge":        {core.GenerateCodeChallenge(verifier)},
+		"code_challenge":        {testutil.GenerateCodeChallenge(verifier)},
 		"code_challenge_method": {"S256"},
 		"state":                 {"mcp-state"},
 		"resource":              {resource},
-		"scope":                 {strings.Join(config.MCPOAuthScopes(), " ")},
+		"scope":                 {strings.Join(scopes, " ")},
 	}
 	authorizeReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
 	addCookies(authorizeReq, cookies)
@@ -1335,7 +1400,7 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 	if err := json.Unmarshal(consentW.Body.Bytes(), &consent); err != nil {
 		t.Fatalf("decode consent request: %v", err)
 	}
-	if consent.Resource != resource || !slices.Equal(consent.Scopes, config.MCPOAuthScopes()) {
+	if consent.Resource != resource || !slices.Equal(consent.Scopes, scopes) {
 		t.Fatalf("consent grant = resource %q, scopes %v", consent.Resource, consent.Scopes)
 	}
 
@@ -1367,6 +1432,8 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 	tokenBody, err := json.Marshal(map[string]string{
 		"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
 		"redirect_uri": params.Get("redirect_uri"), "client_id": testOAuthClientID, "resource": resource,
+		// A token request cannot expand the grant approved in the browser.
+		"scope": strings.Join(config.MCPOAuthScopes(), " "),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1382,6 +1449,7 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 		AccessToken  string          `json:"access_token"`
 		RefreshToken string          `json:"refresh_token"`
 		User         json.RawMessage `json:"user"`
+		Scope        string          `json:"scope"`
 	}
 	if err := json.Unmarshal(tokenW.Body.Bytes(), &tokenResponse); err != nil {
 		t.Fatalf("decode token response: %v", err)
@@ -1390,7 +1458,7 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate access token: %v", err)
 	}
-	if credential.Resource != resource || !slices.Equal(credential.Scopes, config.MCPOAuthScopes()) {
+	if credential.Resource != resource || !slices.Equal(credential.Scopes, scopes) || tokenResponse.Scope != strings.Join(scopes, " ") {
 		t.Fatalf("access token grant = resource %q, scopes %v", credential.Resource, credential.Scopes)
 	}
 	if _, ok, err := s.bearerPresentedCredential(context.Background(), tokenResponse.AccessToken); err != nil || ok {
@@ -1410,6 +1478,7 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 		t.Helper()
 		body, err := json.Marshal(map[string]string{
 			"grant_type": "refresh_token", "refresh_token": tokenResponse.RefreshToken, "client_id": testOAuthClientID,
+			"scope": strings.Join(config.MCPOAuthScopes(), " "),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1425,7 +1494,9 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 		t.Fatalf("standard refresh status = %d: %s", refreshW.Code, refreshW.Body.String())
 	}
 	var refreshed struct {
-		AccessToken string `json:"access_token"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		Scope        string `json:"scope"`
 	}
 	if err := json.Unmarshal(refreshW.Body.Bytes(), &refreshed); err != nil {
 		t.Fatalf("decode refresh response: %v", err)
@@ -1434,11 +1505,26 @@ func TestOAuthMCPGrantBindsConsentCodeAndAccessToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate refreshed access token: %v", err)
 	}
-	if refreshedCredential.Resource != resource || !slices.Equal(refreshedCredential.Scopes, config.MCPOAuthScopes()) {
+	if refreshedCredential.Resource != resource || !slices.Equal(refreshedCredential.Scopes, scopes) || refreshed.Scope != strings.Join(scopes, " ") {
 		t.Fatalf("refreshed grant = resource %q, scopes %v", refreshedCredential.Resource, refreshedCredential.Scopes)
+	}
+	// Rotating the newer pair proves that the client received it, so a retry
+	// of the older refresh credential is reuse.
+	if _, err := s.core.RefreshBearerSession(context.Background(), refreshed.RefreshToken, "00000000-0000-4000-8000-000000000001", testOAuthClientID); err != nil {
+		t.Fatalf("rotate refreshed pair: %v", err)
 	}
 	if retryW := refresh(); retryW.Code != http.StatusBadRequest {
 		t.Fatalf("standard refresh retry status = %d, want 400: %s", retryW.Code, retryW.Body.String())
+	}
+	if !slices.Equal(scopes, config.MCPOAuthScopes()) {
+		params.Set("scope", strings.Join(config.MCPOAuthScopes(), " "))
+		request := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
+		addCookies(request, cookies)
+		response := httptest.NewRecorder()
+		s.router.ServeHTTP(response, request)
+		if response.Code != http.StatusTemporaryRedirect || response.Header().Get("Location") != "/oauth/consent" {
+			t.Fatal("remembered subset consent allowed a broader grant without fresh approval")
+		}
 	}
 }
 
@@ -1450,6 +1536,7 @@ func TestOfficialMCPClientCompletesChattoOAuthAndDiscoversTools(t *testing.T) {
 		t.Fatalf("setupMCPRoutes: %v", err)
 	}
 	browserCookies, _ := loginOAuthTestUser(t, s, "official-mcp-oauth")
+	var requestedScopes []string
 
 	httpClient := &http.Client{Transport: handlerRoundTripper{handler: s.router}}
 	oauthHandler, err := mcpauth.NewAuthorizationCodeHandler(&mcpauth.AuthorizationCodeHandlerConfig{
@@ -1457,6 +1544,11 @@ func TestOfficialMCPClientCompletesChattoOAuthAndDiscoversTools(t *testing.T) {
 		RedirectURL:                    "https://client.example/servers/callback",
 		Client:                         httpClient,
 		AuthorizationCodeFetcher: func(ctx context.Context, args *mcpauth.AuthorizationArgs) (*mcpauth.AuthorizationResult, error) {
+			authorizationURL, err := url.Parse(args.URL)
+			if err != nil {
+				return nil, err
+			}
+			requestedScopes = append(requestedScopes, authorizationURL.Query().Get("scope"))
 			authorizeReq := httptest.NewRequest(http.MethodGet, args.URL, nil).WithContext(ctx)
 			addCookies(authorizeReq, browserCookies)
 			authorizeW := httptest.NewRecorder()
@@ -1516,7 +1608,7 @@ func TestOfficialMCPClientCompletesChattoOAuthAndDiscoversTools(t *testing.T) {
 	for _, tool := range tools.Tools {
 		toolNames[tool.Name] = true
 	}
-	wantTools := []string{"get_server_info", "get_current_user", "list_rooms", "list_room_messages", "post_message", "join_room", "leave_room"}
+	wantTools := []string{"get_server_info", "get_current_user", "list_rooms"}
 	if len(tools.Tools) != len(wantTools) {
 		t.Fatalf("tools = %#v, want %v", tools.Tools, wantTools)
 	}
@@ -1531,13 +1623,40 @@ func TestOfficialMCPClientCompletesChattoOAuthAndDiscoversTools(t *testing.T) {
 	if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_rooms"}); err != nil {
 		t.Fatalf("CallTool list_rooms: %v", err)
 	}
+	// The official client must use the 403 challenge to obtain fresh consent
+	// for the required scope, while preserving its existing room-read grant.
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "post_message", Arguments: map[string]string{"room_id": "missing-room", "body": "scope upgrade"},
+	})
+	if err != nil || !result.IsError {
+		t.Fatalf("scope upgrade did not reach domain authorization: result %v, error %v", result, err)
+	}
+	if len(requestedScopes) != 2 || requestedScopes[0] != config.MCPRoomsReadScope {
+		t.Fatalf("authorization requests = %v, want minimum grant followed by scope upgrade", requestedScopes)
+	}
+	upgradedScopes := strings.Fields(requestedScopes[1])
+	slices.Sort(upgradedScopes)
+	if !slices.Equal(upgradedScopes, []string{config.MCPMessagesWriteScope, config.MCPRoomsReadScope}) {
+		t.Fatalf("upgraded scopes = %v, want only message-write and room-read", upgradedScopes)
+	}
+	tools, err = session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools after scope upgrade: %v", err)
+	}
+	var upgradedTools []string
+	for _, tool := range tools.Tools {
+		upgradedTools = append(upgradedTools, tool.Name)
+	}
+	if !slices.Equal(upgradedTools, []string{"add_reaction", "delete_message", "get_current_user", "get_server_info", "list_rooms", "post_message", "remove_reaction", "send_direct_message", "update_message"}) {
+		t.Fatalf("upgraded tool catalog = %v", upgradedTools)
+	}
 }
 
 func TestOAuthConsentDenyRedirectsAccessDenied(t *testing.T) {
 	s := setupOAuthServer(t)
 	cookies, user := loginOAuthTestUser(t, s, "oauth-consent-deny")
 
-	challenge := core.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+	challenge := testutil.GenerateCodeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 	req := httptest.NewRequest("GET", "/oauth/authorize?"+url.Values{
 		"response_type":         {"code"},
 		"client_id":             {testOAuthClientID},
@@ -1569,6 +1688,7 @@ func TestOAuthConsentDenyRedirectsAccessDenied(t *testing.T) {
 	if !strings.HasPrefix(redirectURL, "https://client.example/servers/callback?") || !strings.Contains(redirectURL, "error=access_denied") || !strings.Contains(redirectURL, "state=deny-state") || strings.Contains(redirectURL, "code=") {
 		t.Fatalf("unexpected deny redirectUrl %q", redirectURL)
 	}
+	requireOAuthIssuer(t, redirectURL, "https://chatto.example")
 	consented, err := s.core.HasOAuthClientConsent(context.Background(), user.Id, testOAuthClientID, "https://client.example")
 	if err != nil {
 		t.Fatalf("HasOAuthClientConsent: %v", err)
@@ -1708,6 +1828,11 @@ func TestOAuthToken_RefreshGrantRotatesAndRecoversRetry(t *testing.T) {
 		t.Fatalf("same-request retry status/body = %d, %v; first = %v", status, retry, first)
 	}
 
+	// Once the client rotates the newer pair, the old refresh credential under
+	// another request ID is a copy and revokes the session.
+	if _, err := s.core.RefreshBearerSession(ctx, first["refresh_token"].(string), "00000000-0000-4000-8000-000000000003", ""); err != nil {
+		t.Fatalf("RefreshBearerSession rotated: %v", err)
+	}
 	status, reused, _ := exchange("00000000-0000-4000-8000-000000000002")
 	if status != http.StatusBadRequest || reused["error"] != "invalid_grant" {
 		t.Fatalf("reuse status/body = %d, %v", status, reused)
@@ -1825,8 +1950,9 @@ func TestCookiePresentedCredentialRejectsRetiredSignedSessionFields(t *testing.T
 
 	s.router.GET("/test/retired-cookie-session", func(c *gin.Context) {
 		session := sessions.Default(c)
-		session.Set(retiredSessionKeyUserID, "Ulegacy")
-		session.Set(retiredSessionKeyCredentialID, "cht_CSlegacy")
+		session.Set("runtime_credential_id", "legacy-handle")
+		session.Set("user_id", "Ulegacy")
+		session.Set("cookie_session_id", "cht_CSlegacy")
 		if err := session.Save(); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -1836,7 +1962,7 @@ func TestCookiePresentedCredentialRejectsRetiredSignedSessionFields(t *testing.T
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "retired signed-session fields authenticated"})
 			return
 		}
-		if session.Get(retiredSessionKeyUserID) == nil || session.Get(retiredSessionKeyCredentialID) == nil {
+		if session.Get("user_id") == nil || session.Get("cookie_session_id") == nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "validation mutated retired signed-session fields"})
 			return
 		}
@@ -1870,7 +1996,7 @@ func TestOAuthAuthorizeDoesNotMintCodeForStaleGeneration(t *testing.T) {
 	}
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := core.GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	s.router.GET("/test/complete-stale-oauth", func(c *gin.Context) {
 		session := sessions.Default(c)
 		if err := s.storePendingOAuthAuthorize(c.Request.Context(), session, pendingOAuthAuthorize{
@@ -1912,7 +2038,7 @@ func TestOAuthToken_FullExchange(t *testing.T) {
 	}
 
 	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-	challenge := core.GenerateCodeChallenge(verifier)
+	challenge := testutil.GenerateCodeChallenge(verifier)
 	redirectURI := "https://example.com/callback"
 
 	authGeneration, err := s.core.CurrentAuthGeneration(ctx, user.Id)

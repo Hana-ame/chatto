@@ -9,20 +9,27 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chattocorp/chatto/authling/internal/authorizations"
+	"github.com/chattocorp/chatto/authling/internal/config"
+	"github.com/chattocorp/chatto/authling/internal/issuer"
+	"github.com/chattocorp/chatto/authling/internal/keyvault"
+	"github.com/chattocorp/chatto/authling/internal/storage"
 	"github.com/rs/cors"
 	liboidc "github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
-	"hmans.de/authling/internal/authorizations"
-	"hmans.de/authling/internal/config"
-	"hmans.de/authling/internal/issuer"
-	"hmans.de/authling/internal/keyvault"
-	"hmans.de/authling/internal/storage"
 )
+
+// PromptCreate is the prompt value of OpenID Connect Prompt Create 1.0.
+const PromptCreate = "create"
+
+// supportedPrompts is advertised as prompt_values_supported.
+var supportedPrompts = []string{liboidc.PromptNone, liboidc.PromptLogin, liboidc.PromptConsent, PromptCreate}
 
 // Service owns Authling's OIDC protocol handler and user-consent operations.
 type Service struct {
@@ -39,6 +46,7 @@ type Service struct {
 
 // New constructs the provider boundary. Initialize must run after issuer initialization.
 func New(cfg config.Config, issuerService *issuer.Service, storage *Storage, grants *authorizations.Service, vault *keyvault.Vault) *Service {
+	storage.cfg, storage.grants = cfg.OIDC, grants
 	return &Service{cfg: cfg, issuer: issuerService, storage: storage, grants: grants, vault: vault}
 }
 
@@ -80,7 +88,7 @@ func (s *Service) Initialize(ctx context.Context) error {
 	}
 	provider, err := op.NewProvider(&op.Config{
 		CryptoKey: tokenKey, CryptoKeyId: "authling-oidc-token-v1", CodeMethodS256: true, AuthMethodPost: true,
-		SupportedClaims: []string{"sub", "preferred_username", "name", "email", "email_verified", "auth_time"}, SupportedScopes: []string{liboidc.ScopeOpenID, liboidc.ScopeProfile, liboidc.ScopeEmail},
+		SupportedClaims: []string{"sub", "preferred_username", "name", "picture", "email", "email_verified", "auth_time"}, SupportedScopes: []string{liboidc.ScopeOpenID, liboidc.ScopeProfile, liboidc.ScopeEmail, liboidc.ScopeOfflineAccess},
 	}, s.storage, op.StaticIssuer(state.Issuer), options...)
 	if err != nil {
 		return fmt.Errorf("construct OIDC provider: %w", err)
@@ -124,18 +132,27 @@ func (s *Service) Authorize(ctx context.Context, id, accountID string, authentic
 	if consent.Silent {
 		return "", errOIDCStateNotFound
 	}
+	if consent.LocalhostClient {
+		// Approval applies only to this expiring request. The self-asserted
+		// client ID must never become a durable authorization grant.
+		if err := s.storage.Authorize(ctx, id, accountID, authenticatedAt, "", ""); err != nil {
+			return "", err
+		}
+		return s.callback(ctx, id)
+	}
 	if s.grants == nil {
 		return "", fmt.Errorf("OIDC authorization grants unavailable")
 	}
 	if err := s.storage.CheckAuthentication(ctx, id, authenticatedAt); err != nil {
 		return "", err
 	}
-	if _, err := s.grants.Authorize(ctx, accountID, authorizations.Client{
+	grant, err := s.grants.Authorize(ctx, accountID, authorizations.Client{
 		ID: consent.ClientID, Name: consent.ClientName, Host: consent.ClientHost,
-	}, consent.Scopes); err != nil {
+	}, consent.Scopes, consent.Resource)
+	if err != nil {
 		return "", err
 	}
-	if err := s.storage.Authorize(ctx, id, accountID, authenticatedAt); err != nil {
+	if err := s.storage.Authorize(ctx, id, accountID, authenticatedAt, grant.ID, grant.PasswordVersion); err != nil {
 		return "", err
 	}
 	return s.callback(ctx, id)
@@ -143,7 +160,10 @@ func (s *Service) Authorize(ctx context.Context, id, accountID string, authentic
 
 // TryAuthorize approves a pending request from an existing durable grant.
 // accountID and authenticatedAt must come from the validated browser session.
+// A first-party client records a grant without a consent decision.
 // prompt=consent requires an explicit decision even after fresh authentication.
+// A CIMD request with a redirect URI on this device also requires one, because
+// a different local application can use the same client identifier.
 func (s *Service) TryAuthorize(ctx context.Context, id, accountID string, authenticatedAt time.Time) (string, bool, error) {
 	consent, err := s.storage.Consent(ctx, id)
 	if err != nil {
@@ -152,21 +172,44 @@ func (s *Service) TryAuthorize(ctx context.Context, id, accountID string, authen
 	if err := s.storage.CheckAuthentication(ctx, id, authenticatedAt); err != nil {
 		return "", false, err
 	}
-	if consent.ForceConsent || s.grants == nil {
+	if consent.ForceConsent || consent.LocalRedirect || s.grants == nil {
 		return "", false, nil
 	}
-	covered, err := s.grants.Covers(ctx, accountID, consent.ClientID, consent.Scopes)
+	grant, covered, err := s.grants.CoveringGrant(ctx, accountID, consent.ClientID, consent.Scopes, consent.Resource)
 	if err != nil {
 		return "", false, err
 	}
 	if !covered {
-		return "", false, nil
+		if !s.firstParty(consent.ClientID) {
+			return "", false, nil
+		}
+		// A first-party client gets the same durable grant as explicit consent,
+		// so the account can list and revoke it. A revoked grant is recorded
+		// again at the next authorization. The grant's disclosure version does
+		// not prove that the consent page was shown.
+		grant, err = s.grants.Authorize(ctx, accountID, authorizations.Client{
+			ID: consent.ClientID, Name: consent.ClientName, Host: consent.ClientHost,
+		}, consent.Scopes, consent.Resource)
+		if err != nil {
+			return "", false, err
+		}
 	}
-	if err := s.storage.Authorize(ctx, id, accountID, authenticatedAt); err != nil {
+	if err := s.storage.Authorize(ctx, id, accountID, authenticatedAt, grant.ID, grant.PasswordVersion); err != nil {
 		return "", false, err
 	}
 	target, err := s.callback(ctx, id)
 	return target, err == nil, err
+}
+
+// firstParty reads the configured clients that the resolver loaded at startup.
+// A CIMD client is never first-party. Removing the setting stops new grants
+// without consent after a restart; grants already recorded stay until revoked.
+func (s *Service) firstParty(clientID string) bool {
+	if s.storage == nil || s.storage.clients == nil {
+		return false
+	}
+	client, ok := s.storage.clients.configured[clientID]
+	return ok && client.Source == ClientSourceConfigured && client.FirstParty
 }
 
 func (s *Service) callback(ctx context.Context, id string) (string, error) {
@@ -269,6 +312,63 @@ func (s *Service) wrap(next http.Handler) http.Handler {
 			response.WriteHeader(http.StatusOK)
 			return
 		}
+		if r.URL.Path == "/oauth/token" {
+			s.serveToken(w, r)
+			return
+		}
+		if r.URL.Path == "/oauth/userinfo" {
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			s.mu.RLock()
+			provider := s.provider
+			s.mu.RUnlock()
+			if provider == nil {
+				http.Error(w, "provider unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			token, err := op.ParseUserinfoRequest(r, provider.Decoder())
+			if err != nil {
+				http.Error(w, "invalid token", http.StatusUnauthorized)
+				return
+			}
+			if strings.Count(token, ".") == 2 {
+				s.serveJWTUserinfo(w, r, token)
+				return
+			}
+		}
+		if r.URL.Path == "/oauth/authorize" {
+			resources := r.URL.Query()["resource"]
+			if len(resources) > 1 || len(resources) == 1 && !config.ValidResource(resources[0], strings.HasPrefix(s.cfg.HTTP.PublicURLOrDefault(), "http://")) {
+				if !s.redirectAuthorizationError(w, r, &authorizationRequestError{code: "invalid_target", redirectable: true}) {
+					http.Error(w, "invalid target", http.StatusBadRequest)
+				}
+				return
+			}
+			// Reject policy errors here: the library logs client metadata on storage errors.
+			// CreateAuthRequest reuses the resolved client, so CIMD resolves once.
+			ctx := context.WithValue(r.Context(), resourceContextKey{}, r.URL.Query().Get("resource"))
+			clientID := r.URL.Query().Get("client_id")
+			client, err := s.storage.clients.Resolve(r.Context(), clientID)
+			if isLocalhostClientID(clientID) && (err != nil || client.Source == ClientSourceLocalhost && !client.acceptsRedirectURI(r.URL.Query().Get("redirect_uri"))) {
+				http.Error(w, "invalid authorization", http.StatusBadRequest)
+				return
+			}
+			if err == nil {
+				if err := s.storage.checkAuthorizationPolicy(client, strings.Fields(r.URL.Query().Get("scope")), r.URL.Query().Get("resource")); err != nil {
+					if !s.redirectAuthorizationError(w, r, &authorizationRequestError{code: protocolErrorCode(err), redirectable: true}) {
+						http.Error(w, "invalid authorization", http.StatusBadRequest)
+					}
+					return
+				}
+				// The library matches redirect URIs exactly. Pass a loopback URI
+				// that differs from a registered one only in its port as a
+				// registered URI of this request's client snapshot (RFC 8252).
+				if redirect := r.URL.Query().Get("redirect_uri"); client.acceptsRedirectURI(redirect) && !slices.Contains(client.Redirects, redirect) {
+					client = client.withRedirect(redirect)
+				}
+				ctx = context.WithValue(ctx, resolvedClientKey{}, client)
+			}
+			r = r.WithContext(ctx)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -288,19 +388,12 @@ func (s *Service) redirectAuthorizationError(w http.ResponseWriter, r *http.Requ
 		return false
 	}
 	query := r.URL.Query()
-	client, err := s.storage.GetClientByClientID(r.Context(), query.Get("client_id"))
+	client, err := s.storage.clients.Resolve(r.Context(), query.Get("client_id"))
 	if err != nil {
 		return false
 	}
 	redirectURI := query.Get("redirect_uri")
-	validRedirect := false
-	for _, candidate := range client.RedirectURIs() {
-		if candidate == redirectURI {
-			validRedirect = true
-			break
-		}
-	}
-	if !validRedirect {
+	if !client.acceptsRedirectURI(redirectURI) {
 		return false
 	}
 	target, err := url.Parse(redirectURI)
@@ -367,24 +460,29 @@ func (s *Service) serveDiscovery(w http.ResponseWriter, r *http.Request) {
 	issuer := strings.TrimSuffix(state.Issuer, "/")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	metadata := map[string]any{
 		"issuer":                                issuer,
 		"authorization_endpoint":                issuer + "/oauth/authorize",
 		"token_endpoint":                        issuer + "/oauth/token",
 		"userinfo_endpoint":                     issuer + "/oauth/userinfo",
 		"jwks_uri":                              issuer + "/oauth/jwks",
-		"scopes_supported":                      []string{"openid", "profile", "email"},
+		"scopes_supported":                      []string{"openid", "profile", "email", "offline_access"},
 		"response_types_supported":              []string{"code"},
 		"response_modes_supported":              []string{"query"},
-		"grant_types_supported":                 []string{"authorization_code"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"token_endpoint_auth_methods_supported": []string{"none", "client_secret_basic", "client_secret_post"},
-		"claims_supported":                      []string{"sub", "preferred_username", "name", "email", "email_verified", "auth_time"},
+		"claims_supported":                      []string{"sub", "preferred_username", "name", "picture", "email", "email_verified", "auth_time"},
 		"code_challenge_methods_supported":      []string{"S256"},
+		"prompt_values_supported":               supportedPrompts,
 		"request_parameter_supported":           false,
 		"client_id_metadata_document_supported": s.storage != nil && s.storage.clients != nil && s.storage.clients.cimd != nil,
-	})
+	}
+	if s.storage != nil && s.storage.clients != nil && s.storage.clients.localhostEnabled {
+		metadata["localhost_client_id_supported"] = true
+	}
+	_ = json.NewEncoder(w).Encode(metadata)
 }
 
 func validateAuthorizeRequest(r *http.Request, requirePKCE bool) *authorizationRequestError {
@@ -401,7 +499,7 @@ func validateAuthorizeRequest(r *http.Request, requirePKCE bool) *authorizationR
 		return localError()
 	}
 	query := r.URL.Query()
-	for _, name := range []string{"client_id", "redirect_uri", "response_type", "response_mode", "scope", "code_challenge", "code_challenge_method", "state", "nonce", "prompt", "max_age"} {
+	for _, name := range []string{"client_id", "redirect_uri", "response_type", "response_mode", "scope", "code_challenge", "code_challenge_method", "state", "nonce", "prompt", "max_age", "login_hint"} {
 		if len(query[name]) > 1 {
 			return localError()
 		}
@@ -433,12 +531,13 @@ func validateAuthorizeRequest(r *http.Request, requirePKCE bool) *authorizationR
 	prompts := strings.Fields(query.Get("prompt"))
 	seenPrompts := make(map[string]bool, len(prompts))
 	for _, prompt := range prompts {
-		switch prompt {
-		case liboidc.PromptConsent, liboidc.PromptLogin, liboidc.PromptNone:
-		default:
+		if !slices.Contains(supportedPrompts, prompt) {
 			return clientError("invalid_request")
 		}
-		if seenPrompts[prompt] || prompt == liboidc.PromptNone && len(prompts) != 1 {
+		// Prompt Create 1.0 recommends that create stand alone. Combined values
+		// can conflict, so reject them as for none.
+		exclusive := prompt == liboidc.PromptNone || prompt == PromptCreate
+		if seenPrompts[prompt] || exclusive && len(prompts) != 1 {
 			return clientError("invalid_request")
 		}
 		seenPrompts[prompt] = true
@@ -469,7 +568,7 @@ func validAuthorizeScopes(raw string) bool {
 	}
 	seen := make(map[string]struct{}, len(scopes))
 	for _, scope := range scopes {
-		if scope != liboidc.ScopeOpenID && scope != liboidc.ScopeProfile && scope != liboidc.ScopeEmail {
+		if scope != liboidc.ScopeOpenID && scope != liboidc.ScopeProfile && scope != liboidc.ScopeEmail && scope != liboidc.ScopeOfflineAccess {
 			return false
 		}
 		if _, duplicate := seen[scope]; duplicate {
@@ -511,12 +610,12 @@ func validateTokenRequest(w http.ResponseWriter, r *http.Request) error {
 			return fmt.Errorf("multiple client authentication methods")
 		}
 	}
-	for _, name := range []string{"grant_type", "client_id", "client_secret", "redirect_uri", "code", "code_verifier"} {
+	for _, name := range []string{"grant_type", "client_id", "client_secret", "redirect_uri", "code", "code_verifier", "refresh_token", "scope"} {
 		if len(r.PostForm[name]) > 1 {
 			return fmt.Errorf("duplicate token parameter")
 		}
 	}
-	if r.PostForm.Get("grant_type") != string(liboidc.GrantTypeCode) || r.PostForm.Get("code") == "" || (r.PostForm.Has("code_verifier") && !validPKCEValue(r.PostForm.Get("code_verifier"))) {
+	if (r.PostForm.Get("grant_type") != string(liboidc.GrantTypeCode) && r.PostForm.Get("grant_type") != string(liboidc.GrantTypeRefreshToken)) || (r.PostForm.Get("grant_type") == string(liboidc.GrantTypeCode) && r.PostForm.Get("code") == "") || (r.PostForm.Has("code_verifier") && !validPKCEValue(r.PostForm.Get("code_verifier"))) {
 		return fmt.Errorf("unsupported token request")
 	}
 	if len(r.PostForm.Get("client_id")) > 2048 || len(r.PostForm.Get("redirect_uri")) > 2048 || len(r.PostForm.Get("code")) > 1024 || len(r.PostForm.Get("client_secret")) > 4096 {

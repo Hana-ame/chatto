@@ -6,6 +6,374 @@ import TipTapEditor from './TipTapEditor.svelte';
 import MarkdownEditor from './MarkdownEditor.svelte';
 import type { ComposerEditorApi } from './editorTypes';
 import { renderInlineMarkdown } from '$lib/markdown';
+const navigation = vi.hoisted(() => ({ goto: vi.fn() }));
+vi.mock('$app/navigation', () => ({ goto: navigation.goto, pushState: vi.fn() }));
+vi.mock('$lib/client', async () => ({
+  ...(await import('$lib/test-utils/clientMock')).clientMockDefaults,
+  serverRegistry: {
+    servers: [{ id: 'remote', url: 'https://bar.com' }],
+    isOriginServer: () => false,
+    getServer: () => ({ id: 'remote', url: 'https://bar.com' })
+  }
+}));
+
+it('opens a registered Chatto link from the composer through local routing', async () => {
+  const readyApis: ComposerEditorApi[] = [];
+  render(TipTapEditor, {
+    props: {
+      placeholder: 'Write a message',
+      onReady: (api: ComposerEditorApi) => readyApis.push(api)
+    }
+  });
+  await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+  readyApis[0].setContent('<https://bar.com/chat/-/overview>');
+  readyApis[0].focus('end');
+  await expect.element(page.getByRole('button', { name: 'Open link', exact: true })).toBeVisible();
+  await userEvent.click(page.getByRole('button', { name: 'Open link', exact: true }));
+  expect(navigation.goto).toHaveBeenCalledWith('/chat/bar.com/overview');
+});
+
+describe('Composer artifact controls', () => {
+  it.each(['svg', 'mermaid', 'ansi', 'javascript'])(
+    'expands and wraps %s code while only the composer scrolls',
+    async (language) => {
+      let api: ComposerEditorApi | undefined;
+      const updates: string[] = [];
+      const { container } = render(TipTapEditor, {
+        onReady: (ready) => (api = ready),
+        onUpdate: (markdown) => updates.push(markdown)
+      });
+      container.style.width = '320px';
+      await vi.waitFor(() => expect(api).toBeDefined());
+      const source = Array.from(
+        { length: 50 },
+        (_, i) =>
+          `<text id="${'long-attribute'.repeat(20)}" x="482" y="${i * 20}">The void has a little guy.</text>`
+      ).join('\n');
+      const hint = language === 'javascript' ? language : `${language} rendered`;
+      api!.setContent('```' + hint + '\n' + source + '\n```');
+      const viewport = container.querySelector<HTMLElement>('.composer-scroll-viewport')!;
+      const pre = container.querySelector('pre')!;
+      const code = pre.querySelector('code')!;
+      expect(pre.clientHeight).toBeGreaterThan(viewport.clientHeight);
+      expect(code.scrollWidth).toBeLessThanOrEqual(code.clientWidth + 1);
+      expect(code.scrollHeight).toBeLessThanOrEqual(code.clientHeight + 1);
+      expect(getComputedStyle(code).overflow).toBe('visible');
+      expect(pre.querySelector('.markdown-code-fade, .composer-code-viewport')).toBeNull();
+      viewport.scrollTo(0, viewport.scrollHeight);
+      await expect.poll(() => viewport.scrollTop).toBeGreaterThan(0);
+      expect(pre.scrollTop).toBe(0);
+      expect(code.scrollTop).toBe(0);
+      await expect
+        .poll(() => getComputedStyle(viewport).maskImage)
+        .toMatch(/^linear-gradient\(rgba\(0, 0, 0, 0\)/);
+      api!.focus('start');
+      api!.insertText('  ');
+      await expect
+        .poll(() => updates.at(-1)?.trimEnd())
+        .toBe('```' + hint + '\n  ' + source + '\n```');
+      api!.setContent('```' + hint + '\nshort\n```');
+      await expect.poll(() => viewport.scrollHeight).toBeLessThanOrEqual(viewport.clientHeight);
+      expect(container.querySelector('code')?.textContent).toBe('short');
+    }
+  );
+
+  it('keeps code frames visible on the chat composer surface', async () => {
+    let api: ComposerEditorApi | undefined;
+    const { container } = render(TipTapEditor, {
+      onReady: (ready) => (api = ready)
+    });
+    container.classList.add('chat-input-surface');
+    await vi.waitFor(() => expect(api).toBeDefined());
+    api!.setContent('```mermaid\nflowchart LR\nA-->B\n```');
+    const pre = container.querySelector('pre')!;
+    expect(getComputedStyle(pre).borderTopColor).not.toBe(
+      getComputedStyle(container).backgroundColor
+    );
+    expect(getComputedStyle(pre).paddingTop).toBe('4px');
+    expect(getComputedStyle(pre.querySelector('code')!).borderRadius).toBe('6px');
+  });
+
+  it('uses a top header while keeping code editable', async () => {
+    let api: ComposerEditorApi | undefined;
+    const updates: string[] = [];
+    const { container } = render(TipTapEditor, {
+      onReady: (ready) => (api = ready),
+      onUpdate: (markdown) => updates.push(markdown)
+    });
+    await vi.waitFor(() => expect(api).toBeDefined());
+    api!.setContent('```mermaid\nflowchart LR\n\nA-->B\n```');
+    const pre = container.querySelector('pre')!;
+    const code = pre.querySelector('code')!;
+    await userEvent.click(code);
+    expect(code.textContent).toBe('flowchart LR\n\nA-->B');
+    expect(getComputedStyle(pre, '::before').height).toBe('24px');
+    expect(getComputedStyle(pre).paddingTop).toBe('4px');
+    const controls = container
+      .querySelector('[name="composer-code-language"]')!
+      .closest('.code-frame-header')!;
+    expect(
+      Math.abs(controls.getBoundingClientRect().top - pre.getBoundingClientRect().top)
+    ).toBeLessThan(6);
+    await userEvent.keyboard('{Home}');
+    api!.insertText('new\n');
+    await expect.poll(() => code.textContent).toContain('new\n');
+    expect(updates.at(-1)).toContain('new\n');
+  });
+
+  it.each(
+    ['svg', 'mermaid', 'ansi'].flatMap((language) =>
+      [false, true].map((visual) => ({ language, visual }))
+    )
+  )(
+    'shows only the language control and preserves $language presentation (visual: $visual)',
+    async ({ language, visual }) => {
+      let api: ComposerEditorApi | undefined;
+      const updates: string[] = [];
+      const { container } = render(TipTapEditor, {
+        onReady: (ready) => (api = ready),
+        onUpdate: (markdown) => updates.push(markdown)
+      });
+      await vi.waitFor(() => expect(api).toBeDefined());
+      const source = language === 'mermaid' ? 'flowchart LR\nA-->B' : 'source';
+      const hint = language + (visual ? ' rendered' : '');
+      api!.setContent('```' + hint + '\n' + source + '\n```');
+      await userEvent.click(container.querySelector('pre code')!);
+      const select = container.querySelector<HTMLSelectElement>(
+        'select[name="composer-code-language"]'
+      )!;
+      const header = select.closest('.code-frame-header')!;
+      expect(header.querySelector('button')).toBeNull();
+      expect(header.querySelector('span')?.textContent).toBe(language.toUpperCase());
+      expect(select.value).toBe(language);
+      if (language === 'mermaid') {
+        await expect
+          .poll(() => container.querySelector('.hljs-keyword')?.textContent)
+          .toBe('flowchart');
+      }
+      api!.focus('start');
+      api!.insertText(' ');
+      expect(updates.at(-1)?.trimEnd()).toBe('```' + hint + '\n ' + source + '\n```');
+      const otherArtifact = language === 'mermaid' ? 'svg' : 'mermaid';
+      await userEvent.selectOptions(select, otherArtifact);
+      expect(updates.at(-1)?.trimEnd()).toBe(
+        '```' + otherArtifact + (visual ? ' rendered' : '') + '\n ' + source + '\n```'
+      );
+      await userEvent.selectOptions(select, 'js');
+      expect(updates.at(-1)?.trimEnd()).toBe('```js\n ' + source + '\n```');
+    }
+  );
+});
+
+describe('Composer underline editing', () => {
+  it('converts typed underline syntax and toggles it with the platform shortcut', async () => {
+    const updates: string[] = [];
+    const { container } = render(TipTapEditor, {
+      placeholder: 'Underline editor',
+      onUpdate: (markdown) => updates.push(markdown)
+    });
+    const editor = page.getByRole('textbox', { name: 'Underline editor' });
+    await userEvent.click(editor);
+    await userEvent.type(editor, '__underlined__');
+    await vi.waitFor(() => expect(container.querySelector('u')?.textContent).toBe('underlined'));
+    expect(updates.at(-1)).toBe('__underlined__');
+    await userEvent.keyboard('{Shift>}{Home}{/Shift}');
+    editor.element().dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'u',
+        bubbles: true,
+        cancelable: true,
+        ...(navigator.platform.startsWith('Mac') ? { metaKey: true } : { ctrlKey: true })
+      })
+    );
+    await vi.waitFor(() => expect(updates.at(-1)).toBe('underlined'));
+    expect(container.querySelector('u')).toBeNull();
+  });
+
+  it('does not apply typed underline syntax inside a code block', async () => {
+    let api: ComposerEditorApi | undefined;
+    const { container } = render(TipTapEditor, {
+      placeholder: 'Underline editor',
+      onReady: (ready) => (api = ready)
+    });
+    await vi.waitFor(() => expect(api).toBeDefined());
+    api!.toggleFormatting('codeBlock');
+    await userEvent.type(page.getByRole('textbox', { name: 'Underline editor' }), '__literal__');
+    expect(container.querySelector('pre code')?.textContent).toBe('__literal__');
+    expect(container.querySelector('u')).toBeNull();
+  });
+});
+
+describe('Composer footnote editing', () => {
+  it.each([
+    { content: '- First item\n    - Second item', expected: '- Edited First item' },
+    { content: '> Quoted text', expected: '> Edited Quoted text' },
+    {
+      content: '| Name | Value |\n    | --- | --- |\n    | Answer | 42 |',
+      expected: 'Edited '
+    }
+  ])('focuses editable text without replacing a note that starts with $content', async (note) => {
+    const readyApis: ComposerEditorApi[] = [];
+    const updates: string[] = [];
+    const { container } = render(TipTapEditor, {
+      props: {
+        placeholder: 'Footnote editor',
+        onReady: (api: ComposerEditorApi) => readyApis.push(api),
+        onUpdate: (markdown: string) => updates.push(markdown)
+      }
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0]!;
+    api.setContent(`Message[^note].\n\n[^note]: ${note.content}`);
+    await userEvent.click(container.querySelector('.composer-footnote-ref')!);
+    api.insertText('Edited ');
+    await vi.waitFor(() => expect(updates.at(-1)).toContain(note.expected));
+    expect(updates.at(-1)).toContain('Message[^note].');
+    if (note.content.startsWith('|')) {
+      expect(updates.at(-1)).toContain('| Answer | 42 |');
+    }
+  });
+
+  it('retains footnote definitions when copying and pasting editor text', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    const updates: string[] = [];
+    const { container } = render(TipTapEditor, {
+      props: {
+        placeholder: 'Footnote editor',
+        onReady: (api: ComposerEditorApi) => readyApis.push(api),
+        onUpdate: (markdown: string) => updates.push(markdown)
+      }
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0]!;
+    api.setContent('Copy[^note].\n\n[^note]: **Keep** this note.');
+    const copiedText = api.getText();
+    expect(copiedText).toContain('[^note]: **Keep** this note.');
+    api.setContent('');
+    api.focus('end');
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', copiedText);
+    page
+      .getByRole('textbox', { name: 'Footnote editor' })
+      .element()
+      .dispatchEvent(
+        new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData })
+      );
+    await vi.waitFor(() => expect(updates.at(-1)).toContain('[^note]: **Keep** this note.'));
+    expect(container.querySelector('.composer-footnote-ref')?.textContent).toBe('[1]');
+  });
+  it.each([TipTapEditor, MarkdownEditor])(
+    'inserts and edits a footnote through the shared toolbar command (%#)',
+    async (Component) => {
+      const readyApis: ComposerEditorApi[] = [];
+      const updates: string[] = [];
+      const { container } = render(Component, {
+        props: {
+          placeholder: 'Footnote editor',
+          onReady: (api: ComposerEditorApi) => readyApis.push(api),
+          onUpdate: (markdown: string) => updates.push(markdown)
+        }
+      });
+      await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+      const api = readyApis[0]!;
+      api.setContent('A message.');
+      api.focus('end');
+      api.toggleFormatting('footnote');
+      api.insertText('A short note.');
+      await vi.waitFor(() => {
+        expect(updates.at(-1)).toContain('A message.[^1]');
+        expect(updates.at(-1)).toContain('[^1]: A short note.');
+      });
+      if (Component === TipTapEditor) {
+        expect(container.querySelector('.composer-footnote-ref')?.textContent).toBe('[1]');
+        expect(container.querySelector('.composer-footnote')?.textContent).toBe('A short note.');
+      }
+    }
+  );
+
+  it.each(['mouse', 'keyboard'])(
+    'loads repeated references and lets a marker focus its editable note with %s',
+    async (navigation) => {
+      const readyApis: ComposerEditorApi[] = [];
+      const updates: string[] = [];
+      const { container } = render(TipTapEditor, {
+        props: {
+          placeholder: 'Footnote editor',
+          onReady: (api: ComposerEditorApi) => readyApis.push(api),
+          onUpdate: (markdown: string) => updates.push(markdown)
+        }
+      });
+      await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+      const api = readyApis[0]!;
+      api.setContent('One[^one], two[^two], one again[^one].\n\n[^two]: Second.\n[^one]: First.');
+      await vi.waitFor(() =>
+        expect(container.querySelectorAll('.composer-footnote')).toHaveLength(2)
+      );
+      const references = container.querySelectorAll('.composer-footnote-ref');
+      expect([...references].map((node) => node.textContent)).toEqual(['[1]', '[2]', '[1]']);
+      if (navigation === 'mouse') {
+        await userEvent.click(references[2]!);
+      } else {
+        (references[2] as HTMLElement).focus();
+        await userEvent.keyboard('{Enter}');
+      }
+      api.insertText('Changed ');
+      await vi.waitFor(() => expect(updates.at(-1)).toContain('[^one]: Changed First.'));
+      expect(updates.at(-1)).toContain('one again[^one]');
+      expect(updates.at(-1)).toContain('[^two]: Second.');
+    }
+  );
+
+  it('undoes marker insertion and its new definition together', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    const { container } = render(TipTapEditor, {
+      props: {
+        placeholder: 'Footnote editor',
+        onReady: (api: ComposerEditorApi) => readyApis.push(api)
+      }
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0]!;
+    api.setContent('Message.');
+    api.focus('end');
+    api.toggleFormatting('footnote');
+    await expect.element(page.getByRole('textbox', { name: 'Footnote editor' })).toHaveFocus();
+    await userEvent.keyboard(
+      navigator.platform.startsWith('Mac') ? '{Meta>}z{/Meta}' : '{Control>}z{/Control}'
+    );
+    await vi.waitFor(() => expect(container.querySelector('.composer-footnote')).toBeNull());
+    expect(container.querySelector('.composer-footnote-ref')).toBeNull();
+    expect(api.getText()).toBe('Message.');
+  });
+
+  it('creates a note from typed syntax and renumbers later references', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    const updates: string[] = [];
+    const { container } = render(TipTapEditor, {
+      props: {
+        placeholder: 'Footnote editor',
+        onReady: (api: ComposerEditorApi) => readyApis.push(api),
+        onUpdate: (markdown: string) => updates.push(markdown)
+      }
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0]!;
+    api.setContent('Existing[^old].\n\n[^old]: Old note.');
+    api.focus('start');
+    const editor = page.getByRole('textbox', { name: 'Footnote editor' });
+    await userEvent.type(editor, 'New[[^new]');
+    await userEvent.keyboard('New note.');
+    await vi.waitFor(() => expect(updates.at(-1)).toContain('[^new]: New note.'));
+    expect(
+      [...container.querySelectorAll('.composer-footnote-ref')].map((node) => node.textContent)
+    ).toEqual(['[1]', '[2]']);
+    expect(
+      [...container.querySelectorAll('.composer-footnote')].map((node) =>
+        node.getAttribute('data-footnote-number')
+      )
+    ).toEqual(['1', '2']);
+  });
+});
 
 function selectEditorContents(editor: Element) {
   editor.dispatchEvent(
@@ -522,7 +890,13 @@ describe('TipTapEditor Markdown autolinks', () => {
     expect(editor.querySelector('a')?.getAttribute('href')).toBe('https://example.com/pasted');
   });
 
-  it('uses a regular Markdown link after its destination changes', async () => {
+  it.each([
+    'https://example.com/changed',
+    'mailto:foo@bar.com',
+    '/chat/chat.chatto.run/R8rLgzhPkYja7Gs',
+    'ftp://example.com/file',
+    'javascript:alert(1)'
+  ])('applies the protocol policy when its destination changes to %s', async (destination) => {
     const readyApis: ComposerEditorApi[] = [];
     const updates: string[] = [];
     render(TipTapEditor, {
@@ -537,13 +911,129 @@ describe('TipTapEditor Markdown autolinks', () => {
 
     api.setContent('<https://example.com/original>');
     api.focus('end');
+    // TipTap focuses on the next animation frame; wait before editing another input.
+    await expect.element(page.getByRole('textbox', { name: 'Write a message' })).toHaveFocus();
     const linkInput = page.getByRole('textbox', { name: 'Link URL' });
     await expect.element(linkInput).toBeVisible();
-    await userEvent.fill(linkInput, 'https://example.com/changed');
+    await userEvent.fill(linkInput, destination);
     await userEvent.tab();
 
     await vi.waitFor(() =>
-      expect(updates.at(-1)).toBe('[https://example.com/original](https://example.com/changed)')
+      expect(updates.at(-1)).toBe(
+        /^(?:https:|mailto:|\/)/.test(destination)
+          ? `[https://example.com/original](${destination})`
+          : 'https://example.com/original'
+      )
     );
   });
+});
+
+describe('visual editor bare email addresses', () => {
+  it('keeps typed, pasted, and restored email addresses plain', async () => {
+    const apis: ComposerEditorApi[] = [];
+    const { container } = render(TipTapEditor, {
+      props: { placeholder: 'Email editor', onReady: (api) => apis.push(api) }
+    });
+    await vi.waitFor(() => expect(apis).toHaveLength(1));
+    const textbox = page.getByRole('textbox', { name: 'Email editor' });
+    await textbox.fill('foo@bar.com');
+    await userEvent.keyboard(' ');
+    expect(container.querySelector('.tiptap a')).toBeNull();
+    apis[0].setContent('foo@bar.com');
+    expect(container.querySelector('.tiptap a')).toBeNull();
+    apis[0].setContent('');
+    const transfer = new DataTransfer();
+    transfer.setData('text/plain', 'foo@bar.com');
+    textbox.element().dispatchEvent(
+      new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: transfer
+      })
+    );
+    await vi.waitFor(() => expect(textbox.element().textContent).toContain('foo@bar.com'));
+    expect(container.querySelector('.tiptap a')).toBeNull();
+  });
+});
+
+describe('TipTapEditor read-only state', () => {
+  it('rejects pasted text while read-only', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    const rendered = render(TipTapEditor, {
+      props: {
+        placeholder: 'Write a reply',
+        readOnly: true,
+        onReady: (api: ComposerEditorApi) => readyApis.push(api)
+      }
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const api = readyApis[0];
+    const editor = page.getByRole('textbox', { name: 'Write a reply' }).element();
+    api.setContent('Draft');
+    api.focus('end');
+
+    const paste = () => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', ' pasted');
+      editor.dispatchEvent(
+        new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData })
+      );
+    };
+    paste();
+    expect(api.getText()).toBe('Draft');
+
+    await rendered.rerender({ readOnly: false });
+    paste();
+    expect(api.getText()).toBe('Draft pasted');
+  });
+
+  it('applies setContent and its plugin follow-ups while read-only', async () => {
+    const readyApis: ComposerEditorApi[] = [];
+    render(TipTapEditor, {
+      props: {
+        placeholder: 'Write a reply',
+        readOnly: true,
+        onReady: (api: ComposerEditorApi) => readyApis.push(api)
+      }
+    });
+    await vi.waitFor(() => expect(readyApis).toHaveLength(1));
+    const editor = page.getByRole('textbox', { name: 'Write a reply' });
+    await expect.element(editor).toHaveAttribute('aria-readonly', 'true');
+
+    readyApis[0].setContent('```\ncode\n```');
+
+    // The trailing paragraph comes from a transaction that a plugin appends.
+    await expect.element(editor).toHaveTextContent('code');
+    expect(editor.element().lastElementChild?.tagName).toBe('P');
+  });
+});
+
+describe('Composer emoji shortcodes', () => {
+  it.each([TipTapEditor, MarkdownEditor])(
+    'preserves shortcodes through editing, reopening, and quote insertion',
+    async (Component) => {
+      let api: ComposerEditorApi | undefined;
+      const updates: string[] = [];
+      render(Component, {
+        placeholder: 'Emoji editor',
+        onReady: (ready) => (api = ready),
+        onUpdate: (markdown) => updates.push(markdown)
+      });
+      await vi.waitFor(() => expect(api).toBeDefined());
+      const source = ':wave: :woman_health_worker: :+1: :foo: 👋 `:heart:`.';
+      api!.setContent(source);
+      api!.focus('end');
+      api!.insertText(' :heart:');
+      await vi.waitFor(() => expect(updates.at(-1)).toBe(`${source} :heart:`));
+
+      const saved = updates.at(-1)!;
+      api!.setContent('');
+      api!.setContent(saved);
+      api!.focus('end');
+      api!.insertQuote(':wave: :foo:');
+      await vi.waitFor(() => expect(updates.at(-1)).toContain('> :wave: :foo:'));
+      expect(updates.at(-1)).toContain(saved);
+      expect(renderInlineMarkdown(saved)).toBe('👋 👩‍⚕️ 👍 :foo: 👋 <code>:heart:</code>. ❤️');
+    }
+  );
 });

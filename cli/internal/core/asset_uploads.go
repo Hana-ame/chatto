@@ -9,16 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"github.com/nats-io/nats.go/jetstream"
-	"google.golang.org/protobuf/proto"
-	"hmans.de/chatto/internal/assets"
-	evtv1 "hmans.de/chatto/internal/pb/chatto/core/evt/v1"
 )
 
 const (
@@ -49,7 +49,9 @@ type AssetUploadCreateInput struct {
 	// owner for an operator upload. The operator fact uses SystemActorID.
 	ActorID string
 	// Operator is set only by the private Operator API handler.
-	Operator    bool
+	Operator bool
+	// Historical permits archived channels only on the private operator path.
+	Historical  bool
 	RoomID      string
 	Filename    string
 	ContentType string
@@ -86,7 +88,9 @@ type AssetUploadSession struct {
 	// ActorID owns the asset, including when the upload was started by an operator.
 	ActorID string `json:"actor_id"`
 	// Operator prevents public upload calls from using this session.
-	Operator        bool              `json:"operator,omitempty"`
+	Operator bool `json:"operator,omitempty"`
+	// Historical is fixed at creation and never grants access to a public caller.
+	Historical      bool              `json:"historical,omitempty"`
 	RoomID          string            `json:"room_id"`
 	Filename        string            `json:"filename"`
 	ContentType     string            `json:"content_type"`
@@ -100,6 +104,9 @@ type AssetUploadSession struct {
 	ChunkKeys       []string          `json:"chunk_keys,omitempty"`
 }
 
+// AssetUploadModel owns chunked attachment upload sessions, temporary object
+// assembly, and the expiry of pending assets. RunCleanup is a process-local
+// periodic pass; a later pass finds the state that an earlier pass missed.
 type AssetUploadModel struct {
 	core *ChattoCore
 }
@@ -113,20 +120,17 @@ func (m *AssetUploadModel) CreateUpload(ctx context.Context, input AssetUploadCr
 	if filename == "" {
 		return nil, invalidArgument("filename is required")
 	}
-	contentType := strings.TrimSpace(input.ContentType)
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
+	contentType, _ := CanonicalContentType(input.ContentType)
 	if input.Size < 0 {
 		return nil, invalidArgument("size must be non-negative")
 	}
 	if !validSHA256Hex(input.SHA256) {
 		return nil, invalidArgument("sha256 must be lowercase hexadecimal SHA-256")
 	}
-	if err := m.checkUploadSize(contentType, input.Size); err != nil {
+	if err := m.checkUploadSize(input.Size); err != nil {
 		return nil, err
 	}
-	if err := m.authorizeUploadForSession(ctx, input.ActorID, input.RoomID, input.Operator); err != nil {
+	if err := m.authorizeUploadForSession(ctx, input.ActorID, input.RoomID, input.Operator, input.Historical); err != nil {
 		return nil, err
 	}
 
@@ -135,6 +139,7 @@ func (m *AssetUploadModel) CreateUpload(ctx context.Context, input AssetUploadCr
 		UploadID:     NewAssetID(),
 		ActorID:      input.ActorID,
 		Operator:     input.Operator,
+		Historical:   input.Historical,
 		RoomID:       input.RoomID,
 		Filename:     filename,
 		ContentType:  contentType,
@@ -196,7 +201,7 @@ func (m *AssetUploadModel) UploadChunk(ctx context.Context, input AssetUploadChu
 		return nil, invalidArgument("chunk exceeds declared upload size")
 	}
 	chunkKey := assetUploadTempObjectKey(session.UploadID, input.Offset)
-	if _, err := m.core.storage.serverAssets.Put(ctx, jetstream.ObjectMeta{
+	if _, err := putAttachmentObject(ctx, m.core.storage.serverAssets.Put, jetstream.ObjectMeta{
 		Name: chunkKey,
 		Headers: map[string][]string{
 			"Upload-Id": {session.UploadID},
@@ -238,7 +243,7 @@ func (m *AssetUploadModel) CompleteUpload(ctx context.Context, input AssetUpload
 	if session.CommittedOffset != session.Size {
 		return nil, nil, invalidArgument("upload is incomplete")
 	}
-	if err := m.authorizeUploadForSession(ctx, session.ActorID, session.RoomID, session.Operator); err != nil {
+	if err := m.authorizeUploadForSession(ctx, session.ActorID, session.RoomID, session.Operator, session.Historical); err != nil {
 		return nil, nil, err
 	}
 	tmp, err := m.materializeUpload(ctx, session)
@@ -335,7 +340,7 @@ func (m *AssetUploadModel) cleanupExpiredUploadSessions(ctx context.Context, now
 	for _, key := range keys {
 		entry, err := m.core.storage.runtimeStateKV.Get(ctx, key)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
 				continue
 			}
 			return fmt.Errorf("load asset upload session for cleanup: %w", err)
@@ -422,11 +427,31 @@ func (m *AssetUploadModel) cleanupExpiredPendingAssets(ctx context.Context, now 
 	return nil
 }
 
-func (m *AssetUploadModel) checkUploadSize(contentType string, size int64) error {
-	maxSize := m.core.AssetsConfig().MaxUploadSize
-	if strings.HasPrefix(contentType, "video/") && m.core.VideoMaxUploadSize > 0 {
-		maxSize = m.core.VideoMaxUploadSize
+// FallbackContentType is the media type for attachment bytes with a missing or
+// unparseable declared content type.
+const FallbackContentType = "application/octet-stream"
+
+// CanonicalContentType parses a declared content type and returns it with a
+// lowercase media type and canonically formatted parameters. It returns
+// FallbackContentType and false for a missing or unparseable value.
+//
+// Uploads store only canonical values, and attachment responses send only
+// canonical values. Browsers must never receive a malformed type that Go and
+// the browser could interpret differently, such as "text/html,".
+func CanonicalContentType(declared string) (string, bool) {
+	mediaType, params, err := mime.ParseMediaType(declared)
+	if err != nil {
+		return FallbackContentType, false
 	}
+	canonical := mime.FormatMediaType(mediaType, params)
+	if canonical == "" {
+		return FallbackContentType, false
+	}
+	return canonical, true
+}
+
+func (m *AssetUploadModel) checkUploadSize(size int64) error {
+	maxSize := m.core.AssetsConfig().MaxUploadSize
 	if size > maxSize {
 		return fmt.Errorf("attachment exceeds maximum size of %d bytes: %w", maxSize, ErrInvalidArgument)
 	}
@@ -453,8 +478,11 @@ func (m *AssetUploadModel) authorizeUpload(ctx context.Context, actorID, roomID 
 
 // authorizeUploadForSession keeps operator uploads separate from user uploads.
 // The private operator listener is the authority for the bypass path.
-func (m *AssetUploadModel) authorizeUploadForSession(ctx context.Context, actorID, roomID string, operator bool) error {
+func (m *AssetUploadModel) authorizeUploadForSession(ctx context.Context, actorID, roomID string, operator, historical bool) error {
 	if !operator {
+		if historical {
+			return ErrPermissionDenied
+		}
 		return m.authorizeUpload(ctx, actorID, roomID)
 	}
 	if _, err := m.core.GetUser(ctx, actorID); err != nil {
@@ -464,7 +492,7 @@ func (m *AssetUploadModel) authorizeUploadForSession(ctx context.Context, actorI
 	if err != nil {
 		return err
 	}
-	if room.Archived {
+	if room.Archived && !historical {
 		return ErrRoomArchived
 	}
 	return nil
@@ -487,7 +515,7 @@ func (m *AssetUploadModel) loadUpload(ctx context.Context, uploadID string) (*As
 	}
 	entry, err := m.core.storage.runtimeStateKV.Get(ctx, assetUploadKey(uploadID))
 	if err != nil {
-		if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil, 0, ErrNotFound
 		}
 		return nil, 0, fmt.Errorf("load upload session: %w", err)
@@ -560,74 +588,13 @@ func (m *AssetUploadModel) materializeUpload(ctx context.Context, session *Asset
 }
 
 func (m *AssetUploadModel) storeCompletedUpload(ctx context.Context, session *AssetUploadSession, reader io.ReadSeeker) (*evtv1.Attachment, bool, error) {
-	attachmentID := NewAssetID()
-	contentType := session.ContentType
-	isImage := strings.HasPrefix(contentType, "image/")
-	var content []byte
-	var size int64
-	var width, height int32
-	var animatedGIF bool
-
-	if isImage {
-		result, err := assets.ProcessAttachmentImageWithConfig(reader, m.core.AssetsConfig())
-		if err != nil {
-			return nil, false, fmt.Errorf("failed to process image: %w", err)
-		}
-		content = result.Original
-		size = int64(len(content))
-		width = int32(result.Width)
-		height = int32(result.Height)
-		animatedGIF = contentType == "image/gif" && assets.IsAnimatedGIF(content)
-		reader = bytes.NewReader(content)
-	} else {
-		size = session.Size
-		if _, err := reader.Seek(0, io.SeekStart); err != nil {
-			return nil, false, fmt.Errorf("rewind upload temp file: %w", err)
-		}
+	gifVideo := m.core.VideoUploadsEnabled && session.ContentType == "image/gif"
+	attachment, image, err := m.core.mediaModel.storeSeekableAttachmentBinary(ctx, session.RoomID, session.Filename, session.ContentType, reader, session.Size, gifVideo)
+	if err != nil {
+		return nil, false, err
 	}
-
-	var storage *evtv1.DeprecatedAsset
-	if m.core.ShouldUseS3() {
-		s3Key := S3KeyAttachment(attachmentID)
-		if _, err := m.core.s3Client.PutObject(ctx, s3Key, reader, size, contentType); err != nil {
-			return nil, false, fmt.Errorf("failed to upload attachment to S3: %w", err)
-		}
-		storage = &evtv1.DeprecatedAsset{
-			Asset: &evtv1.DeprecatedAsset_S3{
-				S3: &evtv1.S3Asset{Key: s3Key, Bucket: proto.String(m.core.s3Client.Bucket())},
-			},
-		}
-	} else {
-		if _, err := reader.Seek(0, io.SeekStart); err != nil {
-			return nil, false, fmt.Errorf("rewind upload temp file: %w", err)
-		}
-		if _, err := m.core.storage.serverAssets.Put(ctx, jetstream.ObjectMeta{
-			Name: attachmentID,
-			Headers: map[string][]string{
-				"Content-Type": {contentType},
-				"Filename":     {session.Filename},
-				"Room-Id":      {session.RoomID},
-			},
-		}, reader); err != nil {
-			return nil, false, fmt.Errorf("failed to store attachment: %w", err)
-		}
-		storage = &evtv1.DeprecatedAsset{
-			Asset: &evtv1.DeprecatedAsset_Nats{
-				Nats: &evtv1.NATSAsset{Key: attachmentID},
-			},
-		}
-	}
-
-	return &evtv1.Attachment{
-		Id:          attachmentID,
-		RoomId:      session.RoomID,
-		Filename:    session.Filename,
-		ContentType: contentType,
-		Size:        size,
-		Width:       width,
-		Height:      height,
-		Storage:     storage,
-	}, animatedGIF, nil
+	animatedGIF := session.ContentType == "image/gif" && image.Frames > 1
+	return attachment, animatedGIF, nil
 }
 
 func (m *AssetUploadModel) deleteUploadChunks(ctx context.Context, session *AssetUploadSession) {
@@ -648,11 +615,11 @@ func assetUploadTempObjectKey(uploadID string, offset int64) string {
 
 func chunkOffset(key string) int64 {
 	parts := strings.Split(strings.TrimPrefix(key, assetUploadTempObjectPrefix), ".")
-	for i := len(parts) - 1; i >= 0; i-- {
-		if len(parts[i]) != 20 {
+	for _, part := range slices.Backward(parts) {
+		if len(part) != 20 {
 			continue
 		}
-		offset, err := strconv.ParseInt(parts[i], 10, 64)
+		offset, err := strconv.ParseInt(part, 10, 64)
 		if err == nil {
 			return offset
 		}

@@ -10,6 +10,7 @@ import { toast } from '$lib/ui/toast';
 
 import { presencePreferences } from '$lib/state/server/presencePreference';
 import { ServerPresence } from '@chatto/client/server/presence';
+import { UserStore } from '@chatto/client/server/users';
 import { setPresenceStatus } from '$lib/state/server/presenceTracking';
 import { deleteCustomStatus, setCustomStatus } from '@chatto/client/api/userStatus';
 import type { AppUiState } from '$lib/state/appUi.svelte';
@@ -83,6 +84,7 @@ const {
     isScreenShareEnabled: false,
     isScreenSharePending: false,
     isNativeScreenSharePending: false,
+    getAudioLevel: () => ({ isSpeaking: false, audioLevel: 0 }),
     toggleMute: vi.fn(),
     toggleCamera: vi.fn(),
     toggleScreenShare: vi.fn(),
@@ -106,8 +108,10 @@ const {
   },
   customStatusEditorModuleLoaded: vi.fn(),
   projectionState: {
+    rooms: new Map(),
     viewer: null as null | {
       privilegedMode?: {
+        roleSelection?: { availableRoles: string[] };
         available: boolean;
         active: boolean;
         expiresAt?: { toDate(): Date };
@@ -146,6 +150,8 @@ vi.mock('$lib/state/userProfiles.svelte', () => ({
   getLiveTimezone: () => null,
   getLiveLogin: (_userId: string, fallback: string) => fallback,
   getLiveAvatarUrl: (_userId: string, fallback: string | null) => fallback,
+  getLiveAvatarUrlLarge: (_userId: string, fallback: string | null) => fallback,
+  isCustomStatusActive: (status: unknown) => !!status,
   getLiveCustomStatus: (_userId: string, fallback: unknown) => fallback,
   getLiveDisplayName: (_userId: string, fallback: string) => fallback
 }));
@@ -181,7 +187,17 @@ describe('CurrentUserBar', () => {
       ui: { voiceCall: voiceCallState },
       store: {
         navigation: roomsState,
-        projection: projectionState,
+        mentionRoles: {
+          load: vi.fn(),
+          roles: [{ name: 'moderator', displayName: 'Room Moderator' }]
+        },
+        projection: {
+          ...projectionState,
+          users: new UserStore(),
+          get viewer() {
+            return projectionState.viewer;
+          }
+        },
         presence,
         setPrivilegedMode: privilegedModeActions.set,
         expirePrivilegedMode: privilegedModeActions.expire
@@ -261,13 +277,43 @@ describe('CurrentUserBar', () => {
     expect(privilegedModeActions.set).not.toHaveBeenCalled();
 
     await userEvent.click(getByRole('button', { name: 'Enable privileged mode' }).last());
-    expect(privilegedModeActions.set).toHaveBeenCalledWith(true);
+    expect(privilegedModeActions.set).toHaveBeenCalledWith(true, undefined);
   });
 
-  it('disables active privileged mode without another confirmation', async () => {
+  it('disables activation when the server offers an empty role selection', async () => {
+    projectionState.viewer = {
+      privilegedMode: { available: true, active: false, roleSelection: { availableRoles: [] } }
+    };
+    const { getByRole } = render(CurrentUserBarTestHarness);
+    await userEvent.click(getByRole('button', { name: 'Enable privileged mode' }));
+    await expect
+      .element(getByRole('button', { name: 'Enable privileged mode' }).last())
+      .toBeDisabled();
+    expect(privilegedModeActions.set).not.toHaveBeenCalled();
+  });
+
+  it('starts with no roles selected and activates only the checked role', async () => {
     projectionState.viewer = {
       privilegedMode: {
         available: true,
+        active: false,
+        roleSelection: { availableRoles: ['owner', 'moderator'] }
+      }
+    };
+    const { getByRole, getByText } = render(CurrentUserBarTestHarness);
+    await userEvent.click(getByRole('button', { name: 'Enable privileged mode' }));
+    const confirm = getByRole('button', { name: 'Enable privileged mode' }).last();
+    await expect.element(confirm).toBeDisabled();
+    await expect.element(getByText('moderator', { exact: true })).toHaveClass('text-muted');
+    await userEvent.click(getByText('Room Moderator', { exact: true }));
+    await userEvent.click(confirm);
+    expect(privilegedModeActions.set).toHaveBeenCalledWith(true, ['moderator']);
+  });
+
+  it.each([true, false])('can deactivate when role availability is %s', async (available) => {
+    projectionState.viewer = {
+      privilegedMode: {
+        available,
         active: true,
         expiresAt: { toDate: () => new Date(Date.now() + 60_000) }
       }
@@ -321,7 +367,7 @@ describe('CurrentUserBar', () => {
   it('uses the chosen presence instead of the first-login offline fallback', () => {
     const { container } = render(CurrentUserBarTestHarness);
 
-    expect(q(container, '[aria-label="Presence: Online"]')).toBeTruthy();
+    expect(q(container, '[title="Presence: Online"]')).toBeTruthy();
     expect(q(container, '[aria-label="Offline"]')).toBeFalsy();
     const presenceDot = q(
       container,
@@ -338,7 +384,7 @@ describe('CurrentUserBar', () => {
 
     const { container } = render(CurrentUserBarTestHarness);
 
-    expect(q(container, '[aria-label="Presence: Online"]')).toBeTruthy();
+    expect(q(container, '[title="Presence: Online"]')).toBeTruthy();
     const presenceDot = q(
       container,
       '[data-testid="current-user-presence-menu"] [aria-label="Online"] span'
@@ -353,7 +399,7 @@ describe('CurrentUserBar', () => {
 
     const { container } = render(CurrentUserBarTestHarness);
 
-    expect(q(container, '[aria-label="Presence: Away"]')).toBeTruthy();
+    expect(q(container, '[title="Presence: Away"]')).toBeTruthy();
     const presenceDot = q(
       container,
       '[data-testid="current-user-presence-menu"] [aria-label="Away"] span'
@@ -367,14 +413,14 @@ describe('CurrentUserBar', () => {
     const dot = (label: string) =>
       q(screen.container, `[data-testid="current-user-presence-menu"] [aria-label="${label}"]`);
 
-    expect(dot('Do not disturb')).toBeTruthy();
+    expect(dot('Do Not Disturb')).toBeTruthy();
 
     presence.set('user-1', PresenceStatus.AWAY);
     await expect.poll(() => dot('Away')).toBeTruthy();
-    expect(dot('Do not disturb')).toBeFalsy();
+    expect(dot('Do Not Disturb')).toBeFalsy();
 
     presence.clear();
-    await expect.poll(() => dot('Do not disturb')).toBeTruthy();
+    await expect.poll(() => dot('Do Not Disturb')).toBeTruthy();
     expect(dot('Away')).toBeFalsy();
   });
 
@@ -383,8 +429,8 @@ describe('CurrentUserBar', () => {
 
     const { container } = render(CurrentUserBarTestHarness);
 
-    expect(q(container, '[aria-label="Presence: Online"]')).toBeTruthy();
-    expect(q(container, '[aria-label="Presence: Away"]')).toBeFalsy();
+    expect(q(container, '[title="Presence: Online"]')).toBeTruthy();
+    expect(q(container, '[title="Presence: Away"]')).toBeFalsy();
   });
 
   it('keeps the username line when display name and username match', () => {
@@ -482,7 +528,7 @@ describe('CurrentUserBar', () => {
     away.click();
 
     await vi.waitFor(() => {
-      expect(q(container, '[aria-label="Presence: Away"]')).toBeTruthy();
+      expect(q(container, '[title="Presence: Away"]')).toBeTruthy();
     });
     expect(presence.get('user-1')).toBe(PresenceStatus.AWAY);
   });
@@ -851,61 +897,61 @@ describe('CurrentUserBar', () => {
   });
 
   it('hides call controls when the user is not in a call', () => {
-    const { container } = render(CurrentUserBarTestHarness);
+    const { container } = render(CurrentUserBarTestHarness, { callControls: true });
 
-    expect(container.querySelector('[data-testid="current-user-call-link"]')).toBeFalsy();
-    expect(container.querySelector('[data-testid="current-user-call-mute"]')).toBeFalsy();
+    expect(container.querySelector('[data-testid="app-header-call-link"]')).toBeFalsy();
+    expect(container.querySelector('[data-testid="app-header-call-mute"]')).toBeFalsy();
+  });
+
+  it('keeps call controls out of the current-user card during a call', () => {
+    voiceCallState.connected = true;
+    voiceCallState.roomId = 'room-1';
+    const { container } = render(CurrentUserBarTestHarness);
+    expect(q(container, '[data-testid="current-user-identity-card"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="app-header-call-card"]')).toBeNull();
+    expect(container.querySelector('[data-testid="current-user-call-card"]')).toBeNull();
   });
 
   it('shows active call controls and links to the call room', async () => {
     voiceCallState.connected = true;
     voiceCallState.roomId = 'room-1';
 
-    const { container } = render(CurrentUserBarTestHarness);
+    const { container } = render(CurrentUserBarTestHarness, { callControls: true });
 
-    expect(q(container, '[data-testid="current-user-call-card"]')).toBeTruthy();
-    expect(q(container, '[data-testid="current-user-identity-card"]')).toBeTruthy();
-    const link = q(container, '[data-testid="current-user-call-link"]') as HTMLButtonElement;
+    expect(q(container, '[data-testid="app-header-call-card"]')).toBeTruthy();
+    const link = q(container, '[data-testid="app-header-call-link"]') as HTMLButtonElement;
     expect(link.getAttribute('aria-label')).toBe('Open # general');
-    expect(link.textContent?.trim()).toBe('');
+    // The room prefix is muted and separate from the name; one server shows no logo.
+    expect(link.querySelector('bdi')!.textContent).toBe('general');
+    expect(link.querySelector('bdi')!.previousElementSibling?.textContent).toBe('#');
+    expect(link.querySelector('bdi')!.previousElementSibling?.className).toContain('text-muted');
 
-    const muteButton = q(container, '[data-testid="current-user-call-mute"]') as HTMLButtonElement;
-    expect(muteButton.getAttribute('aria-label')).toBe('Mute');
-    expect(muteButton.getAttribute('aria-pressed')).toBe(String(voiceCallState.isMuted));
+    const muteButton = q(container, '[data-testid="app-header-call-mute"]') as HTMLButtonElement;
+    // Media toggles keep a stable name; aria-pressed reports that they send media.
+    expect(muteButton.getAttribute('aria-label')).toBe('Microphone');
+    expect(muteButton.getAttribute('aria-pressed')).toBe(String(!voiceCallState.isMuted));
     const cameraButton = q(
       container,
-      '[data-testid="current-user-call-camera"]'
+      '[data-testid="app-header-call-camera"]'
     ) as HTMLButtonElement;
     const screenShareButton = q(
       container,
-      '[data-testid="current-user-call-screen-share"]'
+      '[data-testid="app-header-call-screen-share"]'
     ) as HTMLButtonElement;
-    const leaveButton = q(
-      container,
-      '[data-testid="current-user-call-leave"]'
-    ) as HTMLButtonElement;
+    const leaveButton = q(container, '[data-testid="app-header-call-leave"]') as HTMLButtonElement;
 
-    const callGroup = q(container, '[data-testid="current-user-call-card"]')!;
-    const identityCard = q(container, '[data-testid="current-user-identity-card"]')!;
-    await vi.waitFor(() => expect(getComputedStyle(callGroup.parentElement!).opacity).toBe('1'));
-    expect(callGroup.getBoundingClientRect().height).toBe(
-      (identityCard.getBoundingClientRect().height * 7) / 12
-    );
-    expect(callGroup.getBoundingClientRect().width).toBe(
-      identityCard.getBoundingClientRect().width
-    );
-
-    expect(muteButton.className).toContain('pill-button-success');
+    expect(muteButton.className).toContain('pill-button');
+    expect(muteButton.className).toContain('pill-button-live');
     expect(cameraButton.className).toContain('pill-button');
     expect(screenShareButton.className).toContain('pill-button');
-    expect(leaveButton.className).toContain('pill-button-danger');
+    expect(leaveButton.querySelector('.iconify')!.getAttribute('class')).toContain('text-danger');
 
     muteButton.click();
     cameraButton.click();
     screenShareButton.click();
     leaveButton.click();
     link.click();
-    await expect.poll(() => q(container, '[data-testid="current-user-call-card"]')).toBeTruthy();
+    await expect.poll(() => q(container, '[data-testid="app-header-call-card"]')).toBeTruthy();
 
     expect(navigation.goto).toHaveBeenCalledWith('/chat/-/room-1');
     expect(getRoomSidebarPanelState('origin', 'room-1')).toBe(
@@ -922,11 +968,12 @@ describe('CurrentUserBar', () => {
     voiceCallState.roomId = 'room-1';
     let appUi!: AppUiState;
     const { container } = render(CurrentUserBarTestHarness, {
+      callControls: true,
       onReady: (state) => {
         appUi = state;
       }
     });
-    const toolbar = () => q(container, '[data-testid="current-user-call-card"]');
+    const toolbar = () => q(container, '[data-testid="app-header-call-card"]');
     const desktop = window.matchMedia('(min-width: 1024px)').matches;
     const open = () =>
       desktop
@@ -953,30 +1000,6 @@ describe('CurrentUserBar', () => {
     await expect.poll(toolbar).toBeTruthy();
   });
 
-  it('aligns the equal-width call controls with the user card', async () => {
-    voiceCallState.connected = true;
-    voiceCallState.roomId = 'room-1';
-
-    const { container } = render(CurrentUserBarTestHarness);
-    const bar = container.firstElementChild as HTMLElement;
-    bar.style.width = '224px';
-
-    const callCard = q(container, '[data-testid="current-user-call-card"]')!;
-    const identityCard = q(container, '[data-testid="current-user-identity-card"]')!;
-    await vi.waitFor(() => expect(getComputedStyle(callCard.parentElement!).opacity).toBe('1'));
-    const callCardRect = callCard.getBoundingClientRect();
-    const identityCardRect = identityCard.getBoundingClientRect();
-    const controlWidths = Array.from(
-      callCard.children,
-      (control) => control.getBoundingClientRect().width
-    );
-
-    expect(callCardRect.left).toBe(identityCardRect.left);
-    expect(callCardRect.right).toBe(identityCardRect.right);
-    expect(controlWidths).toHaveLength(5);
-    expect(controlWidths.every((width) => Math.abs(width - controlWidths[0]) < 1)).toBe(true);
-  });
-
   it('opens the native chooser when the host exposes screen sharing', async () => {
     voiceCallState.connected = true;
     voiceCallState.roomId = 'room-1';
@@ -1001,7 +1024,7 @@ describe('CurrentUserBar', () => {
       }
     };
 
-    const { getByRole } = render(CurrentUserBarTestHarness);
+    const { getByRole } = render(CurrentUserBarTestHarness, { callControls: true });
     await tick();
     await userEvent.click(getByRole('button', { name: 'Share screen' }));
 
@@ -1013,42 +1036,43 @@ describe('CurrentUserBar', () => {
     expect(voiceCallState.startNativeScreenShare).toHaveBeenCalledWith('window:42', 'Moonring');
   });
 
-  it('uses green only for active compact call media controls', () => {
+  it('highlights enabled controls in the header button row', () => {
     voiceCallState.connected = true;
     voiceCallState.roomId = 'room-1';
     voiceCallState.isMuted = true;
     voiceCallState.isCameraEnabled = true;
     voiceCallState.isScreenShareEnabled = true;
 
-    const { container } = render(CurrentUserBarTestHarness);
+    const { container } = render(CurrentUserBarTestHarness, { callControls: true });
 
-    expect(q(container, '[data-testid="current-user-call-mute"]')!.className).toContain(
-      'pill-button'
+    const mute = q(container, '[data-testid="app-header-call-mute"]')!;
+    expect(mute.className).not.toContain('pill-button-live');
+    expect(mute.getAttribute('aria-pressed')).toBe('false');
+    const camera = q(container, '[data-testid="app-header-call-camera"]')!;
+    expect(camera.className).toContain('pill-button-live');
+    expect(camera.getAttribute('aria-label')).toBe('Camera');
+    expect(camera.getAttribute('aria-pressed')).toBe('true');
+    expect(q(container, '[data-testid="app-header-call-screen-share"]')!.className).toContain(
+      'pill-button-live'
     );
-    expect(q(container, '[data-testid="current-user-call-camera"]')!.className).toContain(
-      'pill-button-success'
-    );
-    expect(q(container, '[data-testid="current-user-call-screen-share"]')!.className).toContain(
-      'pill-button-success'
-    );
-    expect(q(container, '[data-testid="current-user-call-leave"]')!.className).toContain(
-      'pill-button-danger'
-    );
+    expect(
+      q(container, '[data-testid="app-header-call-leave"] .iconify')!.getAttribute('class')
+    ).toContain('text-danger');
   });
 
-  it('shows spinners on pending compact call media controls', () => {
+  it('shows spinners on pending header media controls', () => {
     voiceCallState.connected = true;
     voiceCallState.roomId = 'room-1';
     voiceCallState.isMicrophonePending = true;
     voiceCallState.isCameraPending = true;
     voiceCallState.isScreenSharePending = true;
 
-    const { container } = render(CurrentUserBarTestHarness);
+    const { container } = render(CurrentUserBarTestHarness, { callControls: true });
 
     for (const testId of [
-      'current-user-call-mute',
-      'current-user-call-camera',
-      'current-user-call-screen-share'
+      'app-header-call-mute',
+      'app-header-call-camera',
+      'app-header-call-screen-share'
     ]) {
       const button = q(container, `[data-testid="${testId}"]`) as HTMLButtonElement;
       expect(button.disabled).toBe(true);
@@ -1084,11 +1108,57 @@ describe('CurrentUserBar', () => {
       }
     ];
 
-    const { container } = render(CurrentUserBarTestHarness);
+    const { container } = render(CurrentUserBarTestHarness, { callControls: true });
 
-    const callLink = q(container, '[data-testid="current-user-call-link"]');
+    const callLink = q(container, '[data-testid="app-header-call-link"]');
     expect(callLink).toBeTruthy();
     expect(callLink!.getAttribute('aria-label')).toBe('Open Bob');
-    expect(callLink!.textContent?.trim()).toBe('');
+    expect(callLink!.textContent?.trim()).toBe('Bob');
+  });
+
+  it('describes a poor own connection on the header room button', async () => {
+    voiceCallState.connected = true;
+    voiceCallState.roomId = 'room-1';
+    voiceCallState.participants = [
+      { isLocal: false, connectionQuality: 'lost' },
+      { isLocal: true, connectionQuality: 'poor' }
+    ];
+
+    const { container } = render(CurrentUserBarTestHarness, { callControls: true });
+
+    const link = q(container, '[data-testid="app-header-call-link"]')!;
+    const descriptionId = link.getAttribute('aria-describedby');
+    expect(descriptionId).toBeTruthy();
+    expect(document.getElementById(descriptionId!)?.textContent).toBe('Poor connection');
+  });
+
+  it('hides header screen share where the browser cannot capture a screen', async () => {
+    voiceCallState.connected = true;
+    voiceCallState.roomId = 'room-1';
+    const mediaDevices = vi
+      .spyOn(navigator, 'mediaDevices', 'get')
+      .mockReturnValue({} as MediaDevices);
+    try {
+      const { container } = render(CurrentUserBarTestHarness, { callControls: true });
+      expect(q(container, '[data-testid="app-header-call-mute"]')).toBeTruthy();
+      expect(container.querySelector('[data-testid="app-header-call-screen-share"]')).toBeNull();
+    } finally {
+      mediaDevices.mockRestore();
+    }
+  });
+
+  it('keeps a running screen share stoppable without browser capture support', async () => {
+    voiceCallState.connected = true;
+    voiceCallState.roomId = 'room-1';
+    voiceCallState.isScreenShareEnabled = true;
+    const mediaDevices = vi
+      .spyOn(navigator, 'mediaDevices', 'get')
+      .mockReturnValue({} as MediaDevices);
+    try {
+      const { container } = render(CurrentUserBarTestHarness, { callControls: true });
+      expect(q(container, '[data-testid="app-header-call-screen-share"]')).toBeTruthy();
+    } finally {
+      mediaDevices.mockRestore();
+    }
   });
 });

@@ -1,5 +1,67 @@
 {
   "settings": {
+    "experiments": {
+      "nav": "Eksperimentoj",
+      "title": "Eksperimentaj funkcioj",
+      "new_message_header": "Nova mesaĝokapo"
+    },
+    "desktop": {
+      "title": "Ĝisdatigoj",
+      "subtitle": "Ĝisdatigoj por ĉi tiu instalaĵo",
+      "updates": "Aplikaĵaj ĝisdatigoj",
+      "unavailable": "Aŭtomataj ĝisdatigoj ne disponeblas en ĉi tiu instalaĵo.",
+      "version": "Instalita versio: {version}",
+      "ready_link": "Ĝisdatigo preta",
+      "restart_warning": "Restartigo finas aktivajn vokojn kaj ekrankundividon.",
+      "restart": "Restartigi por ĝisdatigi",
+      "check": "Kontroli ĝisdatigojn",
+      "preferences": "Preferoj pri ĝisdatigoj",
+      "automatic": "Aŭtomate kontroli kaj elŝuti",
+      "channel": "Eldona kanalo",
+      "stable": "Stabila",
+      "beta": "Beta",
+      "channel_help": "Aŭtomataj stabilaj ĝisdatigoj distribuiĝas dum 36 horoj. Manaj kontroloj kaj Beta preterpasas la prokraston. Ŝanĝo al Stabila neniam instalas pli malnovan version.",
+      "privacy": "Ĝisdatigoj kontaktas GitHub, kiu ricevas vian IP-adreson kaj ĝisdatigajn petojn. Chatto sendas neniujn kontajn aŭ konektitservilajn informojn.",
+      "status": {
+        "idle": "Preta por kontroli ĝisdatigojn.",
+        "checking": "Kontrolante ĝisdatigojn…",
+        "downloading": "Elŝutante ĝisdatigon…",
+        "ready": "Preta por restartigi.",
+        "current": "Neniu pli nova ĝisdatigo disponeblas en ĉi tiu kanalo.",
+        "error": "La ĝisdatiga operacio malsukcesis. Provu denove.",
+        "changed": "La disponebla eldono ŝanĝiĝis. Kontrolu denove.",
+        "installing": "Preparante restartigon…"
+      }
+    },
+    "overview": {
+      "descriptions": {
+        "account": "Administru vian pasvorton, retpoŝtadresojn kaj ensalutmetodojn.",
+        "profile": "Ĝisdatigu vian nomon, avataron kaj profilajn detalojn.",
+        "time": "Elektu kiel ĉi tiu servilo montras datojn kaj horojn al vi",
+        "notifications": "Agordu kiel vi ricevas sciigojn",
+        "language": "Elektu la lingvon kaj regionan vortumon por ĉi tiu retumilo.",
+        "bots": "Kreu API-kontojn kaj kontrolu precize kion ili povas fari",
+        "general": "Servila identeco, marko kaj mesaĝoj",
+        "neighbors": "Reklamu amikajn Chatto-servilojn en via publika katalogo",
+        "members": "Rigardu kaj administru servilmembrojn kaj iliajn rolojn",
+        "registration": "Regu kiel novaj kontoj aliĝas al ĉi tiu servilo.",
+        "invitations": "Kreu kaj administru invitkodojn.",
+        "rooms": "Krei, redakti, organizi kaj arkivi ĉambrojn",
+        "moderation": "Revizii aktivajn ĉambrajn suspendadojn",
+        "roles": "Administru rolojn kaj iliajn membrojn.",
+        "permissions": "Administri defaŭltojn de roloj tutserviloj",
+        "security": "Limigoj de registriĝo kaj protekto de konto",
+        "appearance": "Agordu la apon per koloroj, etosoj kaj montraj opcioj.",
+        "composer": "Elektu vian mesaĝredaktilon kaj kiel vi sendas mesaĝojn.",
+        "voice": "Agordu vian mikrofonon, laŭtparolilojn kaj alvokajn preferojn.",
+        "system": "Kontrolu servilan staton, stokadon kaj fonajn taskojn.",
+        "event_log": "Esploru servilajn eventojn kaj ekzamenu ŝanĝojn.",
+        "jobs": "Vidu fonajn taskojn kaj reprovu malsukcesajn taskojn."
+      },
+      "title": "Superrigardo",
+      "shield_active": "Privilegia reĝimo aktivas",
+      "shield_notice": "Por uzi viajn aldonajn permesojn en ĉi tiu servilo, aktivigu la privilegian reĝimon per la ŝilda butono apud via nomo."
+    },
     "nav": {
       "title": "Agordoj",
       "back_to_server": "Reen al Servilo",
@@ -31,7 +93,7 @@
         "drop_title": "Forigu bildon",
         "drop_subtitle": "Alŝutu kiel via avataro",
         "alt": "Via avataro",
-        "description": "Alŝutu avataron. Bildoj estos regrandigitaj al 256x256 pikseloj.",
+        "description": "Alŝutu avataron. Bildoj estos regrandigitaj al 512x512 pikseloj.",
         "uploading": "Alŝutante...",
         "upload": "Alŝutu avataron",
         "change": "Ŝanĝi avataron",
@@ -141,6 +203,21 @@
         "dark": {
           "label": "Mallumo",
           "description": "Uzu la malhelan interfacon en ĉi tiu retumilo"
+        }
+      },
+      "animations": {
+        "title": "Animacioj",
+        "automatic": {
+          "label": "Aŭtomate",
+          "description": "Sekvi la sisteman preferon pri reduktita movado"
+        },
+        "enabled": {
+          "label": "Ŝaltitaj",
+          "description": "Ĉiam montri animaciojn"
+        },
+        "disabled": {
+          "label": "Malŝaltitaj",
+          "description": "Montri ŝanĝojn sen animacioj"
         }
       },
       "thread_pane": {
@@ -266,6 +343,7 @@
       "push": {
         "title": "Puŝaj Sciigoj",
         "not_supported": "Puŝaj sciigoj ne estas subtenataj en ĉi tiu retumilo.",
+        "server_unconfigured": "Puŝaj sciigoj ne estas disponeblaj en ĉi tiu servilo. La servila administranto ne agordis ilin.",
         "ios_home_screen_title": "Aldonu Chatto al via Hejma Ekrano",
         "ios_home_screen_description": "Sur subtenataj versioj iOS/iPadOS, aldonu Chatto al la Hejma Ekrano kaj malfermu ĝin de la aplikaĵa ikono por ebligi puŝajn sciigojn.",
         "blocked_title": "Puŝaj sciigoj blokitaj",
@@ -283,13 +361,6 @@
         "label": "Puŝaj sciigoj en ĉi tiu aparato",
         "description": "{device} · Validas por ĉiuj serviloj en ĉi tiu aparato.",
         "setup_failed": "Ne eblis agordi puŝajn sciigojn: {reason}"
-      },
-      "push_prompt": {
-        "title": "Ebligi puŝajn sciigojn",
-        "message": "Ricevu sciigojn pri rektaj mesaĝoj, mencioj kaj respondoj, eĉ kiam Chatto estas fermita.",
-        "enable": "Ebligi",
-        "enabled": "Puŝaj sciigoj ebligitaj",
-        "not_now": "Ne nun"
       },
       "sound": {
         "title": "Sciiga Sono",
@@ -357,9 +428,9 @@
         "delivery_mode": {
           "inherit": "Heredi",
           "off": "Malŝaltita",
-          "badge": "Insigno",
+          "badge": "Punkto por nelegita enhavo",
           "badge_hint": "Aldonas nur neŭtralan punkton por nelegita enhavo. Ĝi ne kreas sciigon, ludas sonon aŭ sendas puŝan sciigon.",
-          "notification": "Sciigo",
+          "notification": "En-aplika sciigo",
           "push_notification": "Puŝa sciigo"
         },
         "reason": {
@@ -373,6 +444,8 @@
           "followed_thread": "Sekvataj fadenoj",
           "reaction": "Reagoj al viaj mesaĝoj",
           "activity": "Aktiveco",
+          "direct_call": "Rektaj vokoj",
+          "room_call": "Ĉambraj vokoj",
           "room_invitation": "Invitoj al ĉambroj"
         },
         "reason_hint": {
@@ -384,7 +457,10 @@
           "here": "Mesaĝoj, kiuj uzas @here kiam via ĉeesto ne estas eksterreta.",
           "all": "Mesaĝoj, kiuj uzas @all en ĉambro, al kiu vi apartenas.",
           "followed_thread": "Novaj respondoj en fadenoj, kiujn vi sekvas.",
-          "reaction": "Reagoj, kiujn aliaj membroj aldonas al viaj mesaĝoj."
+          "reaction": "Reagoj, kiujn aliaj membroj aldonas al viaj mesaĝoj.",
+          "direct_call": "Vokoj komencitaj en rekta konversacio.",
+          "room_call": "Vokoj komencitaj en kanala ĉambro.",
+          "room_invitation": "Invitoj por aliĝi al ĉambroj."
         }
       }
     },
@@ -430,6 +506,7 @@
         "title": "Pasvorto",
         "add_description": "Aldonu pasvorton por ke vi povu rekte ensaluti kaj malkonekti vian lastan SSO-provizanton.",
         "change_description": "Ŝanĝu la pasvorton uzatan por rekta ensaluto.",
+        "sso_managed": "Vi ne povas aldoni aŭ ŝanĝi pasvorton, ĉar ĉi tiu servilo uzas ununuran ensaluton (SSO). Administru viajn ensalutajn datumojn ĉe via identeca provizanto.",
         "current_label": "Nuna Pasvorto",
         "current_required": "Enigu vian nunan pasvorton.",
         "add_button": "Aldonu Pasvorton",
@@ -442,6 +519,9 @@
         "already_set": "Ĉi tiu konto jam havas pasvorton."
       },
       "sso": {
+        "username_unavailable": "La uzantnomo de via ensaluta provizanto ne povas esti asignita. Kontaktu la servilan administranton.",
+        "username_managed": "Vian uzantnomon administras via ensaluta provizanto kaj ĝi ne povas esti ŝanĝita ĉi tie.",
+        "unlink_disabled": "La servila administranto ne permesas malkonekti ĉi tiun provizanton.",
         "popup_blocked": "Permesu ŝprucfenestrojn por ĉi tiu retejo, poste reprovu la ligon.",
         "account_mismatch": "Ensalutu en la ĝustan konton ĉe ĉi tiu servilo, poste rekomencu la ligon el la origina fenestro.",
         "provider_unavailable": "Ĉi tiu ensalutprovizanto ne plu disponeblas.",
@@ -453,7 +533,19 @@
         "not_linked": "Ne ligita",
         "link_button": "Ligo",
         "link_failed": "Malsukcesis ligi la ensalutprovizanton",
+        "linked_close": "{provider} nun estas ligita. Vi povas fermi ĉi tiun fenestron.",
+        "link_confirm_body": "Post la ligo, vi povas uzi {provider} por ensaluti en Chatto.",
+        "close_window": "Fermi fenestron",
         "fresh_auth_required": "Ensalutu denove antaŭ ligi alian provizanton.",
+        "sso_fresh_auth_required": "Pro via sekureco, ensalutu denove antaŭ ol ŝanĝi viajn ensalutmetodojn. Elsalutu, ensalutu per via ensaluta provizanto kaj poste reprovu.",
+        "reverification_failed": "Chatto ne povis konfirmi vian ensaluton. Reprovu.",
+        "reverification_mismatch": "Vi ensalutis per identeco, kiu apartenas al alia konto. Uzu identecon ligitan al ĉi tiu konto.",
+        "reverify_modal": {
+          "title": "Konfirmu, ke tio estas vi",
+          "link_body": "Por ligi {provider}, Chatto unue devas konfirmi, ke tio estas vi. Ensalutu denove per provizanto, kiu jam estas ligita al ĉi tiu konto. Poste Chatto daŭrigas kun {provider}.",
+          "disconnect_body": "Por malligi {provider}, Chatto unue devas konfirmi, ke tio estas vi. Ensalutu denove per provizanto, kiu jam estas ligita al ĉi tiu konto. Poste vi povas konfirmi la malligon.",
+          "action": "Ensaluti denove per {provider}"
+        },
         "provider_unconfigured": "Provizanto ne plu agordita",
         "disconnect_button": "Malkonekti",
         "disconnecting": "Malkonekto...",
@@ -467,12 +559,12 @@
         },
         "disconnect_blocked_modal": {
           "title": "Provizanto ne povas esti malkonektita",
-          "body": "{provider} estas via sola ensaluta metodo. Aldonu pasvorton aŭ ligu alian provizanton unue."
+          "body": "Agordu alian ensalutmetodon subtenatan de ĉi tiu servilo antaŭ ol malkonekti {provider}."
         },
         "fresh_auth_modal": {
-          "title": "Konfirmu pasvorton",
-          "body": "Enigu vian nunan pasvorton antaŭ ligi {provider}.",
-          "action": "Daŭrigu"
+          "title": "Ĉu ligi {provider}?",
+          "body": "Post la ligado vi povos ensaluti en Chatto per {provider}. Enigu vian nunan pasvorton de Chatto por daŭrigi.",
+          "password": "Pasvorto de Chatto"
         },
         "disconnect_fresh_auth_modal": {
           "title": "Konfirmu pasvorton",
@@ -499,6 +591,8 @@
       "subtitle": "Kreu API-kontojn kaj kontrolu precize kion ili povas fari",
       "singular": "bot",
       "list_title": "Bot-Kontoj",
+      "deactivated": "Malaktivigita",
+      "deactivated_notice": "Ĉi tiu roboto estas malaktivigita. La servilo rifuzas ĝiajn API-ŝlosilojn kaj envenantajn retkroĉilojn ĝis administranto reaktivigos ĝin.",
       "loading": "Ŝarĝante robotojn...",
       "empty_title": "Ankoraŭ neniuj bots",
       "empty_body": "Krei roboton kiam integriĝo bezonas sian propran identecon kaj permesojn.",

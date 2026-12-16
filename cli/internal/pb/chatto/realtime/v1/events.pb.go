@@ -7,9 +7,9 @@
 package realtimev1
 
 import (
+	v1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/api/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	v1 "hmans.de/chatto/internal/pb/chatto/api/v1"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -217,6 +217,7 @@ func (x *RoleDeletedEvent) GetRoleName() string {
 }
 
 // Custom roles changed display order. Permission decisions are unchanged.
+// Values describe the source fact. Read RoleService for current state.
 type RolesReorderedEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Custom role names in ascending display position.
@@ -265,6 +266,7 @@ func (x *RolesReorderedEvent) GetRoleNames() []string {
 // A user was assigned a role. The named user's clients must discard private
 // cached data and load current authorized state. Other viewers update member
 // role lists without a full reload.
+// Values describe the source fact. Read UserService for current assignments.
 type RoleAssignedEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// User whose assignment changed.
@@ -321,6 +323,7 @@ func (x *RoleAssignedEvent) GetRoleName() string {
 
 // A user's role assignment was removed. The named user's clients must discard
 // private cached data and load current authorized state.
+// Values describe the source fact. Read UserService for current assignments.
 type RoleRevokedEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// User whose assignment changed.
@@ -465,14 +468,26 @@ func (*ViewerPermissionsChangedEvent) Descriptor() ([]byte, []int) {
 }
 
 // RoomCreatedEvent reports a new room that is visible to the caller.
+// Values come from the source fact, not a current room read.
+// Read RoomDirectoryService for current room metadata and viewer state.
 type RoomCreatedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Description   string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
-	Kind          v1.RoomKind            `protobuf:"varint,4,opt,name=kind,proto3,enum=chatto.api.v1.RoomKind" json:"kind,omitempty"`
-	Universal     bool                   `protobuf:"varint,5,opt,name=universal,proto3" json:"universal,omitempty"`
-	ThreadingMode v1.RoomThreadingMode   `protobuf:"varint,6,opt,name=threading_mode,json=threadingMode,proto3,enum=chatto.api.v1.RoomThreadingMode" json:"threading_mode,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Room name in the source fact.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// Room description in the source fact.
+	Description string `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
+	// Room kind in the source fact.
+	Kind v1.RoomKind `protobuf:"varint,4,opt,name=kind,proto3,enum=chatto.api.v1.RoomKind" json:"kind,omitempty"`
+	// Universal membership setting in the source fact.
+	Universal bool `protobuf:"varint,5,opt,name=universal,proto3" json:"universal,omitempty"`
+	// Threading policy in the source fact.
+	ThreadingMode v1.RoomThreadingMode `protobuf:"varint,6,opt,name=threading_mode,json=threadingMode,proto3,enum=chatto.api.v1.RoomThreadingMode" json:"threading_mode,omitempty"`
+	// Private membership setting in the source fact.
+	Private bool `protobuf:"varint,7,opt,name=private,proto3" json:"private,omitempty"`
+	// Format of the new channel.
+	Format        v1.RoomFormat `protobuf:"varint,8,opt,name=format,proto3,enum=chatto.api.v1.RoomFormat" json:"format,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -549,19 +564,93 @@ func (x *RoomCreatedEvent) GetThreadingMode() v1.RoomThreadingMode {
 	return v1.RoomThreadingMode(0)
 }
 
+func (x *RoomCreatedEvent) GetPrivate() bool {
+	if x != nil {
+		return x.Private
+	}
+	return false
+}
+
+func (x *RoomCreatedEvent) GetFormat() v1.RoomFormat {
+	if x != nil {
+		return x.Format
+	}
+	return v1.RoomFormat(0)
+}
+
+// RoomFormatChangedEvent reports a change to the format of a channel.
+type RoomFormatChangedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// New format of the room.
+	Format        v1.RoomFormat `protobuf:"varint,2,opt,name=format,proto3,enum=chatto.api.v1.RoomFormat" json:"format,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomFormatChangedEvent) Reset() {
+	*x = RoomFormatChangedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomFormatChangedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomFormatChangedEvent) ProtoMessage() {}
+
+func (x *RoomFormatChangedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomFormatChangedEvent.ProtoReflect.Descriptor instead.
+func (*RoomFormatChangedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *RoomFormatChangedEvent) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *RoomFormatChangedEvent) GetFormat() v1.RoomFormat {
+	if x != nil {
+		return x.Format
+	}
+	return v1.RoomFormat(0)
+}
+
 // RoomUpdatedEvent reports changed room metadata.
+// Values come from the source fact, not a current room read.
+// Read RoomDirectoryService for current room metadata and viewer state.
 type RoomUpdatedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Description   string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Room name in the source fact.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// Room description in the source fact.
+	Description   string `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomUpdatedEvent) Reset() {
 	*x = RoomUpdatedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[9]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -573,7 +662,7 @@ func (x *RoomUpdatedEvent) String() string {
 func (*RoomUpdatedEvent) ProtoMessage() {}
 
 func (x *RoomUpdatedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[9]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -586,7 +675,7 @@ func (x *RoomUpdatedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomUpdatedEvent.ProtoReflect.Descriptor instead.
 func (*RoomUpdatedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{9}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RoomUpdatedEvent) GetRoomId() string {
@@ -611,16 +700,19 @@ func (x *RoomUpdatedEvent) GetDescription() string {
 }
 
 // RoomDeletedEvent reports a deleted room.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
 type RoomDeletedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomDeletedEvent) Reset() {
 	*x = RoomDeletedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[10]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -632,7 +724,7 @@ func (x *RoomDeletedEvent) String() string {
 func (*RoomDeletedEvent) ProtoMessage() {}
 
 func (x *RoomDeletedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[10]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -645,7 +737,7 @@ func (x *RoomDeletedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomDeletedEvent.ProtoReflect.Descriptor instead.
 func (*RoomDeletedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{10}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RoomDeletedEvent) GetRoomId() string {
@@ -656,16 +748,19 @@ func (x *RoomDeletedEvent) GetRoomId() string {
 }
 
 // RoomArchivedEvent reports a room that became archived.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
 type RoomArchivedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomArchivedEvent) Reset() {
 	*x = RoomArchivedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[11]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -677,7 +772,7 @@ func (x *RoomArchivedEvent) String() string {
 func (*RoomArchivedEvent) ProtoMessage() {}
 
 func (x *RoomArchivedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[11]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -690,7 +785,7 @@ func (x *RoomArchivedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomArchivedEvent.ProtoReflect.Descriptor instead.
 func (*RoomArchivedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{11}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *RoomArchivedEvent) GetRoomId() string {
@@ -701,16 +796,19 @@ func (x *RoomArchivedEvent) GetRoomId() string {
 }
 
 // RoomUnarchivedEvent reports a room that became active again.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
 type RoomUnarchivedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomUnarchivedEvent) Reset() {
 	*x = RoomUnarchivedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[12]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -722,7 +820,7 @@ func (x *RoomUnarchivedEvent) String() string {
 func (*RoomUnarchivedEvent) ProtoMessage() {}
 
 func (x *RoomUnarchivedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[12]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -735,7 +833,7 @@ func (x *RoomUnarchivedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomUnarchivedEvent.ProtoReflect.Descriptor instead.
 func (*RoomUnarchivedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{12}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RoomUnarchivedEvent) GetRoomId() string {
@@ -745,18 +843,22 @@ func (x *RoomUnarchivedEvent) GetRoomId() string {
 	return ""
 }
 
-// RoomUniversalChangedEvent reports the current universal-membership setting.
+// RoomUniversalChangedEvent reports a universal-membership setting change.
+// Values come from the source fact, not a current room read.
+// Read RoomDirectoryService for current room metadata and viewer state.
 type RoomUniversalChangedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	Universal     bool                   `protobuf:"varint,2,opt,name=universal,proto3" json:"universal,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Universal membership setting in the source fact.
+	Universal     bool `protobuf:"varint,2,opt,name=universal,proto3" json:"universal,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomUniversalChangedEvent) Reset() {
 	*x = RoomUniversalChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[13]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -768,7 +870,7 @@ func (x *RoomUniversalChangedEvent) String() string {
 func (*RoomUniversalChangedEvent) ProtoMessage() {}
 
 func (x *RoomUniversalChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[13]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -781,7 +883,7 @@ func (x *RoomUniversalChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomUniversalChangedEvent.ProtoReflect.Descriptor instead.
 func (*RoomUniversalChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{13}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RoomUniversalChangedEvent) GetRoomId() string {
@@ -798,18 +900,73 @@ func (x *RoomUniversalChangedEvent) GetUniversal() bool {
 	return false
 }
 
-// RoomSlowModeChangedEvent reports the current slow-mode interval.
+// RoomNoticeChangedEvent asks current room members to read the latest notice.
+// It covers corrections, publication, republishing, and clear operations.
+// The ID is a read hint; notice content is not included.
+type RoomNoticeChangedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomNoticeChangedEvent) Reset() {
+	*x = RoomNoticeChangedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomNoticeChangedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomNoticeChangedEvent) ProtoMessage() {}
+
+func (x *RoomNoticeChangedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomNoticeChangedEvent.ProtoReflect.Descriptor instead.
+func (*RoomNoticeChangedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *RoomNoticeChangedEvent) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+// RoomSlowModeChangedEvent reports a Slow Mode interval change.
+// Values come from the source fact, not a current room read.
+// Read RoomDirectoryService for current room metadata and viewer state.
 type RoomSlowModeChangedEvent struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	RoomId          string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	SlowModeSeconds uint32                 `protobuf:"varint,2,opt,name=slow_mode_seconds,json=slowModeSeconds,proto3" json:"slow_mode_seconds,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Room Slow Mode interval in seconds. Zero disables it.
+	SlowModeSeconds uint32 `protobuf:"varint,2,opt,name=slow_mode_seconds,json=slowModeSeconds,proto3" json:"slow_mode_seconds,omitempty"`
+	// Interval within each thread from the source fact. Zero disables it.
+	// For a legacy fact without this value, the room interval is used.
+	ThreadSlowModeSeconds *uint32 `protobuf:"varint,3,opt,name=thread_slow_mode_seconds,json=threadSlowModeSeconds,proto3,oneof" json:"thread_slow_mode_seconds,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *RoomSlowModeChangedEvent) Reset() {
 	*x = RoomSlowModeChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[14]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -821,7 +978,7 @@ func (x *RoomSlowModeChangedEvent) String() string {
 func (*RoomSlowModeChangedEvent) ProtoMessage() {}
 
 func (x *RoomSlowModeChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[14]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -834,7 +991,7 @@ func (x *RoomSlowModeChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomSlowModeChangedEvent.ProtoReflect.Descriptor instead.
 func (*RoomSlowModeChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{14}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *RoomSlowModeChangedEvent) GetRoomId() string {
@@ -851,18 +1008,29 @@ func (x *RoomSlowModeChangedEvent) GetSlowModeSeconds() uint32 {
 	return 0
 }
 
-// RoomThreadingModeChangedEvent reports the current room threading policy.
+func (x *RoomSlowModeChangedEvent) GetThreadSlowModeSeconds() uint32 {
+	if x != nil && x.ThreadSlowModeSeconds != nil {
+		return *x.ThreadSlowModeSeconds
+	}
+	return 0
+}
+
+// RoomThreadingModeChangedEvent reports a room threading policy change.
+// Values come from the source fact, not a current room read.
+// Read RoomDirectoryService for current room metadata and viewer state.
 type RoomThreadingModeChangedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	ThreadingMode v1.RoomThreadingMode   `protobuf:"varint,2,opt,name=threading_mode,json=threadingMode,proto3,enum=chatto.api.v1.RoomThreadingMode" json:"threading_mode,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Threading policy in the source fact.
+	ThreadingMode v1.RoomThreadingMode `protobuf:"varint,2,opt,name=threading_mode,json=threadingMode,proto3,enum=chatto.api.v1.RoomThreadingMode" json:"threading_mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomThreadingModeChangedEvent) Reset() {
 	*x = RoomThreadingModeChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[15]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -874,7 +1042,7 @@ func (x *RoomThreadingModeChangedEvent) String() string {
 func (*RoomThreadingModeChangedEvent) ProtoMessage() {}
 
 func (x *RoomThreadingModeChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[15]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -887,7 +1055,7 @@ func (x *RoomThreadingModeChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomThreadingModeChangedEvent.ProtoReflect.Descriptor instead.
 func (*RoomThreadingModeChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{15}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *RoomThreadingModeChangedEvent) GetRoomId() string {
@@ -904,17 +1072,79 @@ func (x *RoomThreadingModeChangedEvent) GetThreadingMode() v1.RoomThreadingMode 
 	return v1.RoomThreadingMode(0)
 }
 
+// RoomMembershipEventsVisibilityChangedEvent changes how clients display room
+// join/leave activity, including history. Clients must still process membership
+// events when this setting is false.
+// Values come from the source fact, not a current room read.
+// Read RoomDirectoryService for current room metadata and viewer state.
+type RoomMembershipEventsVisibilityChangedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Whether to show membership activity.
+	ShowMembershipEvents bool `protobuf:"varint,2,opt,name=show_membership_events,json=showMembershipEvents,proto3" json:"show_membership_events,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *RoomMembershipEventsVisibilityChangedEvent) Reset() {
+	*x = RoomMembershipEventsVisibilityChangedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomMembershipEventsVisibilityChangedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomMembershipEventsVisibilityChangedEvent) ProtoMessage() {}
+
+func (x *RoomMembershipEventsVisibilityChangedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomMembershipEventsVisibilityChangedEvent.ProtoReflect.Descriptor instead.
+func (*RoomMembershipEventsVisibilityChangedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *RoomMembershipEventsVisibilityChangedEvent) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *RoomMembershipEventsVisibilityChangedEvent) GetShowMembershipEvents() bool {
+	if x != nil {
+		return x.ShowMembershipEvents
+	}
+	return false
+}
+
 // UserJoinedRoomEvent reports that the actor joined a room.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
 type UserJoinedRoomEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UserJoinedRoomEvent) Reset() {
 	*x = UserJoinedRoomEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[16]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -926,7 +1156,7 @@ func (x *UserJoinedRoomEvent) String() string {
 func (*UserJoinedRoomEvent) ProtoMessage() {}
 
 func (x *UserJoinedRoomEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[16]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -939,7 +1169,7 @@ func (x *UserJoinedRoomEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserJoinedRoomEvent.ProtoReflect.Descriptor instead.
 func (*UserJoinedRoomEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{16}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *UserJoinedRoomEvent) GetRoomId() string {
@@ -950,16 +1180,19 @@ func (x *UserJoinedRoomEvent) GetRoomId() string {
 }
 
 // UserLeftRoomEvent reports that the actor left a room.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
 type UserLeftRoomEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UserLeftRoomEvent) Reset() {
 	*x = UserLeftRoomEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[17]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -971,7 +1204,7 @@ func (x *UserLeftRoomEvent) String() string {
 func (*UserLeftRoomEvent) ProtoMessage() {}
 
 func (x *UserLeftRoomEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[17]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -984,7 +1217,7 @@ func (x *UserLeftRoomEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserLeftRoomEvent.ProtoReflect.Descriptor instead.
 func (*UserLeftRoomEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{17}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *UserLeftRoomEvent) GetRoomId() string {
@@ -995,17 +1228,21 @@ func (x *UserLeftRoomEvent) GetRoomId() string {
 }
 
 // VoiceCallParticipantJoinedEvent reports that the actor joined a call session.
+// IDs identify the affected resources; this is not their current state.
+// Read call resources for current call state.
 type VoiceCallParticipantJoinedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	CallId        string                 `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the call session.
+	CallId        string `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VoiceCallParticipantJoinedEvent) Reset() {
 	*x = VoiceCallParticipantJoinedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[18]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1017,7 +1254,7 @@ func (x *VoiceCallParticipantJoinedEvent) String() string {
 func (*VoiceCallParticipantJoinedEvent) ProtoMessage() {}
 
 func (x *VoiceCallParticipantJoinedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[18]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1030,7 +1267,7 @@ func (x *VoiceCallParticipantJoinedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceCallParticipantJoinedEvent.ProtoReflect.Descriptor instead.
 func (*VoiceCallParticipantJoinedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{18}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *VoiceCallParticipantJoinedEvent) GetRoomId() string {
@@ -1048,17 +1285,21 @@ func (x *VoiceCallParticipantJoinedEvent) GetCallId() string {
 }
 
 // VoiceCallParticipantLeftEvent reports that the actor left a call session.
+// IDs identify the affected resources; this is not their current state.
+// Read call resources for current call state.
 type VoiceCallParticipantLeftEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	CallId        string                 `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the call session.
+	CallId        string `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VoiceCallParticipantLeftEvent) Reset() {
 	*x = VoiceCallParticipantLeftEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[19]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1070,7 +1311,7 @@ func (x *VoiceCallParticipantLeftEvent) String() string {
 func (*VoiceCallParticipantLeftEvent) ProtoMessage() {}
 
 func (x *VoiceCallParticipantLeftEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[19]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1083,7 +1324,7 @@ func (x *VoiceCallParticipantLeftEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceCallParticipantLeftEvent.ProtoReflect.Descriptor instead.
 func (*VoiceCallParticipantLeftEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{19}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *VoiceCallParticipantLeftEvent) GetRoomId() string {
@@ -1101,17 +1342,21 @@ func (x *VoiceCallParticipantLeftEvent) GetCallId() string {
 }
 
 // VoiceCallStartedEvent reports a new call session.
+// IDs identify the affected resources; this is not their current state.
+// Read call resources for current call state.
 type VoiceCallStartedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	CallId        string                 `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the call session.
+	CallId        string `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VoiceCallStartedEvent) Reset() {
 	*x = VoiceCallStartedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[20]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1123,7 +1368,7 @@ func (x *VoiceCallStartedEvent) String() string {
 func (*VoiceCallStartedEvent) ProtoMessage() {}
 
 func (x *VoiceCallStartedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[20]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1136,7 +1381,7 @@ func (x *VoiceCallStartedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceCallStartedEvent.ProtoReflect.Descriptor instead.
 func (*VoiceCallStartedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{20}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *VoiceCallStartedEvent) GetRoomId() string {
@@ -1154,17 +1399,21 @@ func (x *VoiceCallStartedEvent) GetCallId() string {
 }
 
 // VoiceCallEndedEvent reports the end of a call session.
+// IDs identify the affected resources; this is not their current state.
+// Read call resources for current call state.
 type VoiceCallEndedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	CallId        string                 `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the call session.
+	CallId        string `protobuf:"bytes,2,opt,name=call_id,json=callId,proto3" json:"call_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VoiceCallEndedEvent) Reset() {
 	*x = VoiceCallEndedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[21]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1176,7 +1425,7 @@ func (x *VoiceCallEndedEvent) String() string {
 func (*VoiceCallEndedEvent) ProtoMessage() {}
 
 func (x *VoiceCallEndedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[21]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1189,7 +1438,7 @@ func (x *VoiceCallEndedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceCallEndedEvent.ProtoReflect.Descriptor instead.
 func (*VoiceCallEndedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{21}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *VoiceCallEndedEvent) GetRoomId() string {
@@ -1208,16 +1457,22 @@ func (x *VoiceCallEndedEvent) GetCallId() string {
 
 // MessagePostedEvent reports a new room message.
 type MessagePostedEvent struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	RoomId    string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	InReplyTo string                 `protobuf:"bytes,2,opt,name=in_reply_to,json=inReplyTo,proto3" json:"in_reply_to,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the message being answered, if any.
+	InReplyTo string `protobuf:"bytes,2,opt,name=in_reply_to,json=inReplyTo,proto3" json:"in_reply_to,omitempty"`
 	// Root message ID for a thread reply. Empty for a room-level message.
-	ThreadRootEventId         string `protobuf:"bytes,3,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
-	EchoOfEventId             string `protobuf:"bytes,5,opt,name=echo_of_event_id,json=echoOfEventId,proto3" json:"echo_of_event_id,omitempty"`
+	ThreadRootEventId string `protobuf:"bytes,3,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
+	// ID of the echoed message, if any.
+	EchoOfEventId string `protobuf:"bytes,5,opt,name=echo_of_event_id,json=echoOfEventId,proto3" json:"echo_of_event_id,omitempty"`
+	// Root message ID of the source thread for an echo, if any.
 	EchoFromThreadRootEventId string `protobuf:"bytes,6,opt,name=echo_from_thread_root_event_id,json=echoFromThreadRootEventId,proto3" json:"echo_from_thread_root_event_id,omitempty"`
 	// Distinct mention targets, without expanded role or broadcast recipients.
 	Mentions []*MessageMention `protobuf:"bytes,7,rep,name=mentions,proto3" json:"mentions,omitempty"`
-	// Plaintext message text. The field is absent after key shredding.
+	// Current message body read during delivery, including edits. This is not
+	// necessarily the body at creation. Absent after key shredding.
+	// Read the message resource for its current body and other current state.
 	BodyPlaintext *string `protobuf:"bytes,8,opt,name=body_plaintext,json=bodyPlaintext,proto3,oneof" json:"body_plaintext,omitempty"`
 	// Immutable room kind. Direct messages do not require a mention to address a bot.
 	RoomKind      v1.RoomKind `protobuf:"varint,9,opt,name=room_kind,json=roomKind,proto3,enum=chatto.api.v1.RoomKind" json:"room_kind,omitempty"`
@@ -1227,7 +1482,7 @@ type MessagePostedEvent struct {
 
 func (x *MessagePostedEvent) Reset() {
 	*x = MessagePostedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[22]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1239,7 +1494,7 @@ func (x *MessagePostedEvent) String() string {
 func (*MessagePostedEvent) ProtoMessage() {}
 
 func (x *MessagePostedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[22]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1252,7 +1507,7 @@ func (x *MessagePostedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessagePostedEvent.ProtoReflect.Descriptor instead.
 func (*MessagePostedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{22}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *MessagePostedEvent) GetRoomId() string {
@@ -1313,15 +1568,16 @@ func (x *MessagePostedEvent) GetRoomKind() v1.RoomKind {
 
 // DirectUserMention identifies a direct user mention.
 type DirectUserMention struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected user.
+	UserId        string `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DirectUserMention) Reset() {
 	*x = DirectUserMention{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[23]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1333,7 +1589,7 @@ func (x *DirectUserMention) String() string {
 func (*DirectUserMention) ProtoMessage() {}
 
 func (x *DirectUserMention) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[23]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1346,7 +1602,7 @@ func (x *DirectUserMention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectUserMention.ProtoReflect.Descriptor instead.
 func (*DirectUserMention) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{23}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *DirectUserMention) GetUserId() string {
@@ -1358,15 +1614,16 @@ func (x *DirectUserMention) GetUserId() string {
 
 // RoleMessageMention identifies the role that caused a mention.
 type RoleMessageMention struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoleName      string                 `protobuf:"bytes,1,opt,name=role_name,json=roleName,proto3" json:"role_name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Stable role name.
+	RoleName      string `protobuf:"bytes,1,opt,name=role_name,json=roleName,proto3" json:"role_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoleMessageMention) Reset() {
 	*x = RoleMessageMention{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[24]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1378,7 +1635,7 @@ func (x *RoleMessageMention) String() string {
 func (*RoleMessageMention) ProtoMessage() {}
 
 func (x *RoleMessageMention) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[24]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1391,7 +1648,7 @@ func (x *RoleMessageMention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoleMessageMention.ProtoReflect.Descriptor instead.
 func (*RoleMessageMention) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{24}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *RoleMessageMention) GetRoleName() string {
@@ -1410,7 +1667,7 @@ type HereMessageMention struct {
 
 func (x *HereMessageMention) Reset() {
 	*x = HereMessageMention{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[25]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1422,7 +1679,7 @@ func (x *HereMessageMention) String() string {
 func (*HereMessageMention) ProtoMessage() {}
 
 func (x *HereMessageMention) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[25]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1435,7 +1692,7 @@ func (x *HereMessageMention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HereMessageMention.ProtoReflect.Descriptor instead.
 func (*HereMessageMention) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{25}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{28}
 }
 
 // AllMessageMention identifies a room-wide mention.
@@ -1447,7 +1704,7 @@ type AllMessageMention struct {
 
 func (x *AllMessageMention) Reset() {
 	*x = AllMessageMention{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[26]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1459,7 +1716,7 @@ func (x *AllMessageMention) String() string {
 func (*AllMessageMention) ProtoMessage() {}
 
 func (x *AllMessageMention) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[26]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1472,7 +1729,7 @@ func (x *AllMessageMention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AllMessageMention.ProtoReflect.Descriptor instead.
 func (*AllMessageMention) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{26}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{29}
 }
 
 // MessageMention identifies one distinct mention target. Role, here, and all
@@ -1496,7 +1753,7 @@ type MessageMention struct {
 
 func (x *MessageMention) Reset() {
 	*x = MessageMention{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[27]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1508,7 +1765,7 @@ func (x *MessageMention) String() string {
 func (*MessageMention) ProtoMessage() {}
 
 func (x *MessageMention) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[27]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1521,7 +1778,7 @@ func (x *MessageMention) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageMention.ProtoReflect.Descriptor instead.
 func (*MessageMention) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{27}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *MessageMention) GetCause() isMessageMention_Cause {
@@ -1579,18 +1836,22 @@ type isMessageMention_Cause interface {
 }
 
 type MessageMention_Direct struct {
+	// Direct user mention.
 	Direct *DirectUserMention `protobuf:"bytes,2,opt,name=direct,proto3,oneof"`
 }
 
 type MessageMention_Role struct {
+	// Role mention.
 	Role *RoleMessageMention `protobuf:"bytes,3,opt,name=role,proto3,oneof"`
 }
 
 type MessageMention_Here struct {
+	// Presence-scoped mention.
 	Here *HereMessageMention `protobuf:"bytes,4,opt,name=here,proto3,oneof"`
 }
 
 type MessageMention_All struct {
+	// Room-wide mention.
 	All *AllMessageMention `protobuf:"bytes,5,opt,name=all,proto3,oneof"`
 }
 
@@ -1603,17 +1864,21 @@ func (*MessageMention_Here) isMessageMention_Cause() {}
 func (*MessageMention_All) isMessageMention_Cause() {}
 
 // MessageEditedEvent reports changed message content or metadata.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type MessageEditedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoomId         string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MessageEditedEvent) Reset() {
 	*x = MessageEditedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[28]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1625,7 +1890,7 @@ func (x *MessageEditedEvent) String() string {
 func (*MessageEditedEvent) ProtoMessage() {}
 
 func (x *MessageEditedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[28]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1638,7 +1903,7 @@ func (x *MessageEditedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageEditedEvent.ProtoReflect.Descriptor instead.
 func (*MessageEditedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{28}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *MessageEditedEvent) GetRoomId() string {
@@ -1656,17 +1921,21 @@ func (x *MessageEditedEvent) GetMessageEventId() string {
 }
 
 // MessageRetractedEvent reports a retracted message.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type MessageRetractedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoomId         string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MessageRetractedEvent) Reset() {
 	*x = MessageRetractedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[29]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1678,7 +1947,7 @@ func (x *MessageRetractedEvent) String() string {
 func (*MessageRetractedEvent) ProtoMessage() {}
 
 func (x *MessageRetractedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[29]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1691,7 +1960,7 @@ func (x *MessageRetractedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageRetractedEvent.ProtoReflect.Descriptor instead.
 func (*MessageRetractedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{29}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *MessageRetractedEvent) GetRoomId() string {
@@ -1709,17 +1978,21 @@ func (x *MessageRetractedEvent) GetMessageEventId() string {
 }
 
 // MessagePinnedEvent reports a newly pinned message.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type MessagePinnedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoomId         string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MessagePinnedEvent) Reset() {
 	*x = MessagePinnedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[30]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1731,7 +2004,7 @@ func (x *MessagePinnedEvent) String() string {
 func (*MessagePinnedEvent) ProtoMessage() {}
 
 func (x *MessagePinnedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[30]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1744,7 +2017,7 @@ func (x *MessagePinnedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessagePinnedEvent.ProtoReflect.Descriptor instead.
 func (*MessagePinnedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{30}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *MessagePinnedEvent) GetRoomId() string {
@@ -1762,17 +2035,21 @@ func (x *MessagePinnedEvent) GetMessageEventId() string {
 }
 
 // MessageUnpinnedEvent reports a message that is no longer pinned.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type MessageUnpinnedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoomId         string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MessageUnpinnedEvent) Reset() {
 	*x = MessageUnpinnedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[31]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1784,7 +2061,7 @@ func (x *MessageUnpinnedEvent) String() string {
 func (*MessageUnpinnedEvent) ProtoMessage() {}
 
 func (x *MessageUnpinnedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[31]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1797,7 +2074,7 @@ func (x *MessageUnpinnedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageUnpinnedEvent.ProtoReflect.Descriptor instead.
 func (*MessageUnpinnedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{31}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *MessageUnpinnedEvent) GetRoomId() string {
@@ -1815,17 +2092,21 @@ func (x *MessageUnpinnedEvent) GetMessageEventId() string {
 }
 
 // ThreadCreatedEvent reports a new message thread.
+// IDs identify the affected resources; this is not their current state.
+// Read thread resources for current thread state.
 type ThreadCreatedEvent struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	RoomId            string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	ThreadRootEventId string                 `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Root message ID of the affected thread.
+	ThreadRootEventId string `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ThreadCreatedEvent) Reset() {
 	*x = ThreadCreatedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[32]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1837,7 +2118,7 @@ func (x *ThreadCreatedEvent) String() string {
 func (*ThreadCreatedEvent) ProtoMessage() {}
 
 func (x *ThreadCreatedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[32]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1850,7 +2131,7 @@ func (x *ThreadCreatedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ThreadCreatedEvent.ProtoReflect.Descriptor instead.
 func (*ThreadCreatedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{32}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ThreadCreatedEvent) GetRoomId() string {
@@ -1868,10 +2149,14 @@ func (x *ThreadCreatedEvent) GetThreadRootEventId() string {
 }
 
 // AssetProcessingStartedEvent reports that message-asset processing started.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type AssetProcessingStartedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	AssetId        string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected asset.
+	AssetId string `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	// Room containing the affected message.
 	RoomId        string `protobuf:"bytes,3,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1880,7 +2165,7 @@ type AssetProcessingStartedEvent struct {
 
 func (x *AssetProcessingStartedEvent) Reset() {
 	*x = AssetProcessingStartedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[33]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1892,7 +2177,7 @@ func (x *AssetProcessingStartedEvent) String() string {
 func (*AssetProcessingStartedEvent) ProtoMessage() {}
 
 func (x *AssetProcessingStartedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[33]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1905,7 +2190,7 @@ func (x *AssetProcessingStartedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetProcessingStartedEvent.ProtoReflect.Descriptor instead.
 func (*AssetProcessingStartedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{33}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *AssetProcessingStartedEvent) GetAssetId() string {
@@ -1931,10 +2216,14 @@ func (x *AssetProcessingStartedEvent) GetRoomId() string {
 
 // AssetProcessingSucceededEvent reports successful message-asset processing.
 // Read the message resource for current attachments and processed video data.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type AssetProcessingSucceededEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	AssetId        string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,3,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected asset.
+	AssetId string `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,3,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	// Room containing the affected message.
 	RoomId        string `protobuf:"bytes,4,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1943,7 +2232,7 @@ type AssetProcessingSucceededEvent struct {
 
 func (x *AssetProcessingSucceededEvent) Reset() {
 	*x = AssetProcessingSucceededEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[34]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1955,7 +2244,7 @@ func (x *AssetProcessingSucceededEvent) String() string {
 func (*AssetProcessingSucceededEvent) ProtoMessage() {}
 
 func (x *AssetProcessingSucceededEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[34]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1968,7 +2257,7 @@ func (x *AssetProcessingSucceededEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetProcessingSucceededEvent.ProtoReflect.Descriptor instead.
 func (*AssetProcessingSucceededEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{34}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *AssetProcessingSucceededEvent) GetAssetId() string {
@@ -1993,11 +2282,15 @@ func (x *AssetProcessingSucceededEvent) GetRoomId() string {
 }
 
 // AssetProcessingFailedEvent reports failed message-asset processing.
+// Values describe the source fact. Read the message resource for current state.
 type AssetProcessingFailedEvent struct {
-	state          protoimpl.MessageState     `protogen:"open.v1"`
-	AssetId        string                     `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
-	FailureCode    AssetProcessingFailureCode `protobuf:"varint,2,opt,name=failure_code,json=failureCode,proto3,enum=chatto.realtime.v1.AssetProcessingFailureCode" json:"failure_code,omitempty"`
-	MessageEventId string                     `protobuf:"bytes,3,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected asset.
+	AssetId string `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	// Failure class from the source fact.
+	FailureCode AssetProcessingFailureCode `protobuf:"varint,2,opt,name=failure_code,json=failureCode,proto3,enum=chatto.realtime.v1.AssetProcessingFailureCode" json:"failure_code,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,3,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
 	// Room containing the affected message.
 	RoomId        string `protobuf:"bytes,4,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -2006,7 +2299,7 @@ type AssetProcessingFailedEvent struct {
 
 func (x *AssetProcessingFailedEvent) Reset() {
 	*x = AssetProcessingFailedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[35]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2018,7 +2311,7 @@ func (x *AssetProcessingFailedEvent) String() string {
 func (*AssetProcessingFailedEvent) ProtoMessage() {}
 
 func (x *AssetProcessingFailedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[35]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2031,7 +2324,7 @@ func (x *AssetProcessingFailedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetProcessingFailedEvent.ProtoReflect.Descriptor instead.
 func (*AssetProcessingFailedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{35}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *AssetProcessingFailedEvent) GetAssetId() string {
@@ -2063,9 +2356,12 @@ func (x *AssetProcessingFailedEvent) GetRoomId() string {
 }
 
 // AssetDeletedEvent reports a deleted asset.
+// IDs identify the affected resources; this is not their current state.
+// Read the message resource for current content and interactions.
 type AssetDeletedEvent struct {
-	state   protoimpl.MessageState `protogen:"open.v1"`
-	AssetId string                 `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected asset.
+	AssetId string `protobuf:"bytes,1,opt,name=asset_id,json=assetId,proto3" json:"asset_id,omitempty"`
 	// Room containing the affected message.
 	RoomId string `protobuf:"bytes,2,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	// Message that owns the asset, including a deleted derivative asset.
@@ -2076,7 +2372,7 @@ type AssetDeletedEvent struct {
 
 func (x *AssetDeletedEvent) Reset() {
 	*x = AssetDeletedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[36]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2088,7 +2384,7 @@ func (x *AssetDeletedEvent) String() string {
 func (*AssetDeletedEvent) ProtoMessage() {}
 
 func (x *AssetDeletedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[36]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2101,7 +2397,7 @@ func (x *AssetDeletedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssetDeletedEvent.ProtoReflect.Descriptor instead.
 func (*AssetDeletedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{36}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *AssetDeletedEvent) GetAssetId() string {
@@ -2125,17 +2421,19 @@ func (x *AssetDeletedEvent) GetMessageEventId() string {
 	return ""
 }
 
-// ServerMotdChangedEvent reports the current message of the day.
+// ServerMotdChangedEvent reports a message of the day change.
+// The value comes from the source fact. Read ServerService for current state.
 type ServerMotdChangedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Motd          string                 `protobuf:"bytes,1,opt,name=motd,proto3" json:"motd,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Message of the day in the source fact.
+	Motd          string `protobuf:"bytes,1,opt,name=motd,proto3" json:"motd,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ServerMotdChangedEvent) Reset() {
 	*x = ServerMotdChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[37]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2147,7 +2445,7 @@ func (x *ServerMotdChangedEvent) String() string {
 func (*ServerMotdChangedEvent) ProtoMessage() {}
 
 func (x *ServerMotdChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[37]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2160,7 +2458,7 @@ func (x *ServerMotdChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerMotdChangedEvent.ProtoReflect.Descriptor instead.
 func (*ServerMotdChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{37}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ServerMotdChangedEvent) GetMotd() string {
@@ -2171,17 +2469,20 @@ func (x *ServerMotdChangedEvent) GetMotd() string {
 }
 
 // UserAccountCreatedEvent reports a new public user account.
+// Values describe the source fact. Read UserService for current state.
 type UserAccountCreatedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	IsBot         bool                   `protobuf:"varint,2,opt,name=is_bot,json=isBot,proto3" json:"is_bot,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected user.
+	UserId string `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// Whether the created account is a bot.
+	IsBot         bool `protobuf:"varint,2,opt,name=is_bot,json=isBot,proto3" json:"is_bot,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UserAccountCreatedEvent) Reset() {
 	*x = UserAccountCreatedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[38]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2193,7 +2494,7 @@ func (x *UserAccountCreatedEvent) String() string {
 func (*UserAccountCreatedEvent) ProtoMessage() {}
 
 func (x *UserAccountCreatedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[38]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2206,7 +2507,7 @@ func (x *UserAccountCreatedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserAccountCreatedEvent.ProtoReflect.Descriptor instead.
 func (*UserAccountCreatedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{38}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *UserAccountCreatedEvent) GetUserId() string {
@@ -2223,17 +2524,83 @@ func (x *UserAccountCreatedEvent) GetIsBot() bool {
 	return false
 }
 
+// Reports a reversible account access change. Administrative details are private.
+// Values describe the source fact. Read UserService for current state.
+type UserAccountDeactivationChangedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected user.
+	UserId string `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// Account deactivation value in the source fact.
+	Deactivated   bool `protobuf:"varint,2,opt,name=deactivated,proto3" json:"deactivated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UserAccountDeactivationChangedEvent) Reset() {
+	*x = UserAccountDeactivationChangedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UserAccountDeactivationChangedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UserAccountDeactivationChangedEvent) ProtoMessage() {}
+
+func (x *UserAccountDeactivationChangedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UserAccountDeactivationChangedEvent.ProtoReflect.Descriptor instead.
+func (*UserAccountDeactivationChangedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *UserAccountDeactivationChangedEvent) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *UserAccountDeactivationChangedEvent) GetDeactivated() bool {
+	if x != nil {
+		return x.Deactivated
+	}
+	return false
+}
+
 // UserAccountDeletedEvent reports a deleted user account.
+// IDs identify the affected resources; this is not their current state.
+// Read UserService for current account state.
+//
+// The server deleted the profile of this user and the content of the messages
+// that this user posted. The server does not close the connection. A client
+// must discard its copies when it gets this event: the profile, and the body,
+// attachments, and link previews of each loaded message of this user. Read a
+// timeline again to get its current rows. One account deletion can send this
+// event more than one time for the same user.
 type UserAccountDeletedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected user.
+	UserId        string `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UserAccountDeletedEvent) Reset() {
 	*x = UserAccountDeletedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[39]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2245,7 +2612,7 @@ func (x *UserAccountDeletedEvent) String() string {
 func (*UserAccountDeletedEvent) ProtoMessage() {}
 
 func (x *UserAccountDeletedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[39]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2258,7 +2625,7 @@ func (x *UserAccountDeletedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserAccountDeletedEvent.ProtoReflect.Descriptor instead.
 func (*UserAccountDeletedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{39}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *UserAccountDeletedEvent) GetUserId() string {
@@ -2269,18 +2636,22 @@ func (x *UserAccountDeletedEvent) GetUserId() string {
 }
 
 // ReactionAddedEvent reports a new message reaction.
+// Values describe the source fact. Read the message resource for current state.
 type ReactionAddedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoomId         string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
-	Emoji          string                 `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	// Reaction emoji in the source fact.
+	Emoji         string `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReactionAddedEvent) Reset() {
 	*x = ReactionAddedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[40]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2292,7 +2663,7 @@ func (x *ReactionAddedEvent) String() string {
 func (*ReactionAddedEvent) ProtoMessage() {}
 
 func (x *ReactionAddedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[40]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2305,7 +2676,7 @@ func (x *ReactionAddedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReactionAddedEvent.ProtoReflect.Descriptor instead.
 func (*ReactionAddedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{40}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ReactionAddedEvent) GetRoomId() string {
@@ -2330,18 +2701,22 @@ func (x *ReactionAddedEvent) GetEmoji() string {
 }
 
 // ReactionRemovedEvent reports a removed message reaction.
+// Values describe the source fact. Read the message resource for current state.
 type ReactionRemovedEvent struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	RoomId         string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	MessageEventId string                 `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
-	Emoji          string                 `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected message.
+	MessageEventId string `protobuf:"bytes,2,opt,name=message_event_id,json=messageEventId,proto3" json:"message_event_id,omitempty"`
+	// Reaction emoji in the source fact.
+	Emoji         string `protobuf:"bytes,3,opt,name=emoji,proto3" json:"emoji,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReactionRemovedEvent) Reset() {
 	*x = ReactionRemovedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[41]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2353,7 +2728,7 @@ func (x *ReactionRemovedEvent) String() string {
 func (*ReactionRemovedEvent) ProtoMessage() {}
 
 func (x *ReactionRemovedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[41]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2366,7 +2741,7 @@ func (x *ReactionRemovedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReactionRemovedEvent.ProtoReflect.Descriptor instead.
 func (*ReactionRemovedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{41}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *ReactionRemovedEvent) GetRoomId() string {
@@ -2401,7 +2776,7 @@ type RoomLayoutChangedEvent struct {
 
 func (x *RoomLayoutChangedEvent) Reset() {
 	*x = RoomLayoutChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[42]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2413,7 +2788,7 @@ func (x *RoomLayoutChangedEvent) String() string {
 func (*RoomLayoutChangedEvent) ProtoMessage() {}
 
 func (x *RoomLayoutChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[42]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2426,22 +2801,23 @@ func (x *RoomLayoutChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomLayoutChangedEvent.ProtoReflect.Descriptor instead.
 func (*RoomLayoutChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{42}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{46}
 }
 
 // UserProfileChangedEvent reports that the current public user resource changed.
 // Read the user through UserService with this event's resume cursor as the
 // minimum boundary.
 type UserProfileChangedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected user.
+	UserId        string `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UserProfileChangedEvent) Reset() {
 	*x = UserProfileChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[43]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2453,7 +2829,7 @@ func (x *UserProfileChangedEvent) String() string {
 func (*UserProfileChangedEvent) ProtoMessage() {}
 
 func (x *UserProfileChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[43]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2466,7 +2842,7 @@ func (x *UserProfileChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserProfileChangedEvent.ProtoReflect.Descriptor instead.
 func (*UserProfileChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{43}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *UserProfileChangedEvent) GetUserId() string {
@@ -2487,7 +2863,7 @@ type ViewerPreferencesChangedEvent struct {
 
 func (x *ViewerPreferencesChangedEvent) Reset() {
 	*x = ViewerPreferencesChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[44]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2499,7 +2875,7 @@ func (x *ViewerPreferencesChangedEvent) String() string {
 func (*ViewerPreferencesChangedEvent) ProtoMessage() {}
 
 func (x *ViewerPreferencesChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[44]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2512,22 +2888,27 @@ func (x *ViewerPreferencesChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ViewerPreferencesChangedEvent.ProtoReflect.Descriptor instead.
 func (*ViewerPreferencesChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{44}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{48}
 }
 
-// ThreadViewerStateChangedEvent reports the caller's current thread state.
+// ThreadViewerStateChangedEvent reports the caller's thread-follow change.
+// The value describes the follow change, not a fresh resource read.
+// Read thread resources for current follow state.
 type ThreadViewerStateChangedEvent struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	RoomId            string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	ThreadRootEventId string                 `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
-	IsFollowing       bool                   `protobuf:"varint,3,opt,name=is_following,json=isFollowing,proto3" json:"is_following,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Root message ID of the affected thread.
+	ThreadRootEventId string `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
+	// Follow state reported by this change.
+	IsFollowing   bool `protobuf:"varint,3,opt,name=is_following,json=isFollowing,proto3" json:"is_following,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ThreadViewerStateChangedEvent) Reset() {
 	*x = ThreadViewerStateChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[45]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2539,7 +2920,7 @@ func (x *ThreadViewerStateChangedEvent) String() string {
 func (*ThreadViewerStateChangedEvent) ProtoMessage() {}
 
 func (x *ThreadViewerStateChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[45]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2552,7 +2933,7 @@ func (x *ThreadViewerStateChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ThreadViewerStateChangedEvent.ProtoReflect.Descriptor instead.
 func (*ThreadViewerStateChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{45}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *ThreadViewerStateChangedEvent) GetRoomId() string {
@@ -2586,7 +2967,7 @@ type ServerProfileChangedEvent struct {
 
 func (x *ServerProfileChangedEvent) Reset() {
 	*x = ServerProfileChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[46]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2598,7 +2979,7 @@ func (x *ServerProfileChangedEvent) String() string {
 func (*ServerProfileChangedEvent) ProtoMessage() {}
 
 func (x *ServerProfileChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[46]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2611,7 +2992,7 @@ func (x *ServerProfileChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerProfileChangedEvent.ProtoReflect.Descriptor instead.
 func (*ServerProfileChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{46}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{50}
 }
 
 // UserTypingEvent reports current typing activity for the event actor.
@@ -2619,16 +3000,18 @@ func (*ServerProfileChangedEvent) Descriptor() ([]byte, []int) {
 // 6 seconds after the last received typing event, or when that actor posts
 // a message in the same room or thread. No stop-typing event is sent.
 type UserTypingEvent struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	RoomId            string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
-	ThreadRootEventId *string                `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3,oneof" json:"thread_root_event_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Root message ID of the affected thread.
+	ThreadRootEventId *string `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3,oneof" json:"thread_root_event_id,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
 
 func (x *UserTypingEvent) Reset() {
 	*x = UserTypingEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[47]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2640,7 +3023,7 @@ func (x *UserTypingEvent) String() string {
 func (*UserTypingEvent) ProtoMessage() {}
 
 func (x *UserTypingEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[47]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2653,7 +3036,7 @@ func (x *UserTypingEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserTypingEvent.ProtoReflect.Descriptor instead.
 func (*UserTypingEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{47}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *UserTypingEvent) GetRoomId() string {
@@ -2672,15 +3055,16 @@ func (x *UserTypingEvent) GetThreadRootEventId() string {
 
 // PresenceChangedEvent reports the actor's current presence.
 type PresenceChangedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Status        v1.PresenceStatus      `protobuf:"varint,1,opt,name=status,proto3,enum=chatto.api.v1.PresenceStatus" json:"status,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Presence status at publication.
+	Status        v1.PresenceStatus `protobuf:"varint,1,opt,name=status,proto3,enum=chatto.api.v1.PresenceStatus" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PresenceChangedEvent) Reset() {
 	*x = PresenceChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[48]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2692,7 +3076,7 @@ func (x *PresenceChangedEvent) String() string {
 func (*PresenceChangedEvent) ProtoMessage() {}
 
 func (x *PresenceChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[48]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2705,7 +3089,7 @@ func (x *PresenceChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresenceChangedEvent.ProtoReflect.Descriptor instead.
 func (*PresenceChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{48}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *PresenceChangedEvent) GetStatus() v1.PresenceStatus {
@@ -2725,7 +3109,7 @@ type ViewerPresencePreferenceChangedEvent struct {
 
 func (x *ViewerPresencePreferenceChangedEvent) Reset() {
 	*x = ViewerPresencePreferenceChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[49]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2737,7 +3121,7 @@ func (x *ViewerPresencePreferenceChangedEvent) String() string {
 func (*ViewerPresencePreferenceChangedEvent) ProtoMessage() {}
 
 func (x *ViewerPresencePreferenceChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[49]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2750,7 +3134,7 @@ func (x *ViewerPresencePreferenceChangedEvent) ProtoReflect() protoreflect.Messa
 
 // Deprecated: Use ViewerPresencePreferenceChangedEvent.ProtoReflect.Descriptor instead.
 func (*ViewerPresencePreferenceChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{49}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{53}
 }
 
 // NotificationOccurrencesChangedEvent reports that the caller's current
@@ -2768,7 +3152,7 @@ type NotificationOccurrencesChangedEvent struct {
 
 func (x *NotificationOccurrencesChangedEvent) Reset() {
 	*x = NotificationOccurrencesChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[50]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2780,7 +3164,7 @@ func (x *NotificationOccurrencesChangedEvent) String() string {
 func (*NotificationOccurrencesChangedEvent) ProtoMessage() {}
 
 func (x *NotificationOccurrencesChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[50]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2793,7 +3177,7 @@ func (x *NotificationOccurrencesChangedEvent) ProtoReflect() protoreflect.Messag
 
 // Deprecated: Use NotificationOccurrencesChangedEvent.ProtoReflect.Descriptor instead.
 func (*NotificationOccurrencesChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{50}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *NotificationOccurrencesChangedEvent) GetCreatedNotificationId() string {
@@ -2805,9 +3189,14 @@ func (x *NotificationOccurrencesChangedEvent) GetCreatedNotificationId() string 
 
 // NotificationUnreadStateChangedEvent reports that the caller's notification
 // unread state changed and requests authoritative notification and room reads.
+// This is a resource-read hint, not a state value. The server also sends it
+// after a message post for the poster, and after thread-follow changes.
+// Read room and thread resources for Slow Mode deadlines and follow state,
+// and notification resources for current Badge attention.
 type NotificationUnreadStateChangedEvent struct {
-	state  protoimpl.MessageState `protogen:"open.v1"`
-	RoomId string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	// Event ID of the affected thread root, or empty for room state.
 	ThreadRootEventId string `protobuf:"bytes,2,opt,name=thread_root_event_id,json=threadRootEventId,proto3" json:"thread_root_event_id,omitempty"`
 	unknownFields     protoimpl.UnknownFields
@@ -2816,7 +3205,7 @@ type NotificationUnreadStateChangedEvent struct {
 
 func (x *NotificationUnreadStateChangedEvent) Reset() {
 	*x = NotificationUnreadStateChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[51]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2828,7 +3217,7 @@ func (x *NotificationUnreadStateChangedEvent) String() string {
 func (*NotificationUnreadStateChangedEvent) ProtoMessage() {}
 
 func (x *NotificationUnreadStateChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[51]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2841,7 +3230,7 @@ func (x *NotificationUnreadStateChangedEvent) ProtoReflect() protoreflect.Messag
 
 // Deprecated: Use NotificationUnreadStateChangedEvent.ProtoReflect.Descriptor instead.
 func (*NotificationUnreadStateChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{51}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *NotificationUnreadStateChangedEvent) GetRoomId() string {
@@ -2858,17 +3247,20 @@ func (x *NotificationUnreadStateChangedEvent) GetThreadRootEventId() string {
 	return ""
 }
 
-// RoomReadStateChangedEvent reports the caller's current room read state.
+// RoomReadStateChangedEvent requests a read of the caller's room read state.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomService.GetRoomReadState for the current read boundary.
 type RoomReadStateChangedEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId        string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RoomReadStateChangedEvent) Reset() {
 	*x = RoomReadStateChangedEvent{}
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[52]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2880,7 +3272,7 @@ func (x *RoomReadStateChangedEvent) String() string {
 func (*RoomReadStateChangedEvent) ProtoMessage() {}
 
 func (x *RoomReadStateChangedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_chatto_realtime_v1_events_proto_msgTypes[52]
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2893,12 +3285,183 @@ func (x *RoomReadStateChangedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoomReadStateChangedEvent.ProtoReflect.Descriptor instead.
 func (*RoomReadStateChangedEvent) Descriptor() ([]byte, []int) {
-	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{52}
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RoomReadStateChangedEvent) GetRoomId() string {
 	if x != nil {
 		return x.RoomId
+	}
+	return ""
+}
+
+// An invitation created. Delivered only to its sender and recipient.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
+type RoomInvitationCreatedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected invitation.
+	InvitationId  string `protobuf:"bytes,2,opt,name=invitation_id,json=invitationId,proto3" json:"invitation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomInvitationCreatedEvent) Reset() {
+	*x = RoomInvitationCreatedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[57]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomInvitationCreatedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomInvitationCreatedEvent) ProtoMessage() {}
+
+func (x *RoomInvitationCreatedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[57]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomInvitationCreatedEvent.ProtoReflect.Descriptor instead.
+func (*RoomInvitationCreatedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *RoomInvitationCreatedEvent) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *RoomInvitationCreatedEvent) GetInvitationId() string {
+	if x != nil {
+		return x.InvitationId
+	}
+	return ""
+}
+
+// An invitation accepted. Delivered only to its sender and recipient.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
+type RoomInvitationAcceptedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected invitation.
+	InvitationId  string `protobuf:"bytes,2,opt,name=invitation_id,json=invitationId,proto3" json:"invitation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomInvitationAcceptedEvent) Reset() {
+	*x = RoomInvitationAcceptedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[58]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomInvitationAcceptedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomInvitationAcceptedEvent) ProtoMessage() {}
+
+func (x *RoomInvitationAcceptedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[58]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomInvitationAcceptedEvent.ProtoReflect.Descriptor instead.
+func (*RoomInvitationAcceptedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{58}
+}
+
+func (x *RoomInvitationAcceptedEvent) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *RoomInvitationAcceptedEvent) GetInvitationId() string {
+	if x != nil {
+		return x.InvitationId
+	}
+	return ""
+}
+
+// An invitation declined. Delivered only to its sender and recipient.
+// IDs identify the affected resources; this is not their current state.
+// Read RoomDirectoryService for current room and viewer state.
+type RoomInvitationDeclinedEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the affected room.
+	RoomId string `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// ID of the affected invitation.
+	InvitationId  string `protobuf:"bytes,2,opt,name=invitation_id,json=invitationId,proto3" json:"invitation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoomInvitationDeclinedEvent) Reset() {
+	*x = RoomInvitationDeclinedEvent{}
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[59]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoomInvitationDeclinedEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoomInvitationDeclinedEvent) ProtoMessage() {}
+
+func (x *RoomInvitationDeclinedEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_chatto_realtime_v1_events_proto_msgTypes[59]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoomInvitationDeclinedEvent.ProtoReflect.Descriptor instead.
+func (*RoomInvitationDeclinedEvent) Descriptor() ([]byte, []int) {
+	return file_chatto_realtime_v1_events_proto_rawDescGZIP(), []int{59}
+}
+
+func (x *RoomInvitationDeclinedEvent) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *RoomInvitationDeclinedEvent) GetInvitationId() string {
+	if x != nil {
+		return x.InvitationId
 	}
 	return ""
 }
@@ -2925,14 +3488,19 @@ const file_chatto_realtime_v1_events_proto_rawDesc = "" +
 	"\trole_name\x18\x02 \x01(\tR\broleName\":\n" +
 	"\x1bRolePermissionsChangedEvent\x12\x1b\n" +
 	"\trole_name\x18\x01 \x01(\tR\broleName\"\x1f\n" +
-	"\x1dViewerPermissionsChangedEvent\"\xf5\x01\n" +
+	"\x1dViewerPermissionsChangedEvent\"\xc2\x02\n" +
 	"\x10RoomCreatedEvent\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12+\n" +
 	"\x04kind\x18\x04 \x01(\x0e2\x17.chatto.api.v1.RoomKindR\x04kind\x12\x1c\n" +
 	"\tuniversal\x18\x05 \x01(\bR\tuniversal\x12G\n" +
-	"\x0ethreading_mode\x18\x06 \x01(\x0e2 .chatto.api.v1.RoomThreadingModeR\rthreadingMode\"a\n" +
+	"\x0ethreading_mode\x18\x06 \x01(\x0e2 .chatto.api.v1.RoomThreadingModeR\rthreadingMode\x12\x18\n" +
+	"\aprivate\x18\a \x01(\bR\aprivate\x121\n" +
+	"\x06format\x18\b \x01(\x0e2\x19.chatto.api.v1.RoomFormatR\x06format\"d\n" +
+	"\x16RoomFormatChangedEvent\x12\x17\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x121\n" +
+	"\x06format\x18\x02 \x01(\x0e2\x19.chatto.api.v1.RoomFormatR\x06format\"a\n" +
 	"\x10RoomUpdatedEvent\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -2945,13 +3513,20 @@ const file_chatto_realtime_v1_events_proto_rawDesc = "" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\"R\n" +
 	"\x19RoomUniversalChangedEvent\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12\x1c\n" +
-	"\tuniversal\x18\x02 \x01(\bR\tuniversal\"_\n" +
+	"\tuniversal\x18\x02 \x01(\bR\tuniversal\"1\n" +
+	"\x16RoomNoticeChangedEvent\x12\x17\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\"\xba\x01\n" +
 	"\x18RoomSlowModeChangedEvent\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12*\n" +
-	"\x11slow_mode_seconds\x18\x02 \x01(\rR\x0fslowModeSeconds\"\x81\x01\n" +
+	"\x11slow_mode_seconds\x18\x02 \x01(\rR\x0fslowModeSeconds\x12<\n" +
+	"\x18thread_slow_mode_seconds\x18\x03 \x01(\rH\x00R\x15threadSlowModeSeconds\x88\x01\x01B\x1b\n" +
+	"\x19_thread_slow_mode_seconds\"\x81\x01\n" +
 	"\x1dRoomThreadingModeChangedEvent\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12G\n" +
-	"\x0ethreading_mode\x18\x02 \x01(\x0e2 .chatto.api.v1.RoomThreadingModeR\rthreadingMode\".\n" +
+	"\x0ethreading_mode\x18\x02 \x01(\x0e2 .chatto.api.v1.RoomThreadingModeR\rthreadingMode\"{\n" +
+	"*RoomMembershipEventsVisibilityChangedEvent\x12\x17\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x124\n" +
+	"\x16show_membership_events\x18\x02 \x01(\bR\x14showMembershipEvents\".\n" +
 	"\x13UserJoinedRoomEvent\x12\x17\n" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\",\n" +
 	"\x11UserLeftRoomEvent\x12\x17\n" +
@@ -3027,7 +3602,10 @@ const file_chatto_realtime_v1_events_proto_rawDesc = "" +
 	"\x04motd\x18\x01 \x01(\tR\x04motd\"I\n" +
 	"\x17UserAccountCreatedEvent\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x15\n" +
-	"\x06is_bot\x18\x02 \x01(\bR\x05isBot\"2\n" +
+	"\x06is_bot\x18\x02 \x01(\bR\x05isBot\"`\n" +
+	"#UserAccountDeactivationChangedEvent\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12 \n" +
+	"\vdeactivated\x18\x02 \x01(\bR\vdeactivated\"2\n" +
 	"\x17UserAccountDeletedEvent\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\"m\n" +
 	"\x12ReactionAddedEvent\x12\x17\n" +
@@ -3061,12 +3639,21 @@ const file_chatto_realtime_v1_events_proto_rawDesc = "" +
 	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12/\n" +
 	"\x14thread_root_event_id\x18\x02 \x01(\tR\x11threadRootEventId\"4\n" +
 	"\x19RoomReadStateChangedEvent\x12\x17\n" +
-	"\aroom_id\x18\x01 \x01(\tR\x06roomId*\xb2\x01\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\"Z\n" +
+	"\x1aRoomInvitationCreatedEvent\x12\x17\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12#\n" +
+	"\rinvitation_id\x18\x02 \x01(\tR\finvitationId\"[\n" +
+	"\x1bRoomInvitationAcceptedEvent\x12\x17\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12#\n" +
+	"\rinvitation_id\x18\x02 \x01(\tR\finvitationId\"[\n" +
+	"\x1bRoomInvitationDeclinedEvent\x12\x17\n" +
+	"\aroom_id\x18\x01 \x01(\tR\x06roomId\x12#\n" +
+	"\rinvitation_id\x18\x02 \x01(\tR\finvitationId*\xb2\x01\n" +
 	"\x1aAssetProcessingFailureCode\x12-\n" +
 	")ASSET_PROCESSING_FAILURE_CODE_UNSPECIFIED\x10\x00\x123\n" +
 	"/ASSET_PROCESSING_FAILURE_CODE_PROCESSING_FAILED\x10\x01\x120\n" +
-	",ASSET_PROCESSING_FAILURE_CODE_SOURCE_MISSING\x10\x02B\xca\x01\n" +
-	"\x16com.chatto.realtime.v1B\vEventsProtoP\x01Z9hmans.de/chatto/internal/pb/chatto/realtime/v1;realtimev1\xa2\x02\x03CRX\xaa\x02\x12Chatto.Realtime.V1\xca\x02\x12Chatto\\Realtime\\V1\xe2\x02\x1eChatto\\Realtime\\V1\\GPBMetadata\xea\x02\x14Chatto::Realtime::V1b\x06proto3"
+	",ASSET_PROCESSING_FAILURE_CODE_SOURCE_MISSING\x10\x02B\xdb\x01\n" +
+	"\x16com.chatto.realtime.v1B\vEventsProtoP\x01ZJgithub.com/chattocorp/chatto/cli/internal/pb/chatto/realtime/v1;realtimev1\xa2\x02\x03CRX\xaa\x02\x12Chatto.Realtime.V1\xca\x02\x12Chatto\\Realtime\\V1\xe2\x02\x1eChatto\\Realtime\\V1\\GPBMetadata\xea\x02\x14Chatto::Realtime::V1b\x06proto3"
 
 var (
 	file_chatto_realtime_v1_events_proto_rawDescOnce sync.Once
@@ -3081,83 +3668,93 @@ func file_chatto_realtime_v1_events_proto_rawDescGZIP() []byte {
 }
 
 var file_chatto_realtime_v1_events_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chatto_realtime_v1_events_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
+var file_chatto_realtime_v1_events_proto_msgTypes = make([]protoimpl.MessageInfo, 60)
 var file_chatto_realtime_v1_events_proto_goTypes = []any{
-	(AssetProcessingFailureCode)(0),              // 0: chatto.realtime.v1.AssetProcessingFailureCode
-	(*RoleCreatedEvent)(nil),                     // 1: chatto.realtime.v1.RoleCreatedEvent
-	(*RoleUpdatedEvent)(nil),                     // 2: chatto.realtime.v1.RoleUpdatedEvent
-	(*RoleDeletedEvent)(nil),                     // 3: chatto.realtime.v1.RoleDeletedEvent
-	(*RolesReorderedEvent)(nil),                  // 4: chatto.realtime.v1.RolesReorderedEvent
-	(*RoleAssignedEvent)(nil),                    // 5: chatto.realtime.v1.RoleAssignedEvent
-	(*RoleRevokedEvent)(nil),                     // 6: chatto.realtime.v1.RoleRevokedEvent
-	(*RolePermissionsChangedEvent)(nil),          // 7: chatto.realtime.v1.RolePermissionsChangedEvent
-	(*ViewerPermissionsChangedEvent)(nil),        // 8: chatto.realtime.v1.ViewerPermissionsChangedEvent
-	(*RoomCreatedEvent)(nil),                     // 9: chatto.realtime.v1.RoomCreatedEvent
-	(*RoomUpdatedEvent)(nil),                     // 10: chatto.realtime.v1.RoomUpdatedEvent
-	(*RoomDeletedEvent)(nil),                     // 11: chatto.realtime.v1.RoomDeletedEvent
-	(*RoomArchivedEvent)(nil),                    // 12: chatto.realtime.v1.RoomArchivedEvent
-	(*RoomUnarchivedEvent)(nil),                  // 13: chatto.realtime.v1.RoomUnarchivedEvent
-	(*RoomUniversalChangedEvent)(nil),            // 14: chatto.realtime.v1.RoomUniversalChangedEvent
-	(*RoomSlowModeChangedEvent)(nil),             // 15: chatto.realtime.v1.RoomSlowModeChangedEvent
-	(*RoomThreadingModeChangedEvent)(nil),        // 16: chatto.realtime.v1.RoomThreadingModeChangedEvent
-	(*UserJoinedRoomEvent)(nil),                  // 17: chatto.realtime.v1.UserJoinedRoomEvent
-	(*UserLeftRoomEvent)(nil),                    // 18: chatto.realtime.v1.UserLeftRoomEvent
-	(*VoiceCallParticipantJoinedEvent)(nil),      // 19: chatto.realtime.v1.VoiceCallParticipantJoinedEvent
-	(*VoiceCallParticipantLeftEvent)(nil),        // 20: chatto.realtime.v1.VoiceCallParticipantLeftEvent
-	(*VoiceCallStartedEvent)(nil),                // 21: chatto.realtime.v1.VoiceCallStartedEvent
-	(*VoiceCallEndedEvent)(nil),                  // 22: chatto.realtime.v1.VoiceCallEndedEvent
-	(*MessagePostedEvent)(nil),                   // 23: chatto.realtime.v1.MessagePostedEvent
-	(*DirectUserMention)(nil),                    // 24: chatto.realtime.v1.DirectUserMention
-	(*RoleMessageMention)(nil),                   // 25: chatto.realtime.v1.RoleMessageMention
-	(*HereMessageMention)(nil),                   // 26: chatto.realtime.v1.HereMessageMention
-	(*AllMessageMention)(nil),                    // 27: chatto.realtime.v1.AllMessageMention
-	(*MessageMention)(nil),                       // 28: chatto.realtime.v1.MessageMention
-	(*MessageEditedEvent)(nil),                   // 29: chatto.realtime.v1.MessageEditedEvent
-	(*MessageRetractedEvent)(nil),                // 30: chatto.realtime.v1.MessageRetractedEvent
-	(*MessagePinnedEvent)(nil),                   // 31: chatto.realtime.v1.MessagePinnedEvent
-	(*MessageUnpinnedEvent)(nil),                 // 32: chatto.realtime.v1.MessageUnpinnedEvent
-	(*ThreadCreatedEvent)(nil),                   // 33: chatto.realtime.v1.ThreadCreatedEvent
-	(*AssetProcessingStartedEvent)(nil),          // 34: chatto.realtime.v1.AssetProcessingStartedEvent
-	(*AssetProcessingSucceededEvent)(nil),        // 35: chatto.realtime.v1.AssetProcessingSucceededEvent
-	(*AssetProcessingFailedEvent)(nil),           // 36: chatto.realtime.v1.AssetProcessingFailedEvent
-	(*AssetDeletedEvent)(nil),                    // 37: chatto.realtime.v1.AssetDeletedEvent
-	(*ServerMotdChangedEvent)(nil),               // 38: chatto.realtime.v1.ServerMotdChangedEvent
-	(*UserAccountCreatedEvent)(nil),              // 39: chatto.realtime.v1.UserAccountCreatedEvent
-	(*UserAccountDeletedEvent)(nil),              // 40: chatto.realtime.v1.UserAccountDeletedEvent
-	(*ReactionAddedEvent)(nil),                   // 41: chatto.realtime.v1.ReactionAddedEvent
-	(*ReactionRemovedEvent)(nil),                 // 42: chatto.realtime.v1.ReactionRemovedEvent
-	(*RoomLayoutChangedEvent)(nil),               // 43: chatto.realtime.v1.RoomLayoutChangedEvent
-	(*UserProfileChangedEvent)(nil),              // 44: chatto.realtime.v1.UserProfileChangedEvent
-	(*ViewerPreferencesChangedEvent)(nil),        // 45: chatto.realtime.v1.ViewerPreferencesChangedEvent
-	(*ThreadViewerStateChangedEvent)(nil),        // 46: chatto.realtime.v1.ThreadViewerStateChangedEvent
-	(*ServerProfileChangedEvent)(nil),            // 47: chatto.realtime.v1.ServerProfileChangedEvent
-	(*UserTypingEvent)(nil),                      // 48: chatto.realtime.v1.UserTypingEvent
-	(*PresenceChangedEvent)(nil),                 // 49: chatto.realtime.v1.PresenceChangedEvent
-	(*ViewerPresencePreferenceChangedEvent)(nil), // 50: chatto.realtime.v1.ViewerPresencePreferenceChangedEvent
-	(*NotificationOccurrencesChangedEvent)(nil),  // 51: chatto.realtime.v1.NotificationOccurrencesChangedEvent
-	(*NotificationUnreadStateChangedEvent)(nil),  // 52: chatto.realtime.v1.NotificationUnreadStateChangedEvent
-	(*RoomReadStateChangedEvent)(nil),            // 53: chatto.realtime.v1.RoomReadStateChangedEvent
-	(v1.RoomKind)(0),                             // 54: chatto.api.v1.RoomKind
-	(v1.RoomThreadingMode)(0),                    // 55: chatto.api.v1.RoomThreadingMode
-	(v1.PresenceStatus)(0),                       // 56: chatto.api.v1.PresenceStatus
+	(AssetProcessingFailureCode)(0),                    // 0: chatto.realtime.v1.AssetProcessingFailureCode
+	(*RoleCreatedEvent)(nil),                           // 1: chatto.realtime.v1.RoleCreatedEvent
+	(*RoleUpdatedEvent)(nil),                           // 2: chatto.realtime.v1.RoleUpdatedEvent
+	(*RoleDeletedEvent)(nil),                           // 3: chatto.realtime.v1.RoleDeletedEvent
+	(*RolesReorderedEvent)(nil),                        // 4: chatto.realtime.v1.RolesReorderedEvent
+	(*RoleAssignedEvent)(nil),                          // 5: chatto.realtime.v1.RoleAssignedEvent
+	(*RoleRevokedEvent)(nil),                           // 6: chatto.realtime.v1.RoleRevokedEvent
+	(*RolePermissionsChangedEvent)(nil),                // 7: chatto.realtime.v1.RolePermissionsChangedEvent
+	(*ViewerPermissionsChangedEvent)(nil),              // 8: chatto.realtime.v1.ViewerPermissionsChangedEvent
+	(*RoomCreatedEvent)(nil),                           // 9: chatto.realtime.v1.RoomCreatedEvent
+	(*RoomFormatChangedEvent)(nil),                     // 10: chatto.realtime.v1.RoomFormatChangedEvent
+	(*RoomUpdatedEvent)(nil),                           // 11: chatto.realtime.v1.RoomUpdatedEvent
+	(*RoomDeletedEvent)(nil),                           // 12: chatto.realtime.v1.RoomDeletedEvent
+	(*RoomArchivedEvent)(nil),                          // 13: chatto.realtime.v1.RoomArchivedEvent
+	(*RoomUnarchivedEvent)(nil),                        // 14: chatto.realtime.v1.RoomUnarchivedEvent
+	(*RoomUniversalChangedEvent)(nil),                  // 15: chatto.realtime.v1.RoomUniversalChangedEvent
+	(*RoomNoticeChangedEvent)(nil),                     // 16: chatto.realtime.v1.RoomNoticeChangedEvent
+	(*RoomSlowModeChangedEvent)(nil),                   // 17: chatto.realtime.v1.RoomSlowModeChangedEvent
+	(*RoomThreadingModeChangedEvent)(nil),              // 18: chatto.realtime.v1.RoomThreadingModeChangedEvent
+	(*RoomMembershipEventsVisibilityChangedEvent)(nil), // 19: chatto.realtime.v1.RoomMembershipEventsVisibilityChangedEvent
+	(*UserJoinedRoomEvent)(nil),                        // 20: chatto.realtime.v1.UserJoinedRoomEvent
+	(*UserLeftRoomEvent)(nil),                          // 21: chatto.realtime.v1.UserLeftRoomEvent
+	(*VoiceCallParticipantJoinedEvent)(nil),            // 22: chatto.realtime.v1.VoiceCallParticipantJoinedEvent
+	(*VoiceCallParticipantLeftEvent)(nil),              // 23: chatto.realtime.v1.VoiceCallParticipantLeftEvent
+	(*VoiceCallStartedEvent)(nil),                      // 24: chatto.realtime.v1.VoiceCallStartedEvent
+	(*VoiceCallEndedEvent)(nil),                        // 25: chatto.realtime.v1.VoiceCallEndedEvent
+	(*MessagePostedEvent)(nil),                         // 26: chatto.realtime.v1.MessagePostedEvent
+	(*DirectUserMention)(nil),                          // 27: chatto.realtime.v1.DirectUserMention
+	(*RoleMessageMention)(nil),                         // 28: chatto.realtime.v1.RoleMessageMention
+	(*HereMessageMention)(nil),                         // 29: chatto.realtime.v1.HereMessageMention
+	(*AllMessageMention)(nil),                          // 30: chatto.realtime.v1.AllMessageMention
+	(*MessageMention)(nil),                             // 31: chatto.realtime.v1.MessageMention
+	(*MessageEditedEvent)(nil),                         // 32: chatto.realtime.v1.MessageEditedEvent
+	(*MessageRetractedEvent)(nil),                      // 33: chatto.realtime.v1.MessageRetractedEvent
+	(*MessagePinnedEvent)(nil),                         // 34: chatto.realtime.v1.MessagePinnedEvent
+	(*MessageUnpinnedEvent)(nil),                       // 35: chatto.realtime.v1.MessageUnpinnedEvent
+	(*ThreadCreatedEvent)(nil),                         // 36: chatto.realtime.v1.ThreadCreatedEvent
+	(*AssetProcessingStartedEvent)(nil),                // 37: chatto.realtime.v1.AssetProcessingStartedEvent
+	(*AssetProcessingSucceededEvent)(nil),              // 38: chatto.realtime.v1.AssetProcessingSucceededEvent
+	(*AssetProcessingFailedEvent)(nil),                 // 39: chatto.realtime.v1.AssetProcessingFailedEvent
+	(*AssetDeletedEvent)(nil),                          // 40: chatto.realtime.v1.AssetDeletedEvent
+	(*ServerMotdChangedEvent)(nil),                     // 41: chatto.realtime.v1.ServerMotdChangedEvent
+	(*UserAccountCreatedEvent)(nil),                    // 42: chatto.realtime.v1.UserAccountCreatedEvent
+	(*UserAccountDeactivationChangedEvent)(nil),        // 43: chatto.realtime.v1.UserAccountDeactivationChangedEvent
+	(*UserAccountDeletedEvent)(nil),                    // 44: chatto.realtime.v1.UserAccountDeletedEvent
+	(*ReactionAddedEvent)(nil),                         // 45: chatto.realtime.v1.ReactionAddedEvent
+	(*ReactionRemovedEvent)(nil),                       // 46: chatto.realtime.v1.ReactionRemovedEvent
+	(*RoomLayoutChangedEvent)(nil),                     // 47: chatto.realtime.v1.RoomLayoutChangedEvent
+	(*UserProfileChangedEvent)(nil),                    // 48: chatto.realtime.v1.UserProfileChangedEvent
+	(*ViewerPreferencesChangedEvent)(nil),              // 49: chatto.realtime.v1.ViewerPreferencesChangedEvent
+	(*ThreadViewerStateChangedEvent)(nil),              // 50: chatto.realtime.v1.ThreadViewerStateChangedEvent
+	(*ServerProfileChangedEvent)(nil),                  // 51: chatto.realtime.v1.ServerProfileChangedEvent
+	(*UserTypingEvent)(nil),                            // 52: chatto.realtime.v1.UserTypingEvent
+	(*PresenceChangedEvent)(nil),                       // 53: chatto.realtime.v1.PresenceChangedEvent
+	(*ViewerPresencePreferenceChangedEvent)(nil),       // 54: chatto.realtime.v1.ViewerPresencePreferenceChangedEvent
+	(*NotificationOccurrencesChangedEvent)(nil),        // 55: chatto.realtime.v1.NotificationOccurrencesChangedEvent
+	(*NotificationUnreadStateChangedEvent)(nil),        // 56: chatto.realtime.v1.NotificationUnreadStateChangedEvent
+	(*RoomReadStateChangedEvent)(nil),                  // 57: chatto.realtime.v1.RoomReadStateChangedEvent
+	(*RoomInvitationCreatedEvent)(nil),                 // 58: chatto.realtime.v1.RoomInvitationCreatedEvent
+	(*RoomInvitationAcceptedEvent)(nil),                // 59: chatto.realtime.v1.RoomInvitationAcceptedEvent
+	(*RoomInvitationDeclinedEvent)(nil),                // 60: chatto.realtime.v1.RoomInvitationDeclinedEvent
+	(v1.RoomKind)(0),                                   // 61: chatto.api.v1.RoomKind
+	(v1.RoomThreadingMode)(0),                          // 62: chatto.api.v1.RoomThreadingMode
+	(v1.RoomFormat)(0),                                 // 63: chatto.api.v1.RoomFormat
+	(v1.PresenceStatus)(0),                             // 64: chatto.api.v1.PresenceStatus
 }
 var file_chatto_realtime_v1_events_proto_depIdxs = []int32{
-	54, // 0: chatto.realtime.v1.RoomCreatedEvent.kind:type_name -> chatto.api.v1.RoomKind
-	55, // 1: chatto.realtime.v1.RoomCreatedEvent.threading_mode:type_name -> chatto.api.v1.RoomThreadingMode
-	55, // 2: chatto.realtime.v1.RoomThreadingModeChangedEvent.threading_mode:type_name -> chatto.api.v1.RoomThreadingMode
-	28, // 3: chatto.realtime.v1.MessagePostedEvent.mentions:type_name -> chatto.realtime.v1.MessageMention
-	54, // 4: chatto.realtime.v1.MessagePostedEvent.room_kind:type_name -> chatto.api.v1.RoomKind
-	24, // 5: chatto.realtime.v1.MessageMention.direct:type_name -> chatto.realtime.v1.DirectUserMention
-	25, // 6: chatto.realtime.v1.MessageMention.role:type_name -> chatto.realtime.v1.RoleMessageMention
-	26, // 7: chatto.realtime.v1.MessageMention.here:type_name -> chatto.realtime.v1.HereMessageMention
-	27, // 8: chatto.realtime.v1.MessageMention.all:type_name -> chatto.realtime.v1.AllMessageMention
-	0,  // 9: chatto.realtime.v1.AssetProcessingFailedEvent.failure_code:type_name -> chatto.realtime.v1.AssetProcessingFailureCode
-	56, // 10: chatto.realtime.v1.PresenceChangedEvent.status:type_name -> chatto.api.v1.PresenceStatus
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	61, // 0: chatto.realtime.v1.RoomCreatedEvent.kind:type_name -> chatto.api.v1.RoomKind
+	62, // 1: chatto.realtime.v1.RoomCreatedEvent.threading_mode:type_name -> chatto.api.v1.RoomThreadingMode
+	63, // 2: chatto.realtime.v1.RoomCreatedEvent.format:type_name -> chatto.api.v1.RoomFormat
+	63, // 3: chatto.realtime.v1.RoomFormatChangedEvent.format:type_name -> chatto.api.v1.RoomFormat
+	62, // 4: chatto.realtime.v1.RoomThreadingModeChangedEvent.threading_mode:type_name -> chatto.api.v1.RoomThreadingMode
+	31, // 5: chatto.realtime.v1.MessagePostedEvent.mentions:type_name -> chatto.realtime.v1.MessageMention
+	61, // 6: chatto.realtime.v1.MessagePostedEvent.room_kind:type_name -> chatto.api.v1.RoomKind
+	27, // 7: chatto.realtime.v1.MessageMention.direct:type_name -> chatto.realtime.v1.DirectUserMention
+	28, // 8: chatto.realtime.v1.MessageMention.role:type_name -> chatto.realtime.v1.RoleMessageMention
+	29, // 9: chatto.realtime.v1.MessageMention.here:type_name -> chatto.realtime.v1.HereMessageMention
+	30, // 10: chatto.realtime.v1.MessageMention.all:type_name -> chatto.realtime.v1.AllMessageMention
+	0,  // 11: chatto.realtime.v1.AssetProcessingFailedEvent.failure_code:type_name -> chatto.realtime.v1.AssetProcessingFailureCode
+	64, // 12: chatto.realtime.v1.PresenceChangedEvent.status:type_name -> chatto.api.v1.PresenceStatus
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_chatto_realtime_v1_events_proto_init() }
@@ -3165,22 +3762,23 @@ func file_chatto_realtime_v1_events_proto_init() {
 	if File_chatto_realtime_v1_events_proto != nil {
 		return
 	}
-	file_chatto_realtime_v1_events_proto_msgTypes[22].OneofWrappers = []any{}
-	file_chatto_realtime_v1_events_proto_msgTypes[27].OneofWrappers = []any{
+	file_chatto_realtime_v1_events_proto_msgTypes[16].OneofWrappers = []any{}
+	file_chatto_realtime_v1_events_proto_msgTypes[25].OneofWrappers = []any{}
+	file_chatto_realtime_v1_events_proto_msgTypes[30].OneofWrappers = []any{
 		(*MessageMention_Direct)(nil),
 		(*MessageMention_Role)(nil),
 		(*MessageMention_Here)(nil),
 		(*MessageMention_All)(nil),
 	}
-	file_chatto_realtime_v1_events_proto_msgTypes[47].OneofWrappers = []any{}
-	file_chatto_realtime_v1_events_proto_msgTypes[50].OneofWrappers = []any{}
+	file_chatto_realtime_v1_events_proto_msgTypes[51].OneofWrappers = []any{}
+	file_chatto_realtime_v1_events_proto_msgTypes[54].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chatto_realtime_v1_events_proto_rawDesc), len(file_chatto_realtime_v1_events_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   53,
+			NumMessages:   60,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

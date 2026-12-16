@@ -1,14 +1,29 @@
 {
   "chat": {
+    "share_target": {
+      "open_draft": "Öppna ett utkast i …",
+      "title": "Dela till Chatto",
+      "unavailable": "Innehållet är inte tillgängligt. Dela det igen från den andra appen.",
+      "no_rooms": "Inga tillgängliga rum. Logga in på en server med ett rum där du kan skriva."
+    },
     "privileged_mode": {
       "enable": "Aktivera privilegierat läge",
       "disable": "Inaktivera privilegierat läge",
+      "select_roles": "Välj vilka roller du vill aktivera i 15 minuter.",
       "confirmation": "I 15 minuter aktiverar detta de ytterligare behörigheter som du har tilldelats på den här servern."
     },
     "notifications": {
+      "all_notifications": "Alla aviseringar",
+      "all_types": "Alla typer",
+      "filter_status": "Status",
+      "filter_type": "Typ",
+      "reactions": "Reaktioner",
+      "replies": "Svar",
+      "mentions": "Omnämnanden",
+      "next_unread_source": "Gå till nästa olästa källa",
+      "no_unread": "Inga olästa aviseringar",
       "title": "Aviseringar",
       "subtitle": "Här är vad som är nytt",
-      "list_title": "Senaste aktivitet",
       "clear_read": "Rensa lästa",
       "empty_title": "Inga aviseringar",
       "empty_body": "Ni är alla ikapp!",
@@ -19,24 +34,43 @@
       "unread": "Oläst",
       "activity": "Ny aktivitet",
       "summary": {
-        "direct_message": "{actor} har skickat ett direktmeddelande till dig.",
-        "reaction": "{actor} reagerade med ”{emoji}” på ditt meddelande i {channel}.",
-        "reaction_group": "{actor} och andra reagerade med ”{emoji}” på ditt meddelande i {channel}.",
-        "reply": "{actor} svarade på ditt meddelande.",
-        "mention": "{actor} nämnde dig.",
-        "followed_thread": "{actor} svarade i en tråd som du följer.",
-        "new_message": "{actor} publicerade ett nytt meddelande.",
-        "activity": "{actor} skickade en avisering till dig."
+        "direct_message": "{actor} har skickat ett direktmeddelande till dig",
+        "reaction": "{actor} reagerade med {emoji} på ditt meddelande",
+        "reaction_group": "{actor} och andra reagerade med {emoji} på ditt meddelande",
+        "reply": "{actor} svarade på ditt meddelande",
+        "mention": "{actor} nämnde dig",
+        "followed_thread": "{actor} svarade i en tråd som du följer",
+        "new_message": "{actor} publicerade ett nytt meddelande",
+        "activity": "{actor} skickade en avisering till dig",
+        "incoming_call": "{actor} startade ett samtal",
+        "room_invitation": "{actor} bjöd in dig till ett rum"
       }
     },
-    "sign_out": {
-      "title": "Logga ut",
-      "current_server": "Aktuell server",
-      "all_servers": "Alla servrar",
-      "description": "Logga ut endast från den valda servern, eller koppla bort varje server från den här klienten."
-    },
     "overview": {
-      "title": "Översikt"
+      "title": "Översikt",
+      "welcome_title": "Välkommen",
+      "happening_now": "Händer nu",
+      "call_participants_count": {
+        "one": "{count} person i samtalet",
+        "other": "{count} personer i samtalet"
+      },
+      "catch_up": "Ikapp",
+      "catch_up_unread": "Olästa meddelanden",
+      "neighbors": "Grannar",
+      "open_neighbor": "Öppna {server}",
+      "view_neighbor": "Hitta {server} i serverkatalogen",
+      "setup": {
+        "title": "Slutför konfigurationen av din server",
+        "missing": "Saknas fortfarande: {items}.",
+        "edit_profile": "Redigera serverprofil",
+        "hide": "Dölj konfigurationspåminnelsen",
+        "items": {
+          "logo": "logotyp",
+          "banner": "banner",
+          "description": "beskrivning",
+          "welcome_message": "välkomstmeddelande"
+        }
+      }
     },
     "server_nav": {
       "back_to_server": "Tillbaka till servern",
@@ -44,22 +78,50 @@
       "administration": "Serveradministration"
     },
     "user_menu": {
+      "edit_profile": "Redigera profil",
       "profile": "Användarprofil",
-      "send_message": "Skicka meddelande",
+      "send_message": "Öppna konversation",
       "view_profile": "Visa profil",
       "profile_requires_direct_message": "Ett direktmeddelande krävs för att visa den här profilen.",
       "manage_bot": "Hantera bot",
       "view_in_admin": "Visa i serveradministrationen",
       "copy_user_id": "Kopiera användar-ID"
     },
+    "server_info": {
+      "title": "Serverinformation",
+      "details": "Serveruppgifter"
+    },
+    "compatibility": {
+      "older_frontend": "Din app stöder inte alla funktioner på den här servern",
+      "frontend_upgrade": "Du använder appversion {version}. Uppdatera appen eller be administratören för servern som tillhandahåller appen att uppdatera den. Tillgång till funktioner beror också på serverinställningar och dina behörigheter.",
+      "frontend_requires": "Kräver appversion {version} eller senare",
+      "title": "Kompatibilitet",
+      "view": "Visa kompatibilitet",
+      "limited": "Äldre serverversion",
+      "supported": "Inga kända kompatibilitetsproblem",
+      "affected": "Berörda funktioner",
+      "requires": "Kräver {version} eller senare",
+      "thread_views_title": "Trådvyer har begränsat stöd",
+      "thread_views_description": "Följda trådar och trådar som du har startat kanske inte visas separat på den här servern.",
+      "independent_slow_mode_title": "Oberoende långsamt läge är inte tillgängligt",
+      "independent_slow_mode_description": "Den här servern använder en gemensam väntetid för kanalmeddelanden och trådsvar.",
+      "upgrade": "Be serveradministratören att uppgradera till {version} eller senare för fullt stöd.",
+      "background_jobs_title": "Bakgrundsjobb är inte tillgängliga",
+      "background_jobs_description": "Den här servern kan inte visa eller försöka igen med bakgrundsjobb i serverinställningarna.",
+      "shield_role_selection_title": "Rollval i privilegierat läge",
+      "shield_role_selection_description": "Den här servern aktiverar alla tillgängliga rättigheter samtidigt."
+    },
     "server_gutter": {
+      "move_up": "Flytta upp",
+      "move_down": "Flytta ned",
       "add_server": "Lägg till server",
-      "log_in": "Logga in på den här servern",
-      "sign_out": "Logga ut från den här servern",
+      "log_in": "Logga in på servern",
+      "sign_out": "Logga ut från servern",
       "version": "Version {version}",
       "unreachable": "Servern kan inte nås",
       "connection_unavailable": "Anslutningen är inte tillgänglig",
-      "compatibility_server_too_old": "Den här servern måste uppgraderas till Chatto 0.5 eller senare innan appen kan ansluta.",
+      "protocol_unsupported": "Servern stöder inte det realtidsprotokoll som appen använder.",
+      "compatibility_server_too_old": "Den här servern måste uppgraderas till Chatto {version} eller senare innan appen kan ansluta.",
       "compatibility_unknown": "Den här appen kan inte avgöra kompatibiliteten utifrån serverversionen.",
       "go_to_notifications_count": {
         "one": "Gå till {count} avisering",
@@ -70,7 +132,13 @@
       "notifications_count": {
         "one": "{count} avisering",
         "other": "{count} aviseringar"
-      }
+      },
+      "sign_out_this_device": "Den här enheten",
+      "sign_out_all_devices": "Alla enheter och appar",
+      "sign_out_this_prompt": "Bara den här sessionen avslutas. Dina andra enheter och appar förblir inloggade.",
+      "sign_out_failed": "Det gick inte att logga ut från den här servern. Försök igen.",
+      "sign_out_all_auth_required": "Logga in igen för att logga ut andra enheter och appar.",
+      "sign_out_all_prompt": "Du loggas ut från den här servern på den här enheten och alla andra enheter och appar."
     },
     "server_unavailable": {
       "too_old_title": "Servern behöver uppgraderas",
@@ -88,9 +156,16 @@
       "body": "Logga in för att läsa och skicka meddelanden på den här servern."
     },
     "threads": {
-      "title": "Mina trådar",
-      "subtitle": "Trådar du följer",
-      "list_title": "Följda trådar",
+      "sort_label": "Sortera trådar",
+      "sort_activity": "Aktivitet",
+      "sort_created": "Ålder",
+      "tab_started": "Mina",
+      "tab_followed": "Följda",
+      "tab_label": "Trådvy",
+      "empty_mine_title": "Inga trådar startade av dig",
+      "empty_mine_body": "Trådar som du startar och följer visas här.",
+      "title": "Trådar",
+      "subtitle": "Ny aktivitet i dina trådar",
       "filter_label": "Filtertrådar",
       "filter_all": "Alla",
       "filter_unread": "Oläst",
@@ -109,11 +184,12 @@
       }
     },
     "profile": {
+      "verified_identities": "Verifierade identiteter",
       "title": "Profil",
       "fallback_title": "Profil",
       "not_found": "Användaren hittades inte",
       "bot": "Bot",
-      "local_time": "{time} lokal tid ({zone})",
+      "local_time": "{time} lokal tid",
       "permissions": {
         "title": "Vad den kan göra",
         "empty": "Inga aktiva behörigheter är synliga för dig.",
@@ -138,7 +214,40 @@
         "manage_messages": "Hantera meddelanden"
       },
       "owned_by": "Ägs av",
-      "open_card": "Öppna profilkortet för {name}"
+      "time_offset": {
+        "ahead": "{offset} före dig",
+        "behind": "{offset} efter dig",
+        "same": "Samma tid som du"
+      },
+      "member_since": "Medlem sedan {date}",
+      "roles": "Roller",
+      "details": "Detaljer",
+      "actions": "Åtgärder"
+    },
+    "management_nav": {
+      "general": "Allmänt",
+      "neighbors": "Grannar",
+      "members": "Medlemmar",
+      "rooms": "Rum",
+      "moderation": "Moderering",
+      "roles": "Roller",
+      "permissions": "Behörigheter",
+      "security": "Säkerhet",
+      "event_log": "Händelselogg",
+      "system": "System",
+      "back_to_server": "Återgå till servern",
+      "invites": "Inbjudningar",
+      "registration": "Registrering",
+      "jobs": "Jobb"
+    },
+    "owner_welcome": {
+      "title": "Din server är klar",
+      "intro": "Du är ägare till den här servern. För att skydda ditt konto är dina ägarbehörigheter avstängda vid vanlig användning.",
+      "shield_active": "Privilegierat läge är på de närmaste 15 minuterna, så du kan konfigurera din server nu. Slå på det igen senare med sköldknappen bredvid ditt namn.",
+      "shield_inactive": "Aktivera privilegierat läge med sköldknappen bredvid ditt namn för att konfigurera din server. Det är på i 15 minuter.",
+      "shield_failed": "Privilegierat läge kunde inte aktiveras.",
+      "next_steps": "Nästa steg",
+      "continue_setup": "Fortsätt konfigurera"
     }
   }
 }

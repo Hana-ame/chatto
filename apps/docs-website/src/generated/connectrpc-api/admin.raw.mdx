@@ -24,8 +24,9 @@ Provides server diagnostics for the admin system page.
 
 ### GetSystemInfo
 
-Returns broker, JetStream, and projection diagnostics. Requires the
-server owner role.
+Returns broker, JetStream, projection, and LiveKit diagnostics. Requires
+the server owner role. The call checks the LiveKit server API, so it can
+take up to five seconds when LiveKit does not reply.
 
 ```http
 POST /api/connect/chatto.admin.v1.AdminDiagnosticsService/GetSystemInfo
@@ -51,6 +52,7 @@ Owner-only operational diagnostics for the Chatto server.
 | `asset_cleanup` | [`AdminAssetCleanupStatus`](#chatto-admin-v1-AdminAssetCleanupStatus) | Recoverable physical deletion worker health. |
 | `durable_workers` | repeated [`AdminDurableWorkerStatus`](#chatto-admin-v1-AdminDurableWorkerStatus) | Known durable worker queues and their current broker-derived health. |
 | `projections_available` | `optional bool` | Whether projection diagnostics were collected successfully. |
+| `livekit` | [`AdminLiveKitStatus`](#chatto-admin-v1-AdminLiveKitStatus) | LiveKit voice and video call setup diagnostics. |
 
 
 <a id="chatto-admin-v1-AdminEventLogService"></a>
@@ -161,58 +163,60 @@ Result of reading one durable EVT entry.
 | `entry` | [`AdminEventLogEntry`](#chatto-admin-v1-AdminEventLogEntry) | Requested event-log entry. |
 
 
-<a id="chatto-admin-v1-AdminInviteLinkService"></a>
+<a id="chatto-admin-v1-AdminInvitationCodeService"></a>
 
-## AdminInviteLinkService
+## AdminInvitationCodeService
 
-Manages the invite links used for invite-only account admission.
+Issues and manages registration codes. user.invite permits access to own codes.
+Effective user.manage-invites permits access to all codes.
+External systems can issue codes with an authorized API credential.
 
-<a id="chatto-admin-v1-AdminInviteLinkService-ListInviteLinks"></a>
+<a id="chatto-admin-v1-AdminInvitationCodeService-ListInvitationCodes"></a>
 
-### ListInviteLinks
+### ListInvitationCodes
 
-Lists invite links. Requires user.invite.
+Lists visible current and historical codes. Pagination and totals include only visible codes.
 
 ```http
-POST /api/connect/chatto.admin.v1.AdminInviteLinkService/ListInviteLinks
+POST /api/connect/chatto.admin.v1.AdminInvitationCodeService/ListInvitationCodes
 ```
 
-<a id="chatto-admin-v1-ListInviteLinksRequest"></a>
+<a id="chatto-admin-v1-ListInvitationCodesRequest"></a>
 
-#### Input: ListInviteLinksRequest
+#### Input: ListInvitationCodesRequest
 
-Requests a page of invite links, newest first.
+Lists codes newest first, with ID as the tie-breaker.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `page` | `chatto.api.v1.PageRequest` | Defaults to 20 results when absent or limit is zero. Maximum: 100. |
+| `page` | `chatto.api.v1.PageRequest` | Default limit: 20. Maximum: 100. |
 
 
-<a id="chatto-admin-v1-ListInviteLinksResponse"></a>
+<a id="chatto-admin-v1-ListInvitationCodesResponse"></a>
 
-#### Result: ListInviteLinksResponse
+#### Result: ListInvitationCodesResponse
 
 No message description provided.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `invite_links` | repeated [`InviteLink`](#chatto-admin-v1-InviteLink) | No field description provided. |
+| `invitation_codes` | repeated [`InvitationCode`](#chatto-admin-v1-InvitationCode) | No field description provided. |
 | `page` | `chatto.api.v1.PageInfo` | No field description provided. |
 
 
-<a id="chatto-admin-v1-AdminInviteLinkService-GetInviteLink"></a>
+<a id="chatto-admin-v1-AdminInvitationCodeService-GetInvitationCode"></a>
 
-### GetInviteLink
+### GetInvitationCode
 
-Gets one invite link. Returns NOT_FOUND when it does not exist. Requires user.invite.
+Reads a code by ID. Returns NOT_FOUND for an unknown or inaccessible ID.
 
 ```http
-POST /api/connect/chatto.admin.v1.AdminInviteLinkService/GetInviteLink
+POST /api/connect/chatto.admin.v1.AdminInvitationCodeService/GetInvitationCode
 ```
 
-<a id="chatto-admin-v1-GetInviteLinkRequest"></a>
+<a id="chatto-admin-v1-GetInvitationCodeRequest"></a>
 
-#### Input: GetInviteLinkRequest
+#### Input: GetInvitationCodeRequest
 
 No message description provided.
 
@@ -221,63 +225,64 @@ No message description provided.
 | `id` | `string` | No field description provided. |
 
 
-<a id="chatto-admin-v1-GetInviteLinkResponse"></a>
+<a id="chatto-admin-v1-GetInvitationCodeResponse"></a>
 
-#### Result: GetInviteLinkResponse
-
-No message description provided.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `invite_link` | [`InviteLink`](#chatto-admin-v1-InviteLink) | No field description provided. |
-
-
-<a id="chatto-admin-v1-AdminInviteLinkService-CreateInviteLink"></a>
-
-### CreateInviteLink
-
-Creates an invite link. Requires user.invite.
-
-```http
-POST /api/connect/chatto.admin.v1.AdminInviteLinkService/CreateInviteLink
-```
-
-<a id="chatto-admin-v1-CreateInviteLinkRequest"></a>
-
-#### Input: CreateInviteLinkRequest
-
-Creates an invite link. Absent constraints mean unlimited uses and no expiry.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `max_uses` | `optional uint32` | No field description provided. |
-| `expires_at` | `google.protobuf.Timestamp` | No field description provided. |
-
-
-<a id="chatto-admin-v1-CreateInviteLinkResponse"></a>
-
-#### Result: CreateInviteLinkResponse
+#### Result: GetInvitationCodeResponse
 
 No message description provided.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `invite_link` | [`InviteLink`](#chatto-admin-v1-InviteLink) | No field description provided. |
+| `invitation_code` | [`InvitationCode`](#chatto-admin-v1-InvitationCode) | No field description provided. |
 
 
-<a id="chatto-admin-v1-AdminInviteLinkService-RevokeInviteLink"></a>
+<a id="chatto-admin-v1-AdminInvitationCodeService-CreateInvitationCode"></a>
 
-### RevokeInviteLink
+### CreateInvitationCode
 
-Permanently revokes an invite link while retaining its audit history. Requires user.invite.
+Creates a code that expires seven days after creation for every caller.
+Not idempotent: retrying creates another code.
 
 ```http
-POST /api/connect/chatto.admin.v1.AdminInviteLinkService/RevokeInviteLink
+POST /api/connect/chatto.admin.v1.AdminInvitationCodeService/CreateInvitationCode
 ```
 
-<a id="chatto-admin-v1-RevokeInviteLinkRequest"></a>
+<a id="chatto-admin-v1-CreateInvitationCodeRequest"></a>
 
-#### Input: RevokeInviteLinkRequest
+#### Input: CreateInvitationCodeRequest
+
+Creates one single-use code. The server sets expiry to seven days after creation.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `note` | `string` | Optional plain-text note, up to 250 Unicode characters. Surrounding whitespace is removed. Visible to the creator and invitation managers; it does not bind the code to a recipient. |
+
+
+<a id="chatto-admin-v1-CreateInvitationCodeResponse"></a>
+
+#### Result: CreateInvitationCodeResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `invitation_code` | [`InvitationCode`](#chatto-admin-v1-InvitationCode) | No field description provided. |
+
+
+<a id="chatto-admin-v1-AdminInvitationCodeService-RevokeInvitationCode"></a>
+
+### RevokeInvitationCode
+
+Revokes a code without deleting its history. Repeating revocation is safe.
+Returns NOT_FOUND for an unknown or inaccessible ID.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminInvitationCodeService/RevokeInvitationCode
+```
+
+<a id="chatto-admin-v1-RevokeInvitationCodeRequest"></a>
+
+#### Input: RevokeInvitationCodeRequest
 
 No message description provided.
 
@@ -286,15 +291,156 @@ No message description provided.
 | `id` | `string` | No field description provided. |
 
 
-<a id="chatto-admin-v1-RevokeInviteLinkResponse"></a>
+<a id="chatto-admin-v1-RevokeInvitationCodeResponse"></a>
 
-#### Result: RevokeInviteLinkResponse
+#### Result: RevokeInvitationCodeResponse
 
 No message description provided.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `invite_link` | [`InviteLink`](#chatto-admin-v1-InviteLink) | No field description provided. |
+| `invitation_code` | [`InvitationCode`](#chatto-admin-v1-InvitationCode) | No field description provided. |
+
+
+<a id="chatto-admin-v1-AdminJobService"></a>
+
+## AdminJobService
+
+Administrative background-job inspection and recovery.
+
+<a id="chatto-admin-v1-AdminJobService-ListJobs"></a>
+
+### ListJobs
+
+Lists jobs. Requires effective server.manage.
+This call does not subscribe or poll; callers refresh explicitly.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminJobService/ListJobs
+```
+
+<a id="chatto-admin-v1-ListJobsRequest"></a>
+
+#### Input: ListJobsRequest
+
+Request for a bounded page. Jobs are ordered by last update, newest first.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `page_size` | `uint32` | Page size: zero selects 50; the maximum is 200. |
+| `cursor` | `string` | Opaque cursor returned by the previous page, bound to this viewer and status filter. Empty starts at the newest job. |
+| `status` | [`JobStatus`](#chatto-admin-v1-JobStatus) | Returns only jobs in this state. Unspecified returns every job. |
+
+
+<a id="chatto-admin-v1-ListJobsResponse"></a>
+
+#### Result: ListJobsResponse
+
+A live page, not an atomic snapshot. Refresh to see state changes and new work.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `jobs` | repeated [`Job`](#chatto-admin-v1-Job) | Current summaries. |
+| `next_cursor` | `string` | Cursor for the next page. Empty when there are no more jobs in this traversal. |
+
+
+<a id="chatto-admin-v1-AdminJobService-GetJob"></a>
+
+### GetJob
+
+Gets a job. Requires effective server.manage.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminJobService/GetJob
+```
+
+<a id="chatto-admin-v1-GetJobRequest"></a>
+
+#### Input: GetJobRequest
+
+Request for one job.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Required stable job ID. |
+
+
+<a id="chatto-admin-v1-GetJobResponse"></a>
+
+#### Result: GetJobResponse
+
+Current job summary.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `job` | [`Job`](#chatto-admin-v1-Job) | Requested job. |
+
+
+<a id="chatto-admin-v1-AdminJobService-RetryJob"></a>
+
+### RetryJob
+
+Retries a failed job. Requires effective server.manage.
+Returns FAILED_PRECONDITION for active, successful, or expired jobs.
+A lost response does not cancel an accepted retry. Read the job before retrying.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminJobService/RetryJob
+```
+
+<a id="chatto-admin-v1-RetryJobRequest"></a>
+
+#### Input: RetryJobRequest
+
+Request to start a new attempt budget for a failed, unexpired job.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Required stable job ID. Concurrent requests cannot queue two generations. |
+| `version` | `string` | Version from the failed Job. Rejects stale actions even if a newer budget has already failed. It is not a request ID or a storage coordinate. |
+
+
+<a id="chatto-admin-v1-RetryJobResponse"></a>
+
+#### Result: RetryJobResponse
+
+Accepted retry. The worker can have started before this response arrives.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `job` | [`Job`](#chatto-admin-v1-Job) | Job after durable retry acceptance. |
+
+
+<a id="chatto-admin-v1-AdminJobService-DeleteJob"></a>
+
+### DeleteJob
+
+Deletes a failed job. Requires effective server.manage.
+The work of the job is abandoned and cannot be retried later. Returns
+FAILED_PRECONDITION when the job is not failed or changed after the caller
+read it, and NOT_FOUND when it is already deleted.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminJobService/DeleteJob
+```
+
+<a id="chatto-admin-v1-DeleteJobRequest"></a>
+
+#### Input: DeleteJobRequest
+
+Request to delete a failed job, for example one that can never succeed.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Required stable job ID. |
+| `version` | `string` | Version from the failed Job. Rejects the request when the job changed after the caller read it, for example through a retry. |
+
+
+<a id="chatto-admin-v1-DeleteJobResponse"></a>
+
+#### Result: DeleteJobResponse
+
+The job is deleted.
 
 
 <a id="chatto-admin-v1-AdminRoleService"></a>
@@ -307,10 +453,9 @@ Provides authenticated role reads and administrative role definition changes.
 
 ### ListRoles
 
-Lists the role catalog including permission arrays as a finite snapshot.
-Requires an authenticated user. This intentionally includes permission
-arrays for clients that need to show a user's assigned roles and their
-effects; use chatto.api.v1.RoleService for lightweight catalog rendering.
+Lists role metadata, optional totals, and viewer capabilities as a finite
+snapshot. Requires an authenticated user. Read permission decisions through
+AdminPermissionService; use chatto.api.v1.RoleService for public metadata.
 
 ```http
 POST /api/connect/chatto.admin.v1.AdminRoleService/ListRoles
@@ -430,6 +575,7 @@ Request to create a role.
 | `display_name` | `string` | Display name shown in admin and mention UIs. |
 | `description` | `string` | Optional role description. |
 | `pingable` | `bool` | Whether messages may notify users assigned to this role. |
+| `requires_shield_mode` | `bool` | Grants from this role require explicit selection in Shield Mode. |
 
 
 <a id="chatto-admin-v1-CreateRoleResponse"></a>
@@ -465,7 +611,8 @@ Request to update role metadata.
 | `display_name` | `optional string` | Display name shown in admin and mention UIs, when changing it. |
 | `description` | `optional string` | Role description, when changing it. Empty clears the description. |
 | `pingable` | `optional bool` | Whether messages may notify users assigned to this role, when changing it. |
-| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: display_name, description, pingable. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. |
+| `requires_shield_mode` | `optional bool` | Grants from this role require explicit selection in Shield Mode. |
+| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: display_name, description, pingable, requires_shield_mode. Omit to infer populated fields. A wildcard selects all metadata fields and includes requires_shield_mode only when its value is supplied. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. |
 
 
 <a id="chatto-admin-v1-UpdateRoleResponse"></a>
@@ -659,6 +806,41 @@ Batch server-admin member response.
 | `roles` | `repeated chatto.api.v1.Role` | Public roles for display-name lookup. |
 
 
+<a id="chatto-admin-v1-AdminUserService-GetUserRoleAssignments"></a>
+
+### GetUserRoleAssignments
+
+Gets explicit roles and current assignment limits for one human user.
+Requires effective role.assign;
+admin.view-users is not required. Returns NOT_FOUND for an unknown or
+deleted user, and FAILED_PRECONDITION for a bot account.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminUserService/GetUserRoleAssignments
+```
+
+<a id="chatto-admin-v1-GetUserRoleAssignmentsRequest"></a>
+
+#### Input: GetUserRoleAssignmentsRequest
+
+Request role assignments without administrative account details.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_id` | `string` | Required stable ID of a human user. |
+
+
+<a id="chatto-admin-v1-GetUserRoleAssignmentsResponse"></a>
+
+#### Result: GetUserRoleAssignmentsResponse
+
+Current role assignments and limits for the requested user.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `assignments` | [`UserRoleAssignments`](#chatto-admin-v1-UserRoleAssignments) | Requested assignment state. Resolve role metadata with RoleService. |
+
+
 <a id="chatto-admin-v1-AdminUserService-AssignRole"></a>
 
 ### AssignRole
@@ -820,6 +1002,47 @@ Request to delete a user account as a server-admin action.
 Result of deleting a user account.
 
 
+<a id="chatto-admin-v1-AdminUserService-SetUserDeactivated"></a>
+
+### SetUserDeactivated
+
+Deactivates or reactivates a human or bot account. Requires
+user.manage-accounts. The caller cannot target their own account or an
+owner account.
+Deactivation invalidates existing sessions within one minute in the worst
+case and prevents sign-in. For a bot, it also rejects its API keys and
+incoming webhooks.
+Reactivation permits new sign-ins; old sessions remain invalid. A
+reactivated bot can use its retained API keys and webhooks again.
+Repeating the current state succeeds without changing it.
+
+```http
+POST /api/connect/chatto.admin.v1.AdminUserService/SetUserDeactivated
+```
+
+<a id="chatto-admin-v1-SetUserDeactivatedRequest"></a>
+
+#### Input: SetUserDeactivatedRequest
+
+Set account access without deleting user data.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_id` | `string` | No field description provided. |
+| `deactivated` | `bool` | No field description provided. |
+
+
+<a id="chatto-admin-v1-SetUserDeactivatedResponse"></a>
+
+#### Result: SetUserDeactivatedResponse
+
+No message description provided.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `member` | [`AdminMember`](#chatto-admin-v1-AdminMember) | Updated administrative member record. |
+
+
 <a id="chatto-admin-v1-AdminOAuthClientService"></a>
 
 ## AdminOAuthClientService
@@ -912,7 +1135,7 @@ Replaces the administrative policy for one OAuth client.
 | --- | --- | --- |
 | `client_id` | `string` | Exact CIMD URL or built-in application URI. |
 | `policy` | [`OauthClientPolicy`](#chatto-admin-v1-OauthClientPolicy) | New complete policy value. Default removes any trusted or blocked label. |
-| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: policy. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. |
+| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: policy. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. A selected absent policy resets to DEFAULT. An explicit UNSPECIFIED value is also a reset when policy is selected by the mask. |
 
 
 <a id="chatto-admin-v1-UpdateOAuthClientPolicyResponse"></a>
@@ -931,10 +1154,10 @@ Returns the OAuth client with its updated policy.
 ## AdminPermissionService
 
 Provides permission reads and admin permission writes.
-Matrix and decision pages use the same scope order: SERVER, DM, then each GROUP
-followed by its ROOM scopes. Groups and rooms within each group use ascending
-resource IDs. Only requested scopes are evaluated.
-Pages are live reads; layout or visibility changes can shift offsets. Keep the
+Matrices return all matching scopes. Decision lists return scope pages.
+Both use the order SERVER, DM, then each GROUP followed by its ROOM scopes.
+Groups and rooms follow the configured sidebar order. Only matching scopes are evaluated.
+Decision pages are live reads; layout or visibility changes can shift offsets. Keep the
 same filters on each request and advance by the number of returned scopes.
 A scope filter of DM selects DM even when include_direct_message_scope is false.
 
@@ -976,7 +1199,7 @@ Response containing a role-permission tier matrix.
 
 ### GetRolePermissionMatrix
 
-Gets one page of a role's permission matrix. Requires role.manage. Returns
+Gets a complete role permission matrix. Requires role.manage. Returns
 NOT_FOUND when the role does not exist.
 
 ```http
@@ -993,8 +1216,7 @@ Request one role's permission matrix.
 | --- | --- | --- |
 | `role_name` | `string` | Stable role name. |
 | `include_direct_message_scope` | `bool` | Include the direct-message scope column. Defaults to false so an older client does not receive a scope kind that it cannot interpret. |
-| `page` | `chatto.api.v1.PageRequest` | Scope page. Default 20 scopes, maximum 100. Offsets count scopes, not decisions. |
-| `scope` | [`PermissionScope`](#chatto-admin-v1-PermissionScope) | Optional exact scope filter. Missing or inaccessible scopes produce an empty page. SERVER and DM require an empty ID; GROUP and ROOM require an ID. |
+| `scope` | [`PermissionScope`](#chatto-admin-v1-PermissionScope) | Optional exact scope filter. Omit to read all scopes. Missing or inaccessible scopes produce an empty matrix. SERVER and DM require an empty ID; GROUP and ROOM require an ID. |
 
 
 <a id="chatto-admin-v1-GetRolePermissionMatrixResponse"></a>
@@ -1006,7 +1228,6 @@ Response containing one role's permission matrix.
 | Field | Type | Description |
 | --- | --- | --- |
 | `matrix` | [`RolePermissionMatrix`](#chatto-admin-v1-RolePermissionMatrix) | Requested matrix. |
-| `page` | `chatto.api.v1.PageInfo` | Total matching scopes and whether another scope page exists. |
 
 
 <a id="chatto-admin-v1-AdminPermissionService-ListRolePermissionDecisions"></a>
@@ -1052,7 +1273,7 @@ Resource-oriented permission decisions for one role.
 
 ### GetUserPermissionMatrix
 
-Gets one page of a user's permission matrix. Human targets require
+Gets a complete user permission matrix. Human targets require
 user.manage-permissions; bot targets require ownership or bot.manage.
 Returns NOT_FOUND when the user does not exist.
 
@@ -1070,8 +1291,7 @@ Request one user's permission matrix.
 | --- | --- | --- |
 | `user_id` | `string` | User ID. |
 | `include_direct_message_scope` | `bool` | Include the direct-message scope column. Defaults to false so an older client does not receive a scope kind that it cannot interpret. |
-| `page` | `chatto.api.v1.PageRequest` | Scope page. Default 20 scopes, maximum 100. Offsets count scopes, not decisions. |
-| `scope` | [`PermissionScope`](#chatto-admin-v1-PermissionScope) | Optional exact scope filter. Missing or inaccessible scopes produce an empty page. SERVER and DM require an empty ID; GROUP and ROOM require an ID. |
+| `scope` | [`PermissionScope`](#chatto-admin-v1-PermissionScope) | Optional exact scope filter. Omit to read all scopes. Missing or inaccessible scopes produce an empty matrix. SERVER and DM require an empty ID; GROUP and ROOM require an ID. |
 
 
 <a id="chatto-admin-v1-GetUserPermissionMatrixResponse"></a>
@@ -1083,7 +1303,6 @@ Response containing one user's permission matrix.
 | Field | Type | Description |
 | --- | --- | --- |
 | `matrix` | [`UserPermissionMatrix`](#chatto-admin-v1-UserPermissionMatrix) | Requested matrix. |
-| `page` | `chatto.api.v1.PageInfo` | Total matching scopes and whether another scope page exists. |
 
 
 <a id="chatto-admin-v1-AdminPermissionService-ListUserPermissionDecisions"></a>
@@ -1748,7 +1967,7 @@ settings.
 
 ### GetServerConfig
 
-Gets runtime-editable server profile settings. This RPC requires
+Gets runtime-editable server settings. This RPC requires
 server.manage.
 
 ```http
@@ -1759,18 +1978,18 @@ POST /api/connect/chatto.admin.v1.AdminServerService/GetServerConfig
 
 #### Input: GetServerConfigRequest
 
-Request server profile settings.
+Request runtime-editable server settings; requires server.manage.
 
 
 <a id="chatto-admin-v1-GetServerConfigResponse"></a>
 
 #### Result: GetServerConfigResponse
 
-Server profile settings plus effective public branding.
+Server settings plus effective public branding.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `config` | [`ServerConfig`](#chatto-admin-v1-ServerConfig) | Runtime-editable server profile settings. |
+| `config` | [`ServerConfig`](#chatto-admin-v1-ServerConfig) | Runtime-editable server settings. |
 | `public_profile` | `chatto.api.v1.ServerPublicProfile` | Effective public server profile and branding. |
 
 
@@ -1778,7 +1997,7 @@ Server profile settings plus effective public branding.
 
 ### UpdateServerConfig
 
-Updates runtime-editable server profile settings. This RPC requires
+Updates runtime-editable server settings. This RPC requires
 server.manage.
 
 ```http
@@ -1789,7 +2008,7 @@ POST /api/connect/chatto.admin.v1.AdminServerService/UpdateServerConfig
 
 #### Input: UpdateServerConfigRequest
 
-Request to update runtime-editable server profile settings.
+Request to update runtime-editable server settings; requires server.manage.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -1797,19 +2016,20 @@ Request to update runtime-editable server profile settings.
 | `description` | `optional string` | Optional short server description for OG link-preview metadata. Set to empty string to clear. |
 | `motd` | `optional string` | Optional message of the day for the header. Set to empty string to clear. |
 | `welcome_message` | `optional string` | Optional welcome message shown on the login page. Set to empty string to clear. |
-| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: server_name, description, motd, welcome_message. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. |
+| `registration` | [`RegistrationSettingsUpdate`](#chatto-admin-v1-RegistrationSettingsUpdate) | Partial account creation settings; requires server.manage. |
+| `update_mask` | `google.protobuf.FieldMask` | Editable fields to apply or reset: server_name, description, motd, welcome_message, registration.admission. Omit to infer populated fields; * selects all editable fields. An explicit empty mask is invalid. Unselected values are ignored. Selected absent values reset the field to its default, subject to field validation. |
 
 
 <a id="chatto-admin-v1-UpdateServerConfigResponse"></a>
 
 #### Result: UpdateServerConfigResponse
 
-Result of updating runtime-editable server profile settings.
+Result of updating runtime-editable server settings.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `public_profile` | `chatto.api.v1.ServerPublicProfile` | Updated public server profile and branding. |
-| `config` | [`ServerConfig`](#chatto-admin-v1-ServerConfig) | Updated runtime-editable server profile settings. |
+| `config` | [`ServerConfig`](#chatto-admin-v1-ServerConfig) | Updated runtime-editable server settings. |
 
 
 <a id="chatto-admin-v1-AdminServerService-UploadServerLogo"></a>
@@ -2233,6 +2453,35 @@ Broker-derived health for one known durable worker queue.
 
 
 
+<a id="chatto-admin-v1-AdminLiveKitStatus"></a>
+
+### AdminLiveKitStatus
+
+LiveKit voice and video call setup as seen by the Chatto server that
+handled the request. The response never includes the API secret or the
+webhook signing secret.
+
+Chatto calls the LiveKit server API once for each request to check
+reachability and credentials. Webhook times come from the memory of the
+Chatto server that handled the request. They reset when that server
+restarts, and other servers in a cluster keep their own times.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `enabled` | `bool` | Whether `livekit.enabled` is set. |
+| `configured` | `bool` | Whether LiveKit is enabled and the URL, API key, and API secret are all set. |
+| `url` | `string` | Configured LiveKit server URL that clients connect to. |
+| `api_key` | `string` | Configured LiveKit API key. This is an identifier, not a secret. |
+| `separate_webhook_key` | `bool` | Whether webhooks use a signing key that differs from `api_key`. |
+| `webhook_url` | `string` | URL that LiveKit must send webhooks to. Empty when the public server URL is not set. |
+| `connection_state` | [`AdminLiveKitConnectionState`](#chatto-admin-v1-AdminLiveKitConnectionState) | Result of the LiveKit server API check. |
+| `connection_error` | `string` | Error detail when the check fails. Never contains secrets. |
+| `insecure_url` | `bool` | True when `url` uses unencrypted `ws://` or `http://` and the public server URL host is not a loopback address or a `.localhost` name. |
+| `last_webhook_at` | `google.protobuf.Timestamp` | Time of the last webhook with a valid signature that this server received. |
+| `last_rejected_webhook_at` | `google.protobuf.Timestamp` | Time of the last webhook that this server rejected because of an invalid signature. |
+
+
+
 <a id="chatto-admin-v1-AdminNatsConsumerInfo"></a>
 
 ### AdminNatsConsumerInfo
@@ -2333,10 +2582,15 @@ Event-sourced projection health and memory estimates.
 | `failed` | `bool` | Whether the projection failed. |
 | `failed_sequence` | `string` | Sequence that failed, when failed is true. |
 | `failure` | `string` | Failure message, when failed is true. |
-| `entry_count` | `int64` | Estimated number of entries held by the projection. |
+| `entry_count` | `int64` | Estimated number of entries held by the projection. Zero when the estimate did not finish in time, for example during a blocked commit. |
 | `estimated_bytes` | `int64` | Estimated memory used by the projection in bytes. |
 | `average_entry_bytes` | `int64` | Estimated average memory per entry in bytes. |
-| `metrics` | repeated [`AdminProjectionMetric`](#chatto-admin-v1-AdminProjectionMetric) | Projection-specific diagnostic metrics. |
+| `metrics` | repeated [`AdminProjectionMetric`](#chatto-admin-v1-AdminProjectionMetric) | Projection-specific diagnostic metrics. Empty when the estimate did not finish in time. |
+| `stalled` | `bool` | Whether pending events have had no committed progress for the stall threshold. An idle, caught-up projection is never stalled. |
+| `pending_seconds` | `optional double` | Seconds that pending events have had no committed progress. Unset when the projection is caught up. |
+| `current_operation` | `string` | Low-cardinality name of the work that runs now. Empty when idle. |
+| `current_operation_seconds` | `optional double` | Seconds that current_operation has run. Unset when idle. |
+| `last_commit_time` | `google.protobuf.Timestamp` | When the projection last committed progress in this replica. |
 
 
 
@@ -2404,24 +2658,46 @@ Filter for owner/auditor event-log inspection.
 
 
 
-<a id="chatto-admin-v1-InviteLink"></a>
+<a id="chatto-admin-v1-InvitationCode"></a>
 
-### InviteLink
+### InvitationCode
 
-An administrator-visible invite link. The link is a bearer capability and
-is returned only to callers with user.invite.
+Permission to create one account on an invite-only server. Anyone who holds
+the code can use it; it is not bound to an email address or recipient.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `id` | `string` | Durable identifier used for administrative operations. |
-| `link` | `string` | Fully qualified bearer URL. Anyone who has it can use the link while active. |
+| `id` | `string` | No field description provided. |
+| `code` | `string` | Recoverable capability, visible to its creator with user.invite or to invitation managers. Never log it. |
 | `created_by` | `string` | No field description provided. |
 | `created_at` | `google.protobuf.Timestamp` | No field description provided. |
-| `max_uses` | `optional uint32` | No field description provided. |
-| `expires_at` | `google.protobuf.Timestamp` | No field description provided. |
-| `use_count` | `uint32` | No field description provided. |
-| `status` | [`InviteLinkStatus`](#chatto-admin-v1-InviteLinkStatus) | No field description provided. |
+| `expires_at` | `google.protobuf.Timestamp` | Absent means no expiry. Revocation and successful account creation still invalidate the code. |
+| `status` | [`InvitationCodeStatus`](#chatto-admin-v1-InvitationCodeStatus) | No field description provided. |
 | `revoked_at` | `google.protobuf.Timestamp` | No field description provided. |
+| `note` | `string` | Optional creation-time note for the creator and invitation managers. Empty means no note. This does not restrict who can redeem the code. |
+
+
+
+<a id="chatto-admin-v1-Job"></a>
+
+### Job
+
+Safe administrative job summary. Content, credentials, and internal payloads
+are never returned. Requires effective server.manage.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Stable opaque job ID, preserved across manual retries. |
+| `type` | `string` | Registered work type: webhook, media, link_preview_media, asset_cleanup, branding_cleanup, call_key_cleanup, message_body_erasure, neighborhood_refresh, push_subscription_cleanup, runtime_credential_cleanup, user_key_shredding, notification_alert, or email. Clients can encounter future types. |
+| `status` | [`JobStatus`](#chatto-admin-v1-JobStatus) | Current execution state. |
+| `attempts` | `uint32` | Attempts since the job was accepted or last retried, including interrupted attempts. It can exceed max_attempts after interrupted attempts. |
+| `max_attempts` | `optional uint32` | Maximum automatic attempts in each generation. Absent when the job retries until it succeeds or fails permanently. |
+| `created_at` | `google.protobuf.Timestamp` | Initial durable acceptance time. |
+| `updated_at` | `google.protobuf.Timestamp` | Most recent state change. |
+| `next_attempt_at` | `google.protobuf.Timestamp` | Earliest next automatic attempt, when queued. |
+| `failure` | `string` | Safe failure category, without exception text or external response content. |
+| `retry` | optional [`JobRetryAvailability`](#chatto-admin-v1-JobRetryAvailability) | Current retry availability. Absence means the server did not report it. |
+| `version` | `string` | Opaque version of this job state. Send it unchanged when you retry or delete the job. Each state change gives a new version; a failed job keeps its version until it is retried or deleted. |
 
 
 
@@ -2429,13 +2705,17 @@ is returned only to callers with user.invite.
 
 ### AdminRole
 
-Role metadata plus administrative permission state.
+Role metadata plus optional administrative totals.
+Permission decisions are read through AdminPermissionService. Clients that
+used permissions or permission_denials must migrate to GetRolePermissionMatrix
+or ListRolePermissionDecisions. These reads require role.manage.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `role` | `chatto.api.v1.Role` | Public role metadata shared with ordinary role catalog reads. |
-| `permissions` | `repeated string` | Permissions granted by this role. |
-| `permission_denials` | `repeated string` | Permissions denied by this role. |
+| `member_count` | `optional uint64` | Active human members, including implicit membership for everyone. Reported by ListRoles only, for callers with role.manage or role.assign. |
+| `permission_grant_count` | `optional uint64` | Explicit permission grants across all scopes; excludes virtual owner access. Reported by ListRoles only, for callers with role.manage or role.assign. |
+| `permission_denial_count` | `optional uint64` | Explicit permission denials across all scopes. Reported by ListRoles only, for callers with role.manage or role.assign. |
 
 
 
@@ -2458,6 +2738,27 @@ admin/member metadata with visibility controlled by the service.
 | `last_login_change` | `google.protobuf.Timestamp` | Start of the current username-change cooldown, when visible and known. |
 | `user` | `chatto.api.v1.User` | Public identity fields for this user. |
 | `primary_verified_email` | `optional string` | Selected primary verified email visible to the caller. Absence can mean that no primary email exists or that the field is not visible. |
+| `deactivated` | `bool` | Deactivated accounts retain their data but cannot use the server. |
+| `viewer_can_change_deactivation` | `optional bool` | Whether the caller may deactivate or reactivate this account. Absent on servers that do not support account deactivation. |
+
+
+
+<a id="chatto-admin-v1-UserRoleAssignments"></a>
+
+### UserRoleAssignments
+
+Explicit role assignments and current assignment limits for one human user.
+This resource contains no account details. The implicit everyone role is
+omitted from all lists. List order is not significant. Limits are advisory:
+commands check current authority again. Read this resource again after an
+assignment, revocation, or permission change.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_id` | `string` | Target stable user ID. |
+| `role_names` | `repeated string` | Roles explicitly assigned to the target. |
+| `assignable_role_names` | `repeated string` | Roles within the caller's current grant authority. |
+| `revocable_role_names` | `repeated string` | Roles within the caller's current revoke authority for this target, including self-protection and configured-owner restrictions. A listed role need not currently be assigned. |
 
 
 
@@ -2524,7 +2825,7 @@ Matrix cell for one permission and scope.
 | `scope_id` | `string` | Scope ID matching PermissionMatrixScope.id. |
 | `override` | [`PermissionDecision`](#chatto-admin-v1-PermissionDecision) | Explicit decision at this scope. |
 | `effective` | [`PermissionDecision`](#chatto-admin-v1-PermissionDecision) | Effective decision at this scope. |
-| `allow_permitted` | `optional bool` | Whether an explicit allow may currently be stored for this target. Absent when no additional delegation ceiling applies. |
+| `allow_permitted` | `optional bool` | Whether the bot owner's assigned permissions allow this grant. Absent for other targets. |
 
 
 
@@ -2575,7 +2876,7 @@ One explicit decision encountered while explaining a permission.
 
 ### RolePermissionMatrix
 
-Permission matrix for one role within a scope page.
+Complete permission matrix for one role at the matching scopes.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -2649,7 +2950,7 @@ Role permission matrix for one tier.
 
 ### UserPermissionMatrix
 
-Permission matrix for one user within a scope page.
+Complete permission matrix for one user at the matching scopes.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -2716,11 +3017,35 @@ One server advertised in the public Neighbor directory.
 
 
 
+<a id="chatto-admin-v1-RegistrationSettings"></a>
+
+### RegistrationSettings
+
+Account creation settings. Admission applies to direct signup and new SSO accounts.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `admission` | `chatto.api.v1.AccountCreationPolicy` | Effective policy. OPEN permits signup without an invitation. |
+
+
+
+<a id="chatto-admin-v1-RegistrationSettingsUpdate"></a>
+
+### RegistrationSettingsUpdate
+
+Partial registration update. Unselected fields stay unchanged.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `admission` | `optional chatto.api.v1.AccountCreationPolicy` | Unspecified or a selected absent value resets admission to OPEN. |
+
+
+
 <a id="chatto-admin-v1-ServerConfig"></a>
 
 ### ServerConfig
 
-Runtime-editable server profile settings.
+Runtime-editable server settings.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -2728,6 +3053,7 @@ Runtime-editable server profile settings.
 | `description` | `string` | Short server description for OG link-preview metadata. |
 | `motd` | `string` | Message of the day for the authenticated header. |
 | `welcome_message` | `string` | Welcome message shown on the login page. |
+| `registration` | [`RegistrationSettings`](#chatto-admin-v1-RegistrationSettings) | Settings for new self-service accounts. |
 
 
 
@@ -2768,19 +3094,64 @@ Operator-facing state derived from a durable consumer.
 | `ADMIN_DURABLE_WORKER_HEALTH_UNAVAILABLE` | `6` | The required consumer is unavailable. |
 
 
-<a id="chatto-admin-v1-InviteLinkStatus"></a>
+<a id="chatto-admin-v1-AdminLiveKitConnectionState"></a>
 
-### InviteLinkStatus
+### AdminLiveKitConnectionState
 
-Current lifecycle state of an invite link.
+Result of the LiveKit server API check.
 
 | Name | Number | Description |
 | --- | --- | --- |
-| `INVITE_LINK_STATUS_UNSPECIFIED` | `0` | No value description provided. |
-| `INVITE_LINK_STATUS_ACTIVE` | `1` | No value description provided. |
-| `INVITE_LINK_STATUS_EXPIRED` | `2` | No value description provided. |
-| `INVITE_LINK_STATUS_EXHAUSTED` | `3` | No value description provided. |
-| `INVITE_LINK_STATUS_REVOKED` | `4` | No value description provided. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_UNSPECIFIED` | `0` | Unknown state. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_NOT_CONFIGURED` | `1` | LiveKit is not configured, so Chatto did not do the check. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_OK` | `2` | LiveKit accepted the API call with the configured key and secret. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_UNREACHABLE` | `3` | Chatto could not connect to the LiveKit server URL. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_UNAUTHORIZED` | `4` | LiveKit rejected the configured API key or secret. |
+| `ADMIN_LIVE_KIT_CONNECTION_STATE_ERROR` | `5` | The server at the URL replied with an unexpected error. |
+
+
+<a id="chatto-admin-v1-InvitationCodeStatus"></a>
+
+### InvitationCodeStatus
+
+Current state of a single-use registration code.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `INVITATION_CODE_STATUS_UNSPECIFIED` | `0` | No value description provided. |
+| `INVITATION_CODE_STATUS_ACTIVE` | `1` | No value description provided. |
+| `INVITATION_CODE_STATUS_EXPIRED` | `2` | No value description provided. |
+| `INVITATION_CODE_STATUS_USED` | `3` | No value description provided. |
+| `INVITATION_CODE_STATUS_REVOKED` | `4` | No value description provided. |
+
+
+<a id="chatto-admin-v1-JobRetryAvailability"></a>
+
+### JobRetryAvailability
+
+Whether the current viewer can retry this job now.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `JOB_RETRY_AVAILABILITY_UNSPECIFIED` | `0` | Unknown availability; clients must disable retry. |
+| `JOB_RETRY_AVAILABILITY_ALLOWED` | `1` | Retry is available. It may repeat an external effect. |
+| `JOB_RETRY_AVAILABILITY_NOT_FAILED` | `2` | The job has not failed. |
+| `JOB_RETRY_AVAILABILITY_EXPIRED` | `3` | The job failed, and its original delivery deadline has passed and cannot be renewed. |
+
+
+<a id="chatto-admin-v1-JobStatus"></a>
+
+### JobStatus
+
+Execution state of a background job. External effects can occur more than once.
+
+| Name | Number | Description |
+| --- | --- | --- |
+| `JOB_STATUS_UNSPECIFIED` | `0` | Unknown state; clients must not enable actions. |
+| `JOB_STATUS_QUEUED` | `1` | Waiting for a worker or a scheduled retry. |
+| `JOB_STATUS_RUNNING` | `2` | An attempt is in progress, or awaits recovery after an interrupted worker. |
+| `JOB_STATUS_SUCCEEDED` | `3` | The handler completed its work or found that no work remained necessary. |
+| `JOB_STATUS_FAILED` | `4` | Automatic attempts stopped. The job stays until it is retried or deleted, or until the retention for failed jobs that the server operator set. |
 
 
 <a id="chatto-admin-v1-OauthClientPolicy"></a>

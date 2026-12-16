@@ -547,7 +547,6 @@ test.describe('Room-Level Permission Overrides', () => {
       const member = await createSecondTestUser(page);
       await logoutUser(page);
       await loginUser(page, member.login, member.password);
-      await activatePrivilegedMode(page);
       await joinRoomViaAPI(page, roomId);
 
       await page.goto(routes.room(roomId));
@@ -741,14 +740,14 @@ test.describe('Permission-only Resolution', () => {
       await roomLink.click();
 
       await expect(page).toHaveURL(new RegExp(`${routes.room(roomId)}$`));
-      await expect(page.getByRole('button', { name: 'Join Room' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Join room' })).toBeVisible();
       await expect(page.getByTestId('room-join-preview')).toContainText(description);
       await expect(page.getByTestId('room-join-preview')).toContainText('In Lobby');
       await expect(page.getByLabel('Room members')).toContainText('1 member');
       await expect(page.getByText(hiddenBody)).toHaveCount(0);
       await expect(page.locator('dialog[open]')).toHaveCount(0);
 
-      await page.getByRole('button', { name: 'Join Room' }).click();
+      await page.getByRole('button', { name: 'Join room' }).click();
       await expect(page.getByTestId('message-input')).toHaveAttribute('contenteditable', 'true');
 
       const body = `Posted after inline join ${Date.now()}`;
@@ -771,10 +770,10 @@ test.describe('Permission-only Resolution', () => {
       await loginUser(page, member.login, member.password);
 
       await page.goto(routes.messageLink(roomId, target!.id));
-      await expect(page.getByRole('button', { name: 'Join Room' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Join room' })).toBeVisible();
       await expect(page).toHaveURL(new RegExp(`${routes.messageLink(roomId, target!.id)}$`));
 
-      await page.getByRole('button', { name: 'Join Room' }).click();
+      await page.getByRole('button', { name: 'Join room' }).click();
       await expect(page).toHaveURL(new RegExp(`${routes.room(roomId)}$`));
       await expect(page.getByText(targetBody)).toBeVisible();
     });
@@ -845,7 +844,9 @@ test.describe('Permission-only Resolution', () => {
       await expect(page.getByText('Important announcement from owner!')).toBeVisible();
     });
 
-    test('admin can post root messages in announcements room', async ({ page }) => {
+    test('admin can post root messages in announcements after activating the role', async ({
+      page
+    }) => {
       // Owner loads the primary server - this auto-creates #announcements with restricted permissions
       const _owner = await createAndLoginTestUser(page);
       await usePrimaryServerViaAPI(page, `Admin Ann Test ${Date.now()}`);
@@ -862,6 +863,9 @@ test.describe('Permission-only Resolution', () => {
 
       await page.goto(routes.room(announcementsRoomId));
       const chatInput = page.getByTestId('message-input');
+      await expect(chatInput).toHaveAttribute('contenteditable', 'false');
+      await activatePrivilegedMode(page, ['admin']);
+      await page.reload();
       await expect(chatInput).toHaveAttribute('contenteditable', 'true');
     });
 
@@ -878,6 +882,7 @@ test.describe('Permission-only Resolution', () => {
       // Login as moderator
       await logoutUser(page);
       await loginUser(page, mod.login, mod.password);
+      await activatePrivilegedMode(page, ['moderator']);
       await joinRoomViaAPI(page, announcementsRoomId);
 
       await page.goto(routes.room(announcementsRoomId));
@@ -1086,7 +1091,7 @@ test.describe('Permission-only Resolution', () => {
       await expect(page.getByText('You do not have permission to join this room.')).toBeVisible();
       await expect(page.getByRole('link', { name: 'Return to Server' })).toBeVisible();
       await expect(page.locator('dialog[open]')).toHaveCount(0);
-      await expect(page.getByRole('button', { name: 'Join Room' })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Join room' })).toHaveCount(0);
       await expect(page.getByTestId('room-join-preview')).toHaveCount(0);
       await expect(page.getByText(restrictedDescription)).toHaveCount(0);
       await expect(page.getByLabel('Room members')).toHaveCount(0);

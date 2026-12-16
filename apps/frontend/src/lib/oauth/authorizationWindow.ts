@@ -1,9 +1,15 @@
 import { resolve } from '$app/paths';
-import { generateState } from './pkce';
+import { randomOAuthValue } from '@chatto/client/auth/oauth';
 
 export interface AuthorizationWindow {
   readonly messageSource: Window | null;
   close(): Promise<void>;
+  /**
+   * Whether the window is closed. In the desktop app, this is the native
+   * window state. In a browser, it is `Window.closed`, which can report a live
+   * window as closed after a provider page cuts its link to the opener with
+   * `Cross-Origin-Opener-Policy`.
+   */
   isClosed(): Promise<boolean>;
   navigate(url: string): Promise<void>;
   detachOpener(): void;
@@ -42,18 +48,29 @@ export function authorizationLaunchStorageKey(launchId: string): string {
  * The record stays until `close`, because more than one launch page can read
  * it; see `readAuthorizationLaunchTarget`. Opening a window also removes
  * expired records that a closed client left behind.
+ *
+ * Give each window a unique `target` name. The desktop app reports native
+ * window closure by this name.
  */
 export function openAuthorizationWindow(
   target: string,
   features: string
 ): AuthorizationWindow | null {
-  const launchId = generateState();
+  const launchId = randomOAuthValue(32);
   const launchUrl = `${window.location.origin}${resolve(AUTHORIZATION_LAUNCH_PATH)}#${launchId}`;
   const popup = window.open(launchUrl, target, features);
   if (!popup) return null;
   removeExpiredLaunchRecords(Date.now());
 
   const key = authorizationLaunchStorageKey(launchId);
+  // Electron keeps the native window open after a provider page cuts the link
+  // to the opener, so only the host knows when the window really closes.
+  let nativeClosed = false;
+  const unsubscribeClosed = window.chattoDesktop?.onAuthorizationWindowClosed?.((name) => {
+    if (name !== target) return;
+    nativeClosed = true;
+    unsubscribeClosed?.();
+  });
   return {
     messageSource: popup,
     close: async () => {
@@ -64,7 +81,7 @@ export function openAuthorizationWindow(
       }
       if (!popup.closed) popup.close();
     },
-    isClosed: async () => popup.closed,
+    isClosed: async () => (unsubscribeClosed ? nativeClosed : popup.closed),
     navigate: async (url) => {
       const record: AuthorizationLaunchRecord = { url, createdAt: Date.now() };
       try {
@@ -133,10 +150,13 @@ export function replaceLaunchPage(target: string): void {
   window.location.replace(target);
 }
 
-/** Size an authorization popup for the form while keeping it within the screen. */
+/**
+ * Size a sign-in popup for provider and server forms, such as Bluesky's, while
+ * keeping it within the screen.
+ */
 export function authorizationWindowFeatures(owner: Window): string {
   const width = Math.max(1, Math.min(560, owner.screen.availWidth - 32));
-  const height = Math.max(1, Math.min(760, owner.screen.availHeight - 100));
+  const height = Math.max(1, Math.min(800, owner.screen.availHeight - 100));
   const left = Math.max(0, Math.round(owner.screenX + (owner.outerWidth - width) / 2));
   const top = Math.max(0, Math.round(owner.screenY + (owner.outerHeight - height) / 2));
   return `popup,width=${width},height=${height},left=${left},top=${top}`;

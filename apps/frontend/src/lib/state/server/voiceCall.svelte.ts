@@ -1,8 +1,18 @@
+import { AUDIO_LEVEL_SAMPLE_INTERVAL_MS, CallAudioLevels } from '$lib/audio/callAudioLevels';
+import { microphoneCaptureOptions } from '$lib/audio/microphoneCapture';
+import {
+  isScreenShareAudioSafe,
+  SCREEN_SHARE_PUBLISH_OPTIONS,
+  screenShareCaptureOptions
+} from '$lib/audio/screenShareAudio';
 import type { MicrophoneProcessor } from '$lib/audio/microphoneProcessor';
-import { microphoneMeter } from '$lib/audio/noiseGate';
-import { TrackAudioLevels } from '$lib/audio/trackAudioLevels';
+import { GATE_OFF, microphoneMeter } from '$lib/audio/noiseGate';
 import { participantVolumeGain } from '$lib/audio/participantVolume';
 import { endCallVideo } from '$lib/state/callPictureInPicture';
+import { CallMediaSession } from '$lib/state/callMediaSession';
+import { beginCallAudioSession } from '$lib/state/callAudioSession';
+import { CallAudioDiagnostics } from '$lib/state/callAudioDiagnostics';
+import { toastError } from '$lib/utils/errorMessage';
 /**
  * Voice call state — manages LiveKit connection for voice/video calls.
  *
@@ -30,6 +40,7 @@ import type {
 import { toast } from '$lib/ui/toast';
 import { playCallSound } from '$lib/audio/callSounds';
 import { m } from '$lib/i18n/messages';
+import { Code, isConnectCode } from '@chatto/client/api/connect';
 import type { VoiceCallAPI } from '@chatto/client/api/voiceCalls';
 import type { NativeScreenSharePublisherSession } from '$lib/desktop/nativeScreenSharePublisher';
 
@@ -64,6 +75,15 @@ export type AudioLevelInfo = {
   audioLevel: number;
 };
 
+/**
+ * Normalized level for a voice-activity display. A participant that LiveKit
+ * reports as speaking without a level gets a small visible level. Callers
+ * apply mute state.
+ */
+export function voiceActivityLevel({ audioLevel, isSpeaking }: AudioLevelInfo): number {
+  return audioLevel > 0 ? audioLevel : isSpeaking ? 0.06 : 0;
+}
+
 export type CallTransitionSoundDecision = 'play' | 'defer' | 'skip';
 
 /** Metadata embedded in the LiveKit token by the backend. */
@@ -79,8 +99,19 @@ type LiveKitModule = typeof import('livekit-client');
 
 const RECENTLY_DISCONNECTED_CALL_SOUND_MS = 5_000;
 const MEDIA_DEVICE_TOAST_DEDUPLICATION_MS = 1_500;
+/** Time a new speaker must stay the loudest remote speaker before replacing the current one. */
+export const ACTIVE_SPEAKER_HOLD_MS = 3_000;
 let liveKitModule: LiveKitModule | null = null;
 let liveKitModulePromise: Promise<LiveKitModule> | null = null;
+
+/** Serialize media joins across servers in this app; only one call may own media. */
+const callCoordinator: { pending: Promise<void>; active: VoiceCallState | null } = {
+  pending: Promise.resolve(),
+  active: null
+};
+
+/** An explicit join may replace the active call. An automatic join must keep it. */
+export type CallJoinIntent = 'explicit' | 'automatic';
 
 async function loadLiveKit(): Promise<LiveKitModule> {
   liveKitModulePromise ??= import('livekit-client')
@@ -93,6 +124,39 @@ async function loadLiveKit(): Promise<LiveKitModule> {
       throw error;
     });
   return liveKitModulePromise;
+}
+
+/** Upper limit for microphone Opus audio. */
+const MICROPHONE_MAX_BITRATE = 64_000;
+
+/**
+ * Capture and publish a browser screen share. Chatto creates the tracks itself
+ * so that it can drop captured audio before publication when that audio could
+ * contain remote call playback (see `isScreenShareAudioSafe`).
+ */
+async function publishBrowserScreenShare(room: Room): Promise<void> {
+  const { Track } = getLoadedLiveKit();
+  const participant = room.localParticipant;
+  let tracks = await participant.createScreenTracks(screenShareCaptureOptions());
+  const video = tracks.find((track) => track.source === Track.Source.ScreenShare);
+  const audio = tracks.find((track) => track.source === Track.Source.ScreenShareAudio);
+  if (
+    audio &&
+    (!video || !isScreenShareAudioSafe(video.mediaStreamTrack, audio.mediaStreamTrack))
+  ) {
+    audio.stop();
+    tracks = tracks.filter((track) => track !== audio);
+  }
+  try {
+    for (const track of tracks) {
+      await participant.publishTrack(track, SCREEN_SHARE_PUBLISH_OPTIONS);
+    }
+  } catch (err) {
+    // Remove a partial share. Unpublishing a track that was not published is a no-op.
+    await Promise.allSettled(tracks.map((track) => participant.unpublishTrack(track)));
+    for (const track of tracks) track.stop();
+    throw err;
+  }
 }
 
 function getLoadedLiveKit(): LiveKitModule {
@@ -121,6 +185,7 @@ export class VoiceCallJoinError extends Error {
 
 export function getVoiceCallJoinErrorMessage(err: unknown): string {
   if (err instanceof VoiceCallJoinError) return err.userMessage;
+  if (isConnectCode(err, Code.ResourceExhausted)) return m('voice.participant_limit');
 
   const message = errorMessage(err);
   if (/signal connection|serverunreachable|websocket|web socket|abort handler/i.test(message)) {
@@ -207,6 +272,13 @@ export class VoiceCallState implements CallConnection {
   connecting = $state(false);
   connected = $state(false);
 
+  /** System media controls follow the call, independent of the current route. */
+  private mediaSession: CallMediaSession | null = null;
+
+  /** Release this call's browser audio intent after its media stops. */
+  private releaseAudioSession: (() => void) | null = null;
+  private audioDiagnostics: CallAudioDiagnostics | null = null;
+
   // Audio state
   isMuted = $state(false);
   // True while LiveKit is applying local device enable/disable changes.
@@ -225,6 +297,20 @@ export class VoiceCallState implements CallConnection {
 
   // Participants (including local)
   participants = $state<CallParticipantInfo[]>([]);
+
+  /**
+   * Identity of the remote participant who spoke most recently, from LiveKit's
+   * server-side active speaker updates. It ignores the local participant and
+   * keeps the last speaker during silence. A new speaker replaces the current
+   * one only after staying the loudest remote speaker for
+   * ACTIVE_SPEAKER_HOLD_MS without interruption, so short interjections do not
+   * change it. The first speaker, or the next one after the current speaker
+   * leaves, applies at once. Null until someone speaks.
+   */
+  activeSpeakerIdentity = $state<string | null>(null);
+  /** Loudest connected remote speaker in the latest update, or null during silence. */
+  private latestRemoteSpeaker: string | null = null;
+  private activeSpeakerTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Remote participants locally muted by this browser session only.
   locallyMutedParticipantIds = $state<Record<string, boolean>>({});
@@ -256,9 +342,12 @@ export class VoiceCallState implements CallConnection {
     callId: string;
     disconnectedAt: number;
   } | null = null;
-  private joinInFlight: Promise<void> | null = null;
-  private joinInFlightRoomId: string | null = null;
+  private joinInFlight: { promise: Promise<void>; roomId: string; intent: CallJoinIntent } | null =
+    null;
   private leaveInFlight: Promise<void> | null = null;
+  private pushToTalkHeld = false;
+  private microphoneIntent = 0;
+  private holdMuteTarget: boolean | null = null;
   private microphoneToggleInFlight: Promise<void> | null = null;
   private cameraToggleInFlight: Promise<void> | null = null;
   private screenShareToggleInFlight: Promise<void> | null = null;
@@ -267,6 +356,13 @@ export class VoiceCallState implements CallConnection {
   private e2eeWorker: Worker | null = null;
   private audioLevelInterval: ReturnType<typeof setInterval> | null = null;
   private suppressDisconnectToast = false;
+  /**
+   * LiveKit reported an unexpected disconnect while a join was in progress.
+   * LiveKit emits `Disconnected` for a failed connection before `connect`
+   * rejects, and that event clears the call state. The join's error path reads
+   * this flag, so it still records the leave and reports the failure.
+   */
+  private connectionLostDuringJoin = false;
   private explicitMediaDeviceOperationDepth = 0;
   private lastMediaDeviceToast: {
     message: string;
@@ -277,23 +373,18 @@ export class VoiceCallState implements CallConnection {
   // Deliberately NOT $state to avoid triggering Svelte reactivity at 60Hz.
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- deliberately non-reactive, polled imperatively at 60Hz
   private audioLevelCache = new Map<string, AudioLevelInfo>();
-  private screenAudioLevels = new TrackAudioLevels();
-  private remoteMicrophoneAudioLevels = new TrackAudioLevels();
-  private microphoneAudioLevels = new TrackAudioLevels();
 
-  // Local microphone audio analysis (Web Audio API) for instant level feedback.
+  // Optional microphone processing uses the context owned by LiveKit.
   private microphoneProcessor: MicrophoneProcessor | null = null;
-  /** Pre-gate level for the settings meter; zero while muted. */
+  private audioLevels = new CallAudioLevels();
+  private microphoneProcessingInFlight: Promise<boolean> = Promise.resolve(true);
+  /** Pre-gate microphone activity, with SDK fallback; zero while muted. */
   microphoneLevel = $state(0);
   microphoneGateUnavailable = $state(false);
-  private changingMicrophoneDevice = false;
 
-  /** The call owns this context; LiveKit uses its gain nodes for received audio. */
-  private playbackContext: (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null =
-    null;
   private unsavedParticipantAudio = $state<Record<string, ParticipantAudioPreferences>>({});
-  /** True when the call mixer can amplify above the media-element limit. */
-  audioBoostAvailable = $state(false);
+  /** Native LiveKit playback uses media elements and cannot amplify above 100%. */
+  readonly audioBoostAvailable = false;
   /** A user gesture must resume blocked call playback. */
   audioPlaybackBlocked = $state(false);
   /** Whether the active playback path supports a non-default speaker. */
@@ -328,6 +419,7 @@ export class VoiceCallState implements CallConnection {
   async reconcilePermissions(): Promise<void> {
     const room = this.room;
     if (!room || !this.roomId) return;
+    this.mediaSession?.setPermissions(this.canUseVoice, this.canUseCamera);
     if (!this.permissionsFor(this.roomId).join) {
       await this.leave();
       return;
@@ -463,9 +555,11 @@ export class VoiceCallState implements CallConnection {
     return this.audioLevelCache.get(identity) ?? { isSpeaking: false, audioLevel: 0 };
   }
 
-  /** Screen-share audio only, before listener volume; absent tracks return silence. */
+  /** Native LiveKit has no separate screen-audio meter; report no activity. */
   getScreenShareAudioLevel(identity: string): number {
-    return this.screenAudioLevels.get(identity);
+    // LiveKit does not expose a separate screen-audio level.
+    void identity;
+    return 0;
   }
 
   /** Saved listener-local levels for a logical Chatto participant. */
@@ -503,11 +597,13 @@ export class VoiceCallState implements CallConnection {
 
   /** Resume browser-blocked audio from an explicit user gesture. */
   async resumeAudio(): Promise<void> {
+    const room = this.room;
+    if (!room) return;
     try {
-      await this.room?.startAudio();
-      this.audioPlaybackBlocked = this.playbackContext?.state === 'suspended';
+      await room.startAudio();
+      if (this.room === room) this.audioPlaybackBlocked = !room.canPlaybackAudio;
     } catch {
-      this.audioPlaybackBlocked = true;
+      if (this.room === room) this.audioPlaybackBlocked = true;
     }
   }
 
@@ -532,51 +628,63 @@ export class VoiceCallState implements CallConnection {
     this.updateParticipants();
   }
 
-  /**
-   * Join a voice call in a room.
-   */
-  async join(livekitUrl: string, roomId: string): Promise<void> {
-    // Already in this call
-    if (this.isInCall(roomId)) return;
+  /** Whether this app has no connected or connecting call on any server. */
+  get canAutoJoin(): boolean {
+    return callCoordinator.active === null;
+  }
 
-    if (this.joinInFlight) {
-      if (this.joinInFlightRoomId === roomId) {
-        return this.joinInFlight;
-      }
-      await this.joinInFlight;
-      if (this.isInCall(roomId)) return;
-    }
+  /** Join a voice call. Automatic entry starts muted and skips the join while another call is open. */
+  async join(
+    livekitUrl: string,
+    roomId: string,
+    intent: CallJoinIntent = 'explicit'
+  ): Promise<void> {
+    const automatic = intent === 'automatic';
+    if (this.isInCall(roomId) || (automatic && !this.canAutoJoin)) return;
 
-    const joinPromise = this.performJoin(livekitUrl, roomId);
-    this.joinInFlight = joinPromise;
-    this.joinInFlightRoomId = roomId;
+    // An explicit switch must still run if a pending automatic join skips the call.
+    const pending = this.joinInFlight;
+    if (pending?.roomId === roomId && pending.intent === intent) return pending.promise;
+
+    const joinPromise = callCoordinator.pending.then(async () => {
+      // Another server may have claimed the media while this request was queued.
+      if (this.#disposed || this.isInCall(roomId) || (automatic && !this.canAutoJoin)) return;
+      await this.performJoin(livekitUrl, roomId, automatic);
+    });
+    // A failed join must not block later attempts, including on another server.
+    callCoordinator.pending = joinPromise.catch(() => undefined);
+    this.joinInFlight = { promise: joinPromise, roomId, intent };
     try {
       await joinPromise;
     } finally {
-      if (this.joinInFlight === joinPromise) {
+      if (this.joinInFlight?.promise === joinPromise) {
         this.joinInFlight = null;
-        this.joinInFlightRoomId = null;
       }
     }
   }
 
-  private async performJoin(livekitUrl: string, roomId: string): Promise<void> {
+  private async performJoin(
+    livekitUrl: string,
+    roomId: string,
+    startMuted: boolean
+  ): Promise<void> {
     if (!this.permissionsFor(roomId).join)
       throw new VoiceCallJoinError('Call join denied', m('voice.permission_denied'));
     assertLiveKitE2EESupported();
 
-    // Leave existing call first
-    if (this.connected) {
-      await this.leave();
-    }
+    // Stop the previous server's media before creating any replacement media.
+    if (callCoordinator.active) await callCoordinator.active.leave();
+    if (this.#disposed) return;
+    callCoordinator.active = this;
 
     this.connecting = true;
+    this.connectionLostDuringJoin = false;
     this.roomId = roomId;
     let joinIntentRecorded = false;
     let ownedRoom: Room | null = null;
 
     try {
-      const { AudioPresets, ExternalE2EEKeyProvider, Room, VideoPresets } = await loadLiveKit();
+      const { ExternalE2EEKeyProvider, Room, VideoPresets } = await loadLiveKit();
 
       await this.#api.joinCall(roomId);
       joinIntentRecorded = true;
@@ -599,38 +707,8 @@ export class VoiceCallState implements CallConnection {
         : [];
       let outputDevice = availableCallDevice(this.preferences?.speaker ?? '', outputDevices);
 
-      try {
-        const { MicrophoneProcessor } = await import('$lib/audio/microphoneProcessor');
-        this.microphoneProcessor = new MicrophoneProcessor(this.preferences?.microphoneThreshold);
-        if (this.preferences) this.microphoneProcessor.setEffects(this.preferences.effects);
-      } catch {
-        this.microphoneGateUnavailable = true;
-      }
-
-      // LiveKit's Web Audio gain supports amplification; media element volume stops at 1.
-      try {
-        this.playbackContext = new AudioContext();
-        this.audioBoostAvailable = true;
-      } catch {
-        this.playbackContext = null;
-        this.audioBoostAvailable = false;
-      }
-      const playbackContext = this.playbackContext;
-      this.outputSelectionAvailable = playbackContext
-        ? typeof playbackContext.setSinkId === 'function'
-        : typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;
-      if (playbackContext?.setSinkId && outputDevice) {
-        try {
-          await playbackContext.setSinkId(outputDevice === 'default' ? '' : outputDevice);
-          this.selectedOutputDeviceId = outputDevice;
-        } catch (err) {
-          outputDevice = '';
-          this.selectedOutputDeviceId = 'default';
-          this.notifyMediaDeviceError(
-            getVoiceCallMediaDeviceErrorMessage('speaker', err, 'switch')
-          );
-        }
-      }
+      this.outputSelectionAvailable =
+        typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;
       if (!this.outputSelectionAvailable) outputDevice = '';
 
       // A store disposed during the join must not connect or capture media.
@@ -640,8 +718,10 @@ export class VoiceCallState implements CallConnection {
       }
 
       // Create and connect LiveKit room
+      this.releaseAudioSession = beginCallAudioSession();
       this.room = new Room({
-        webAudioMix: playbackContext ? { audioContext: playbackContext } : false,
+        // Keep playback and its lifecycle under LiveKit ownership.
+        webAudioMix: false,
         encryption: {
           keyProvider,
           worker: this.e2eeWorker
@@ -651,27 +731,23 @@ export class VoiceCallState implements CallConnection {
         'setSinkId' in HTMLMediaElement.prototype
           ? { audioOutput: { deviceId: outputDevice } }
           : {}),
-        audioCaptureDefaults: {
-          ...(this.preferences?.microphone
-            ? { deviceId: { exact: this.preferences.microphone } }
-            : {}),
-          channelCount: { ideal: 1 },
-          autoGainControl: false,
-          echoCancellation: true,
-          noiseSuppression: true
-        },
+        audioCaptureDefaults: microphoneCaptureOptions(this.preferences?.microphone),
         videoCaptureDefaults: {
           ...(this.preferences?.camera ? { deviceId: { ideal: this.preferences.camera } } : {}),
           resolution: VideoPresets.h720.resolution
         },
         publishDefaults: {
-          audioPreset: AudioPresets.speech,
+          // LiveKit's speech preset (24 kbps) has audible Opus artifacts.
+          // DTX keeps silence nearly free, so the higher limit costs little.
+          audioPreset: { maxBitrate: MICROPHONE_MAX_BITRATE },
           forceStereo: false,
           dtx: true,
           red: true,
           simulcast: true
         },
-        adaptiveStream: true,
+        // Request enough video pixels for HiDPI displays. LiveKit's default
+        // density is 1 on a 2x display, which can select a smaller stream.
+        adaptiveStream: { pixelDensity: 'screen' },
         dynacast: true,
         disconnectOnPageLeave: true
       });
@@ -692,7 +768,7 @@ export class VoiceCallState implements CallConnection {
 
       // Listen-only participants never request microphone access.
       this.isMuted = true;
-      if (this.canUseVoice && !this.preferences?.joinMuted)
+      if (this.canUseVoice && !startMuted && !this.preferences?.joinMuted)
         try {
           await this.runExplicitMediaDeviceOperation(() => this.enableMicrophone(room));
           if (this.room === room) {
@@ -715,7 +791,21 @@ export class VoiceCallState implements CallConnection {
         return;
       }
       this.connected = true;
-      this.audioPlaybackBlocked = this.playbackContext?.state === 'suspended';
+      this.mediaSession = new CallMediaSession({
+        toggleMicrophone: () => {
+          void this.toggleMute().catch((error) => toastError(error));
+        },
+        toggleCamera: () => {
+          void this.toggleCamera().catch((error) => toastError(error));
+        },
+        hangup: () => {
+          void this.leave().catch((error) => toastError(error));
+        }
+      });
+      this.audioPlaybackBlocked = !room.canPlaybackAudio;
+      // This also installs LiveKit's iOS foreground playback recovery. A blocked
+      // start exposes the existing user-gesture action; it must not delay joining.
+      void this.resumeAudio();
       this.applyAllParticipantAudioVolumes();
       await this.reconcilePermissions();
       if (this.room !== room) return;
@@ -727,7 +817,7 @@ export class VoiceCallState implements CallConnection {
       }
     } catch (err) {
       // A departed join must not clean up or mutate a replacement call.
-      if (ownedRoom && this.room !== ownedRoom) {
+      if (ownedRoom && this.room !== ownedRoom && !this.connectionLostDuringJoin) {
         ownedRoom.disconnect();
         return;
       }
@@ -774,13 +864,22 @@ export class VoiceCallState implements CallConnection {
   }
 
   private async performLeave(): Promise<void> {
+    const room = this.room;
     const roomId = this.roomId;
     if (roomId) {
       await this.recordLeaveIntent(roomId);
     }
 
-    this.room?.disconnect();
-    this.cleanup();
+    try {
+      // The native publisher is a separate connection and must stop too.
+      // A pending start must finish before stopNativeScreenShare can stop its session.
+      await this.nativeScreenShareToggleInFlight;
+      if (this.room === room) await this.stopNativeScreenShare();
+    } finally {
+      await room?.disconnect();
+      // A server event can have already cleared this call while intent was pending.
+      if (this.room === room) this.cleanup();
+    }
   }
 
   /**
@@ -839,6 +938,39 @@ export class VoiceCallState implements CallConnection {
    * Toggle microphone mute.
    */
   async toggleMute(): Promise<void> {
+    this.pushToTalkHeld = false;
+    const intent = ++this.microphoneIntent;
+    if (this.holdMuteTarget !== null) {
+      // A normal toggle takes ownership, including while release is still muting.
+      const muted = !this.holdMuteTarget;
+      this.holdMuteTarget = null;
+      return this.applyMicrophoneIntent(muted, intent);
+    }
+    return this.toggleMicrophone();
+  }
+
+  /** Press opens the microphone; release always closes it, even if it started open. */
+  async setPushToTalkHeld(held: boolean): Promise<void> {
+    if (this.pushToTalkHeld === held) return;
+    this.pushToTalkHeld = held;
+    const intent = ++this.microphoneIntent;
+    this.holdMuteTarget = !held;
+    try {
+      await this.applyMicrophoneIntent(!held, intent);
+    } finally {
+      if (this.microphoneIntent === intent) this.holdMuteTarget = null;
+    }
+  }
+
+  private async applyMicrophoneIntent(muted: boolean, intent: number): Promise<void> {
+    const room = this.room;
+    if (this.microphoneToggleInFlight) await this.microphoneToggleInFlight;
+    if (intent === this.microphoneIntent && this.room === room && this.isMuted !== muted) {
+      await this.toggleMicrophone();
+    }
+  }
+
+  private async toggleMicrophone(): Promise<void> {
     if (this.isMuted && !this.canUseVoice) return;
     if (this.microphoneToggleInFlight) return this.microphoneToggleInFlight;
 
@@ -867,7 +999,14 @@ export class VoiceCallState implements CallConnection {
       });
       if (this.room !== room) return;
     } catch (err) {
-      if (this.room === room && !newMuted) {
+      if (this.room !== room) return;
+      if (newMuted && this.holdMuteTarget === true) {
+        // A failed release can leave live audio flowing. Disconnect before waiting for the server.
+        const roomId = this.roomId;
+        this.disconnectNow();
+        toast.error(m('voice.disconnected'));
+        if (roomId) await this.recordLeaveIntent(roomId);
+      } else if (!newMuted) {
         this.notifyMediaDeviceError(
           getVoiceCallMediaDeviceErrorMessage('microphone', err, 'enable')
         );
@@ -895,7 +1034,8 @@ export class VoiceCallState implements CallConnection {
           (error as OverconstrainedError).constraint === 'deviceId');
       if (!this.preferences?.microphone || !missingDevice || this.room !== room) throw error;
       // Preserve the saved choice so it can be restored when the device returns.
-      await room.switchActiveDevice('audioinput', 'default');
+      // Some browsers have no device with the literal ID "default".
+      await room.switchActiveDevice('audioinput', 'default', false);
       if (this.room === room) await room.localParticipant.setMicrophoneEnabled(true);
     }
   }
@@ -1140,29 +1280,11 @@ export class VoiceCallState implements CallConnection {
 
   private async performToggleScreenShare(room: Room): Promise<void> {
     const newEnabled = !this.isScreenShareEnabled;
-    const { AudioPresets } = getLoadedLiveKit();
     try {
-      await this.runExplicitMediaDeviceOperation(() =>
-        room.localParticipant.setScreenShareEnabled(
-          newEnabled,
-          newEnabled
-            ? {
-                audio: true,
-                // Tab audio is useful shared media; whole-system audio can feed
-                // remote call playback back into the room.
-                systemAudio: 'exclude'
-              }
-            : undefined,
-          newEnabled
-            ? {
-                audioPreset: AudioPresets.musicStereo,
-                forceStereo: true,
-                dtx: false,
-                red: false
-              }
-            : undefined
-        )
-      );
+      await this.runExplicitMediaDeviceOperation(async () => {
+        if (newEnabled) await publishBrowserScreenShare(room);
+        else await room.localParticipant.setScreenShareEnabled(false);
+      });
       if (this.room !== room) return;
 
       this.isScreenShareEnabled = newEnabled;
@@ -1231,11 +1353,14 @@ export class VoiceCallState implements CallConnection {
   async setAudioDevice(deviceId: string): Promise<void> {
     const room = this.room;
     if (!room) return;
-    this.changingMicrophoneDevice = true;
 
     try {
       const changed = await this.runExplicitMediaDeviceOperation(() =>
-        room.switchActiveDevice('audioinput', deviceId || 'default')
+        room.switchActiveDevice(
+          'audioinput',
+          deviceId || 'default',
+          !!deviceId && deviceId !== 'default'
+        )
       );
       if (changed === false) throw new Error('Device switch failed');
       if (this.room !== room) return;
@@ -1244,8 +1369,6 @@ export class VoiceCallState implements CallConnection {
     } catch (err) {
       this.notifyMediaDeviceError(getVoiceCallMediaDeviceErrorMessage('microphone', err, 'switch'));
       return;
-    } finally {
-      this.changingMicrophoneDevice = false;
     }
 
     // Attach processing if the device change created a new local track.
@@ -1261,28 +1384,17 @@ export class VoiceCallState implements CallConnection {
     const room = this.room;
     if (!room) return;
 
-    const context = this.playbackContext;
-    const previousOutput = this.selectedOutputDeviceId;
     try {
-      // Await the context operation ourselves: the SDK does not await setSinkId.
-      const changed = await this.runExplicitMediaDeviceOperation(async () => {
-        if (this.playbackContext) {
-          if (!this.playbackContext.setSinkId) throw new Error('Output selection unavailable');
-          await this.playbackContext.setSinkId(deviceId === 'default' ? '' : deviceId);
-        }
-        return room.switchActiveDevice('audiooutput', deviceId || 'default');
-      });
-      if (changed === false) throw new Error('Device switch failed');
+      const changed = await this.runExplicitMediaDeviceOperation(() =>
+        room.switchActiveDevice('audiooutput', deviceId || 'default')
+      );
+      if (changed === false) throw new Error('Output selection unavailable');
       if (this.room !== room) return;
       this.selectedOutputDeviceId = deviceId;
       this.preferences?.setDevice('audiooutput', deviceId);
     } catch (err) {
-      if (this.room === room && context?.setSinkId) {
-        await context
-          .setSinkId(previousOutput === 'default' ? '' : (previousOutput ?? ''))
-          .catch(() => undefined);
-      }
-      this.notifyMediaDeviceError(getVoiceCallMediaDeviceErrorMessage('speaker', err, 'switch'));
+      if (this.room === room)
+        this.notifyMediaDeviceError(getVoiceCallMediaDeviceErrorMessage('speaker', err, 'switch'));
     }
   }
 
@@ -1308,18 +1420,20 @@ export class VoiceCallState implements CallConnection {
 
   private setupRoomEventListeners(): void {
     if (!this.room) return;
-    const { RoomEvent, Track } = getLoadedLiveKit();
+    const { RoomEvent, Track, version } = getLoadedLiveKit();
     const room = this.room;
+    this.audioDiagnostics = new CallAudioDiagnostics(room, version);
     this.room.on(RoomEvent.ActiveDeviceChanged, (kind: MediaDeviceKind, deviceId: string) => {
       if (this.room !== room) return;
       if (kind === 'audioinput') this.selectedDeviceId = deviceId;
     });
 
     this.room.on(RoomEvent.AudioPlaybackStatusChanged, (playing: boolean) => {
-      this.audioPlaybackBlocked = !playing;
+      if (this.room === room) this.audioPlaybackBlocked = !playing;
     });
     this.room.on(RoomEvent.Reconnected, () => {
-      this.applyAllParticipantAudioVolumes();
+      this.updateParticipants();
+      void this.setupMicrophoneProcessor();
     });
     this.room.on(RoomEvent.ParticipantConnected, () => {
       this.applyAllParticipantAudioVolumes();
@@ -1328,6 +1442,9 @@ export class VoiceCallState implements CallConnection {
 
     this.room.on(RoomEvent.ParticipantDisconnected, () => {
       this.updateParticipants();
+      // LiveKit keeps a departed speaker in its list and sends no speaker
+      // update, so select again without them.
+      this.handleActiveSpeakers(room.activeSpeakers);
     });
 
     this.room.on(RoomEvent.TrackMuted, () => {
@@ -1343,6 +1460,9 @@ export class VoiceCallState implements CallConnection {
       if (this.connected && !this.suppressDisconnectToast) {
         toast.error(m('voice.disconnected'));
       }
+      // An explicit leave or a server event records its own outcome.
+      this.connectionLostDuringJoin =
+        this.connecting && !this.leaveInFlight && !this.suppressDisconnectToast;
       this.cleanup();
     });
 
@@ -1357,6 +1477,11 @@ export class VoiceCallState implements CallConnection {
 
     this.room.on(RoomEvent.ConnectionQualityChanged, () => {
       this.updateParticipants();
+    });
+
+    this.room.on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
+      if (this.room !== room) return;
+      this.handleActiveSpeakers(speakers);
     });
 
     // Attach remote audio tracks so we actually hear other participants.
@@ -1404,10 +1529,44 @@ export class VoiceCallState implements CallConnection {
     });
 
     // Keep audio level snapshots fresh for call UI consumers without pushing
-    // 60Hz updates through Svelte's reactive graph.
+    // frequent updates through Svelte's reactive graph.
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
     this.audioLevelInterval = setInterval(() => {
       this.updateAudioLevels();
-    }, 60);
+    }, AUDIO_LEVEL_SAMPLE_INTERVAL_MS);
+  }
+
+  /**
+   * Takes LiveKit's speaker list, loudest first, and starts the hold for a new
+   * loudest remote speaker. Only connected remote participants count: the list
+   * also holds the local participant and can hold participants who left.
+   */
+  private handleActiveSpeakers(speakers: Participant[]): void {
+    const room = this.room;
+    if (!room) return;
+    const latest =
+      speakers.find(
+        (speaker) =>
+          room.remoteParticipants.get(speaker.identity) === speaker &&
+          !isCompanionPublisher(speaker)
+      )?.identity ?? null;
+    if (this.activeSpeakerIdentity && !room.remoteParticipants.has(this.activeSpeakerIdentity)) {
+      this.activeSpeakerIdentity = null;
+    }
+    if (latest === this.latestRemoteSpeaker && this.activeSpeakerIdentity !== null) return;
+    this.latestRemoteSpeaker = latest;
+
+    if (this.activeSpeakerTimer) clearTimeout(this.activeSpeakerTimer);
+    this.activeSpeakerTimer = null;
+    if (latest === null || latest === this.activeSpeakerIdentity) return;
+    if (this.activeSpeakerIdentity === null) {
+      this.activeSpeakerIdentity = latest;
+      return;
+    }
+    this.activeSpeakerTimer = setTimeout(() => {
+      this.activeSpeakerTimer = null;
+      this.activeSpeakerIdentity = latest;
+    }, ACTIVE_SPEAKER_HOLD_MS);
   }
 
   private updateParticipants(): void {
@@ -1420,8 +1579,6 @@ export class VoiceCallState implements CallConnection {
         if (track) endCallVideo(track);
       }
       this.participants = [];
-      this.screenAudioLevels.clear();
-      this.remoteMicrophoneAudioLevels.clear();
       return;
     }
 
@@ -1434,14 +1591,17 @@ export class VoiceCallState implements CallConnection {
         (participant) => !isCompanionPublisher(participant)
       )
     ];
+    this.isMuted = isParticipantMuted(this.room.localParticipant);
     this.isCameraEnabled = isParticipantCameraEnabled(this.room.localParticipant);
+    this.mediaSession?.update(
+      !isParticipantMuted(this.room.localParticipant),
+      this.isCameraEnabled
+    );
     this.isScreenShareEnabled =
       isParticipantScreenShareEnabled(this.room.localParticipant) ||
       this.isNativeScreenShareEnabled;
     this.applyAllParticipantAudioVolumes();
 
-    const screenAudioTracks: Array<readonly [string, MediaStreamTrack]> = [];
-    const microphoneAudioTracks: Array<readonly [string, MediaStreamTrack]> = [];
     this.participants = allParticipants.map((p) => {
       const md = parseParticipantMetadata(p.metadata);
       const isLocal = p === this.room!.localParticipant;
@@ -1451,21 +1611,6 @@ export class VoiceCallState implements CallConnection {
       const screenShareTrack =
         getParticipantScreenShareTrack(p) ??
         (companion ? getParticipantScreenShareTrack(companion) : null);
-      const { Track } = getLoadedLiveKit();
-      const microphone = p
-        .getTrackPublications()
-        .find((publication) => publication.track?.source === Track.Source.Microphone);
-      if (!isLocal && microphone?.track?.mediaStreamTrack && !microphone.isMuted) {
-        microphoneAudioTracks.push([p.identity, microphone.track.mediaStreamTrack]);
-      }
-      // Match the publisher that supplies the visible screen tile.
-      const screenPublisher = getParticipantScreenShareTrack(p) ? p : companion;
-      const audio = screenPublisher
-        ?.getTrackPublications()
-        .find((publication) => publication.track?.source === Track.Source.ScreenShareAudio);
-      if (audio?.track?.mediaStreamTrack && !audio.isMuted) {
-        screenAudioTracks.push([p.identity, audio.track.mediaStreamTrack]);
-      }
       return {
         identity: p.identity,
         name: p.name ?? p.identity,
@@ -1483,8 +1628,6 @@ export class VoiceCallState implements CallConnection {
         isLocallyMuted: !isLocal && this.isParticipantLocallyMuted(p.identity)
       };
     });
-    this.remoteMicrophoneAudioLevels.sync(this.playbackContext, microphoneAudioTracks);
-    this.screenAudioLevels.sync(this.playbackContext, screenAudioTracks);
     const currentTracks = this.participants.flatMap((participant) => [
       participant.videoTrack,
       participant.screenShareTrack
@@ -1519,6 +1662,15 @@ export class VoiceCallState implements CallConnection {
       logicalIdentity === this.room?.localParticipant.identity ||
       this.isParticipantLocallyMuted(logicalIdentity);
     const settings = this.getParticipantAudio(logicalIdentity);
+    // Native media volume can be ignored on iOS. Stop delivery through LiveKit
+    // as well, so local mute and zero volume do not depend on that control.
+    for (const publication of participant.trackPublications.values()) {
+      if (publication.source === Track.Source.Microphone) {
+        publication.setEnabled(!muted && settings.voiceVolume > 0);
+      } else if (publication.source === Track.Source.ScreenShareAudio) {
+        publication.setEnabled(!muted && settings.streamVolume > 0);
+      }
+    }
     participant.setVolume(
       muted ? 0 : participantVolumeGain(settings.voiceVolume, this.audioBoostAvailable),
       Track.Source.Microphone
@@ -1537,40 +1689,75 @@ export class VoiceCallState implements CallConnection {
     );
   }
 
-  /**
-   * Update the non-reactive audio level cache. Called at ~60ms.
-   * Participant levels stay in a plain Map; only the settings meter and
-   * optional processor availability enter Svelte's reactive graph.
-   */
+  private handleVisibilityChange = (): void => {
+    this.updateAudioLevels();
+  };
+
+  /** Sample current audio without reactive updates to participant cards. */
   private updateAudioLevels(): void {
     if (!this.room) return;
-    this.screenAudioLevels.sample();
-    this.remoteMicrophoneAudioLevels.sample();
-
-    this.microphoneProcessor?.setThreshold(this.preferences?.microphoneThreshold ?? -60);
-    if (this.preferences) this.microphoneProcessor?.setEffects(this.preferences.effects);
+    if (document.hidden) {
+      this.audioLevels.clear();
+      this.audioLevelCache.clear();
+      this.microphoneLevel = 0;
+      return;
+    }
+    const { Track } = getLoadedLiveKit();
+    const allParticipants = [
+      this.room.localParticipant,
+      ...this.room.remoteParticipants.values()
+    ].filter((participant) => !isCompanionPublisher(participant));
+    const tracks: Array<readonly [string, MediaStreamTrack]> = [];
+    for (const participant of allParticipants) {
+      if (isParticipantMuted(participant)) continue;
+      const isLocal = participant === this.room.localParticipant;
+      // Listener-local mute and zero volume pause delivery. Keep the SDK activity
+      // fallback for those participants, so their speaking indicator stays useful.
+      if (
+        !isLocal &&
+        (this.isParticipantLocallyMuted(participant.identity) ||
+          this.getParticipantAudio(participant.identity).voiceVolume === 0)
+      )
+        continue;
+      const track = isLocal
+        ? participant.getTrackPublication(Track.Source.Microphone)?.audioTrack
+        : participant
+            .getTrackPublications()
+            .find(
+              (publication) =>
+                publication.source === Track.Source.Microphone ||
+                publication.track?.source === Track.Source.Microphone
+            )?.audioTrack;
+      // LocalTrack retains original capture in mediaStream while mediaStreamTrack
+      // can refer to the noise gate output. Settings and fog need pre-gate input.
+      const source = isLocal
+        ? (track?.mediaStream?.getAudioTracks()[0] ?? track?.mediaStreamTrack)
+        : track?.mediaStreamTrack;
+      if (source) tracks.push([participant.identity, source]);
+    }
+    this.audioLevels.update(tracks);
+    this.microphoneProcessor?.setThreshold(this.preferences?.microphoneThreshold ?? GATE_OFF);
+    const inputLevel =
+      this.isMuted || isParticipantMuted(this.room.localParticipant)
+        ? 0
+        : (this.audioLevels.get(this.room.localParticipant.identity) ??
+          this.microphoneProcessor?.level ??
+          this.room.localParticipant.audioLevel);
+    this.microphoneLevel = microphoneMeter(inputLevel);
     if (this.microphoneProcessor)
       this.microphoneGateUnavailable = this.microphoneProcessor.unavailable;
-    this.updateMicrophoneAudioLevels();
-    const inputLevel = this.isMuted
-      ? 0
-      : this.microphoneAudioLevels.has('microphone')
-        ? this.microphoneAudioLevels.get('microphone')
-        : (this.microphoneProcessor?.level ?? 0);
-    this.microphoneLevel = microphoneMeter(inputLevel);
 
-    const allParticipants: Participant[] = [
-      this.room.localParticipant,
-      ...Array.from(this.room.remoteParticipants.values()).filter(
-        (participant) => !isCompanionPublisher(participant)
-      )
-    ];
+    // A participant who left must not retain the last sampled activity.
+    this.audioLevelCache.clear();
 
     for (const p of allParticipants) {
       const isLocal = p === this.room!.localParticipant;
-      // Meter decoded audio before listener gain, using the same RMS scale as
-      // local capture. Server speaker updates are too sparse for animation.
-      const audioLevel = isLocal ? inputLevel : this.remoteMicrophoneAudioLevels.get(p.identity);
+      // Measure decoded audio and capture without waiting for server speaker reports.
+      const audioLevel = isParticipantMuted(p)
+        ? 0
+        : isLocal
+          ? inputLevel
+          : (this.audioLevels.get(p.identity) ?? p.audioLevel);
       this.audioLevelCache.set(p.identity, {
         isSpeaking: audioLevel > 0.000316,
         audioLevel
@@ -1578,61 +1765,95 @@ export class VoiceCallState implements CallConnection {
     }
   }
 
-  /** Sample capture before Chatto effects for the settings meter and participant glow. */
-  private updateMicrophoneAudioLevels(): void {
-    const { Track } = getLoadedLiveKit();
-    const publication = this.room?.localParticipant.getTrackPublication(Track.Source.Microphone);
-    // LocalTrack.mediaStream retains the original capture, unlike mediaStreamTrack,
-    // which can refer to the processor's output (and thus to a closed noise gate).
-    const track = publication?.audioTrack?.mediaStream?.getAudioTracks()[0];
-    const canMeasure =
-      this.connected &&
-      !this.connecting &&
-      !this.isMuted &&
-      !this.changingMicrophoneDevice &&
-      !publication?.isMuted &&
-      track &&
-      track.enabled &&
-      track.readyState === 'live' &&
-      this.playbackContext?.state === 'running';
-    this.microphoneAudioLevels.sync(
-      this.playbackContext,
-      canMeasure ? [['microphone', track]] : []
-    );
-    this.microphoneAudioLevels.sample();
+  /** Apply the user's processing choice to the current publication without rejoining. */
+  async setVoiceBoosting(enabled: boolean): Promise<void> {
+    const room = this.room;
+    this.preferences?.setVoiceBoosting(enabled);
+    const applied = await this.setupMicrophoneProcessor();
+    // Do not claim a raw path if the SDK could not remove the processor.
+    if (
+      !applied &&
+      !enabled &&
+      this.room === room &&
+      this.preferences?.microphoneThreshold === GATE_OFF &&
+      !this.preferences.voiceBoosting
+    )
+      this.preferences.setVoiceBoosting(true);
   }
 
-  /**
-   * Attach optional processing after LiveKit assigns the audio context.
-   * The processor also owns the input meter and its analyser fallback.
-   */
-  private async setupMicrophoneProcessor(): Promise<void> {
+  /** Apply the independent gate without enabling microphone enhancement. */
+  async setMicrophoneThreshold(value: number): Promise<void> {
     const room = this.room;
-    const processor = this.microphoneProcessor;
-    if (!room) return;
+    const previous = this.preferences?.microphoneThreshold ?? GATE_OFF;
+    this.preferences?.setMicrophoneThreshold(value);
+    const requested = this.preferences?.microphoneThreshold;
+    const applied = await this.setupMicrophoneProcessor();
+    if (!applied && this.room === room && this.preferences?.microphoneThreshold === requested)
+      this.preferences?.setMicrophoneThreshold(previous);
+  }
 
-    const { Track } = getLoadedLiveKit();
-    const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const audioTrack = micPub?.audioTrack;
-    if (audioTrack && processor) {
-      try {
-        if (audioTrack.getProcessor() !== processor) await audioTrack.setProcessor(processor);
-      } catch {
-        // Optional processing must not fail microphone enable or a device switch.
-        processor.unavailable = true;
-      }
-      if (this.room !== room || this.isMuted) return;
-      this.microphoneGateUnavailable = processor.unavailable;
-    }
+  /** Serialize processor changes with join, device changes, and reconnects. */
+  private setupMicrophoneProcessor(): Promise<boolean> {
+    const room = this.room;
+    const change = this.microphoneProcessingInFlight
+      .then(async () => {
+        if (!room || this.room !== room) return true;
+        const { Track } = getLoadedLiveKit();
+        const track = room.localParticipant.getTrackPublication(
+          Track.Source.Microphone
+        )?.audioTrack;
+        if (
+          !this.preferences ||
+          (!this.preferences.voiceBoosting && this.preferences.microphoneThreshold === GATE_OFF)
+        ) {
+          if (track?.getProcessor()) await track.stopProcessor();
+          if (this.room !== room) return true;
+          this.microphoneProcessor?.dispose();
+          this.microphoneProcessor = null;
+          this.microphoneGateUnavailable = false;
+          return true;
+        }
+        if (!track) return true;
+        if (!this.microphoneProcessor) {
+          const { MicrophoneProcessor } = await import('$lib/audio/microphoneProcessor');
+          if (this.room !== room) return true;
+          this.microphoneProcessor = new MicrophoneProcessor(this.preferences.microphoneThreshold);
+        }
+        const processor = this.microphoneProcessor;
+        processor.setThreshold(this.preferences.microphoneThreshold);
+        processor.setEffects(this.preferences.effects);
+        if (track.getProcessor() !== processor) await track.setProcessor(processor);
+        if (this.room === room) this.microphoneGateUnavailable = processor.unavailable;
+        return true;
+      })
+      .catch(() => {
+        if (this.room === room) {
+          if (this.microphoneProcessor) this.microphoneProcessor.unavailable = true;
+          this.microphoneGateUnavailable = true;
+        }
+        return false;
+      });
+    this.microphoneProcessingInFlight = change;
+    return change;
   }
 
   private cleanup(): void {
+    if (callCoordinator.active === this) callCoordinator.active = null;
+    this.audioDiagnostics?.dispose();
+    this.audioDiagnostics = null;
+    this.mediaSession?.dispose();
+    this.mediaSession = null;
     for (const participant of this.participants) {
       if (participant.videoTrack) endCallVideo(participant.videoTrack);
       if (participant.screenShareTrack) endCallVideo(participant.screenShareTrack);
     }
     this.microphoneProcessor?.dispose();
     this.microphoneProcessor = null;
+    this.audioLevels.clear();
+    if (typeof document !== 'undefined')
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    // A new call must not wait for a module load from the previous call.
+    this.microphoneProcessingInFlight = Promise.resolve(true);
     this.microphoneLevel = 0;
     this.microphoneGateUnavailable = false;
     const disconnectedRoomId = this.roomId;
@@ -1643,6 +1864,12 @@ export class VoiceCallState implements CallConnection {
       clearInterval(this.audioLevelInterval);
       this.audioLevelInterval = null;
     }
+    if (this.activeSpeakerTimer) {
+      clearTimeout(this.activeSpeakerTimer);
+      this.activeSpeakerTimer = null;
+    }
+    this.activeSpeakerIdentity = null;
+    this.latestRemoteSpeaker = null;
 
     if (this.room) {
       // Detach all remote audio tracks to clean up <audio> elements
@@ -1654,12 +1881,8 @@ export class VoiceCallState implements CallConnection {
       this.room.removeAllListeners();
       this.room = null;
     }
-    this.screenAudioLevels.clear();
-    this.remoteMicrophoneAudioLevels.clear();
-    this.microphoneAudioLevels.clear();
-    if (this.playbackContext) void this.playbackContext.close().catch(() => undefined);
-    this.playbackContext = null;
-    this.audioBoostAvailable = false;
+    this.releaseAudioSession?.();
+    this.releaseAudioSession = null;
     this.audioPlaybackBlocked = false;
     this.outputSelectionAvailable = true;
     this.e2eeWorker?.terminate();
@@ -1674,8 +1897,9 @@ export class VoiceCallState implements CallConnection {
     this.activeCallId = null;
     this.liveKitURL = null;
     this.pendingOwnJoinSound = null;
-    this.joinInFlight = null;
-    this.joinInFlightRoomId = null;
+    this.microphoneIntent++;
+    this.pushToTalkHeld = false;
+    this.holdMuteTarget = null;
     this.microphoneToggleInFlight = null;
     this.cameraToggleInFlight = null;
     this.screenShareToggleInFlight = null;

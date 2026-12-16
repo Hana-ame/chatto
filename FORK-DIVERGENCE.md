@@ -12,15 +12,15 @@
 
 ## 改动文件统计
 
-| 类别 | 文件数量 | 说明 |
-|------|---------|------|
-| Go 后端代码 | 28 | cli/internal/**, cli/cmd/** |
-| 前端源码 (Svelte/TS) | 15 | apps/frontend/src/** |
-| 前端测试 | 10 | *.spec.ts, *.test.ts |
-| CI/CD 工作流 | 4 | .github/workflows/** |
-| 文档 | 2 | docs/fdr/, realtime-v2-migration.md |
-| 配置文件 | 1 | cli/chatto.toml |
-| **总计** | **60** | 含本地改动标记的文件 |
+| 类别                 | 文件数量 | 说明                                |
+| -------------------- | -------- | ----------------------------------- |
+| Go 后端代码          | 28       | cli/internal/**, cli/cmd/**         |
+| 前端源码 (Svelte/TS) | 15       | apps/frontend/src/**                |
+| 前端测试             | 10       | *.spec.ts, *.test.ts                |
+| CI/CD 工作流         | 4        | .github/workflows/**                |
+| 文档                 | 2        | docs/fdr/, realtime-v2-migration.md |
+| 配置文件             | 1        | cli/chatto.toml                     |
+| **总计**             | **60**   | 含本地改动标记的文件                |
 
 ## 三大核心行为分歧（长期有效）
 
@@ -30,7 +30,7 @@
 
 - **上游做法**: 禁用 `![alt](url)` 语法，不出 `<img>` 标签（安全默认）
 - **Fork 做法**: 允许渲染，src 重写为 `https://proxy.moonchan.xyz/...` 代理取图，隐藏观看者 IP/Referer；渲染交互与附件图片（`MessageAttachments.svelte`）完全对齐：单图限高 `200px`（最大宽 `480px`）、连续多图自动聚合为 `180px` 等高横向滚动图集（`overflow-x-auto overscroll-x-contain` + 左右边缘渐隐），点击图片弹出内置 `AttachmentModal` + `ZoomableImage` 灯箱大图查看器（支持缩放、平移、多图左右翻页与原图下载）
-- **关键文件**: 
+- **关键文件**:
   - `apps/frontend/src/lib/markdown.ts` (`proxyImageSource`, image 渲染器)
   - `apps/frontend/src/lib/components/MessageContent.svelte.spec.ts`
   - `apps/frontend/src/lib/markdown.test.ts`
@@ -60,20 +60,23 @@
 ## 其他主要本地改动分类
 
 ### AVIF 附件重编码
+
 - **文件**: `cli/internal/assets/avif.go`, `cli/internal/assets/images.go`
 - **目的**: 支持 AVIF 格式附件上传和转换
 - **测试适配**: `cli/internal/assets/avif_test.go`, `cli/internal/core/media_model_test.go`
 
 ### 服务器绑定地址配置
+
 - **文件**: `cli/chatto.toml`, `cli/internal/config/process.go`
 - **改动**: 添加 `bind_address` 配置项，支持绑定到特定地址（如 127.0.0.1）
 - **部署**: cloudcone 上使用 `bind_address = '127.0.0.1'`，通过 nginx 反向代理
 
 ### Fork 品牌与外部链接
-- **文件**: 
+
+- **文件**:
   - `apps/frontend/src/routes/chat/modals/AboutChattoModal.svelte`
   - `apps/frontend/src/lib/ui/AppHeader.svelte`
-- **改动**: 
+- **改动**:
   - 添加 GitHub icon 指向 Hana-ame/chatto 仓库
 - **已移除 2026-12-16**: Server Gutter 的 `links.json` 外链图标栏（EX镜像 / 推图 / nyaa / Github）
   整体删除——上游 v0.6.0 起 `frontend.gutter.enabled` 默认关闭，fork 不再维护这条外链入口。
@@ -81,27 +84,30 @@
   图片代理 `IMAGE_PROXY_BASE` 仍保留在 `markdown.ts`（消息内联图片的分歧未变）。
 
 ### UI 布局调整（Server Gutter）
-- **文件**: 
+
+- **文件**:
   - `apps/frontend/src/lib/ServerGutter.svelte`
   - `apps/frontend/src/lib/components/MobileSidebarChrome.svelte`
   - `apps/frontend/src/lib/components/chat/Chrome.svelte`
-- **改动历史**: 
+- **改动历史**:
   - 最初移除 server-gutter sidebar
   - 后改为隐藏而非删除
   - 最终恢复 hamburger 菜单，仅在非服务器页面隐藏 server-gutter
   - 修复移动端汉堡菜单在非服务器路由的行为
 
 ### 通知系统优化
-- **文件**: 
+
+- **文件**:
   - `cli/internal/core/notification_occurrence_model.go`
   - `cli/internal/core/notification_decision_projection.go`
   - `cli/internal/core/notification_occurrence_model_test.go`
-- **改动**: 
+- **改动**:
   - 通过 stream retention range 确认 signal 真正 absent 后再标记 cleaned
   - 停止重试已 absent signals 的物理删除
   - 适配上游 #2258 的通知删除确认逻辑
 
 ### CI/CD 工作流调整
+
 - **文件**: `.github/workflows/ci.yml`, `.github/workflows/build-linux.yml`, `.github/workflows/release.yml`, `.github/workflows/build-docs-image.yml`
 - **改动**:
   - build-release 触发分支从 ci/deploy 改为 main
@@ -111,7 +117,8 @@
   - 部署流程改为在 cloudcone 上直接下载产物（避免本机代理和 scp 不稳定问题）
 
 ### API 类型生成适配
-- **文件**: 
+
+- **文件**:
   - `packages/api-types/src/chatto/api/v1/member_directory_*.ts`
   - `packages/api-types/src/chatto/api/v1/user_service_pb.ts`
   - `proto/chatto/api/v1/member_directory.proto`
@@ -119,7 +126,8 @@
 - **原因**: 上游 #2259 重构 UserService protobuf source，生成本地 TypeScript API 类型需重新生成并适配
 
 ### 文档更新
-- **文件**: 
+
+- **文件**:
   - `docs/fdr/FDR-008-file-attachments-and-video.md`
   - `apps/docs-website/src/content/docs/releases/0-5-0.mdx`
   - `apps/docs-website/src/content/docs/guides/integrations/api-compatibility.mdx`

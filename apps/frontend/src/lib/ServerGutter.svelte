@@ -177,7 +177,9 @@ is connected to, plus the add-server button pinned to the bottom. See the
 
   onDestroy(() => {
     disposed = true;
-    for (const link of externalLinks) URL.revokeObjectURL(link.src);
+    for (const link of externalLinks) {
+      if (link.src.startsWith('blob:')) URL.revokeObjectURL(link.src);
+    }
   });
 
   onMount(async () => {
@@ -202,7 +204,12 @@ is connected to, plus the add-server button pinned to the bottom. See the
         for (const link of loaded) if (link.src) URL.revokeObjectURL(link.src);
         return;
       }
-      externalLinks = loaded.filter((link): link is LoadedExternalLink => link.src !== null);
+      // icon 加载失败/超时时保留链接，用原 proxyUrl 兜底（已带超时，不会卡 networkidle）；
+      // 这样 links.json 里配置的链接始终显示，死主机只是图标裂图而非整条消失。
+      externalLinks = loaded.map((link) => ({
+        ...link,
+        src: link.src ?? proxyUrl(link.icon)
+      }));
     } catch {
       // 拉不到静默不显示——不影响 Server Gutter 主体
     }

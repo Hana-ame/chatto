@@ -73,12 +73,12 @@
 - **文件**: 
   - `apps/frontend/src/routes/chat/modals/AboutChattoModal.svelte`
   - `apps/frontend/src/lib/ui/AppHeader.svelte`
-  - `links.json`
 - **改动**: 
   - 添加 GitHub icon 指向 Hana-ame/chatto 仓库
-  - 添加 nyaa.moonchan.xyz 外部链接
-  - 替换 placeholder 链接为真实的 EX-mirror 和 push-image 条目
-  - 使用推图 PWA manifest icon
+- **已移除 2026-12-16**: Server Gutter 的 `links.json` 外链图标栏（EX镜像 / 推图 / nyaa / Github）
+  整体删除——上游 v0.6.0 起 `frontend.gutter.enabled` 默认关闭，fork 不再维护这条外链入口。
+  删掉的文件：根目录 `links.json`；`ServerGutter.svelte` 中的外链拉取、图标代理与渲染块。
+  图片代理 `IMAGE_PROXY_BASE` 仍保留在 `markdown.ts`（消息内联图片的分歧未变）。
 
 ### UI 布局调整（Server Gutter）
 - **文件**: 

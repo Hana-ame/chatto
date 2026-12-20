@@ -69,6 +69,10 @@ type transformRequest struct {
 	AssetID string
 	// JPEGQuality overrides the default quality for opaque static derivatives.
 	JPEGQuality int
+	// BypassTransform serves the stored original bytes untouched, skipping the
+	// resize pipeline and resize cache. Controlled by core.assets.bypass_transform
+	// (default true).
+	BypassTransform bool
 	// FetchAsset returns the asset data and content type. Concurrent requests
 	// for the same derivative call it only once, after Authorize.
 	// The reader will be closed if it implements io.Closer.
@@ -463,7 +467,8 @@ func (s *HTTPServer) servePublicStableTransformedAttachment(c *gin.Context) {
 			}
 			return reader, info.ContentType, nil
 		},
-		Authorize: nil, // Attachment derivatives are publicly readable by assetID.
+		Authorize:       nil, // Attachment derivatives are publicly readable by assetID.
+		BypassTransform: s.config.Core.Assets.BypassTransformOrDefault(),
 	}, params)
 }
 
@@ -559,7 +564,8 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 			}
 			return reader, info.ContentType, nil
 		},
-		Authorize: func(c *gin.Context) bool { return true },
+		Authorize:       func(c *gin.Context) bool { return true },
+		BypassTransform: s.config.Core.Assets.BypassTransformOrDefault(),
 	}, params)
 }
 
@@ -935,6 +941,13 @@ func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transfo
 		return
 	}
 
+	// BypassTransform returns the stored original bytes before touching the
+	// derivative cache or shared encoding pipeline.
+	if req.BypassTransform {
+		s.serveBypassedTransform(c, ctx, req)
+		return
+	}
+
 	// Try cache first
 	if cached, err := s.cachedDerivative(ctx, req, cacheKey); err == nil && cached != nil {
 		s.logger.Debug("Cache hit for transformed asset",
@@ -1038,6 +1051,35 @@ func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transfo
 	s.writeTransformedImage(c, req, params, result.Data, result.ContentType, "MISS")
 }
 
+// serveBypassedTransform answers a transform request with the stored original
+// bytes, without reading or writing the resize cache.
+func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context, req transformRequest) {
+	reader, contentType, err := req.FetchAsset(ctx)
+	if err != nil {
+		s.logger.Error("Failed to get asset", "error", err, "asset_id", req.AssetID)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
+		return
+	}
+	if closer, ok := reader.(io.Closer); ok {
+		defer closer.Close()
+	}
+	if contentType == "" || !isImageContentType(contentType) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Asset is not an image"})
+		return
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		s.logger.Error("Failed to read asset", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read asset"})
+		return
+	}
+	c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
+	c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
+	c.Header("Vary", transformedAssetVary(req.Authorize == nil))
+	c.Header("X-Cache", "BYPASS")
+	c.Data(http.StatusOK, contentType, data)
+}
+
 // cachedDerivative reads a cached derivative, or nil when there is none. A
 // read that overlaps a concurrent replacement of the object can stall, so
 // remote derivatives, which a second writer can rarely replace, get a short
@@ -1114,7 +1156,8 @@ func (s *HTTPServer) serveTransformedServerAsset(c *gin.Context, key, signedPath
 				"size", info.Size)
 			return reader, contentType, nil
 		},
-		Authorize: nil, // Instance assets are public
+		Authorize:       nil, // Instance assets are public
+		BypassTransform: s.config.Core.Assets.BypassTransformOrDefault(),
 	})
 }
 

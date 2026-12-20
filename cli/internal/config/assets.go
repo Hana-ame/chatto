@@ -125,7 +125,20 @@ type AssetsConfig struct {
 	SigningSecret  string         `toml:"signing_secret" env:"CHATTO_CORE_ASSETS_SIGNING_SECRET" comment:"Secret for signing asset URLs. NEVER SHARE THIS!\nIf it leaks, regenerate it. Existing signed URLs will become invalid but will be regenerated on next request."`
 	MaxUploadSize  ByteSize       `toml:"max_upload_size" env:"CHATTO_CORE_ASSETS_MAX_UPLOAD_SIZE" comment:"Maximum size for all uploaded files, including images, GIFs, and videos. Supports human-readable formats like '25 MB', '25MB', '25MiB'."`
 	StorageBackend StorageBackend `toml:"storage_backend" env:"CHATTO_CORE_ASSETS_STORAGE_BACKEND" comment:"Where to store new uploads: 'nats' (default) or 's3'. Existing assets are served from their original location regardless of this setting."`
-	S3             S3Config       `toml:"s3,commented" comment:"S3-compatible storage configuration. Only used when storage_backend = 's3'."`
+	// BypassTransform serves the stored original bytes for transform requests
+	// (/assets/files/.../image/... and /assets/server/.../t/...) instead of
+	// decoding and re-encoding a derivative. Default: true (fork compatibility).
+	BypassTransform *bool    `toml:"bypass_transform,commented" env:"CHATTO_CORE_ASSETS_BYPASS_TRANSFORM" comment:"Serve stored original bytes for image transform URLs instead of generating resized/re-encoded derivatives. Default: true."`
+	S3              S3Config `toml:"s3,commented" comment:"S3-compatible storage configuration. Only used when storage_backend = 's3'."`
+}
+
+// BypassTransformOrDefault reports whether transform routes should serve the
+// stored original bytes. Leaving the option unset preserves the fork default.
+func (c *AssetsConfig) BypassTransformOrDefault() bool {
+	if c.BypassTransform == nil {
+		return true
+	}
+	return *c.BypassTransform
 }
 
 // CoreConfig contains settings for the Chatto core service.

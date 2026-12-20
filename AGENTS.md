@@ -503,7 +503,7 @@ git 报零冲突 ≠ 这里没风险，每次合并都要逐条重审。
 
 完整分歧报告见 [`FORK-DIVERGENCE.md`](FORK-DIVERGENCE.md)，包含：
 - 三大核心行为分歧详解（图片渲染、附件 URL、LaTeX 公式）
-- 其他本地改动分类（bind_address、品牌链接、UI 布局、通知系统、CI/CD）
+- 其他本地改动分类（bind_address、`core.assets.bypass_transform` 请求期 bypass、品牌链接、UI 布局、通知系统、CI/CD）
 - 合并风险点评估（高/中/低风险区域）
 - 维护建议
 

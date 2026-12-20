@@ -10,6 +10,37 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
+func TestAssetsConfig_BypassTransformOrDefault(t *testing.T) {
+	var unset AssetsConfig
+	if !unset.BypassTransformOrDefault() {
+		t.Fatal("BypassTransformOrDefault() should default to true")
+	}
+	for _, want := range []bool{true, false} {
+		value := want
+		cfg := AssetsConfig{BypassTransform: &value}
+		if got := cfg.BypassTransformOrDefault(); got != want {
+			t.Fatalf("BypassTransformOrDefault() with %v = %v, want %v", value, got, want)
+		}
+	}
+}
+
+func TestReadConfig_BypassTransformFromEnv(t *testing.T) {
+	t.Setenv("CHATTO_WEBSERVER_PORT", "4000")
+	t.Setenv("CHATTO_WEBSERVER_URL", "http://localhost:4000")
+	t.Setenv("CHATTO_WEBSERVER_COOKIE_SIGNING_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	t.Setenv("CHATTO_CORE_SECRET_KEY", "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+	t.Setenv("CHATTO_CORE_ASSETS_SIGNING_SECRET", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	t.Setenv("CHATTO_CORE_ASSETS_BYPASS_TRANSFORM", "false")
+
+	cfg, err := ReadConfig(filepath.Join(t.TempDir(), "missing.toml"))
+	if err != nil {
+		t.Fatalf("ReadConfig() failed: %v", err)
+	}
+	if cfg.Core.Assets.BypassTransformOrDefault() {
+		t.Fatal("expected CHATTO_CORE_ASSETS_BYPASS_TRANSFORM=false to disable bypass")
+	}
+}
+
 func TestGeneratedConfigOmitsAssetCache(t *testing.T) {
 	data, err := toml.Marshal(ChattoConfig{})
 	if err != nil {

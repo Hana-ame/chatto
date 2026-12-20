@@ -40,7 +40,7 @@
 ### 2. 浏览器侧附件 URL 访问控制
 
 - **上游做法**: 携带 per-user 签名 ticket (`?access=`)，per-user、不可共享、不可 CDN 缓存；服务端校验签名用户仍是 room 成员，kick/leave 可撤销未来访问
-- **Fork 做法**: 公开版 `/assets/files/{assetID}/{fn.ext}`，无 ticket、无成员校验，assetID 即凭证，`public, max-age=31536000, immutable`；缩略图使用上游请求期 transform，路径为公开的 `/assets/files/{assetID}/image/{width}x{height}/{fit}/{fn.ext}`
+- **Fork 做法**: 公开版 `/assets/files/{assetID}/{fn.ext}`，无 ticket、无成员校验，assetID 即凭证，`public, max-age=31536000, immutable`；缩略图使用上游请求期 transform 路由形态 `/assets/files/{assetID}/image/{width}x{height}/{fit}/{fn.ext}`，但默认通过 `core.assets.bypass_transform = true` 走 `BypassTransform` 直接返回存储的原字节（可选关闭以启用上游重编码）
 - **关键文件**:
   - `cli/internal/core/attachments.go` (`GetPublicStable*`, `stableAttachmentPath`)
   - `cli/internal/http_server/assets.go` (`servePublicStableAttachment`)
@@ -64,8 +64,14 @@
 - **现状**: 已彻底切回 upstream v0.6.1 的附件图片管线（`cli/internal/assets/images.go`、
   `heic.go` 与 upstream 一致）；fork 原有 `avif.go` / `webp.go` / `attachment_image.go` /
   `detect.go` / `image_dimensions.go`、`avif_enabled` / `webp_enabled` / `ffmpeg_path`
-  上传重编码开关与 `BypassTransform` 分支全部删除。upstream 本身没有 AVIF 编码器，
-  只做 HEIC 解码与请求期变换（GIF/透明图输出 WebP）。
+  上传重编码开关全部删除。upstream 本身没有 AVIF 编码器，只做 HEIC 解码与请求期变换
+  （GIF/透明图输出 WebP）。
+
+### BypassTransform 请求期绕过（可配置）
+
+- **配置**: `[core.assets] bypass_transform`（env `CHATTO_CORE_ASSETS_BYPASS_TRANSFORM`）
+- **默认值**: `true`，沿用 fork 行为：`/image/{w}x{h}/{fit}` 与 `/t/{sig}` 请求在进入缩放缓存与重编码前直接返回存储的原字节（`X-Cache: BYPASS`），不读也不写 resize 缓存。
+- **关闭后**: 走 upstream 请求期 transform 管线；与 AVIF 编码无关。
 
 ### 服务器绑定地址配置
 

@@ -16,6 +16,7 @@ import (
 	"github.com/chattocorp/chatto/cli/internal/core"
 	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 	"github.com/chattocorp/chatto/cli/internal/testutil"
+	"github.com/chattocorp/chatto/cli/pkg/signedurl"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
@@ -657,7 +658,7 @@ func TestBrowserIconRoutes(t *testing.T) {
 			"/apple-touch-icon": 180,
 		}
 		locations := make(map[string]string)
-		for iconPath := range expectedSizes {
+		for iconPath, expectedSize := range expectedSizes {
 			req := httptest.NewRequest(http.MethodGet, iconPath, nil)
 			w := httptest.NewRecorder()
 			server.router.ServeHTTP(w, req)
@@ -665,25 +666,24 @@ func TestBrowserIconRoutes(t *testing.T) {
 			assert.Equal(t, http.StatusTemporaryRedirect, w.Code)
 			assert.Equal(t, cacheControlNoCache, w.Header().Get("Cache-Control"))
 			location := w.Header().Get("Location")
-			// 【本地改动 2026-09-13】fork 无服务端资产衍生图：logo 在上传期已被
-			// resizeToFit 到 MaxLogoDim(512) 并压成 WebP（assets.ProcessLogoImageWithConfig），
-			// 请求期不再编码。GetServerLogoURL 因此忽略尺寸、返回原档 URL，
-			// 由浏览器自行缩放到 32 / 180。MaxLogoDim 远大于两者，故无功能损失。
-			assert.True(t, strings.HasPrefix(location, "/assets/server/logo-asset"))
+			assert.True(t, strings.HasPrefix(location, "/assets/server/logo-asset/t/"))
 
-			truncated, hasTransform := strings.CutPrefix(location, "/assets/server/logo-asset/")
-			if hasTransform {
-				// 带尾段时必须是无 /t/ 的纯文件名段。
-				assert.False(t, strings.HasPrefix(truncated, "t/"),
-					"fork issues no server asset transform URL, got %q", location)
+			signedPath := strings.TrimPrefix(location, "/assets/server/logo-asset/t/")
+			params, err := signedurl.ParseSignedTransformPath(
+				"test-signing-secret",
+				core.ServerAssetSignResource,
+				"logo-asset",
+				signedPath,
+			)
+			if err != nil {
+				t.Fatalf("parse transform for %s: %v", iconPath, err)
 			}
+			assert.Equal(t, expectedSize, params.Width)
+			assert.Equal(t, expectedSize, params.Height)
+			assert.Equal(t, "cover", params.Fit)
 			locations[iconPath] = location
 		}
-		// 【本地改动 2026-09-13】fork 不再按尺寸签发变换 URL，故两个图标指向同一
-		// 原档（logo ≤ MaxLogoDim=512，浏览器自行缩放到 32 / 180）。保留这条断言
-		// 是为了守住「两者都解析到 logo-asset」——若上游将来恢复请求期变换，
-		// 这里会重新变成 NotEqual，届时可判断该语义是否要跟进。
-		assert.Equal(t, locations["/favicon"], locations["/apple-touch-icon"])
+		assert.NotEqual(t, locations["/favicon"], locations["/apple-touch-icon"])
 	})
 
 	t.Run("redirects to embedded icons when no server logo exists", func(t *testing.T) {
@@ -742,9 +742,7 @@ func TestServePWAWebManifestUsesServerLogoWhenAvailable(t *testing.T) {
 	assert.Equal(t, "Engineering", manifest["name"])
 	assert.Equal(t, "Engineering", manifest["short_name"])
 	icons := manifest["icons"].([]any)
-	// 【本地改动 2026-09-13】fork 无服务端资产衍生图：logo 上传期已压成
-	// ≤MaxLogoDim(512) 的 WebP，manifest 图标直接指向原档 URL，不带 /t/ 段。
-	assert.True(t, strings.HasPrefix(icons[0].(map[string]any)["src"].(string), "/assets/server/logo-asset"))
+	assert.True(t, strings.HasPrefix(icons[0].(map[string]any)["src"].(string), "/assets/server/logo-asset/t/"))
 	assert.Equal(t, "192x192", icons[0].(map[string]any)["sizes"])
 	assert.Equal(t, "image/png", icons[0].(map[string]any)["type"])
 	assert.Equal(t, "maskable", icons[2].(map[string]any)["purpose"])
@@ -830,9 +828,7 @@ func TestOpenGraphImageUsesCanonicalOrigin(t *testing.T) {
 
 	// Crawlers require an absolute og:image URL.
 	meta := server.getOpenGraphMeta(context.Background(), "/")
-	// 【本地改动 2026-09-13】同上：banner 同样在上传期按 1200x630 OG 比例压成
-	// WebP（assets.ProcessLinkPreviewImageWithConfig），og:image 指向原档 URL。
-	assert.True(t, strings.HasPrefix(meta.Image, "https://example.com/assets/server/banner-asset"), "og:image = %q", meta.Image)
+	assert.True(t, strings.HasPrefix(meta.Image, "https://example.com/assets/server/banner-asset/t/"), "og:image = %q", meta.Image)
 }
 
 func TestFrontendFallbackAllowsRoutesWithReservedPrefixNames(t *testing.T) {

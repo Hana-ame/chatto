@@ -25,40 +25,6 @@ allowed=(
 	# need it.
 	"internal/natsresources/natsresources.go: unreachable func: Current"
 
-	# 【本地改动 2026-12-13 合并上游】以下 17 项是 fork 自己停用的
-	# "上传期重编码" 管线,在 fork main 上就已经没有生产调用者了(fork 的
-	# CI 那时还没有 lint-cli 这个 job,所以一直没暴露)。它们不是这次合并
-	# 造成的,也不影响运行时行为:
-	#
-	# 2026-09-02 ~ 2026-09-12 之间,room 附件上传会把图片重编码成原尺寸
-	# AVIF(attachment_image.go 的 PrepareAttachmentImage),服务端资产上传
-	# 也走过通用 WebP 编码器(webp.go 的 EncodeWebP)。2026-09-12 起附件
-	# 上传改回 "原图原样存、尺寸只读文件头"(见 core/attachments.go 的
-	# storeSeekableAttachmentBinary),服务端资产改走
-	# processServerAssetImage(ffmpeg TransformImageWithFFmpeg +
-	# nativewebp.Encode),这条通用编码链路就没有调用者了。
-	#
-	# 保留而不是删除的原因:ProcessAttachmentImage 等仍是导出 API,
-	# attachment_image.go / avif.go / webp.go 里的注释记录了 2026-09 这段
-	# 决策历史,删掉就等于把 "为什么附件不重编码" 的来龙去脉一起删了。
-	# 要清理的话应当单独提一次 commit(连同它们的 _test.go),不要混在
-	# 上游合并里。
-	"internal/assets/attachment_image.go: unreachable func: PrepareAttachmentImage"
-	"internal/assets/attachment_image.go: unreachable func: goImageDimensions"
-	"internal/assets/avif.go: unreachable func: AVIFAvailable"
-	"internal/assets/avif.go: unreachable func: EncodeAVIF"
-	"internal/assets/avif.go: unreachable func: markAVIFUnavailable"
-	"internal/assets/avif.go: unreachable func: selectAVIFEncoder"
-	"internal/assets/avif.go: unreachable func: writeTempImageInput"
-	"internal/assets/images.go: unreachable func: ProcessAttachmentImage"
-	"internal/assets/images.go: unreachable func: ProcessAttachmentImageWithConfig"
-	"internal/assets/images.go: unreachable func: ProcessAvatarImage"
-	"internal/assets/images.go: unreachable func: ProcessBannerImage"
-	"internal/assets/images.go: unreachable func: ProcessBannerImageWithConfig"
-	"internal/assets/images.go: unreachable func: ProcessLogoImage"
-	"internal/assets/webp.go: unreachable func: EncodeWebP"
-	"internal/assets/webp.go: unreachable func: WebPAvailable"
-	"internal/assets/webp.go: unreachable func: hasWebPEncoder"
 )
 
 workdir="$(mktemp -d)"

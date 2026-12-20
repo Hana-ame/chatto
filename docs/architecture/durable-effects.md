@@ -70,15 +70,15 @@ job ([`effectJobTypes`](../../cli/internal/core/effect_jobs.go)).
      1. 「Video derivative processing」:**整体停用**。cli/cmd/run.go 从不置
         ChattoCore.VideoUploadsEnabled,PostMessage 因此不会追加
         AssetProcessingStartedEvent,asset-processing durable consumer 全程没有
-        投递。视频按上传字节原样存储、原样发送;动画 GIF 也不再生成 MP4,而是
-        作为动画 AVIF 进入图片管线。video.enabled 仍决定视频能不能上传以及
+        投递。视频按上传字节原样存储、原样发送;动画 GIF 也不再生成 MP4(请求期
+        transform 仍可按需输出 WebP)。video.enabled 仍决定视频能不能上传以及
         体积上限(VideoMaxUploadSize)。
      2. 「Asset binary and transform-cache deletion」:附件侧的 transform 缓存
         已不存在(见 runtime-state.md 的 ASSET_CACHE 注释),清理代码仍在但没
         东西可清;服务端资产(头像/logo/banner/链接预览)的缓存清理不受影响。
 
      目的:上传即见。衍生资产让“发附件”变成“等 worker”,worker 没跑起来时用户
-     只能看到永远转圈的附件;fork 是自用单实例,原尺寸 AVIF + 原样视频已够用。
+     只能看到永远转圈的附件;fork 是自用单实例,原样图片/视频已够用。
      合并 upstream 时本注释会被删掉,需人工恢复。 -->
 
 Follow-up work is tracked in

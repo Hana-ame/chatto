@@ -928,12 +928,8 @@ func TestUserServiceAvatarAndMyAccountServiceDeletion(t *testing.T) {
 		t.Fatalf("UploadAvatar user = %+v, want viewer with avatar URL", user)
 	}
 	// Responses send resized avatars, never the stored image.
-	// 【本地改动 2026-12-13 合并上游】上游断言头像 URL 带 `/t/`（请求期 transform）。
-	// fork 的 GetTransformedServerAssetURL 忽略 width/height/fit（见
-	// core/attachments.go 的【本地改动 2026-09-13】注释：头像在上传期就已缩放并压成
-	// 有损 WebP，请求期没有第二份更小的字节），URL 形如 /assets/server/{key}。
-	if got := uploadAvatarResp.Msg.GetUser().GetAvatarUrl(); !strings.Contains(got, "/assets/server/") {
-		t.Fatalf("UploadAvatar avatar URL = %q, want a server asset URL", got)
+	if got := uploadAvatarResp.Msg.GetUser().GetAvatarUrl(); !strings.Contains(got, "/t/") {
+		t.Fatalf("UploadAvatar avatar URL = %q, want a transform URL", got)
 	}
 	batchResp, err := env.users.BatchGetUsers(ctx, connect.NewRequest(&apiv1.BatchGetUsersRequest{UserIds: []string{env.viewer.Id}}))
 	if err != nil {
@@ -943,19 +939,16 @@ func TestUserServiceAvatarAndMyAccountServiceDeletion(t *testing.T) {
 		t.Fatalf("BatchGetUsers returned %d users, want 1", len(batchResp.Msg.GetUsers()))
 	}
 	directoryUser := batchResp.Msg.GetUsers()[0].GetUser()
-	// 【本地改动 2026-12-13 合并上游】上游断言 large 带 `/t/` 且与 small 不同。
-	// fork 不产服务端资产衍生图，两个 URL 都指向同一份存储的 WebP（见
-	// core/attachments.go 的【本地改动 2026-09-13】），因此这里只校验形态。
-	if small, large := directoryUser.GetAvatarUrl(), directoryUser.GetAvatarUrlLarge(); !strings.Contains(large, "/assets/server/") {
-		t.Fatalf("BatchGetUsers avatar URLs = %q / %q, want server asset URLs", small, large)
+	if small, large := directoryUser.GetAvatarUrl(), directoryUser.GetAvatarUrlLarge(); !strings.Contains(large, "/t/") || large == small {
+		t.Fatalf("BatchGetUsers avatar URLs = %q / %q, want a distinct large transform URL", small, large)
 	}
 	// The admin member and realtime snapshot users follow the same contract.
 	adminMember, err := (&adminUserManagementService{api: env.api}).adminMember(ctx, core.AdminMember{ID: env.viewer.Id})
 	if err != nil {
 		t.Fatalf("adminMember: %v", err)
 	}
-	if small, large := adminMember.GetUser().GetAvatarUrl(), adminMember.GetUser().GetAvatarUrlLarge(); !strings.Contains(small, "/assets/server/") || !strings.Contains(large, "/assets/server/") {
-		t.Fatalf("admin member avatar URLs = %q / %q, want server asset URLs", small, large)
+	if small, large := adminMember.GetUser().GetAvatarUrl(), adminMember.GetUser().GetAvatarUrlLarge(); !strings.Contains(small, "/t/") || !strings.Contains(large, "/t/") || large == small {
+		t.Fatalf("admin member avatar URLs = %q / %q, want two distinct transform URLs", small, large)
 	}
 	avatarRecord, err := env.core.GetUserAvatar(ctx, env.viewer.Id)
 	if err != nil {
@@ -969,12 +962,8 @@ func TestUserServiceAvatarAndMyAccountServiceDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("realtimeSnapshotUser: %v", err)
 	}
-	// 【本地改动 2026-12-13 合并上游】上游断言 large 带 `/t/` 且与 small 不同。
-	// fork 不做服务端资产衍生图（见 core/attachments.go 的
-	// 【本地改动 2026-09-13】注释），两个 URL 都指回同一份存储的 WebP，
-	// 形态是 /assets/server/{key}。
-	if large := snapshotUser.GetAvatarUrlLarge(); !strings.Contains(large, "/assets/server/") {
-		t.Fatalf("snapshot large avatar URL = %q, want a server asset URL", large)
+	if large := snapshotUser.GetAvatarUrlLarge(); !strings.Contains(large, "/t/") || large == snapshotUser.GetAvatarUrl() {
+		t.Fatalf("snapshot large avatar URL = %q, want a distinct transform URL", large)
 	}
 
 	deleteAvatarResp, err := env.users.DeleteAvatar(ctx, connect.NewRequest(&apiv1.DeleteAvatarRequest{UserId: env.viewer.Id}))

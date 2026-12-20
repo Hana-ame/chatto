@@ -615,11 +615,8 @@ func TestChattoCore_AssetURLsAreServerRelative(t *testing.T) {
 		"attachment":             {core.mediaModel.GetStableAttachmentAssetURL("attachment456", "Uviewer").URL, "/assets/files/attachment456?access="},
 		"transformed attachment": {core.mediaModel.GetStableTransformedAttachmentAssetURL("attachment456", "Uviewer", 200, 150, "contain").URL, "/assets/files/attachment456/image/200x150/contain?access="},
 		"HLS master playlist":    {core.mediaModel.GetStableHLSMasterPlaylistAssetURL("attachment456", "Uviewer").URL, "/assets/hls/attachment456/master.m3u8?access="},
-		// 【本地改动 2026-09-13】fork 无服务端资产衍生图：avatar/logo/banner/链接预览
-		// 上传时已缩放并压成有损 WebP（77f471f1c），请求期不再编码，故
-		// GetTransformedServerAssetURL 忽略尺寸参数、返回原档 URL，不带 /t/ 段。
-		// 已发出去的旧 /t/ 链接由 serveTransformedServerAsset 的 BypassTransform 分支服务。
-		"transformed server": {core.GetTransformedServerAssetURL("avatar-key", 100, 100, "cover"), "/assets/server/avatar-key"},
+		// 服务端资产恢复上游请求期 transform：URL 带签名的 /t/{params}.{sig} 段。
+		"transformed server": {core.GetTransformedServerAssetURL("avatar-key", 100, 100, "cover"), "/assets/server/avatar-key/t/"},
 	}
 	for name, tt := range tests {
 		if !bytes.HasPrefix([]byte(tt.url), []byte(tt.prefix)) {
@@ -1351,7 +1348,7 @@ func TestChattoCore_PublicServerAssetLocationRejectsReplacementGeneration(t *tes
 	}
 }
 
-// 【本地改动 2026-10-05】公开附件 URL 必须是相对路径，即使 AssetBaseURL 已配置。
+// 【本地改动 2026-10-05】公开附件 URL 必须是相对路径。
 //
 // 联邦场景：server A 通过 ConnectRPC 读 server B 的时间线。B 下发的附件 URL
 // 若带 A 的 origin，前端 assetUrlForServer（packages/chatto-client/src/util/
@@ -1363,7 +1360,7 @@ func TestChattoCore_PublicServerAssetLocationRejectsReplacementGeneration(t *tes
 //
 // 服务端资产 URL（/assets/server/…）仍然绝对化——那是本机自有的，无跨源问题。
 func TestPublicAttachmentURLStaysRelativeForFederation(t *testing.T) {
-	core := &ChattoCore{AssetBaseURL: "https://this-host.example"}
+	core := &ChattoCore{}
 	m := &MediaModel{ChattoCore: core}
 
 	attachment := &evtv1.Attachment{Id: "AbC123", Filename: "x.pdf", ContentType: "application/pdf"}
@@ -1380,8 +1377,14 @@ func TestPublicAttachmentURLStaysRelativeForFederation(t *testing.T) {
 
 	// 变换入口也必须一致，否则缩略图与原图会分属不同 origin。
 	transformed := m.GetPublicStableTransformedAttachmentAssetURL(attachment, 64, 64, "contain")
-	if transformed.URL != got.URL {
-		t.Fatalf("transformed URL = %q, want the original %q (fork has no derivatives)", transformed.URL, got.URL)
+	if want := "/assets/files/AbC123/image/64x64/contain/x.pdf"; transformed.URL != want {
+		t.Fatalf("transformed URL = %q, want %q", transformed.URL, want)
+	}
+	if strings.Contains(transformed.URL, "https://") {
+		t.Fatalf("transformed public URL embeds an origin (%q)", transformed.URL)
+	}
+	if !transformed.ExpiresAt.IsZero() {
+		t.Fatalf("transformed ExpiresAt = %v, want zero", transformed.ExpiresAt)
 	}
 }
 
@@ -1392,11 +1395,11 @@ func TestPublicAttachmentURLStaysRelativeForFederation(t *testing.T) {
 // 这与附件的修法不冲突：附件根本不能由 core 绝对化（联邦会把 URL 指向错误的
 // server），而服务端资产 URL 是本机自有的，相对路径照样能正确补全。
 func TestServerAssetURLStaysRelativeForCallerAbsolutization(t *testing.T) {
-	core := &ChattoCore{AssetBaseURL: "https://this-host.example"}
+	core := &ChattoCore{}
 	m := &MediaModel{ChattoCore: core}
 	got := m.GetTransformedServerAssetURLWithFilename("AbC123", "preview.png", 600, 314, "contain")
-	if got != "/assets/server/AbC123/preview.png" {
-		t.Fatalf("server asset URL = %q, want a relative path the caller absolutizes", got)
+	if !strings.HasPrefix(got, "/assets/server/AbC123/t/") || !strings.HasSuffix(got, "/preview.png") {
+		t.Fatalf("server asset URL = %q, want /assets/server/AbC123/t/{sig}/preview.png", got)
 	}
 	if strings.Contains(got, "https://") {
 		t.Fatalf("core must not bake an origin into server asset URLs, got %q", got)

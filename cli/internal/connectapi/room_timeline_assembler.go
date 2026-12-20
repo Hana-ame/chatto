@@ -405,10 +405,10 @@ func (h *timelineHydrator) attachments(roomID, messageEventID string, attachment
 		if attachment.MessageBodyId == "" {
 			attachment.MessageBodyId = messageEventID
 		}
-		// 【本地改动 2026-12-13 合并上游】采用上游的统一入口 apiAsset：它已经
-		// 返回 fork 的公开 URL（无 ticket、带 {fn.ext} 尾段；缩略图被
-		// GetPublicStableTransformedAttachmentAssetURL override 成原图链接，
-		// 忽略 width/height/fit），所以这里不再单独拼 URL。
+		// 【本地改动 2026-12-13 合并上游】采用上游的统一入口 apiAsset：它返回
+		// fork 的公开 URL（无 ticket、带 {fn.ext} 尾段；缩略图为
+		// /assets/files/{id}/image/{w}x{h}/{fit}/{fn.ext} 公开 transform URL），
+		// 所以这里不再单独拼 URL。
 		asset := apiAsset(h.ctx, h.api, attachment, h.viewerID, thumbnail)
 		view := &apiv1.MessageAttachment{
 			Id:                attachment.Id,
@@ -514,11 +514,10 @@ func callEvent(roomID, callID string) *apiv1.RoomTimelineCallEvent {
 
 // assetURLView maps a core asset URL to its API view.
 //
-// 【本地改动 2026-10-05 修正】恢复按请求 origin 绝对化（上游 #2693）。此前把它
-// 改成包级函数并丢掉 ctx，理由是「core 侧已用 AssetBaseURL 生成完整 URL，无需按
-// 请求补 origin」——那个前提现在不成立了：
+// 【本地改动 2026-10-05 修正】恢复按请求 origin 绝对化（上游 #2693）。core 里
+// 只返回相对路径，不能按本机 origin 烤绝对 URL：
 //
-//  1. GetPublicStableAttachmentAssetURL 已改回返回**相对**路径（见
+//  1. GetPublicStableAttachmentAssetURL 返回**相对**路径（见
 //     core/attachments.go 的联邦说明）。core 只有本机 origin，而附件可能属于另一台
 //     server；在 core 里烤 origin 会把跨源请求指到错误的 host。
 //  2. HLS 入口 GetStableHLSMasterPlaylistAssetURL 一直是相对路径（含 ticket），

@@ -12,7 +12,27 @@ import (
 	evtv1 "github.com/chattocorp/chatto/cli/internal/pb/chatto/core/evt/v1"
 )
 
+// 【本地改动 2026-10-05 废止 assetURL()】
+// 这个 helper 曾用于在 core 里拼绝对 URL，从而绕开上游 #2693 的按请求 origin
+// 绝对化（AssetBaseURL + path）。实测该思路在联邦下是错的：core 只有「本机
+// origin」，而附件可能属于另一台 server —— server A 通过 ConnectRPC 读 B 的
+// 时间线时，收到的附件 URL 会指向 A 自己。
+//
+// 现改为：GetPublicStableAttachmentAssetURL 一律返回相对路径，
+// GetTransformedServerAssetURLWithFilename 同样返回相对路径，两者都由 connectapi
+// 的调用方 absolutizeMediaURL / absolutizeServerURL 按**请求** origin 补全
+// （cli/internal/connectapi/room_timeline_assembler.go 的 assetURLView）。
+//
+// 函数已删除而非留作注释：staticcheck 的 U1000 会判未使用函数为错误，
+// `mise lint-cli` 因此红（test-cli-chatto job）。想恢复绝对化时，先读
+// cli/internal/core/attachments.go 中 GetPublicStableAttachmentAssetURL 上方的
+// 联邦说明，否则会重新打破 e2e/html-attachments.test.ts 与
+// e2e/attachment-viewer.test.ts。
+// AssetBaseURL 字段本身保留（run.go 仍在设置，未来若用于非联邦场景可复用）。
+
 // AssetsConfig returns the assets configuration as an assets.Config.
+// 【本地改动，2026-10-03 恢复】把 ChattoCore 上的 FFmpegPath 与重编码开关透传给
+// assets.Config，供上传路径 EncodeAVIF 使用。
 func (c *ChattoCore) AssetsConfig() assets.Config {
 	maxUploadSize := int64(c.config.Assets.MaxUploadSize)
 	if maxUploadSize == 0 {
@@ -20,6 +40,9 @@ func (c *ChattoCore) AssetsConfig() assets.Config {
 	}
 	return assets.Config{
 		MaxUploadSize: maxUploadSize,
+		FFmpegPath:    c.FFmpegPath,
+		WebPEnabled:   c.WebPEnabled,
+		AVIFEnabled:   c.AVIFEnabled,
 	}
 }
 

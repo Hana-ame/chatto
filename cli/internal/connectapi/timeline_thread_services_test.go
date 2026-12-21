@@ -486,11 +486,14 @@ func TestTimelineAndAssetServicesHydrateProcessedVideoAttachments(t *testing.T) 
 	if len(attachments) != 1 {
 		t.Fatalf("attachments = %d, want 1", len(attachments))
 	}
-	// 时间线缩略图使用上游请求期 transform，走 fork 公开 URL 形态（无 ticket、带文件名）。
+	// 【本地改动 2026-09-12】fork 取消附件衍生图:时间线缩略图 URL 直接
+	// override 成原图链接,不再有 /image/{w}x{h}/{fit} 段。
 	thumbnailURL := attachments[0].GetThumbnailAssetUrl().GetUrl()
-	assetURL := attachments[0].GetAssetUrl().GetUrl()
-	if want := strings.Replace(assetURL, "/clip.mp4", "/image/960x400/contain/clip.mp4", 1); thumbnailURL != want {
-		t.Fatalf("attachment thumbnail URL = %q, want %q", thumbnailURL, want)
+	if thumbnailURL != attachments[0].GetAssetUrl().GetUrl() {
+		t.Fatalf("attachment thumbnail URL = %q, want the original asset URL %q", thumbnailURL, attachments[0].GetAssetUrl().GetUrl())
+	}
+	if strings.Contains(thumbnailURL, "/image/") {
+		t.Fatalf("attachment thumbnail URL = %q, must not carry a transform path", thumbnailURL)
 	}
 	processing := attachments[0].GetVideoProcessing()
 	if processing == nil {

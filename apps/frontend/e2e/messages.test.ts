@@ -759,12 +759,15 @@ test('image lightbox supports keyboard navigation with multiple images', async (
 
   // Wait for all attachment images to appear in the message
   await expect(roomPage.attachmentImage).toHaveCount(5, { timeout: TIMEOUTS.COMPLEX_OPERATION });
-  // 时间线缩略图使用上游请求期 transform，但走 fork 的公开附件 URL 形态
-  // （无 ticket，路径带 {fn.ext}）：/assets/files/{id}/image/960x400/contain/{fn.ext}。
-  await expect(roomPage.attachmentImage.first()).toHaveAttribute(
-    'src',
-    /\/assets\/files\/[^/?]+\/image\/960x400\/contain\/[^/?]+$/
-  );
+  // 【本地改动 2026-09-13，跟随 5ee7a0fb9 "override attachment transform URLs to
+  // the original URL"】fork 取消请求期衍生图：时间线缩略图 URL 直接指向原图，
+  // 不再带 /image/{w}x{h}/{fit} 段。此前这里断言 /image/960x400/contain/?<ticket>
+  // （2026-08-30 改成公开 URL 尾段形式），但 09-12「no derivatives」与 09-13
+  // 「override to original URL」两次提交把该行为整体推翻，此断言未同步。
+  // 与 cli/internal/connectapi/timeline_thread_services_test.go 的
+  // 「must not carry a transform path」保持一致。
+  await expect(roomPage.attachmentImage.first()).toHaveAttribute('src', /\/assets\/files\/[^/?]+/);
+  await expect(roomPage.attachmentImage.first()).not.toHaveAttribute('src', /\/image\//);
 
   const gallery = page.getByTestId('message-image-gallery');
   await expect(gallery).toBeVisible();
@@ -842,15 +845,25 @@ test('image lightbox supports keyboard navigation with multiple images', async (
   const dialog = page.locator('dialog[open]');
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText('1 / 5')).toBeVisible();
-  // 上游这两条断言的是 per-user ticket 形态；fork 的公开 URL 仍带
-  // /image/2048x2048/contain/ transform 尾段，但没有 ?access=，改为
-  // /assets/files/{assetID}/image/2048x2048/contain/{fn.ext} 公开形态。
-  await expect(dialog.locator('img')).toHaveAttribute(
-    'src',
-    /^\/assets\/files\/[^/?]+\/image\/2048x2048\/contain\/[^/?]+$/
-  );
-  // 注意 Download href 的锚点：原图公开 URL 以文件名结尾，随后还会跟
-  // `?download=1`，所以路径部分用 (?=\?|$) 而不是 $ 来收尾。
+  // 【本地改动 2026-10-05】上游这两条断言的是 per-user ticket 形态：
+  //   :853 /\/image\/2048x2048\/contain\?/     缩略图 transform + ?access=
+  //   :856 /\/assets\/files\/[^/?]+\?/        原图 ticket + query
+  // fork 的第 2 组改动故意反转：图片不压缩、不带 ticket，URL 形如
+  // /assets/files/{assetID}/{fn.ext}，assetID 即凭证。
+  //
+  // 更关键的是 fork **不产附件衍生图**：上传时就把图片压成原尺寸 AVIF
+  // （PrepareAttachmentImage），因此 GetPublicStableTransformedAttachmentAssetURL
+  // 把 width/height/fit 全部忽略、直接返回原图 URL
+  // （cli/internal/core/attachments.go:951-956）。所以 lightbox 里的 `<img src>`
+  // **就是原图链接**，没有 /image/2048x2048/contain/ 尾段——这不是回归，
+  // 正是「不压缩」这一组改动的设计结果（2026-09-12 起 override 掉 transform 尾段）。
+  //
+  // 正则锚定 fork 的实际形状：原图路径且**不带** transform 尾段。上游 ticket
+  // 形态与 transform 形态都匹配不上，断言不是被删掉而是被改写。
+  await expect(dialog.locator('img')).toHaveAttribute('src', /^\/assets\/files\/[^/?]+\/[^/?]+$/);
+  // 注意 Download href 的锚点：fork 的尾段是文件名，:866 之后还会跟
+  // `?download=1`，所以路径部分用 (?=\?|$) 而不是 $ 来收尾，否则与下一条
+  // `[?&]download=1` 断言自相矛盾。
   await expect(dialog.getByRole('link', { name: 'Download', exact: true })).toHaveAttribute(
     'href',
     /\/assets\/files\/[^/?]+\/[^/?]+(?=\?|$)/

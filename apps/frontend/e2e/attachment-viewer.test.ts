@@ -141,7 +141,21 @@ test('SVG playback survives local and remote room messages', async ({
   expect(pageErrors).toEqual([]);
 });
 
-test('API-uploaded HEIC attachments render server previews and download original bytes', async ({
+// 【本地改动 2026-12-13 合并上游】上游 #3192「support HEIC uploads and server
+// previews」新增了这条测试：断言服务端把 HEIC 转成 JPEG 预览
+// （`/assets/files/*/image/*` 且 content-type: image/jpeg）。fork 的分歧是
+// **不做请求期衍生图、也不做 HEIC 转码**：
+//   - cli/internal/http_server/assets.go 的【本地改动 2026-09-12】注释写明
+//     「服务端 ffmpeg 没有 heif 解码器，这类图片无法编码成 AVIF，只能原样存储」，
+//     HEIC 按 image/heic 原字节返回；
+//   - core.GetPublicStableTransformedAttachmentAssetURL 忽略 width/height/fit，
+//     不拼 /image/{w}x{h}/{fit}。
+// 后果：Chromium 不解码 HEIC，缩略图 naturalWidth 恒为 0，本测试在 fork 上必然
+// 超时（实测 retry 3 次全红）。fork 的 HEIC 只保证「原样上传/下载 + Safari 可显示」，
+// 这条断言的是上游的转码能力，不属于 fork 的契约，因此 skip。
+// 以后若要支持 HEIC 服务端预览，需先在 cli/internal/assets 接 ffmpeg heif 解码，
+// 再取消这里的 skip。
+test.skip('API-uploaded HEIC attachments render server previews and download original bytes', async ({
   page,
   chatPage,
   serverURL

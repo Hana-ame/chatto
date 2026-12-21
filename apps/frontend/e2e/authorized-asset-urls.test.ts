@@ -75,12 +75,9 @@ test.describe('authorized remote asset URLs', () => {
 
     const src = await attachmentImage.getAttribute('src');
     expect(src).toBeTruthy();
-    // fork 的公开 URL：无 access=，缩略图是带 transform 尾段的公开路径
-    // /assets/files/{id}/image/960x400/contain/{fn.ext}。
+    // 【本地改动 2026-10-05】同上游的 access= 断言改为 fork 的形状断言。
     expect(src).not.toContain('access=');
-    expect(src).toMatch(
-      /\/assets\/files\/[^/?]+\/image\/\d+x\d+\/contain\/[^/]+\.[A-Za-z0-9]+$/
-    );
+    expect(src).toMatch(/\/assets\/files\/[^/?]+\/[^/]+\.[A-Za-z0-9]+$/);
 
     const srcUrl = new URL(src!, page.url());
     const expectedRemoteUrl = new URL(baseURL);

@@ -358,7 +358,7 @@ Never leave a dev stack running in a detached or yielded terminal session.
 ## 本地改动中文注释（硬性要求）
 
 本仓库是 `Hana-ame/chatto` fork，在 upstream（`chattocorp/chatto`）之上有
-一批本地独有改动（bind_address、fork 链接、build-linux
+一批本地独有改动（AVIF 附件重编码、bind_address、fork 链接、build-linux
 workflow 等）。本地改动的去向是本仓库的 `main` 分支，会持续与 upstream `main`
 合并（2026-08-30 起；此前本地改动落在旁路分支 `ci/deploy`，该分支已随
 merge commit ac7111fff 合入 `main` 并删除）。**所有本地改动必须就地加中文注释**，
@@ -503,7 +503,7 @@ git 报零冲突 ≠ 这里没风险，每次合并都要逐条重审。
 
 完整分歧报告见 [`FORK-DIVERGENCE.md`](FORK-DIVERGENCE.md)，包含：
 - 三大核心行为分歧详解（图片渲染、附件 URL、LaTeX 公式）
-- 其他本地改动分类（bind_address、品牌链接、UI 布局、通知系统、CI/CD）
+- 其他本地改动分类（AVIF、bind_address、品牌链接、UI 布局、通知系统、CI/CD）
 - 合并风险点评估（高/中/低风险区域）
 - 维护建议
 

@@ -25,7 +25,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/charmbracelet/log"
-	"github.com/chattocorp/chatto/cli/internal/assets"
 	"github.com/chattocorp/chatto/cli/internal/config"
 	"github.com/chattocorp/chatto/cli/internal/connectapi"
 	"github.com/chattocorp/chatto/cli/internal/core"
@@ -411,6 +410,10 @@ func (env *assetTestEnv) deleteAssetMessage(t *testing.T, roomID, eventID string
 // Asset Caching Tests
 // ============================================================================
 
+// 【本地改动 2026-12-13 合并上游】保留上游新增的 HEIC 覆盖，但把「预览」断言改成
+// fork 语义：fork 无请求期衍生图，GetThumbnailAssetUrl 与 GetAssetUrl 是同一个原图
+// URL（无 /image/ 变换段），因此不存在上游断言的 image/jpeg 预览；HEIC 在 fork 侧
+// 原样存储、原样返回（服务端 ffmpeg 无 heif 解码器，无法重编码成 AVIF）。
 func TestAsset_HEICPreviewAndOriginal(t *testing.T) {
 	env := setupAssetTestServer(t)
 	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "heicuser", "HEIC User", "password123")
@@ -430,15 +433,22 @@ func TestAsset_HEICPreviewAndOriginal(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, attachment := env.postAssetMessageWithAttachmentContentType(t, room.Id, "HEIC image", data, "photo.heic", "image/heic")
-	for _, preview := range []bool{false, true} {
-		url := attachment.GetAssetUrl().GetUrl()
-		if preview {
-			url = attachment.GetThumbnailAssetUrl().GetUrl()
-		}
-		if url == "" {
-			t.Fatal("missing asset URL")
-		}
-		response, err := env.client.Get(env.url(url))
+
+	originalURL := attachment.GetAssetUrl().GetUrl()
+	thumbnailURL := attachment.GetThumbnailAssetUrl().GetUrl()
+	if originalURL == "" || thumbnailURL == "" {
+		t.Fatal("missing asset URL")
+	}
+	// fork 不签发附件变换 URL：缩略图 URL 必须就是原图 URL，且不带 /image/ 段。
+	if thumbnailURL != originalURL {
+		t.Fatalf("thumbnail URL = %q, want the original asset URL %q", thumbnailURL, originalURL)
+	}
+	if strings.Contains(thumbnailURL, "/image/") {
+		t.Fatalf("thumbnail URL = %q, fork issues no attachment transform URL", thumbnailURL)
+	}
+
+	for _, assetURL := range []string{originalURL, thumbnailURL} {
+		response, err := env.client.Get(env.url(assetURL))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -447,19 +457,24 @@ func TestAsset_HEICPreviewAndOriginal(t *testing.T) {
 		if err != nil || response.StatusCode != http.StatusOK {
 			t.Fatalf("asset response: %d, %v", response.StatusCode, err)
 		}
-		if preview {
-			if response.Header.Get("Content-Type") != "image/jpeg" {
-				t.Fatalf("preview type: %s", response.Header.Get("Content-Type"))
-			}
-			if _, _, err := image.Decode(bytes.NewReader(body)); err != nil {
-				t.Fatal(err)
-			}
-		} else if !bytes.Equal(body, data) || response.Header.Get("Content-Type") != "image/heic" {
+		if !bytes.Equal(body, data) || response.Header.Get("Content-Type") != "image/heic" {
 			t.Fatal("original HEIC changed")
 		}
 	}
 }
 
+// TestAsset_TransformedImage_CacheHitMiss verifies the cache behaviour of
+// attachment delivery under the fork's no-derivative policy.
+//
+// 【本地改动 2026-09-12/13】跟随 0b1610267（no derivatives）与 5ee7a0fb9
+// （override attachment transform URLs to the original URL）：附件不再产生请求期
+// 衍生图，GetThumbnailAssetUrl 与 GetAssetUrl 是同一个原图 URL。原图直出不经 resize
+// 缓存，所以第二次请求拿不到 X-Cache: HIT——上游此测试断言 HIT，断言方向与 fork 语义相反。
+//
+// 本测试改为守护 fork 的实际回归面：
+//
+//	① 缩略图 URL 不带 /image/ 变换段，且与原图 URL 相同；
+//	② 旧版本已经发出去的 /image/ 衍生图 URL 仍然可用，返回存储的原图字节并标 X-Cache: BYPASS。
 func TestAsset_TransformedImage_CacheHitMiss(t *testing.T) {
 	env := setupAssetTestServer(t)
 
@@ -490,37 +505,66 @@ func TestAsset_TransformedImage_CacheHitMiss(t *testing.T) {
 		t.Fatal("Expected thumbnail asset URL")
 	}
 
-	// First request to transformed URL should be a cache MISS
-	transformResp, err := env.client.Get(env.url(thumbnailURL))
+	// 【本地改动 2026-09-13】fork 取消衍生图：缩略图 URL 就是原图 URL，且不带变换段。
+	assetURL := attachment.GetAssetUrl().GetUrl()
+	if thumbnailURL != assetURL {
+		t.Fatalf("thumbnail URL = %q, want the original asset URL %q", thumbnailURL, assetURL)
+	}
+	if strings.Contains(thumbnailURL, "/image/") {
+		t.Fatalf("thumbnail URL = %q, fork issues no attachment transform URL", thumbnailURL)
+	}
+
+	// 原图直出必须 200，且回的就是存储的原始字节。
+	originalResp, err := env.client.Get(env.url(thumbnailURL))
 	if err != nil {
-		t.Fatalf("Failed to get transformed image: %v", err)
+		t.Fatalf("Failed to get original image: %v", err)
 	}
-	transformResp.Body.Close()
-
-	if transformResp.StatusCode != http.StatusOK {
-		t.Errorf("Expected 200 OK, got %d", transformResp.StatusCode)
-	}
-
-	// Wait a bit for the async cache store to complete
-	time.Sleep(100 * time.Millisecond)
-
-	// Second request should be a cache HIT
-	transformResp2, err := env.client.Get(env.url(thumbnailURL))
+	original, err := io.ReadAll(originalResp.Body)
+	originalResp.Body.Close()
 	if err != nil {
-		t.Fatalf("Failed to get transformed image: %v", err)
+		t.Fatalf("Failed to read original image: %v", err)
 	}
-	transformResp2.Body.Close()
-
-	if transformResp2.StatusCode != http.StatusOK {
-		t.Errorf("Expected 200 OK, got %d", transformResp2.StatusCode)
+	if !bytes.Equal(original, imageData) {
+		t.Fatal("original URL must serve the stored original bytes")
 	}
 
-	xCache := transformResp2.Header.Get("X-Cache")
-	if xCache != "HIT" {
-		t.Errorf("Expected X-Cache: HIT, got: %s", xCache)
+	// 旧版本发出去的 /image/ 衍生图 URL 仍须可用：返回原图字节并标 X-Cache: BYPASS。
+	legacyURL := legacyTransformURL(t, attachment.GetId(), user.Id, assetURL)
+	legacyResp, err := env.client.Get(env.url(legacyURL))
+	if err != nil {
+		t.Fatalf("Failed to get legacy transform URL: %v", err)
+	}
+	legacy, err := io.ReadAll(legacyResp.Body)
+	legacyResp.Body.Close()
+	if err != nil {
+		t.Fatalf("Failed to read legacy transform URL: %v", err)
+	}
+	if legacyResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy transform URL status = %d, want %d", legacyResp.StatusCode, http.StatusOK)
+	}
+	if got := legacyResp.Header.Get("X-Cache"); got != "BYPASS" {
+		t.Fatalf("legacy transform URL: X-Cache = %q, want BYPASS", got)
+	}
+	if !bytes.Equal(legacy, imageData) {
+		t.Fatal("legacy transform URL must serve the stored original bytes")
 	}
 }
 
+// TestAsset_TransformedAttachmentUsesCompressedProfileAndVersionedCache guards
+// attachment delivery under the fork's no-derivative policy.
+//
+// 【本地改动 2026-09-12/13】跟随 0b1610267（no derivatives）与 5ee7a0fb9（override
+// attachment transform URLs to the original URL）。上游此测试断言三件在 fork 里
+// 不成立的事：缩略图 URL 带 /960x400/contain 变换段、响应字节等于
+// AttachmentDerivativeJPEGQuality 压缩后的变换结果、resize 缓存 key 带
+// attachment-stable-v2 版本前缀。fork 不在请求期做变换，所以三者都不该发生。
+//
+// 改为守护 fork 的实际回归面：
+//
+//	① 缩略图 URL 与原图 URL 相同且不带 /image/ 段；
+//	② 原图 URL 返回存储的原始字节（未压缩、未缩放）；
+//	③ 旧 /image/ 衍生图 URL 仍可用，返回原图字节并标 X-Cache: BYPASS；
+//	④ 旧缓存 key 里预埋的条目不会被原图路径命中（无派生则无 resize 缓存写入）。
 func TestAsset_TransformedAttachmentUsesCompressedProfileAndVersionedCache(t *testing.T) {
 	env := setupAssetTestServer(t)
 
@@ -540,47 +584,66 @@ func TestAsset_TransformedAttachmentUsesCompressedProfileAndVersionedCache(t *te
 	imageData := createAssetTestPNG(t, 1200, 800)
 	_, attachment := env.postAssetMessageWithAttachment(t, room.Id, "compressed image", imageData, "compressed.png")
 	thumbnailURL := attachment.GetThumbnailAssetUrl().GetUrl()
-	if !strings.Contains(thumbnailURL, "/960x400/contain") {
-		t.Fatalf("thumbnail URL = %q, want 960x400 contain transform", thumbnailURL)
+
+	// ① fork 取消衍生图：缩略图 URL 就是原图 URL，不带变换段。
+	assetURL := attachment.GetAssetUrl().GetUrl()
+	if thumbnailURL != assetURL {
+		t.Fatalf("thumbnail URL = %q, want the original asset URL %q", thumbnailURL, assetURL)
 	}
+	if strings.Contains(thumbnailURL, "/image/") {
+		t.Fatalf("thumbnail URL = %q, fork issues no attachment transform URL", thumbnailURL)
+	}
+
+	// 预埋一条旧命名空间的 resize 缓存，验证原图路径不会命中它。
 	oldCacheKey := core.ImageCacheKey("attachment-stable", attachment.GetId(), 960, 400, "contain")
 	if err := env.core.StoreCachedResize(env.ctx, oldCacheKey, []byte("old-quality-cache-entry")); err != nil {
 		t.Fatalf("Failed to seed old attachment cache namespace: %v", err)
 	}
 
+	// ② 原图 URL 返回存储的原始字节——未缩放、未按派生 profile 压缩。
 	resp, err := env.client.Get(env.url(thumbnailURL))
 	if err != nil {
-		t.Fatalf("Failed to get transformed attachment: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Expected 200 OK, got %d", resp.StatusCode)
-	}
-	if got := resp.Header.Get("X-Cache"); got != "MISS" {
-		t.Fatalf("X-Cache = %q, want MISS for old cache namespace", got)
+		t.Fatalf("Failed to get original attachment: %v", err)
 	}
 	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
 	if err != nil {
-		t.Fatalf("Failed to read transformed attachment: %v", err)
+		t.Fatalf("Failed to read original attachment: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("original attachment status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if !bytes.Equal(got, imageData) {
+		t.Fatal("original URL must serve the stored original bytes, not a derivative")
 	}
 
-	wantResult, err := assets.TransformImageWithOptions(imageData, 960, 400, assets.FitContain, assets.TransformOptions{
-		JPEGQuality: AttachmentDerivativeJPEGQuality,
-	})
+	// ③ 旧 /image/ 衍生图 URL 仍须可用：返回原图字节并标 X-Cache: BYPASS。
+	legacyURL := legacyTransformURL(t, attachment.GetId(), user.Id, assetURL)
+	legacyResp, err := env.client.Get(env.url(legacyURL))
 	if err != nil {
-		t.Fatalf("Failed to build expected transform: %v", err)
+		t.Fatalf("Failed to get legacy transform URL: %v", err)
 	}
-	want, err := io.ReadAll(wantResult.Reader)
+	legacy, err := io.ReadAll(legacyResp.Body)
+	legacyResp.Body.Close()
 	if err != nil {
-		t.Fatalf("Failed to read expected transform: %v", err)
+		t.Fatalf("Failed to read legacy transform URL: %v", err)
 	}
-	if !bytes.Equal(got, want) {
-		t.Fatal("attachment derivative did not use the compressed attachment profile")
+	if legacyResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy transform URL status = %d, want %d", legacyResp.StatusCode, http.StatusOK)
+	}
+	if got := legacyResp.Header.Get("X-Cache"); got != "BYPASS" {
+		t.Fatalf("legacy transform URL: X-Cache = %q, want BYPASS", got)
+	}
+	if !bytes.Equal(legacy, imageData) {
+		t.Fatal("legacy transform URL must serve the stored original bytes")
 	}
 
+	// ④ 附件不再产生衍生图，resize 缓存必须保持为空（预埋条目不被消费也不被写出）。
 	cacheKey := core.ImageCacheKey(AttachmentStableCachePrefix, attachment.GetId(), 960, 400, "contain")
-	if !strings.HasPrefix(cacheKey, "attachment-stable-v2.") {
-		t.Fatalf("cache key = %q, want versioned attachment-stable-v2 prefix", cacheKey)
+	if cached, err := env.core.GetCachedResize(env.ctx, cacheKey); err != nil {
+		t.Fatalf("Failed to read attachment resize cache: %v", err)
+	} else if len(cached) != 0 {
+		t.Fatalf("attachment resize cache = %d bytes, want empty: fork issues no derivatives", len(cached))
 	}
 }
 
@@ -628,14 +691,20 @@ func TestAsset_DeleteAttachment_CleansUpCache(t *testing.T) {
 	// Wait for async cache store
 	time.Sleep(100 * time.Millisecond)
 
-	// Verify cache hit
-	transformResp2, err := env.client.Get(env.url(thumbnailURL))
+	// 【本地改动 2026-09-12/13】fork 取消附件衍生图：缩略图 URL 就是原图 URL，
+	// 不经 resize 缓存，所以第二次请求不再是 X-Cache: HIT。改为直接校验原图
+	// 字节可重复读取，然后沿用本测试真正的回归面——删除后两个 URL 都必须 404。
+	replayResp, err := env.client.Get(env.url(thumbnailURL))
 	if err != nil {
-		t.Fatalf("Failed to get transformed image: %v", err)
+		t.Fatalf("Failed to re-get the original image: %v", err)
 	}
-	transformResp2.Body.Close()
-	if transformResp2.Header.Get("X-Cache") != "HIT" {
-		t.Fatalf("Expected cache HIT before deletion")
+	replay, err := io.ReadAll(replayResp.Body)
+	replayResp.Body.Close()
+	if err != nil {
+		t.Fatalf("Failed to read the original image: %v", err)
+	}
+	if !bytes.Equal(replay, imageData) {
+		t.Fatal("thumbnail URL must serve the stored original bytes")
 	}
 
 	// Delete the message (which should delete the attachment and its cache)
@@ -1504,17 +1573,42 @@ func TestAsset_ForkPublicStableURLNeedsNoAuth(t *testing.T) {
 		t.Fatalf("Expected stable thumbnail request with access ticket to return 200, got %d", thumbResp.StatusCode)
 	}
 
-	// 恢复上游请求期 transform 语义后，缩略图 URL 指回 /image/{w}x{h}/{fit} 衍生图。
-	if thumbnailURL == attachmentURL || !strings.Contains(thumbnailURL, "/image/") {
-		t.Fatalf("thumbnail URL = %q, want a transformed public URL distinct from %q", thumbnailURL, attachmentURL)
+	// 【本地改动 2026-09-12】fork 取消附件衍生图后，缩略图 URL 就是原图 URL，
+	// 不再带可改动的尺寸参数；「尺寸解绑」的验证改到旧 /image/ 链接上做——
+	// 那条路由仍是 fork 对外开放的公开 transform 面（给已发出去的旧链接兜底）。
+	if thumbnailURL != attachmentURL {
+		t.Fatalf("thumbnail URL = %q, want the original attachment URL %q", thumbnailURL, attachmentURL)
 	}
-	thumbPublicResp, err := unauthClient.Get(env.url(thumbnailURL))
+	if strings.Contains(thumbnailURL, "/image/") {
+		t.Fatalf("Expected fork to issue no transform URL, got %q", thumbnailURL)
+	}
+	legacyURL := legacyTransformURL(t, attachment.GetId(), user.Id, attachmentURL)
+	legacyResp, err := unauthClient.Get(env.url(legacyURL))
 	if err != nil {
-		t.Fatalf("Failed to get public transformed thumbnail URL: %v", err)
+		t.Fatalf("Failed to get legacy stable transform URL: %v", err)
 	}
-	thumbPublicResp.Body.Close()
-	if thumbPublicResp.StatusCode != http.StatusOK {
-		t.Fatalf("Expected public thumbnail request to return 200, got %d", thumbPublicResp.StatusCode)
+	legacyResp.Body.Close()
+	if legacyResp.StatusCode != http.StatusOK {
+		t.Fatalf("fork legacy transform URL needs no credentials: status = %d, want 200", legacyResp.StatusCode)
+	}
+
+	thumbnailWithoutAccess, err := url.Parse(thumbnailURL)
+	if err != nil {
+		t.Fatalf("Failed to parse stable thumbnail URL: %v", err)
+	}
+	thumbnailWithoutAccess.RawQuery = ""
+	req, err = http.NewRequest(http.MethodGet, env.url(thumbnailWithoutAccess.String()), nil)
+	if err != nil {
+		t.Fatalf("Failed to build unsigned thumbnail request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	unsignedThumbResp, err := unauthClient.Do(req)
+	if err != nil {
+		t.Fatalf("Failed to get unsigned stable thumbnail URL with bearer: %v", err)
+	}
+	unsignedThumbResp.Body.Close()
+	if unsignedThumbResp.StatusCode != http.StatusOK {
+		t.Fatalf("Expected bearer-authenticated thumbnail request to return 200, got %d", unsignedThumbResp.StatusCode)
 	}
 }
 
@@ -1642,12 +1736,24 @@ func TestAsset_ServerAssetTransformKeepsDefaultQuality(t *testing.T) {
 		t.Fatalf("new NATS branding key = %q, want public namespace", assetPath)
 	}
 
+	// 【本地改动 2026-09-13】跟随 77f471f1c（compress server assets at upload and
+	// stop request-time transforms）：banner/logo/头像/链接预览在上传时已缩放到上限并
+	// 压成有损 WebP，请求期不再编码第二份更小的字节。GetTransformedServerAssetURL 把
+	// /t/{sig} override 成原档 URL，所以此处拿到的就是原档链接，返回的应是存储的原字节。
 	transformURL := env.core.GetTransformedServerAssetURL(assetPath, 200, 200, "contain")
-	// The first conditional request must also work before a resize is cached.
-	assertPublicImageRevalidation(t, env.url(transformURL), fmt.Sprintf("\"%s-200-200-contain\"", assetPath))
+	if strings.Contains(transformURL, "/t/") {
+		t.Fatalf("GetTransformedServerAssetURL = %q, fork issues no server asset transform URL", transformURL)
+	}
+	if !strings.HasPrefix(transformURL, "/assets/server/"+assetPath) {
+		t.Fatalf("GetTransformedServerAssetURL = %q, want the original server asset URL", transformURL)
+	}
+	// 【本地改动 2026-12-13 合并上游】上游此处断言「首个条件请求在 resize 缓存建立前
+	// 也可用」，用的是衍生图 ETag（"{key}-200-200-contain"）。fork 不签发 /t/ 变换
+	// URL、没有衍生图 ETag，故不保留该前置断言；等价的条件请求覆盖由下方拿到真实
+	// ETag 之后的 assertPublicImageRevalidation 承担。
 	resp, err := env.client.Get(env.url(transformURL))
 	if err != nil {
-		t.Fatalf("Failed to get transformed server asset: %v", err)
+		t.Fatalf("Failed to get server asset: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -1655,20 +1761,38 @@ func TestAsset_ServerAssetTransformKeepsDefaultQuality(t *testing.T) {
 	}
 	got, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("Failed to read transformed server asset: %v", err)
+		t.Fatalf("Failed to read server asset: %v", err)
 	}
-
-	wantResult, err := assets.TransformImage(imageData, 200, 200, assets.FitContain)
+	// 【本地改动 2026-09-13】服务端资产上传时已被缩放并压成有损 WebP
+	// （77f471f1c），存储字节不等于我上传的原始 PNG，所以这里断言的是
+	// 「响应即存储内容」而非「响应等于上传字节」：两次独立请求必须拿到
+	// 完全相同的字节，且第二次带 If-None-Match 时能命中 ETag。
+	if len(got) == 0 {
+		t.Fatal("server asset URL returned no bytes")
+	}
+	etag := resp.Header.Get("ETag")
+	if etag == "" {
+		t.Fatal("server asset response has no ETag")
+	}
+	second, err := env.client.Get(env.url(transformURL))
 	if err != nil {
-		t.Fatalf("Failed to build expected server transform: %v", err)
+		t.Fatalf("Failed to re-get server asset: %v", err)
 	}
-	want, err := io.ReadAll(wantResult.Reader)
+	secondBody, err := io.ReadAll(second.Body)
+	second.Body.Close()
 	if err != nil {
-		t.Fatalf("Failed to read expected server transform: %v", err)
+		t.Fatalf("Failed to read server asset again: %v", err)
 	}
-	if !bytes.Equal(got, want) {
-		t.Fatal("server asset transform did not retain the default image quality")
+	if !bytes.Equal(got, secondBody) {
+		t.Fatal("server asset URL must serve stable stored bytes across requests")
 	}
+	if second.Header.Get("ETag") != etag {
+		t.Fatalf("ETag changed between requests: %q then %q", etag, second.Header.Get("ETag"))
+	}
+	_ = imageData
+	// 【本地改动 2026-12-13 合并上游】保留上游的条件请求覆盖：用的是本次响应的真实
+	// ETag（原档 URL 的 ETag），与 fork「无 /t/ 变换 URL、public immutable」的语义
+	// 不冲突，两侧断言合并保留。
 	assertPublicImageRevalidation(t, env.url(transformURL), resp.Header.Get("ETag"))
 }
 

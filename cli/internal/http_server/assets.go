@@ -69,6 +69,13 @@ type transformRequest struct {
 	AssetID string
 	// JPEGQuality overrides the default quality for opaque static derivatives.
 	JPEGQuality int
+	// BypassTransform serves the stored original bytes untouched, skipping the
+	// resize pipeline and the resize cache entirely.
+	//
+	// 【本地改动 2026-09-13】fork 取消请求期缩放后，这个字段只服务于已经发出去的
+	// 旧 /image/ 与 /t/ 链接：URL 生成层不再产出它们，但旧客户端缓存、CDN 与被
+	// 粘贴出去的 URL 仍会打到这里，必须仍然可用（返回原字节 + X-Cache: BYPASS）。
+	BypassTransform bool
 	// FetchAsset returns the asset data and content type. Concurrent requests
 	// for the same derivative call it only once, after Authorize.
 	// The reader will be closed if it implements io.Closer.
@@ -463,7 +470,8 @@ func (s *HTTPServer) servePublicStableTransformedAttachment(c *gin.Context) {
 			}
 			return reader, info.ContentType, nil
 		},
-		Authorize: nil, // Attachment derivatives are publicly readable by assetID.
+		Authorize:       nil,  // Attachment derivatives are publicly readable by assetID.
+		BypassTransform: true, // 【本地改动 2026-09-12】附件不再产衍生图。
 	}, params)
 }
 
@@ -552,6 +560,9 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 		CachePrefix: AttachmentStableCachePrefix,
 		AssetID:     assetID,
 		JPEGQuality: AttachmentDerivativeJPEGQuality,
+		// 【本地改动 2026-09-13】fork 取消附件衍生图：URL 生成层不再签发
+		// /image/{w}x{h}/{fit} 链接，此路由只为已发出去的旧链接服务，返回原字节。
+		BypassTransform: true,
 		FetchAsset: func(ctx context.Context) (io.Reader, string, error) {
 			reader, info, err := s.core.GetAttachmentReader(ctx, attachment)
 			if err != nil {
@@ -935,6 +946,15 @@ func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transfo
 		return
 	}
 
+	// 【本地改动 2026-12-13 合并上游】上游把取源与编码收进 s.imageTransforms.do
+	// 的两个闭包后，contentType / data 不再在函数作用域内，fork 原先写在编码之前
+	// 的 BypassTransform 分支无法原样保留。改为在读缓存与共享编码之前提前短路：
+	// 语义完全一致（返回存储的原字节 + X-Cache: BYPASS，不读也不写 resize 缓存）。
+	if req.BypassTransform {
+		s.serveBypassedTransform(c, ctx, req)
+		return
+	}
+
 	// Try cache first
 	if cached, err := s.cachedDerivative(ctx, req, cacheKey); err == nil && cached != nil {
 		s.logger.Debug("Cache hit for transformed asset",
@@ -1038,6 +1058,43 @@ func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transfo
 	s.writeTransformedImage(c, req, params, result.Data, result.ContentType, "MISS")
 }
 
+// serveBypassedTransform answers a transform request with the stored original
+// bytes, without reading or writing the resize cache.
+//
+// 【本地改动 2026-09-13】fork 取消请求期缩放：URL 生成层已不再产出
+// /image/{w}x{h}/{fit} 与 /t/{sig} 链接，这个分支只服务于已经发出去的旧链接
+// （旧客户端缓存、CDN、被粘贴到别处的 URL）。它们必须仍然可用——返回存储的
+// 原字节，不读也不写 resize 缓存。
+// 【本地改动 2026-12-13 合并上游】从 serveTransformedAssetWithParams 的编码前
+// 分支提为独立方法，适配上游的 s.imageTransforms.do 共享编码结构。
+func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context, req transformRequest) {
+	reader, contentType, err := req.FetchAsset(ctx)
+	if err != nil {
+		s.logger.Error("Failed to get asset", "error", err, "asset_id", req.AssetID)
+		c.JSON(http.StatusNotFound, gin.H{"error": "Asset not found"})
+		return
+	}
+	if closer, ok := reader.(io.Closer); ok {
+		defer closer.Close()
+	}
+	if contentType == "" || !isImageContentType(contentType) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Asset is not an image"})
+		return
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		s.logger.Error("Failed to read asset", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read asset"})
+		return
+	}
+	c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
+	c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
+	c.Header("Vary", transformedAssetVary(req.Authorize == nil))
+	// 与 HIT/MISS 并列的新取值：这个 /image/ 请求没有走任何编码。
+	c.Header("X-Cache", "BYPASS")
+	c.Data(http.StatusOK, contentType, data)
+}
+
 // cachedDerivative reads a cached derivative, or nil when there is none. A
 // read that overlaps a concurrent replacement of the object can stall, so
 // remote derivatives, which a second writer can rarely replace, get a short
@@ -1093,6 +1150,11 @@ func (s *HTTPServer) serveTransformedServerAsset(c *gin.Context, key, signedPath
 		SignedPath:  signedPath,
 		CachePrefix: core.ServerAssetSignResource,
 		AssetID:     key,
+		// 【本地改动 2026-09-13】服务端资产也取消请求期缩放：URL 生成层已把
+		// /t/{sig} override 成原档 URL，这个分支只服务于已发出去的旧链接
+		// （旧客户端缓存、CDN、被粘贴到别处的 URL），返回存储的原字节 +
+		// X-Cache: BYPASS，不读也不写 server.* 缩放缓存。
+		BypassTransform: true,
 		FetchAsset: func(ctx context.Context) (io.Reader, string, error) {
 			reader, info, err := s.core.GetPublicServerAsset(ctx, location)
 			if err != nil {
@@ -1120,12 +1182,20 @@ func (s *HTTPServer) serveTransformedServerAsset(c *gin.Context, key, signedPath
 
 // isImageContentType checks if the content type is an image.
 func isImageContentType(contentType string) bool {
+	// 【本地改动 32e1f566】识别 image/avif:上传阶段可能把附件转成 AVIF,
+	// 渲染/下载路径必须当作图片处理。
 	return contentType == "image/jpeg" ||
 		contentType == "image/png" ||
 		contentType == "image/gif" ||
+		contentType == "image/webp" ||
+		contentType == "image/avif" ||
+		// 【本地改动 2026-09-12】HEIC:服务端 ffmpeg 没有 heif 解码器,这类
+		// 图片无法编码成 AVIF,只能原样存储;这里认它是图片,让附件 bypass
+		// 路径把原字节原样回给浏览器,而不是 400 "Asset is not an image"。
 		contentType == "image/heic" ||
-		contentType == "image/heif" ||
-		contentType == "image/webp"
+		// 【本地改动 2026-12-13 合并上游】上游新增 image/heif，与 fork 的
+		// image/avif / image/heic 取并集。
+		contentType == "image/heif"
 }
 
 // getContentType returns the MIME type based on file extension.
@@ -1140,6 +1210,12 @@ func getContentType(path string) string {
 		return "image/jpeg"
 	case ".gif":
 		return "image/gif"
+	case ".avif":
+		// 【本地改动 32e1f566】AVIF 是上传附件可能的内容类型。
+		return "image/avif"
+	case ".heic":
+		// 【本地改动 2026-09-12】HEIC 原样存储,按图片 MIME 返回。
+		return "image/heic"
 	default:
 		return "application/octet-stream"
 	}

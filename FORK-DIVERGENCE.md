@@ -40,7 +40,7 @@
 ### 2. 浏览器侧附件 URL 访问控制
 
 - **上游做法**: 携带 per-user 签名 ticket (`?access=`)，per-user、不可共享、不可 CDN 缓存；服务端校验签名用户仍是 room 成员，kick/leave 可撤销未来访问
-- **Fork 做法**: 公开版 `/assets/files/{assetID}/{fn.ext}`，无 ticket、无成员校验，assetID 即凭证，`public, max-age=31536000, immutable`；缩略图使用上游请求期 transform，路径为公开的 `/assets/files/{assetID}/image/{width}x{height}/{fit}/{fn.ext}`
+- **Fork 做法**: 公开版 `/assets/files/{assetID}/{fn.ext}`，无 ticket、无成员校验，assetID 即凭证，`public, max-age=31536000, immutable`
 - **关键文件**:
   - `cli/internal/core/attachments.go` (`GetPublicStable*`, `stableAttachmentPath`)
   - `cli/internal/http_server/assets.go` (`servePublicStableAttachment`)
@@ -59,13 +59,11 @@
 
 ## 其他主要本地改动分类
 
-### AVIF 附件重编码（已移除 2026-12-21）
+### AVIF 附件重编码
 
-- **现状**: 已彻底切回 upstream v0.6.1 的附件图片管线（`cli/internal/assets/images.go`、
-  `heic.go` 与 upstream 一致）；fork 原有 `avif.go` / `webp.go` / `attachment_image.go` /
-  `detect.go` / `image_dimensions.go`、`avif_enabled` / `webp_enabled` / `ffmpeg_path`
-  上传重编码开关与 `BypassTransform` 分支全部删除。upstream 本身没有 AVIF 编码器，
-  只做 HEIC 解码与请求期变换（GIF/透明图输出 WebP）。
+- **文件**: `cli/internal/assets/avif.go`, `cli/internal/assets/images.go`
+- **目的**: 支持 AVIF 格式附件上传和转换
+- **测试适配**: `cli/internal/assets/avif_test.go`, `cli/internal/core/media_model_test.go`
 
 ### 服务器绑定地址配置
 
@@ -156,7 +154,7 @@
 
 - **CI/CD 工作流** - fork 独有，上游改动不影响
 - **品牌与链接** - fork 独有，上游改动不影响
-- **AVIF 支持** - 已随 2026-12-21 同步 upstream 移除，不再维护本地 AVIF 编码
+- **AVIF 支持** - fork 独有功能，除非上游也添加 AVIF
 
 ## 维护建议
 

@@ -2056,10 +2056,12 @@ func TestRoomMessageAndAssetServicesListAttachmentsGetMessagesAndGetAssets(t *te
 	if got := first.GetDescription(); got != "A thread diagram" {
 		t.Fatalf("room attachment description = %q, want %q", got, "A thread diagram")
 	}
-	// 【本地改动 2026-08-18】上游要求资产 URL 绝对化到「请求 origin」并带
-	// per-user access ticket。本 fork 自 2026-08-18 起改为公开相对路径
-	// /assets/files/<assetId>/{fn.ext}（缩略图为公开 transform URL）：
-	// assetId 即凭证、无 ticket、无过期时间，由调用方按请求 origin 绝对化。
+	// 【本地改动 2026-08-18】上游要求资产 URL 绝对化到「请求 origin」
+	// （https://alias.example，来自 WithRequestBaseURL）并带 per-user access
+	// ticket。本 fork 自 2026-08-18 起改为公开 URL 形如
+	// /assets/files/<assetId>/thread.png：assetId 即凭证、无 ticket、无过期
+	// 时间，absolute origin 由 core 的 AssetBaseURL（webserver.url）决定，
+	// 不再随单个请求的 origin 变化。
 	// 因此这里只断言「路径形态 + 非空」，不锁死 origin。
 	for _, got := range []string{first.GetAttachment().GetAssetUrl().GetUrl(), first.GetAttachment().GetThumbnailAssetUrl().GetUrl()} {
 		if !strings.Contains(got, "/assets/files/") {
@@ -2122,14 +2124,16 @@ func TestRoomMessageAndAssetServicesListAttachmentsGetMessagesAndGetAssets(t *te
 	if err != nil {
 		t.Fatalf("GetAsset: %v", err)
 	}
-	// 缩略图使用上游请求期 transform，走 fork 公开 URL 形态（无 ticket、带文件名）。
+	// 【本地改动 2026-09-12】fork 取消附件衍生图：无论调用方要多大的缩略图，
+	// ThumbnailAssetUrl 都直接 override 成原图链接（core 的
+	// Get*TransformedAttachmentAssetURL 忽略宽高），尺寸参数被丢弃。
+	// 上游此处断言 URL 含 /64x64/contain 变换段，与本 fork 的规则相反。
 	thumb := asset.Msg.GetAsset().GetThumbnailAssetUrl().GetUrl()
-	assetURL := asset.Msg.GetAsset().GetAssetUrl().GetUrl()
-	if want := strings.Replace(assetURL, "/thread.png", "/image/64x64/contain/thread.png", 1); thumb != want {
-		t.Fatalf("GetAsset thumbnail URL = %q, want %q", thumb, want)
+	if thumb != asset.Msg.GetAsset().GetAssetUrl().GetUrl() {
+		t.Fatalf("GetAsset thumbnail URL = %q, want the original asset URL %q", thumb, asset.Msg.GetAsset().GetAssetUrl().GetUrl())
 	}
-	if strings.Contains(thumb, "access=") {
-		t.Fatalf("GetAsset thumbnail URL = %q, public URL must not carry an access ticket", thumb)
+	if strings.Contains(thumb, "/image/") {
+		t.Fatalf("GetAsset thumbnail URL = %q, must not carry a transform path", thumb)
 	}
 
 	batch, err := env.messages.BatchGetMessages(ctx, connect.NewRequest(&apiv1.BatchGetMessagesRequest{

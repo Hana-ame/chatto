@@ -119,7 +119,14 @@ func TestAPILinkPreviewMapsMediaToUntransformedURLs(t *testing.T) {
 	assert.Equal(t, "image/gif", mapped.GetMedia().GetContentType())
 	assert.Nil(t, mapped.GetMedia().VideoUrl)
 	// Older clients show the still image in a normal card.
-	assert.Contains(t, mapped.GetImageUrl(), "/assets/server/public/Astillimage0001/t/")
+	// 【本地改动 2026-12-13 合并上游】上游断言 `/assets/server/public/{id}/t/`（带
+	// transform 段）。fork 的 GetTransformedServerAssetURLWithFilename 刻意忽略
+	// width/height/fit（见 core/attachments.go 的【本地改动 2026-09-13】注释：
+	// 服务端资产上传期已缩放压成有损 WebP，请求期拼 /t/{w}x{h}/{fit} 只会请求一份
+	// 等价资源），尾段是 {fn.ext}。这条断言在 fork main 上就与实现不符，靠 Go 测试
+	// 缓存蒙混过关；合并后缓存失效暴露出来。
+	assert.Contains(t, mapped.GetImageUrl(), "/assets/server/public/Astillimage0001")
+	assert.NotContains(t, mapped.GetImageUrl(), "/t/")
 
 	preview.Media.Video = video
 	mapped = apiLinkPreview(ctx, env.api, preview)

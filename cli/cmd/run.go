@@ -7,6 +7,7 @@ import (
 	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/notification/v1"
 	"github.com/chattocorp/chatto/cli/internal/pb/chatto/core/runtime_state/v1"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -230,6 +231,23 @@ func runServer(configPath string) {
 			}
 			return chattoCore.ProcessLinkPreviewMediaJob(ctx, assetID, processor.ConvertLinkPreviewGIF)
 		})
+	}
+
+	// 【本地改动 2026-12-13 合并上游】上游把 EnableLiveKitCallReconciliation
+	// 拆成 ConfigureLiveKitDiagnostics + ConfigureLiveKitCalls，本地 AVIF /
+	// AssetBaseURL 段落原样保留在上游新结构之上。
+	// 【本地改动，2026-10-03 恢复】room 附件图片上传路径的 AVIF 重编码配置
+	// （原尺寸 AVIF 存储，返回 AVIF 原图链接，不生成多分辨率衍生图）。
+	chattoCore.FFmpegPath = cfg.AssetProcessing.FFmpegPath
+	chattoCore.AVIFEnabled = cfg.AssetProcessing.AVIFEnabledOrDefault()
+	chattoCore.WebPEnabled = cfg.AssetProcessing.AVIFEnabledOrDefault()
+
+	// 【本地改动，2026-10-03 恢复】Set asset base URL for absolute asset URLs
+	//（公开 AVIF 原图链接跨源客户端必需）。
+	if cfg.Webserver.URL != "" {
+		if parsed, err := url.Parse(cfg.Webserver.URL); err == nil {
+			chattoCore.AssetBaseURL = parsed.Scheme + "://" + parsed.Host
+		}
 	}
 
 	chattoCore.ConfigureLiveKitDiagnostics(cfg.LiveKit, cfg.Webserver.URL)

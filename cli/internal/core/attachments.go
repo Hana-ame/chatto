@@ -853,17 +853,25 @@ func (c *MediaModel) stableAttachmentPathWithAccess(assetID, userID, path string
 	return path + "?" + values.Encode()
 }
 
-// GetTransformedServerAssetURL returns the URL for accessing a transformed version of an server asset.
+// GetTransformedServerAssetURL returns the URL for accessing a server asset.
+//
 // Server assets include server logos, server banners, and user avatars stored in SERVER_ASSETS.
-// The URL includes HMAC signature to prevent parameter tampering.
-// Format: /assets/server/{key}/t/{params}.{signature}
-// where {params} is base64url-encoded JSON: {"w":width,"h":height,"f":"fit"}
+//
+// 【本地改动 2026-09-13】fork 无服务端资产衍生图。头像/logo/banner/链接预览在上传时
+// 就缩放到上限并压成有损 WebP（assets.processServerAssetImage，77f471f1c），请求期
+// 不会再编码出第二份更小的字节。拼 /t/{w}x{h}/{fit} 只会让客户端去请求一份和原档等价
+// 的资源，所以这里忽略 width/height/fit，直接返回原档 URL（相对路径，由调用方
+// absolutizeMediaURL 绝对化）。
+//
+// 已发出去的旧 /t/ 链接仍由 serveTransformedServerAsset 的 BypassTransform 分支服务：
+// 返回存储的原字节 + X-Cache: BYPASS，不读也不写缩放缓存。
+//
+// merge 上游时这段被冲掉，avatar/logo/banner/link preview 又开始请求签名变换 URL。
 func (c *MediaModel) GetTransformedServerAssetURL(key string, width, height int, fit string) string {
-	// Generate signed transform path component using the server asset resource ID.
-	signedPath := signedurl.SignedTransformPath(c.config.Assets.SigningSecret, ServerAssetSignResource, key, width, height, fit)
-
-	// Return signed transform URL
-	return fmt.Sprintf("/assets/server/%s/t/%s", key, signedPath)
+	_ = width // 【本地改动 2026-09-13】尺寸参数被忽略。
+	_ = height
+	_ = fit
+	return fmt.Sprintf("/assets/server/%s", key)
 }
 
 // GetTransformedServerAssetURLWithFilename is GetTransformedServerAssetURL with a
@@ -872,9 +880,21 @@ func (c *MediaModel) GetTransformedServerAssetURL(key string, width, height int,
 // 【本地改动 2026-08-23】头像/logo/banner/链接预览的公开 URL 统一带 {fn.ext} 尾段：
 // 浏览器按扩展名嗅探类型、CDN 缓存键更可读。签名仍只覆盖 {key} 与 transform 参数，
 // 文件名段纯粹是装饰，serving 端会剥掉它再验证。filename 为空时保持旧的无尾段形态。
+//
+// 【本地改动 2026-09-13 覆盖上方签名语义】fork 的「无请求期编码」策略已从 room 附件
+// 扩展到**服务端资产**：头像/logo/banner/链接预览在上传时就缩放到上限并压缩成有损
+// WebP（assets.processServerAssetImage），请求期没有第二份更小的字节，拼
+// /t/{w}x{h}/{fit} 只会让客户端去请求一份和原档等价的资源。所以这里直接忽略
+// width/height/fit，override 成原档 URL。已发出去的旧 /t/ 链接仍由
+// serveTransformedServerAsset 的 BypassTransform 分支服务（返回原字节 + X-Cache: BYPASS）。
+//
+// merge 上游时此方法被冲掉，导致 attachments_facade.go 的转发落回
+// GetTransformedServerAssetURL，服务端资产又开始签发 /t/ URL。
 func (c *MediaModel) GetTransformedServerAssetURLWithFilename(key, filename string, width, height int, fit string) string {
-	signedPath := signedurl.SignedTransformPath(c.config.Assets.SigningSecret, ServerAssetSignResource, key, width, height, fit)
-	path := fmt.Sprintf("/assets/server/%s/t/%s", key, signedPath)
+	_ = width // 【本地改动 2026-09-13】fork 无服务端资产衍生图，尺寸参数被忽略。
+	_ = height
+	_ = fit
+	path := fmt.Sprintf("/assets/server/%s", key)
 	if filename != "" {
 		path += "/" + url.PathEscape(filename)
 	}
@@ -901,7 +921,7 @@ func (c *MediaModel) GetTransformedServerAssetURLWithFilename(key, filename stri
 // 时间，前端据此跳过 URL 刷新。
 //
 // 【本地改动 2026-10-05 修正】**不经过 assetURL()，一律返回相对路径**。
-// 早先版本用 c.assetURL(...) 拼上本机 origin，这对联邦是错的：
+// 早先版本用 c.assetURL(...) 拼上 AssetBaseURL（本机 origin），这对联邦是错的：
 // 一个 server 通过 ConnectRPC 读另一个 server 的时间线时，收到的附件 URL 指向
 // **自己**的 origin，前端 assetUrlForServer（packages/chatto-client/src/util/
 // assetUrls.ts）只会在 rawUrl 是相对路径时才用附件所属 server 的 origin 补全，
@@ -918,21 +938,27 @@ func (c *MediaModel) GetPublicStableAttachmentAssetURL(attachment *evtv1.Attachm
 	if attachment == nil || attachment.GetId() == "" {
 		return StableAssetURL{}
 	}
-	// 刻意不生成绝对 URL：core 只有本机 origin，联邦下会把 URL 指向错误的
+	// 刻意不读 c.AssetBaseURL：core 只有本机 origin，联邦下会把 URL 指向错误的
 	// server。origin 由 connectapi 的 assetURLView 按请求补，见上方说明。
 	return StableAssetURL{URL: stableAttachmentPath(attachment, "")}
 }
 
 // GetPublicStableTransformedAttachmentAssetURL returns the public URL for a
-// derived image form factor:
+// derived image form factor.
 //
-//	/assets/files/{assetID}/image/{width}x{height}/{fit}/{fn.ext}
+// 【本地改动 2026-09-12】不再拼 /image/{w}x{h}/{fit}：fork 在上传时就把房间附件图片
+// 压成**原尺寸** AVIF、不产衍生图（PrepareAttachmentImage），所以无论调用方要多大的
+// 图都直接 override 成原图链接 /assets/files/{assetID}/{fn.ext}。两个 connectapi
+// 调用点（apiAsset 的 ThumbnailAssetUrl、时间线装配）拿到的就是原图 URL。
+//
+// 【本地改动 2026-08-23 的坑已随本次 override 消失】历史上这里自己拼
+// /image/{w}x{h}/{fit} 尾段并误传完整路径，导致 stableAttachmentPath 双重前缀、
+// 线上缩略图全部 404。现在本函数不拼任何尾段。
 func (c *MediaModel) GetPublicStableTransformedAttachmentAssetURL(attachment *evtv1.Attachment, width, height int, fit string) StableAssetURL {
-	if attachment == nil || attachment.GetId() == "" {
-		return StableAssetURL{}
-	}
-	transformPath := fmt.Sprintf("/image/%dx%d/%s", width, height, url.PathEscape(fit))
-	return StableAssetURL{URL: stableAttachmentPath(attachment, transformPath)}
+	_ = width // 【本地改动 2026-09-12】fork 无附件衍生图，尺寸参数被忽略。
+	_ = height
+	_ = fit
+	return c.GetPublicStableAttachmentAssetURL(attachment)
 }
 
 // stableAttachmentPath builds /assets/files/{assetID}/{suffix}/{fn.ext} where
@@ -953,7 +979,8 @@ func stableAttachmentPath(attachment *evtv1.Attachment, suffix string) string {
 // attachmentURLFilename builds the {fn.ext} tail of stable attachment URLs.
 // 原始用户文件名不可信（可能含路径分隔符/../、非 ASCII、控制字符），这里
 // 只保留 [A-Za-z0-9._-] 的安全子集；扩展名必须匹配白名单，否则按
-// ContentType 映射兜底，保证 URL 后缀与真实字节格式一致。
+// ContentType 映射兜底，保证 URL 后缀与真实字节格式一致（例如 AVIF 重编码
+// 后的 image/avif 附件落到 .avif）。
 func attachmentURLFilename(filename, contentType string) string {
 	base := sanitizeAttachmentFilename(filename)
 	ext := safeAttachmentExtension(base, contentType)
@@ -989,14 +1016,15 @@ func sanitizeAttachmentFilename(filename string) string {
 // about the byte format.
 var attachmentExtWhitelist = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
-	".mp4": true, ".webm": true, ".mov": true, ".ogg": true,
+	".avif": true, ".mp4": true, ".webm": true, ".mov": true, ".ogg": true,
 	".m4a": true, ".mp3": true, ".wav": true, ".flac": true, ".pdf": true,
 	".txt": true, ".zip": true, ".7z": true, ".tar": true, ".gz": true,
 }
 
 // safeAttachmentExtension returns the extension that is safe to expose in a
 // URL for the stored bytes. A whitelisted extension from the original filename
-// wins; otherwise the ContentType decides, so the extension matches the bytes.
+// wins; otherwise the ContentType decides, so an AVIF re-encode never surfaces
+// as ".jpg".
 func safeAttachmentExtension(filename, contentType string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
 	if attachmentExtWhitelist[ext] {
@@ -1011,6 +1039,8 @@ func safeAttachmentExtension(filename, contentType string) string {
 		return ".gif"
 	case "image/webp":
 		return ".webp"
+	case "image/avif":
+		return ".avif"
 	case "video/mp4":
 		return ".mp4"
 	case "video/webm":

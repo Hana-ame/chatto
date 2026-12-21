@@ -70,7 +70,7 @@
 ### BypassTransform 请求期绕过（可配置）
 
 - **配置**: `[core.assets] bypass_transform`（env `CHATTO_CORE_ASSETS_BYPASS_TRANSFORM`）
-- **默认值**: `true`，沿用 fork 行为：`/image/{w}x{h}/{fit}` 与 `/t/{sig}` 请求在进入缩放缓存与重编码前直接返回存储的原字节（`X-Cache: BYPASS`），不读也不写 resize 缓存。
+- **默认值**: `true`，沿用 fork 行为：`/image/{w}x{h}/{fit}` 与 `/t/{sig}` 请求在进入鉴权、缩放缓存与重编码前直接返回存储的原字节（`X-Cache: BYPASS`），不读也不写 resize 缓存。开启时附件 transform 路由不校验 ticket、登录凭据或房间成员，按 assetID 公开提供。
 - **关闭后**: 走 upstream 请求期 transform 管线；与 AVIF 编码无关。
 
 ### 服务器绑定地址配置

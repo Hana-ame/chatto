@@ -533,11 +533,13 @@ func originalAttachmentResponseType(storedContentType string) (contentType strin
 		strings.HasPrefix(mediaType, "audio/")
 }
 
-// serveStableTransformedAttachment serves an authenticated image derivative:
+// serveStableTransformedAttachment serves an image derivative:
 //
 //	/assets/files/{assetID}/image/{width}x{height}/{fit}
 //
-// Transform dimensions remain visible and stable in the URL. Authorization
+// Transform dimensions remain visible and stable in the URL. When
+// BypassTransform is enabled the asset is served by ID with no authentication
+// (no ticket, credentials, or room membership checks). Otherwise authorization
 // comes from the asset-scoped access ticket or request credentials.
 func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -548,7 +550,18 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 		return
 	}
 
-	attachment, ok := s.resolveStableAttachment(c, ctx, assetID, params)
+	bypass := s.config.Core.Assets.BypassTransformOrDefault()
+	var (
+		attachment *evtv1.Attachment
+		ok         bool
+		authorize  func(*gin.Context) bool
+	)
+	if bypass {
+		attachment, ok = s.resolvePublicAttachment(c, assetID)
+	} else {
+		attachment, ok = s.resolveStableAttachment(c, ctx, assetID, params)
+		authorize = func(c *gin.Context) bool { return true }
+	}
 	if !ok {
 		return
 	}
@@ -564,8 +577,8 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 			}
 			return reader, info.ContentType, nil
 		},
-		Authorize:       func(c *gin.Context) bool { return true },
-		BypassTransform: s.config.Core.Assets.BypassTransformOrDefault(),
+		Authorize:       authorize,
+		BypassTransform: bypass,
 	}, params)
 }
 
@@ -934,17 +947,18 @@ func (s *HTTPServer) serveTransformedAsset(c *gin.Context, req transformRequest)
 func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transformRequest, params *signedurl.TransformParams) {
 	ctx := c.Request.Context()
 
+	// BypassTransform is intentionally unauthenticated: return the stored
+	// original bytes before any authorization callback, derivative cache lookup,
+	// or shared encoding pipeline.
+	if req.BypassTransform {
+		s.serveBypassedTransform(c, ctx, req)
+		return
+	}
+
 	// Build cache key with prefix to distinguish between asset types
 	cacheKey := core.ImageCacheKey(req.CachePrefix, req.AssetID, params.Width, params.Height, params.Fit)
 
 	if req.Authorize != nil && !req.Authorize(c) {
-		return
-	}
-
-	// BypassTransform returns the stored original bytes before touching the
-	// derivative cache or shared encoding pipeline.
-	if req.BypassTransform {
-		s.serveBypassedTransform(c, ctx, req)
 		return
 	}
 
@@ -1073,9 +1087,9 @@ func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context,
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read asset"})
 		return
 	}
-	c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
+	c.Header("Cache-Control", transformedAssetCacheControl(true))
 	c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
-	c.Header("Vary", transformedAssetVary(req.Authorize == nil))
+	c.Header("Vary", transformedAssetVary(true))
 	c.Header("X-Cache", "BYPASS")
 	c.Data(http.StatusOK, contentType, data)
 }

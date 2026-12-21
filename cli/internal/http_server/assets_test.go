@@ -1709,23 +1709,36 @@ func TestAsset_TransformBypassConfig(t *testing.T) {
 		t.Fatalf("thumbnail URL = %q, want public transform URL", thumbnailURL)
 	}
 
-	resp, err := env.client.Get(env.url(thumbnailURL))
-	if err != nil {
-		t.Fatalf("Failed to get bypassed attachment transform: %v", err)
-	}
-	attachmentBody, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatalf("Failed to read bypassed attachment transform: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("Expected 200 OK for bypassed attachment transform, got %d", resp.StatusCode)
-	}
-	if got := resp.Header.Get("X-Cache"); got != "BYPASS" {
-		t.Fatalf("X-Cache = %q, want BYPASS", got)
-	}
-	if !bytes.Equal(attachmentBody, imageData) {
-		t.Fatal("bypassed attachment transform did not return the stored original bytes")
+	// BypassTransform must not authenticate: the ticket-free legacy transform
+	// shape and an invalid access ticket both serve the original bytes.
+	unauthClient := &http.Client{}
+	legacyTransformURL := fmt.Sprintf("/assets/files/%s/image/200x200/contain", attachment.GetId())
+	for _, target := range []string{
+		thumbnailURL,
+		legacyTransformURL,
+		legacyTransformURL + "?access=not-a-valid-ticket",
+	} {
+		resp, err := unauthClient.Get(env.url(target))
+		if err != nil {
+			t.Fatalf("Failed to get bypassed attachment transform %q: %v", target, err)
+		}
+		attachmentBody, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("Failed to read bypassed attachment transform %q: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("Expected 200 OK for bypassed attachment transform %q, got %d", target, resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Cache"); got != "BYPASS" {
+			t.Fatalf("X-Cache for %q = %q, want BYPASS", target, got)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Fatalf("Cache-Control for %q = %q, want public immutable", target, got)
+		}
+		if !bytes.Equal(attachmentBody, imageData) {
+			t.Fatalf("bypassed attachment transform %q did not return the stored original bytes", target)
+		}
 	}
 
 	// Server asset transform requests share the same config switch.
@@ -1738,7 +1751,7 @@ func TestAsset_TransformBypassConfig(t *testing.T) {
 	}
 	assetPath := core.ServerAssetDeliveryKey(branding)
 	transformURL := env.core.GetTransformedServerAssetURL(assetPath, 200, 200, "contain")
-	serverResp, err := env.client.Get(env.url(transformURL))
+	serverResp, err := unauthClient.Get(env.url(transformURL))
 	if err != nil {
 		t.Fatalf("Failed to get bypassed server asset transform: %v", err)
 	}
@@ -1753,7 +1766,7 @@ func TestAsset_TransformBypassConfig(t *testing.T) {
 	if got := serverResp.Header.Get("X-Cache"); got != "BYPASS" {
 		t.Fatalf("server asset X-Cache = %q, want BYPASS", got)
 	}
-	originalResp, err := env.client.Get(env.url("/assets/server/" + assetPath))
+	originalResp, err := unauthClient.Get(env.url("/assets/server/" + assetPath))
 	if err != nil {
 		t.Fatalf("Failed to get original server banner: %v", err)
 	}

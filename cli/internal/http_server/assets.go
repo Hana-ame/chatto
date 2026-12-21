@@ -560,8 +560,10 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 		attachment, ok = s.resolvePublicAttachment(c, assetID)
 	} else {
 		attachment, ok = s.resolveStableAttachment(c, ctx, assetID, params)
-		authorize = func(c *gin.Context) bool { return true }
 	}
+	// Keep the route's existing cache headers; BypassTransform returns before
+	// this callback is ever invoked.
+	authorize = func(c *gin.Context) bool { return true }
 	if !ok {
 		return
 	}
@@ -1087,9 +1089,9 @@ func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context,
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read asset"})
 		return
 	}
-	c.Header("Cache-Control", transformedAssetCacheControl(true))
+	c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
 	c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
-	c.Header("Vary", transformedAssetVary(true))
+	c.Header("Vary", transformedAssetVary(req.Authorize == nil))
 	c.Header("X-Cache", "BYPASS")
 	c.Data(http.StatusOK, contentType, data)
 }

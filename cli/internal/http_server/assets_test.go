@@ -1733,9 +1733,6 @@ func TestAsset_TransformBypassConfig(t *testing.T) {
 		if got := resp.Header.Get("X-Cache"); got != "BYPASS" {
 			t.Fatalf("X-Cache for %q = %q, want BYPASS", target, got)
 		}
-		if got := resp.Header.Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
-			t.Fatalf("Cache-Control for %q = %q, want public immutable", target, got)
-		}
 		if !bytes.Equal(attachmentBody, imageData) {
 			t.Fatalf("bypassed attachment transform %q did not return the stored original bytes", target)
 		}

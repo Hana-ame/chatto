@@ -69,12 +69,10 @@ type transformRequest struct {
 	AssetID string
 	// JPEGQuality overrides the default quality for opaque static derivatives.
 	JPEGQuality int
-	// BypassTransform serves the stored original bytes untouched, skipping the
-	// resize pipeline and the resize cache entirely.
-	//
-	// 【本地改动 2026-09-13】fork 取消请求期缩放后，这个字段只服务于已经发出去的
-	// 旧 /image/ 与 /t/ 链接：URL 生成层不再产出它们，但旧客户端缓存、CDN 与被
-	// 粘贴出去的 URL 仍会打到这里，必须仍然可用（返回原字节 + X-Cache: BYPASS）。
+	// BypassTransform serves the stored original bytes untouched: it bypasses
+	// authentication and the resize/re-encode pipeline, then force-caches the
+	// response with public, max-age=31536000, immutable. Controlled by
+	// core.assets.bypass_transform (default true).
 	BypassTransform bool
 	// FetchAsset returns the asset data and content type. Concurrent requests
 	// for the same derivative call it only once, after Authorize.
@@ -470,8 +468,8 @@ func (s *HTTPServer) servePublicStableTransformedAttachment(c *gin.Context) {
 			}
 			return reader, info.ContentType, nil
 		},
-		Authorize:       nil,  // Attachment derivatives are publicly readable by assetID.
-		BypassTransform: true, // 【本地改动 2026-09-12】附件不再产衍生图。
+		Authorize:       nil, // Attachment derivatives are publicly readable by assetID.
+		BypassTransform: s.config.Core.Assets.BypassTransformOrDefault(),
 	}, params)
 }
 
@@ -536,12 +534,15 @@ func originalAttachmentResponseType(storedContentType string) (contentType strin
 		strings.HasPrefix(mediaType, "audio/")
 }
 
-// serveStableTransformedAttachment serves an authenticated image derivative:
+// serveStableTransformedAttachment serves an image derivative:
 //
 //	/assets/files/{assetID}/image/{width}x{height}/{fit}
 //
-// Transform dimensions remain visible and stable in the URL. Authorization
-// comes from the asset-scoped access ticket or request credentials.
+// When BypassTransform is enabled the asset is served by ID with no
+// authentication (no ticket, credentials, or room membership checks), returns
+// the stored original bytes, and is force-cached. Otherwise authorization comes
+// from the asset-scoped access ticket or request credentials and the upstream
+// transform pipeline runs.
 func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 	ctx := c.Request.Context()
 	assetID := c.Param("assetID")
@@ -551,18 +552,27 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 		return
 	}
 
-	attachment, ok := s.resolveStableAttachment(c, ctx, assetID, params)
+	bypass := s.config.Core.Assets.BypassTransformOrDefault()
+	var (
+		attachment *evtv1.Attachment
+		ok         bool
+		authorize  func(*gin.Context) bool
+	)
+	if bypass {
+		attachment, ok = s.resolvePublicAttachment(c, assetID)
+	} else {
+		attachment, ok = s.resolveStableAttachment(c, ctx, assetID, params)
+		authorize = func(c *gin.Context) bool { return true }
+	}
 	if !ok {
 		return
 	}
 
 	s.serveTransformedAssetWithParams(c, transformRequest{
-		CachePrefix: AttachmentStableCachePrefix,
-		AssetID:     assetID,
-		JPEGQuality: AttachmentDerivativeJPEGQuality,
-		// 【本地改动 2026-09-13】fork 取消附件衍生图：URL 生成层不再签发
-		// /image/{w}x{h}/{fit} 链接，此路由只为已发出去的旧链接服务，返回原字节。
-		BypassTransform: true,
+		CachePrefix:     AttachmentStableCachePrefix,
+		AssetID:         assetID,
+		JPEGQuality:     AttachmentDerivativeJPEGQuality,
+		BypassTransform: bypass,
 		FetchAsset: func(ctx context.Context) (io.Reader, string, error) {
 			reader, info, err := s.core.GetAttachmentReader(ctx, attachment)
 			if err != nil {
@@ -570,7 +580,7 @@ func (s *HTTPServer) serveStableTransformedAttachment(c *gin.Context) {
 			}
 			return reader, info.ContentType, nil
 		},
-		Authorize: func(c *gin.Context) bool { return true },
+		Authorize: authorize,
 	}, params)
 }
 
@@ -939,19 +949,18 @@ func (s *HTTPServer) serveTransformedAsset(c *gin.Context, req transformRequest)
 func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transformRequest, params *signedurl.TransformParams) {
 	ctx := c.Request.Context()
 
+	// BypassTransform bypasses authentication and transformation: return the
+	// stored original bytes with force-cache headers before any authorization
+	// callback, derivative cache lookup, or shared encoding pipeline.
+	if req.BypassTransform {
+		s.serveBypassedTransform(c, ctx, req)
+		return
+	}
+
 	// Build cache key with prefix to distinguish between asset types
 	cacheKey := core.ImageCacheKey(req.CachePrefix, req.AssetID, params.Width, params.Height, params.Fit)
 
 	if req.Authorize != nil && !req.Authorize(c) {
-		return
-	}
-
-	// 【本地改动 2026-12-13 合并上游】上游把取源与编码收进 s.imageTransforms.do
-	// 的两个闭包后，contentType / data 不再在函数作用域内，fork 原先写在编码之前
-	// 的 BypassTransform 分支无法原样保留。改为在读缓存与共享编码之前提前短路：
-	// 语义完全一致（返回存储的原字节 + X-Cache: BYPASS，不读也不写 resize 缓存）。
-	if req.BypassTransform {
-		s.serveBypassedTransform(c, ctx, req)
 		return
 	}
 
@@ -1059,14 +1068,8 @@ func (s *HTTPServer) serveTransformedAssetWithParams(c *gin.Context, req transfo
 }
 
 // serveBypassedTransform answers a transform request with the stored original
-// bytes, without reading or writing the resize cache.
-//
-// 【本地改动 2026-09-13】fork 取消请求期缩放：URL 生成层已不再产出
-// /image/{w}x{h}/{fit} 与 /t/{sig} 链接，这个分支只服务于已经发出去的旧链接
-// （旧客户端缓存、CDN、被粘贴到别处的 URL）。它们必须仍然可用——返回存储的
-// 原字节，不读也不写 resize 缓存。
-// 【本地改动 2026-12-13 合并上游】从 serveTransformedAssetWithParams 的编码前
-// 分支提为独立方法，适配上游的 s.imageTransforms.do 共享编码结构。
+// bytes, without authentication or re-encoding, and force-caches the response
+// for browsers and shared caches.
 func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context, req transformRequest) {
 	reader, contentType, err := req.FetchAsset(ctx)
 	if err != nil {
@@ -1087,9 +1090,9 @@ func (s *HTTPServer) serveBypassedTransform(c *gin.Context, ctx context.Context,
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read asset"})
 		return
 	}
-	c.Header("Cache-Control", transformedAssetCacheControl(req.Authorize == nil))
+	c.Header("Cache-Control", transformedAssetCacheControl(true))
 	c.Header("ETag", fmt.Sprintf("\"orig-%s-%s\"", req.AssetID, contentType))
-	c.Header("Vary", transformedAssetVary(req.Authorize == nil))
+	c.Header("Vary", transformedAssetVary(true))
 	// 与 HIT/MISS 并列的新取值：这个 /image/ 请求没有走任何编码。
 	c.Header("X-Cache", "BYPASS")
 	c.Data(http.StatusOK, contentType, data)
@@ -1145,16 +1148,12 @@ func (s *HTTPServer) serveTransformedServerAsset(c *gin.Context, key, signedPath
 	s.logger.Debug("Serving transformed server asset", "asset_id", key, "signed_path", signedPath)
 
 	s.serveTransformedAsset(c, transformRequest{
-		ResourceID1: core.ServerAssetSignResource,
-		ResourceID2: key,
-		SignedPath:  signedPath,
-		CachePrefix: core.ServerAssetSignResource,
-		AssetID:     key,
-		// 【本地改动 2026-09-13】服务端资产也取消请求期缩放：URL 生成层已把
-		// /t/{sig} override 成原档 URL，这个分支只服务于已发出去的旧链接
-		// （旧客户端缓存、CDN、被粘贴到别处的 URL），返回存储的原字节 +
-		// X-Cache: BYPASS，不读也不写 server.* 缩放缓存。
-		BypassTransform: true,
+		ResourceID1:     core.ServerAssetSignResource,
+		ResourceID2:     key,
+		SignedPath:      signedPath,
+		CachePrefix:     core.ServerAssetSignResource,
+		AssetID:         key,
+		BypassTransform: s.config.Core.Assets.BypassTransformOrDefault(),
 		FetchAsset: func(ctx context.Context) (io.Reader, string, error) {
 			reader, info, err := s.core.GetPublicServerAsset(ctx, location)
 			if err != nil {

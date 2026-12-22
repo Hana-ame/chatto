@@ -125,6 +125,10 @@ func setupAssetTestServerWithConfig(t *testing.T, useS3 bool) *assetTestEnv {
 }
 
 func setupAssetTestServerWithOptions(t *testing.T, useS3 bool, videoEnabled bool) *assetTestEnv {
+	return setupAssetTestServerWithConfigOptions(t, useS3, videoEnabled, nil)
+}
+
+func setupAssetTestServerWithConfigOptions(t *testing.T, useS3 bool, videoEnabled bool, bypassTransform *bool) *assetTestEnv {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -134,8 +138,9 @@ func setupAssetTestServerWithOptions(t *testing.T, useS3 bool, videoEnabled bool
 	t.Cleanup(cancel)
 
 	assetsCfg := config.AssetsConfig{
-		SigningSecret: "test-signing-secret-32-bytes-!!",
-		MaxUploadSize: 10 * 1024 * 1024, // 10MB
+		SigningSecret:   "test-signing-secret-32-bytes-!!",
+		MaxUploadSize:   10 * 1024 * 1024, // 10MB
+		BypassTransform: bypassTransform,
 	}
 	if useS3 {
 		s3Server := fakes3.NewServer(t)
@@ -644,6 +649,106 @@ func TestAsset_TransformedAttachmentUsesCompressedProfileAndVersionedCache(t *te
 		t.Fatalf("Failed to read attachment resize cache: %v", err)
 	} else if len(cached) != 0 {
 		t.Fatalf("attachment resize cache = %d bytes, want empty: fork issues no derivatives", len(cached))
+	}
+}
+
+// TestAsset_TransformBypassConfig verifies that BypassTransform bypasses
+// authentication and transformation, returns the stored original bytes, and
+// force-caches the response.
+func TestAsset_TransformBypassConfig(t *testing.T) {
+	env := setupAssetTestServer(t)
+
+	user, err := env.core.CreateUser(env.ctx, core.SystemActorID, "bypassuser", "Bypass User", "password123")
+	if err != nil {
+		t.Fatalf("Failed to create user: %v", err)
+	}
+	room, err := env.core.CreateRoom(env.ctx, user.Id, "channel", "", "bypass-assets", "Bypass Assets")
+	if err != nil {
+		t.Fatalf("Failed to create room: %v", err)
+	}
+	if _, err := env.core.JoinRoom(env.ctx, user.Id, "channel", user.Id, room.Id); err != nil {
+		t.Fatalf("Failed to join room: %v", err)
+	}
+	env.login(t, "bypassuser", "password123")
+
+	imageData := createAssetTestPNG(t, 120, 90)
+	_, attachment := env.postAssetMessageWithAttachment(t, room.Id, "bypass image", imageData, "bypass.png")
+
+	unauthClient := &http.Client{}
+	legacyURL := fmt.Sprintf("/assets/files/%s/image/200x200/contain", attachment.GetId())
+	for _, target := range []string{
+		legacyURL,
+		legacyURL + "?access=not-a-valid-ticket",
+		fmt.Sprintf("/assets/files/%s/image/960x400/contain/bypass.png", attachment.GetId()),
+	} {
+		resp, err := unauthClient.Get(env.url(target))
+		if err != nil {
+			t.Fatalf("Failed to get bypassed attachment transform %q: %v", target, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("Failed to read bypassed attachment transform %q: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("bypassed attachment transform %q status = %d, want 200", target, resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Cache"); got != "BYPASS" {
+			t.Fatalf("X-Cache for %q = %q, want BYPASS", target, got)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Fatalf("Cache-Control for %q = %q, want force cache", target, got)
+		}
+		if got := resp.Header.Get("Vary"); got != "Accept-Encoding" {
+			t.Fatalf("Vary for %q = %q, want Accept-Encoding", target, got)
+		}
+		if !bytes.Equal(body, imageData) {
+			t.Fatalf("bypassed attachment transform %q did not return stored original bytes", target)
+		}
+	}
+
+	// Server asset legacy transform URLs follow the same bypass + force-cache path.
+	branding, err := env.core.UploadServerBanner(env.ctx, bytes.NewReader(imageData))
+	if err != nil {
+		t.Fatalf("Failed to upload server banner: %v", err)
+	}
+	if err := env.core.SetServerBanner(env.ctx, "system", branding); err != nil {
+		t.Fatalf("Failed to set server banner: %v", err)
+	}
+	assetPath := core.ServerAssetDeliveryKey(branding)
+	signedPath := signedurl.SignedTransformPath("test-signing-secret-32-bytes-!!", core.ServerAssetSignResource, assetPath, 200, 200, "contain")
+	serverResp, err := unauthClient.Get(env.url("/assets/server/" + assetPath + "/t/" + signedPath))
+	if err != nil {
+		t.Fatalf("Failed to get bypassed server asset transform: %v", err)
+	}
+	serverBody, err := io.ReadAll(serverResp.Body)
+	serverResp.Body.Close()
+	if err != nil {
+		t.Fatalf("Failed to read bypassed server asset transform: %v", err)
+	}
+	if serverResp.StatusCode != http.StatusOK {
+		t.Fatalf("bypassed server asset transform status = %d, want 200", serverResp.StatusCode)
+	}
+	if got := serverResp.Header.Get("X-Cache"); got != "BYPASS" {
+		t.Fatalf("server asset X-Cache = %q, want BYPASS", got)
+	}
+	if got := serverResp.Header.Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("server asset Cache-Control = %q, want force cache", got)
+	}
+	originalResp, err := unauthClient.Get(env.url("/assets/server/" + assetPath))
+	if err != nil {
+		t.Fatalf("Failed to get original server banner: %v", err)
+	}
+	originalBody, err := io.ReadAll(originalResp.Body)
+	originalResp.Body.Close()
+	if err != nil {
+		t.Fatalf("Failed to read original server banner: %v", err)
+	}
+	if originalResp.StatusCode != http.StatusOK {
+		t.Fatalf("original server banner status = %d, want 200", originalResp.StatusCode)
+	}
+	if !bytes.Equal(serverBody, originalBody) {
+		t.Fatal("bypassed server asset transform did not return stored original bytes")
 	}
 }
 
@@ -2498,7 +2603,8 @@ func TestRenderHLSPlaylistsFromManifest(t *testing.T) {
 //   - 公开 URL：退群后仍可访问（记录 fork 的取舍，防有人「顺手」改回去）
 //   - ticket URL：退群后必须 403（上游语义仍然被守护，没有被公开 URL 稀释）
 func TestAsset_RevokedMembership_RevokesStableURL(t *testing.T) {
-	env := setupAssetTestServerWithS3(t)
+	bypass := false
+	env := setupAssetTestServerWithConfigOptions(t, true, false, &bypass)
 
 	owner, err := env.core.CreateUser(env.ctx, "system", "asset-owner", "Owner", "password123")
 	if err != nil {

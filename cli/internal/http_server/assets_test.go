@@ -124,10 +124,6 @@ func setupAssetTestServerWithConfig(t *testing.T, useS3 bool) *assetTestEnv {
 	return setupAssetTestServerWithOptions(t, useS3, false)
 }
 
-func setupAssetTestServerWithBypassTransform(t *testing.T, bypass bool) *assetTestEnv {
-	return setupAssetTestServerWithConfigOptions(t, false, false, &bypass)
-}
-
 func setupAssetTestServerWithOptions(t *testing.T, useS3 bool, videoEnabled bool) *assetTestEnv {
 	return setupAssetTestServerWithConfigOptions(t, useS3, videoEnabled, nil)
 }
